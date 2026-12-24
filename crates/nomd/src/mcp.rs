@@ -1613,6 +1613,10 @@ pub struct MdRead {
     /// classify it (`md_classify`); nothing counts as read.
     #[serde(default)]
     skim: bool,
+    /// With id: convert it here though another session holds it, one that
+    /// stopped halfway.
+    #[serde(default)]
+    take_over: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -2474,7 +2478,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so."
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so; a file another session is converting is refused, unless take_over."
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
         let root = self.root.clone();
@@ -2499,6 +2503,9 @@ impl Nomd {
                 if p.skim {
                     s.md_skim(&dir, id)
                 } else {
+                    if p.take_over {
+                        s.md_take_over(id)?;
+                    }
                     s.md_part(&dir, id, p.part.unwrap_or(1))
                 }
             }

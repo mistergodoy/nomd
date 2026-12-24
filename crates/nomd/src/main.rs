@@ -881,7 +881,8 @@ enum MdCommand {
     Ls,
     /// Print part N of an archived file (it counts as read). Refused while a
     /// file of an earlier step of the conversion is open or one is not
-    /// classified; --skim is free at any step.
+    /// classified, or while another session is converting it (--take-over);
+    /// --skim is free at any step.
     Read {
         id: i64,
         #[arg(long, default_value_t = 1)]
@@ -889,6 +890,10 @@ enum MdCommand {
         /// Only its outline and opening, to classify it (not counted as read).
         #[arg(long, conflicts_with = "part")]
         skim: bool,
+        /// Convert it here though another session holds it: one that stopped
+        /// halfway.
+        #[arg(long, conflicts_with = "skim")]
+        take_over: bool,
     },
     /// Record what an archived file is about, before converting it: its
     /// category sets the order of the conversion.
@@ -2495,10 +2500,18 @@ fn dispatch(
                         out!("{}", mdrefs::text(refs.as_ref()));
                     }
                 }
-                MdCommand::Read { id, part, skim } => {
+                MdCommand::Read {
+                    id,
+                    part,
+                    skim,
+                    take_over,
+                } => {
                     if skim {
                         out!("{}", store.md_skim(&archive, id)?);
                     } else {
+                        if take_over {
+                            store.md_take_over(id)?;
+                        }
                         out!("{}", store.md_part(&archive, id, part)?);
                     }
                 }

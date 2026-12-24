@@ -82,7 +82,10 @@
 //!    converted in batches of parts, by several subagents: who read each
 //!    part is recorded (`md_reads`, #709), one read again by another
 //!    conversation says so, and a subagent that did not read them all does
-//!    not close the file, whose note covers it whole. Files stay
+//!    not close the file, whose note covers it whole. One session at a time
+//!    converts a file (#422): the first to read a part of it holds it until it
+//!    ends ([`MdFile::held_by`]), and another is refused its parts and its
+//!    closing, unless it takes it over ([`Store::md_take_over`]). Files stay
 //!    archived: one goes back
 //!    ([`Store::md_restore`]) only when the user asks (decision of the
 //!    owner, 08/12/2026), and a later scan leaves it where it is.
@@ -328,6 +331,10 @@ pub struct MdFile {
     /// relative to and where it goes back (#421). `None` for a file
     /// archived before v28.
     pub worktree: Option<String>,
+    /// The session converting it (#422): the one that read a part of it
+    /// first, or took it over, while it has not ended. Said of a pending
+    /// file only.
+    pub held_by: Option<i64>,
 }
 
 impl MdFile {
@@ -2695,7 +2702,9 @@ pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
 // ------------------------------------------------------------ the store
 
 const MD_COLUMNS: &str = "id, path, sha256, bytes, lines, parts, archive_path, archived_at, \
-    status, parts_read, duplicate_of, done_at, note, category, summary, worktree";
+    status, parts_read, duplicate_of, done_at, note, category, summary, worktree, \
+    (SELECT s.id FROM sessions s WHERE s.id = md_files.reader_session AND s.ended_at IS NULL
+        AND md_files.status = 'pending')";
 
 fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
     let read: String = r.get(9)?;
@@ -2716,6 +2725,7 @@ fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
         category: r.get(13)?,
         summary: r.get(14)?,
         worktree: r.get(15)?,
+        held_by: r.get(16)?,
     })
 }
 
@@ -2751,6 +2761,8 @@ part in two of them, and tell it to read no other, not to call `md_done`, and to
 its parts became (rules, items) and what it dropped, and why. Once the last batch is back, \
 close the file yourself, with one note for the whole file put together from every report, \
 what was dropped included.
+The first session to read a part of a file holds it until it ends, and another one is refused: \
+leave a file that the inventory says another session is converting to it.
 Tracked files that name an archived one are listed below the inventory: with it gone, a \
 test or a tool that reads it stops, and a citation is dead. Before the removal is committed, \
 adapt those that read it and point the citations at the item or rule it became; look too for \
@@ -2819,7 +2831,9 @@ impl Store {
     /// whatever part is asked for (#354). A pending file is refused out of
     /// the order of the conversion (#705): while one of an earlier step is
     /// open, or one is not classified. A part of a pending file that
-    /// another conversation already read says so (#709).
+    /// another conversation already read says so (#709), and a pending file
+    /// another session is converting is refused (#422): the first session
+    /// to read a part holds it.
     ///
     /// The parts it counts go around the Store's writes: it asks
     /// `Store::check_atomic` before it reads the row (review of 55f359a).
@@ -2906,12 +2920,57 @@ impl Store {
         Ok(out)
     }
 
+    /// Refuses pending file `f` when another session is converting it
+    /// (#422); `or` is what else the refusal may offer.
+    fn md_not_held(&self, f: &MdFile, or: &str) -> Result<()> {
+        match f.held_by {
+            Some(holder) if self.actor().session_id != Some(holder) => {
+                Err(Error::invalid(format!(
+                    "md #{} {} is being converted by session-{holder}, which has not ended: \
+                     converted twice, its rules and items would go in twice. Leave it to that \
+                     session; only if it stopped halfway, take the file over (`md_read` with \
+                     `take_over: true`, or `nomd md read {} --take-over`) and `search` before \
+                     recording what it may have recorded{or}",
+                    f.id, f.path, f.id
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// This session converts pending file `id` from now on, whichever held
+    /// it (#422): one that died without ending, or stopped halfway. The
+    /// parts read stay read, and each says who read it.
+    pub fn md_take_over(&mut self, id: i64) -> Result<()> {
+        self.atomically(|s| {
+            let f = s.md_file(id)?;
+            if f.status != "pending" {
+                return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
+            }
+            s.connection().execute(
+                "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
+                params![s.actor().session_id, id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Counts part `part` of file `id`, split in `total` now, as read, and
     /// by whom (#709); the parts read so far. The row is read here, in the
     /// caller's transaction, so that parts read at once by several
     /// processes all count.
     fn md_count_read(&mut self, id: i64, part: i64, total: i64) -> Result<Vec<i64>> {
         let f = self.md_file(id)?;
+        self.md_not_held(&f, "")?;
+        // Read here, in the transaction that writes it: of two sessions that
+        // read the file at once, one holds it and the other is refused.
+        let session = self.actor().session_id;
+        if f.status == "pending" && session.is_some() && f.held_by.is_none() {
+            self.connection().execute(
+                "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
+                params![session, id],
+            )?;
+        }
         // The parts as split now: a file archived by an older version may
         // have been split otherwise (#349), and `md_done` counts the parts
         // recorded, so the count follows the split.
@@ -3118,7 +3177,8 @@ impl Store {
     /// Refused while some part is unread, unless `force`; and so to a
     /// subagent when other conversations read parts it did not (#709): its
     /// note would cover its batch alone, and the agent that started it
-    /// closes the file. The row is read and written in one transaction
+    /// closes the file; and to a session while another converts it (#422),
+    /// unless `force`. The row is read and written in one transaction
     /// (#732): a put back by another process ([`Store::md_restore`])
     /// between the two left a file back in its worktree recorded as
     /// converted. It is [`Store::atomically`]'s, which undoes one left
@@ -3133,6 +3193,9 @@ impl Store {
         let f = self.md_file(id)?;
         if f.status != "pending" {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
+        }
+        if !force {
+            self.md_not_held(&f, ", or force")?;
         }
         let unread: Vec<String> = (1..=f.parts)
             .filter(|k| !f.parts_read.contains(k))
@@ -3325,11 +3388,14 @@ impl Store {
         let mut names: Vec<String> = q
             .iter()
             .take(LISTED)
-            .map(|f| match f.parts {
-                // Archived by an older version (#354).
-                0 => format!("md #{} {} (empty)", f.id, f.path),
-                1 => format!("md #{} {} (1 part)", f.id, f.path),
-                n => format!("md #{} {} ({n} parts)", f.id, f.path),
+            .map(|f| {
+                let parts = match f.parts {
+                    // Archived by an older version (#354).
+                    0 => "empty".to_owned(),
+                    1 => "1 part".to_owned(),
+                    n => format!("{n} parts"),
+                };
+                format!("md #{} {} ({parts}{})", f.id, f.path, held(f))
             })
             .collect();
         if q.len() > LISTED {
@@ -3436,6 +3502,13 @@ impl Store {
     }
 }
 
+/// Who is converting `f`, for the lists of pending files (#422).
+fn held(f: &MdFile) -> String {
+    f.held_by
+        .map(|s| format!(", session-{s} is converting it"))
+        .unwrap_or_default()
+}
+
 /// Where a pending file stands in the order, for the inventory.
 fn step_label(f: &MdFile) -> &str {
     if is_agent_file(&f.path) {
@@ -3462,7 +3535,7 @@ pub fn inventory_text(files: &[MdFile]) -> String {
     }
     for (n, f) in pending.iter().enumerate() {
         out.push_str(&format!(
-            "{:>3}. md #{:<3} {:<11} {}  ({} lines, {} part(s), read {}/{}, sha256 {})\n",
+            "{:>3}. md #{:<3} {:<11} {}  ({} lines, {} part(s), read {}/{}, sha256 {}{})\n",
             n + 1,
             f.id,
             step_label(f),
@@ -3471,7 +3544,8 @@ pub fn inventory_text(files: &[MdFile]) -> String {
             f.parts,
             f.parts_read.len(),
             f.parts,
-            &f.sha256[..12]
+            &f.sha256[..12],
+            held(f)
         ));
         if let Some(s) = &f.summary {
             out.push_str(&format!("                     {s}\n"));

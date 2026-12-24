@@ -675,6 +675,66 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
     s.md_done(old, "items", false).unwrap();
 }
 
+/// #422: two sessions opened after a scan are told to convert the same
+/// file. The first to read a part holds it: the other is refused its parts
+/// and its closing, and told by whom, until the first ends or the file is
+/// taken over. The subagents of the holder read on, and a converted file
+/// is held by none.
+#[test]
+fn a_file_one_session_converts_is_refused_to_another() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, "CLAUDE.md", "# Rules\n\n- Test first.\n");
+    let db = root.join("state.db");
+    let mut a = Store::open(&db, Actor::default()).unwrap();
+    let archive = a.md_archive_dir().unwrap();
+    let found = mdarchive::scan(&a, root, &[]).unwrap();
+    let id = mdarchive::archive(&mut a, root, &archive, &found).unwrap()[0].id;
+    let mut b = Store::open(&db, Actor::default()).unwrap();
+    let one = a.start_session(Some("one")).unwrap();
+    a.set_session(Some(one));
+    let two = b.start_session(Some("two")).unwrap();
+    b.set_session(Some(two));
+
+    assert_eq!(a.md_file(id).unwrap().held_by, None);
+    a.md_part(&archive, id, 1).unwrap();
+    assert_eq!(b.md_file(id).unwrap().held_by, Some(one));
+    let by = format!("being converted by session-{one}");
+    let err = b.md_part(&archive, id, 1).unwrap_err().to_string();
+    assert!(err.contains(&by) && err.contains("take_over"), "{err}");
+    let err = b.md_done(id, "rule R1", false).unwrap_err().to_string();
+    assert!(err.contains(&by) && err.contains("or force"), "{err}");
+    let said = format!("session-{one} is converting it");
+    let line = b.md_pending_line().unwrap().unwrap();
+    assert!(line.contains(&said), "{line}");
+    let inv = mdarchive::inventory_text(&b.md_files(None).unwrap());
+    assert!(inv.contains(&said), "{inv}");
+    // Its own subagents are the same session.
+    a.set_agent(Some("batch".to_owned()));
+    a.md_part(&archive, id, 1).unwrap();
+    a.set_agent(None);
+
+    // Ended, it holds nothing; the next reader does, though the first
+    // comes back.
+    a.end_session(None).unwrap();
+    assert_eq!(b.md_file(id).unwrap().held_by, None);
+    b.md_part(&archive, id, 1).unwrap();
+    assert_eq!(a.start_session(Some("one")).unwrap(), one);
+    let err = a.md_part(&archive, id, 1).unwrap_err().to_string();
+    assert!(err.contains(&format!("session-{two}")), "{err}");
+
+    // Taken over.
+    a.md_take_over(id).unwrap();
+    a.md_part(&archive, id, 1).unwrap();
+    assert!(b.md_part(&archive, id, 1).is_err());
+    a.md_done(id, "rule R1", false).unwrap();
+    assert_eq!(b.md_file(id).unwrap().held_by, None);
+    b.md_part(&archive, id, 1).unwrap();
+    assert!(b.md_take_over(id).is_err());
+}
+
 /// #354: a file with nothing to read (no bytes, blank lines alone, a byte
 /// order mark alone) has no part and is archived already converted, never
 /// a duplicate; one an older version left to convert reads as empty and

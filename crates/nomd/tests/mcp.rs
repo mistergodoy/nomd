@@ -5813,7 +5813,19 @@ fn archived_markdown_is_converted_over_mcp() {
         r.starts_with(&format!("md #{rules} RULES.md, part 1 of ")),
         "{r}"
     );
-    let r = c.ok("md_read", json!({"id": rules, "part": 2}));
+    // Another session converts it now (#422): refused, unless taken over.
+    {
+        let mut other = Store::open(&db, Actor::default()).unwrap();
+        let session = other.start_session(Some("another")).unwrap();
+        other.set_session(Some(session));
+        other.md_take_over(rules).unwrap();
+    }
+    let err = c.refused("md_read", json!({"id": rules, "part": 2}));
+    assert!(err.contains("take_over: true"), "{err}");
+    let r = c.ok(
+        "md_read",
+        json!({"id": rules, "part": 2, "take_over": true}),
+    );
     assert!(
         r.starts_with(&format!("md #{rules} RULES.md, part 2 of ")),
         "{r}"
