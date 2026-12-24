@@ -1909,3 +1909,94 @@ fn a_link_is_not_put_back_beside_its_mirror() {
         s.unlink(b, kind, a).unwrap();
     }
 }
+
+/// #780: verify removing the later of two `related` links between the same
+/// items (from before #331) is not the work of the branch it runs on: a
+/// branch not known yet is not registered, one merged stays so. The removal
+/// goes with the link that stays, or else with the one removed, if either is
+/// a branch's pending work: discarding a branch never leaves the items
+/// without the link another one made.
+#[test]
+fn removing_a_repeated_link_is_not_the_branchs_work() {
+    // Where the later link and the one that stays were made, where the
+    // removal is recorded, and the links left once feat is discarded.
+    for (later, stays, recorded, left) in [
+        ("main", "main", "main", "2-1"),
+        ("feat", "main", "feat", "2-1"),
+        ("main", "feat", "feat", "1-2"),
+        ("feat", "feat", "feat", ""),
+        ("other", "feat", "feat", "1-2"),
+    ] {
+        let case = format!("{later}, {stays}");
+        let mut s = store();
+        let a = task(&mut s, Kind::Decision, "Use X");
+        let b = task(&mut s, Kind::Decision, "Use Y");
+        assert_eq!((a, b), (1, 2));
+        on(&mut s, "done");
+        task(&mut s, Kind::Task, "Merged work");
+        on(&mut s, "main");
+        s.merge_branch("done").unwrap();
+        // Made one at a time, and put side by side as before #331.
+        on(&mut s, stays);
+        s.link(b, LinkKind::Related, a).unwrap();
+        s.connection().execute("DELETE FROM links", []).unwrap();
+        on(&mut s, later);
+        s.link(a, LinkKind::Related, b).unwrap();
+        s.connection()
+            .execute(
+                "INSERT INTO links(src_id, dst_id, kind, created_at)
+                 VALUES (2, 1, 'related', '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let states = |s: &Store| -> Vec<(String, String)> {
+            let all = s.list_branches().unwrap().into_iter();
+            all.map(|i| (i.name, i.state)).collect()
+        };
+        let before = states(&s);
+
+        // The second run finds nothing to remove.
+        for on_branch in ["new", "done"] {
+            on(&mut s, on_branch);
+            s.verify(
+                None,
+                nomd_core::verify::VerifyOptions {
+                    full: false,
+                    fix: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(states(&s), before, "{case}: run on {on_branch}");
+        }
+        assert_eq!(related(&s), "2-1", "{case}");
+        let removed: String = s
+            .connection()
+            .query_row(
+                "SELECT group_concat(branch) FROM events
+                  WHERE target_type = 'link' AND target_id = '1:2:related' AND action = 'delete'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(removed, recorded, "{case}");
+
+        on(&mut s, "main");
+        if [later, stays].contains(&"feat") {
+            let d = s.discard_branch("feat").unwrap();
+            assert!(d.conflicts.is_empty(), "{case}: {:?}", d.conflicts);
+        }
+        assert_eq!(related(&s), left, "{case}");
+    }
+}
+
+/// The `related` links, as `src-dst`.
+fn related(s: &Store) -> String {
+    s.connection()
+        .query_row(
+            "SELECT coalesce(group_concat(src_id || '-' || dst_id), '') FROM links
+              WHERE kind = 'related'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}

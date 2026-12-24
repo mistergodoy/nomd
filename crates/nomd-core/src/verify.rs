@@ -1291,7 +1291,7 @@ impl Store {
                     opts.fix,
                     &twice,
                     |(src, _, dst)| format!("#{dst} and #{src}"),
-                    |&(src, kind, dst)| self.unlink(src, kind, dst),
+                    |&(src, _, dst)| self.unlink_twin_for_upkeep(src, dst),
                 );
                 let list: Vec<String> = twice
                     .iter()

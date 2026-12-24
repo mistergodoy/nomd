@@ -2712,6 +2712,20 @@ impl Store {
         self.write_with(false, |w| w.release_claim(id, holder).map(|_| ()))
     }
 
+    /// Removes `src related dst` for nomd, while `dst related src` is there
+    /// to say the same: `verify --fix` on a pair made both ways round
+    /// (#331). Nothing to do if either is already gone.
+    ///
+    /// Not a write of the branch it runs on (#780), as
+    /// [`Store::release_for_upkeep`]. It is recorded on the branch whose
+    /// pending work the link that stays is, so that a discard of it, which
+    /// takes that one off, puts this one back; otherwise on the branch
+    /// whose pending work this one is, whose discard sees it come and go;
+    /// otherwise on the base.
+    pub(crate) fn unlink_twin_for_upkeep(&mut self, src: i64, dst: i64) -> Result<()> {
+        self.write_with(false, |w| w.unlink_twin(src, dst))
+    }
+
     /// Returns whether the reference is new.
     pub fn add_ref(&mut self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
         self.write(|w| {
@@ -3814,33 +3828,90 @@ impl Writer<'_> {
     /// definitive, and so is its release: the base (no branch while the
     /// base is unknown).
     fn claim_branch(&self, item: i64, held_by: &str) -> Result<Option<String>> {
-        let pending: Option<String> = self
+        let set: Option<i64> = self
             .conn
             .query_row(
-                &format!(
-                    "SELECT b.name FROM events e JOIN branches b ON b.name = e.branch
-                      WHERE e.id = (SELECT max(x.id) FROM events x
-                                     WHERE x.target_type = 'item' AND x.target_id = ?1
-                                       AND x.field = 'claimed_by' AND x.reverted_at IS NULL)
-                        AND e.new_value = ?2 AND b.state = 'active' AND e.id > {}
-                        AND b.name IS NOT (SELECT value FROM meta WHERE key = 'base_branch')",
-                    crate::branch::resolved_mark("b.name")
-                ),
+                "SELECT e.id FROM events e
+                  WHERE e.id = (SELECT max(x.id) FROM events x
+                                 WHERE x.target_type = 'item' AND x.target_id = ?1
+                                   AND x.field = 'claimed_by' AND x.reverted_at IS NULL)
+                    AND e.new_value = ?2",
                 params![item.to_string(), secrets::mask(held_by)],
                 |r| r.get(0),
             )
             .optional()?;
-        if pending.is_some() {
-            return Ok(pending);
+        match self.pending_branch(set)? {
+            Some(branch) => Ok(Some(branch)),
+            None => Ok(base_branch_of(self.conn)?),
         }
+    }
+
+    /// The branch whose pending work `event` is: active, not the base, and
+    /// last resolved before it.
+    fn pending_branch(&self, event: Option<i64>) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT value FROM meta WHERE key = 'base_branch'",
-                [],
+                &format!(
+                    "SELECT b.name FROM events e JOIN branches b ON b.name = e.branch
+                      WHERE e.id = ?1 AND b.state = 'active' AND e.id > {}
+                        AND b.name IS NOT (SELECT value FROM meta WHERE key = 'base_branch')",
+                    crate::branch::resolved_mark("b.name")
+                ),
+                [event],
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// The branch whose pending work the link `src related dst` is, by the
+    /// last event on it.
+    fn related_branch(&self, src: i64, dst: i64) -> Result<Option<String>> {
+        let made: Option<i64> = self.conn.query_row(
+            "SELECT max(id) FROM events
+              WHERE target_type = 'link' AND target_id = ?1 AND reverted_at IS NULL",
+            [link_id(src, LinkKind::Related, dst)],
+            |r| r.get(0),
+        )?;
+        self.pending_branch(made)
+    }
+
+    /// See [`Store::unlink_twin_for_upkeep`].
+    fn unlink_twin(&self, src: i64, dst: i64) -> Result<()> {
+        let n = self.conn.execute(
+            "DELETE FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3
+                AND EXISTS (SELECT 1 FROM links m
+                             WHERE m.src_id = ?2 AND m.dst_id = ?1 AND m.kind = ?3)",
+            params![src, dst, LinkKind::Related],
+        )?;
+        if n == 0 {
+            return Ok(());
+        }
+        let branch = match self.related_branch(dst, src)? {
+            Some(branch) => Some(branch),
+            None => match self.related_branch(src, dst)? {
+                Some(branch) => Some(branch),
+                None => base_branch_of(self.conn)?,
+            },
+        };
+        let upkeep = Actor {
+            session_id: None,
+            agent: None,
+            branch,
+            ..self.actor.clone()
+        };
+        Writer {
+            conn: self.conn,
+            actor: &upkeep,
+        }
+        .event(
+            "link",
+            &link_id(src, LinkKind::Related, dst),
+            "delete",
+            None,
+            None,
+            None,
+        )
     }
 
     /// `field` must be a fixed column name, never user input.

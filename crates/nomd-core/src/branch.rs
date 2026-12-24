@@ -41,7 +41,9 @@
 //! definitive. A session that ends on a branch merged meanwhile leaves it
 //! merged; one that ends on an active branch leaves no pending work there,
 //! and the discard of the branch where it claimed sees the claim come and
-//! go: no claim of a session that is over put back, no conflict.
+//! go: no claim of a session that is over put back, no conflict. The same
+//! goes for a `related` link verify removes because the items have it the
+//! other way round too (#780, `Store::unlink_twin_for_upkeep`).
 //!
 //! With a detached HEAD (#184, `git::write_branch`) a write goes to the
 //! branch a rebase in progress is rewriting, or the one a bisect started
