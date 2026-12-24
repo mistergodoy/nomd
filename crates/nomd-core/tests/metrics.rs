@@ -766,3 +766,46 @@ fn a_topic_merge_is_no_change_of_its_items() {
     assert_eq!(st.outcomes[&given], ItemOutcome::Noise, "{st:?}");
     assert_eq!(st.missed, vec![tagged], "{st:?}");
 }
+
+/// #756: a tag the session took off or swapped by hand right before merging
+/// its topic is a change of the item, though its events look like the
+/// merge's. A merge recorded before it said where it begins cannot tell.
+#[test]
+fn a_tag_changed_by_hand_right_before_the_merge_counts() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    topic(
+        &mut s,
+        "parser",
+        "Reading the configuration files: parser, syntax.",
+    );
+    topic(
+        &mut s,
+        "lexer",
+        "Splitting the source text into tokens: lexer, scanner.",
+    );
+    let new = |s: &mut Store, t: &str| {
+        let mut n = NewItem::new(Kind::Decision, t);
+        n.tags = vec!["lexer".to_owned()];
+        s.create_item(n).unwrap()
+    };
+    let merged = new(&mut s, "left to the merge");
+    let swapped = new(&mut s, "swapped by hand");
+    let untagged = new(&mut s, "taken off by hand");
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    s.context_prompt(
+        &format!("#{merged} #{swapped} #{untagged}"),
+        &[],
+        PROMPT_BUDGET,
+        &DEFAULT_COUNTER,
+    )
+    .unwrap();
+    s.remove_tag(swapped, "lexer").unwrap();
+    s.add_tag(swapped, "parser").unwrap();
+    s.remove_tag(untagged, "lexer").unwrap();
+    assert_eq!(s.merge_topic("lexer", "parser").unwrap(), 1);
+
+    let st = s.session_stat(sid).unwrap().unwrap();
+    assert_eq!(st.outcomes[&merged], ItemOutcome::Noise, "{st:?}");
+    assert_eq!(st.outcomes[&swapped], ItemOutcome::Hit, "{st:?}");
+    assert_eq!(st.outcomes[&untagged], ItemOutcome::Hit, "{st:?}");
+}

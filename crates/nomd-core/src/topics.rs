@@ -1013,6 +1013,13 @@ impl Store {
                     return Err(Error::invalid(format!("no topic '{t}'")));
                 }
             }
+            // Where the merge's events begin, kept in its last one: a tag
+            // the session changed right before is no part of it (#756).
+            let first: i64 =
+                w.conn
+                    .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM events", [], |r| {
+                        r.get(0)
+                    })?;
             let items: Vec<i64> = w
                 .conn
                 .prepare("SELECT item_id FROM tags WHERE name = ?1 ORDER BY item_id")?
@@ -1057,7 +1064,7 @@ impl Store {
                 &from,
                 "delete",
                 Some("merged_into"),
-                None,
+                Some(&first.to_string()),
                 Some(&into),
             )?;
             w.insert_alias(&from, &into)?;
