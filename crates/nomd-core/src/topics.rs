@@ -757,7 +757,7 @@ impl Store {
     /// Every topic, with its aliases and item counts, and the
     /// `topics_version` to pass back when creating one. The version is read
     /// before the list (#414): a topic another process writes in between
-    /// leaves an old version, which [`check_seen`] refuses, never a list
+    /// leaves an old version, which `check_seen` refuses, never a list
     /// without it under the version that has it.
     pub fn list_topics(&self) -> Result<(i64, Vec<Topic>)> {
         let conn = self.connection();
