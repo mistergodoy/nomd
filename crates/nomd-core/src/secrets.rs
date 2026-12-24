@@ -157,6 +157,8 @@ pub fn scan(text: &str) -> Vec<Secret> {
 /// [`scan`] with where braces stand open in `text` read in `braces`, which
 /// reads them only when a name asks ([`key_at`]).
 fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
+    #[cfg(test)]
+    tests::SCANNED.with(|bytes| bytes.set(bytes.get() + text.len()));
     let mut found = Vec::new();
     private_keys(text, &mut found);
     // Where the private keys start: found before the words, apart from what
@@ -3172,9 +3174,16 @@ fn escape(t: &str) -> Option<(usize, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::cell::Cell;
+    use std::time::Duration;
 
     use super::*;
+
+    thread_local! {
+        /// How many bytes [`scan_with`] was given in this thread: what a test
+        /// asks to tell how much was read, with no clock (#752).
+        pub(super) static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn kind(text: &str) -> Option<&'static str> {
         scan(text).first().map(|s| s.kind)
@@ -5960,14 +5969,14 @@ mod tests {
             head(&edge, CUT_MARGIN + 200),
             (format!("{} ", "y".repeat(CUT_MARGIN + 190)).as_str(), true)
         );
-        // A page of a million assignments: only the start is read, so it
-        // takes no longer than one of ten thousand, past what is read too
-        // (masking it all took minutes).
-        let page = "password=hunter22 ".repeat(1_000_000);
-        let short = &page[..page.len() / 100];
-        assert!(short.len() > 2 * (CUT_MARGIN + 200));
-        let time = |page: &str| timed(|| mask_cut(page, 200)).1;
-        assert_keeps_pace("a long page", 2, || time(short), || time(&page));
+        // A page of many assignments: only its start goes to the detector,
+        // told by how much it was given, not by a clock (#752: two short
+        // runs of some 10 ms against another failed on a busy machine).
+        let page = "password=hunter22 ".repeat(10_000);
+        SCANNED.set(0);
+        mask_cut(&page, 200);
+        let read = SCANNED.get();
+        assert!((200..=CUT_MARGIN + 200).contains(&read), "{read}");
         let cut = mask_cut(&page, 200);
         assert!(!cut.contains("hunter22"), "{cut}");
         assert!(
