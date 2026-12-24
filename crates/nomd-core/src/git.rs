@@ -75,13 +75,18 @@ pub struct Failed {
     pub why: String,
 }
 
+/// [`answer_bytes`], as text.
+fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
+    Ok(answer_bytes(dir, args)?.map(|out| String::from_utf8_lossy(&out).into_owned()))
+}
+
 /// Stdout of a git command in `dir`, telling its failures apart: `None`
 /// when there is no worktree there. Git's messages are read in English
 /// (`LC_ALL`), so that the two that say so are known. When git says
 /// anything else, or does not run, the `.git` entries say whether there is
 /// a repository ([`crate::location::in_repository`]): with none, a machine
 /// without git, or with a configuration git cannot read, is outside git.
-fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
+fn answer_bytes(dir: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, Failed> {
     let why = match git()
         .args(args)
         .current_dir(dir)
@@ -89,7 +94,7 @@ fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
         .output()
     {
         Ok(out) if out.status.success() => {
-            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+            return Ok(Some(out.stdout));
         }
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -173,31 +178,54 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
     read(dir).ok().flatten()
 }
 
+/// An option `git rev-parse` does not know, which it writes as it came, on
+/// a line of its own: between two paths, it says where the first ends.
+const BETWEEN: &str = "--nomd-between";
+
+/// The two paths of a `git rev-parse` with [`BETWEEN`] between them, byte
+/// for byte: each ends with the line break git writes after it, and may
+/// have others, or end in a space (#634).
+fn two_paths(out: &[u8]) -> Option<(PathBuf, PathBuf)> {
+    let between = format!("\n{BETWEEN}\n");
+    let at = out
+        .windows(between.len())
+        .position(|w| w == between.as_bytes())?;
+    let (first, second) = (&out[..at], &out[at + between.len()..]);
+    let second = second.strip_suffix(b"\n").unwrap_or(second);
+    (!first.is_empty() && !second.is_empty()).then(|| {
+        (
+            path_from_bytes(first.to_vec()),
+            path_from_bytes(second.to_vec()),
+        )
+    })
+}
+
 /// What git says about `dir`: `None` when it is not inside a git worktree,
 /// and [`Failed`] when it is in a repository and git did not answer.
 pub fn read(dir: &Path) -> Result<Option<GitInfo>, Failed> {
-    let Some(paths) = answer(
+    // Both in one call: every hook makes it.
+    let Some(paths) = answer_bytes(
         dir,
         &[
             "rev-parse",
             "--path-format=absolute",
             "--git-common-dir",
+            BETWEEN,
             "--show-toplevel",
         ],
     )?
     else {
         return Ok(None);
     };
-    let mut lines = paths.trim().lines();
-    let (Some(common_dir), Some(toplevel)) = (lines.next(), lines.next()) else {
+    let Some((common_dir, toplevel)) = two_paths(&paths) else {
         return Ok(None);
     };
     let branch = answer(dir, &["branch", "--show-current"])?
         .map(|b| b.trim().to_owned())
         .filter(|b| !b.is_empty());
     Ok(Some(GitInfo {
-        common_dir: PathBuf::from(common_dir),
-        toplevel: PathBuf::from(toplevel),
+        common_dir,
+        toplevel,
         branch,
     }))
 }
@@ -1147,5 +1175,58 @@ mod tests {
             ]
         );
         assert!(parse_worktree_list(b"").is_empty());
+    }
+
+    /// #634: a root with a line break in its name, or a space at its end,
+    /// is that root.
+    #[test]
+    fn two_paths_of_one_call_are_read_whole() {
+        let two = |out: &str| two_paths(out.as_bytes());
+        let paths = |a: &str, b: &str| Some((PathBuf::from(a), PathBuf::from(b)));
+        assert_eq!(
+            two("/r/m/.git\n--nomd-between\n/r/w\n"),
+            paths("/r/m/.git", "/r/w")
+        );
+        assert_eq!(
+            two("/r/m\nx/.git\n--nomd-between\n/r/w\ny \n"),
+            paths("/r/m\nx/.git", "/r/w\ny ")
+        );
+        assert_eq!(two("/r/m/.git\n--nomd-between\n"), None);
+        assert_eq!(two(""), None);
+    }
+
+    /// #634: what git answers in such a worktree (no such name on
+    /// Windows).
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_with_a_line_break_in_its_name_is_read_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (main, other) = (root.join("main\nrepo"), root.join("work\ntree "));
+        std::fs::create_dir(&main).unwrap();
+        let run = |args: &[&str]| {
+            let out = git().args(args).current_dir(&main).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "a",
+        ]);
+        let to = other.to_str().unwrap();
+        run(&["worktree", "add", "-q", "-b", "w", to]);
+        for (dir, branch) in [(&main, "main"), (&other, "w")] {
+            let info = info(dir).unwrap();
+            assert_eq!(info.common_dir, main.join(".git"));
+            assert_eq!(&info.toplevel, dir);
+            assert_eq!(info.branch.as_deref(), Some(branch));
+        }
     }
 }
