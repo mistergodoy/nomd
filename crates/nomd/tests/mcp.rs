@@ -6164,3 +6164,91 @@ fn create_item_says_when_the_judge_failed() {
             .is_ok()
     );
 }
+
+/// A task and a decision about the same file, which `show`, `start` and
+/// `claim` of the task bring as related, through the relevance judge.
+fn a_task_with_a_related_decision(db: &Path) {
+    use nomd_core::{Kind, NewItem, RefKind};
+    let mut s = Store::open(db, Actor::default()).unwrap();
+    for (kind, title) in [
+        (Kind::Task, "The parser drops the last token"),
+        (Kind::Decision, "Errors carry the line and column"),
+    ] {
+        let mut new = NewItem::new(kind, title);
+        new.refs = vec![(RefKind::File, "src/parser.rs".into())];
+        s.create_item(new).unwrap();
+    }
+}
+
+/// #418: the relevance judge failing is said by every call that brings the
+/// related decisions, as by the CLI, with the list it did not filter.
+#[test]
+fn the_related_decisions_say_when_the_judge_failed() {
+    for (tool, args) in [
+        ("show", json!({"id": 1})),
+        ("start", json!({"id": 1})),
+        ("claim", json!({"id": 1})),
+        ("set_status", json!({"id": 1, "status": "in_progress"})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        a_task_with_a_related_decision(&db);
+        let (url, _) = serve_recorded(r#"{"answers": {}}"#);
+        let mut c = Client::spawn_with(
+            &db,
+            None,
+            &[
+                ("NOMD_RELEVANCE", "jev"),
+                ("NOMD_RELEVANCE_URL", &url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        let r = c.ok(tool, args);
+        let list = r.find("Errors carry the line and column");
+        let note = r.find(
+            "\nnote: the relevance judge failed, so the related list was not filtered: Jev's \
+             answer has no",
+        );
+        assert!(list.is_some() && list < note, "{tool}: {r}");
+        c.close();
+    }
+}
+
+/// #418: a lookup of the related decisions that failed is not an answer of
+/// none: the claim stands, says so, and does not record that there is none.
+#[test]
+fn a_claim_whose_lookup_failed_does_not_say_there_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    a_task_with_a_related_decision(&db);
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER no_titles BEFORE INSERT ON injections WHEN NEW.title_only = 1
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let r = c.ok("claim", json!({"id": 1}));
+    assert!(r.starts_with("#1 claimed by "), "{r}");
+    assert!(
+        r.contains("note: the related decisions and notes could not be looked up")
+            && r.contains("the disk is full"),
+        "{r}"
+    );
+    assert!(!r.contains("no related decision"), "{r}");
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let said: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections WHERE text LIKE '%no related decision%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(said, 0);
+}

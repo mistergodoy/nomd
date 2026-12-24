@@ -657,19 +657,16 @@ impl Nomd {
     }
 
     /// The decisions and notes the work on item `id` needs (#97), as
-    /// `claim` lists them, recorded as brought by `via`; empty when there
-    /// is none or they could not be worked out (the call stands anyway).
-    fn related(store: &mut Store, id: i64, via: &str) -> String {
+    /// `claim` lists them, recorded as brought by `via`. The call stands
+    /// when the judge or the lookup fails, and says so (#418).
+    fn related(store: &mut Store, id: i64, via: &str) -> Related {
         let judge = crate::relevance::from_env();
-        store
-            .context_related(
-                id,
-                via,
-                &nomd_core::context::DEFAULT_COUNTER,
-                judge.as_deref(),
-            )
-            .map(|c| c.text)
-            .unwrap_or_default()
+        Related::of(store.context_related(
+            id,
+            via,
+            &nomd_core::context::DEFAULT_COUNTER,
+            judge.as_deref(),
+        ))
     }
 
     /// `text` with the note the CLI prints when a command trigger needs
@@ -683,12 +680,15 @@ impl Nomd {
     }
 
     /// The one-line hint `piece` (#221), the first time in this
-    /// conversation; empty after that.
+    /// conversation; empty after that. One that could not be recorded is
+    /// left out, the reason on stderr: the call's work stands without it.
     fn hint(store: &mut Store, piece: Piece, via: &str, text: &str) -> String {
         store
             .hint_once(piece, via, text, &nomd_core::context::DEFAULT_COUNTER)
-            .ok()
-            .flatten()
+            .unwrap_or_else(|e| {
+                eprintln!("nomd: the hint of {via} was left out: {e}");
+                None
+            })
             .unwrap_or_default()
     }
 
@@ -703,6 +703,57 @@ impl Nomd {
 
     fn holder(store: &Store) -> String {
         store.actor().holder()
+    }
+}
+
+/// The decisions and notes related to an item, as a call brings them
+/// ([`Nomd::related`]).
+struct Related {
+    /// The list; empty when there is none new.
+    list: String,
+    /// What went wrong (#418): the judge failed and the list is not
+    /// filtered, or there is no list because the lookup failed.
+    note: Option<String>,
+    /// The lookup went to its end: an empty list means there is none.
+    looked: bool,
+}
+
+impl Related {
+    /// For a call that does not bring them.
+    fn none() -> Self {
+        Self {
+            list: String::new(),
+            note: None,
+            looked: true,
+        }
+    }
+
+    fn of(found: nomd_core::Result<nomd_core::context::Context>) -> Self {
+        match found {
+            Ok(c) => Self {
+                list: c.text,
+                note: c.judge_error.map(|e| {
+                    format!("the relevance judge failed, so the related list was not filtered: {e}")
+                }),
+                looked: true,
+            },
+            Err(e) => Self {
+                list: String::new(),
+                note: Some(format!(
+                    "the related decisions and notes could not be looked up, so there may be \
+                     some (search finds them): {e}"
+                )),
+                looked: false,
+            },
+        }
+    }
+
+    /// The list, then the note on a line of its own.
+    fn text(self) -> String {
+        match self.note {
+            Some(n) if self.list.is_empty() => format!("note: {n}"),
+            note => with_note(self.list.trim_end().to_owned(), note),
+        }
     }
 }
 
@@ -2173,7 +2224,7 @@ impl Nomd {
                 return Ok(done);
             }
             let holder = Self::holder(s);
-            let related = Self::related(s, p.id, "MCP set_status");
+            let related = Self::related(s, p.id, "MCP set_status").text();
             let hint = Self::hint(
                 s,
                 Piece::HintDone,
@@ -2241,7 +2292,7 @@ impl Nomd {
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
             // Judged (seconds) before the item is recorded as given: a
             // start cancelled meanwhile leaves it not given (#314).
-            let related = Self::related(s, id, "MCP start");
+            let related = Self::related(s, id, "MCP start").text();
             s.record_pull_seen(id, "MCP start", &text, mark)?;
             let hint = Self::hint(
                 s,
@@ -2273,7 +2324,7 @@ impl Nomd {
             };
             let mark = s.event_mark()?;
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
-            let related = Self::related(s, id, "MCP start");
+            let related = Self::related(s, id, "MCP start").text();
             s.record_pull_seen(id, "MCP start", &text, mark)?;
             let by = s
                 .review_submitter(id)?
@@ -2308,20 +2359,25 @@ impl Nomd {
             } else {
                 s.claim(p.id, &holder)?;
                 let mut related = Self::related(s, p.id, "MCP claim");
-                if related.is_empty() {
+                if related.list.is_empty() && related.looked {
                     // Said and recorded (#175): a claim that brought
-                    // nothing is told apart from one never made.
-                    related =
+                    // nothing is told apart from one never made. Not when
+                    // the lookup failed (#418): there may be some.
+                    related.list =
                         "no related decision or note that this conversation does not have already"
                             .to_owned();
-                    let _ = s.record_text(
+                    // The claim stands without the record.
+                    if let Err(e) = s.record_text(
                         "pulled",
                         Piece::Claim,
                         Some("MCP claim"),
-                        &format!("#{}: {related}", p.id),
+                        &format!("#{}: {}", p.id, related.list),
                         &nomd_core::context::DEFAULT_COUNTER,
-                    );
+                    ) {
+                        eprintln!("nomd: recording what the claim of #{} said: {e}", p.id);
+                    }
                 }
+                let related = related.text();
                 let hint = Self::hint(
                     s,
                     Piece::HintDone,
@@ -2562,8 +2618,9 @@ impl Nomd {
             let related = if brings {
                 Self::related(s, p.id, "MCP show")
             } else {
-                String::new()
-            };
+                Related::none()
+            }
+            .text();
             s.record_pull_seen(p.id, "MCP show", &text, mark)?;
             if !related.is_empty() {
                 text = format!("{}\n\n{related}", text.trim_end()) + "\n";
