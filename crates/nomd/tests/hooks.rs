@@ -3033,7 +3033,8 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     // user, as a session's hooks share the user's: a message finds there
     // the start still running among them, and waits for it (#700).
     // Under the gates, with the start's open, no message gives up waiting
-    // for it by the clock, which would silence it (#728).
+    // for it by the clock, which would silence it, and none gives up on
+    // the database before the hooks' own time limit (#728).
     let state = state_dir();
     let gates = Gates::new();
     gates.open("start-decides");

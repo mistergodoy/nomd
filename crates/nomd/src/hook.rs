@@ -857,7 +857,10 @@ fn handle(
     let began = Instant::now();
     // The same, by the clock the session's hooks share (#700).
     let began_at = SystemTime::now();
-    let until = began + wait.within;
+    // Under the tests' gates, as long as a hook runs at most: hooks that
+    // meet there all wait for the database, and on a loaded machine one
+    // of them went past DB_WAIT (#728).
+    let until = began + gates().map_or(wait.within, |_| TIMEOUT);
     let Some(session) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err(anyhow!("it has no session_id").context(BadInput));
     };
