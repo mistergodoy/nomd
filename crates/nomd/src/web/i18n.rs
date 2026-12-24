@@ -129,9 +129,11 @@ pub fn pt(en: &str) -> Option<&'static str> {
         }
         "Asks the owner" => "Pergunta ao dono",
         "Returned from review" => "Devolvido pela revisão",
+        "Why discarded" => "Por que foi descartado",
         "Submitted for review" => "Enviado para revisão",
         "asks the owner: {}" => "pergunta ao dono: {}",
         "returned from review: {}" => "devolvido pela revisão: {}",
+        "why discarded: {}" => "por que foi descartado: {}",
         "The answer was not recorded:" => "A resposta não foi gravada:",
         "Answer recorded: {} goes back to the to-do list, with your answer in its body." => {
             "Resposta gravada: {} volta para a lista, com a sua resposta no corpo."

@@ -2377,3 +2377,40 @@ fn a_link_is_not_made_again_the_other_way_round() {
     }
     assert_eq!(s.show(a).unwrap().links.len(), 1);
 }
+
+/// #711: a discard may say why, in the item and in its history, also
+/// later; reopened, the item no longer has it.
+#[test]
+fn a_discard_may_say_why() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let a = s.create_item(NewItem::new(Kind::Task, "a")).unwrap();
+    let n = s.create_item(NewItem::new(Kind::Note, "n")).unwrap();
+    let why = |s: &Store, id| s.get_item(id).unwrap().review_note;
+    for id in [a, n] {
+        s.set_status(id, Status::Discarded, Some("fixed in the code already"))
+            .unwrap();
+        assert_eq!(why(&s, id).as_deref(), Some("fixed in the code already"));
+        let shown = nomd_core::render::detail(&s.show(id).unwrap());
+        assert!(
+            shown.contains("why discarded: fixed in the code already\n"),
+            "{shown}"
+        );
+    }
+    let e = invalid(s.set_status(a, Status::Discarded, None));
+    assert!(e.contains("already discarded"), "{e}");
+    let e = invalid(s.set_status(a, Status::Discarded, Some("fixed in the code already")));
+    assert!(e.contains("already discarded"), "{e}");
+    s.set_status(a, Status::Discarded, Some("fixed by #2"))
+        .unwrap();
+    assert_eq!(why(&s, a).as_deref(), Some("fixed by #2"));
+    s.set_status(a, Status::Open, None).unwrap();
+    assert_eq!(why(&s, a), None);
+    s.set_status(a, Status::Discarded, None).unwrap();
+    assert_eq!(why(&s, a), None);
+    // Blocked again for the same reason is still nothing to change.
+    let b = s.create_item(NewItem::new(Kind::Task, "b")).unwrap();
+    s.set_status(b, Status::Blocked, Some("the vendor"))
+        .unwrap();
+    let e = invalid(s.set_status(b, Status::Blocked, Some("the vendor")));
+    assert!(e.contains("already blocked"), "{e}");
+}

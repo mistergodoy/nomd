@@ -322,7 +322,7 @@ enum Command {
         /// One line. Required for `blocked`: what the item is waiting on.
         /// For `awaiting_owner`: the question for the owner. Returning work
         /// from review (`in_progress` or `open`): what the review found
-        /// missing.
+        /// missing. Optional for `discarded`: why.
         #[arg(long)]
         reason: Option<String>,
         /// Returning work from review (`in_progress` or `open`, with
@@ -1631,18 +1631,16 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // session's; so does a folder on the way that cannot be read, where it
     // may be. Anyone else: the nearest database (#196), or the error of
     // the folder that hides it.
+    // The MCP server reads only its harness's variable (#655).
+    let session = match cli.command {
+        Command::Mcp { harness } => harness.session_from_env(),
+        _ => harness::session_from_env(),
+    };
     let hook::Place {
         db: path,
         dir,
         explicit,
-    } = hook::locate(
-        &cwd,
-        cli.db,
-        harness::session_from_env().as_deref(),
-        true,
-        None,
-    )
-    .map_err(|e| {
+    } = hook::locate(&cwd, cli.db, session.as_deref(), true, None).map_err(|e| {
         if e.is::<hook::NoDatabase>() {
             anyhow!("no nomd database found here; run `nomd init`")
         } else {
@@ -2352,12 +2350,16 @@ fn dispatch(
             if reason.is_some()
                 && !matches!(
                     status,
-                    Status::Blocked | Status::AwaitingOwner | Status::InProgress | Status::Open
+                    Status::Blocked
+                        | Status::AwaitingOwner
+                        | Status::Discarded
+                        | Status::InProgress
+                        | Status::Open
                 )
             {
                 anyhow::bail!(
-                    "--reason is only accepted with blocked or awaiting_owner (or in_progress or \
-                     open, returning work from review), not {status}"
+                    "--reason is only accepted with blocked, awaiting_owner or discarded (or \
+                     in_progress or open, returning work from review), not {status}"
                 );
             }
             if !choices.is_empty() && status != Status::AwaitingOwner {

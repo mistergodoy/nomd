@@ -34,7 +34,7 @@
 //! environment, which is the process's, not the call's, and may be
 //! inherited from another harness's shell (#655). Without a session in
 //! `_meta`, the open session whose id the harness passes in its
-//! environment (`harness::SESSION_ENV`: Claude Code's
+//! environment (`Harness::session_env`: Claude Code's
 //! `CLAUDE_CODE_SESSION_ID`, undocumented, observed in Claude Code
 //! 2.1.337); if it ended (a `/clear`), the latest open session of its
 //! worktree that the hooks of the server's harness opened (`--harness`,
@@ -43,7 +43,9 @@
 //! (a session keeps who opened it, schema v30, #644); without such hooks,
 //! it starts its own. It does so on the first tool call, not on
 //! `initialize`, so a health check opens no session. Every event it writes
-//! carries that session.
+//! carries that session. A session it opens gets the maintenance the
+//! SessionStart hook does (#539, `State::maintain`): without hooks nothing
+//! else would back the database up or end the sessions of killed servers.
 //!
 //! The server is told the harness that runs it (`nomd mcp --harness <h>`,
 //! Claude Code without it): its instructions point to the guide only where
@@ -125,7 +127,9 @@
 //! the runtime's only thread, the server read nothing meanwhile: neither
 //! another conversation's call nor the client's cancellation of this one.
 //! The store is still one, behind a lock, so the calls take turns on it;
-//! `create_item` asks its judges outside it. A call the client cancelled
+//! every judge is asked outside it (#535): what it is to read is taken
+//! under the lock, and what the call writes or records as given goes by its
+//! answer under the lock again. A call the client cancelled
 //! (`notifications/cancelled`; rmcp then drops its answer) stops before
 //! its next write: the store is given the call's cancellation
 //! (`Store::set_interrupt`), and refuses from then on to start a write or
@@ -150,7 +154,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
-use nomd_core::context::Piece;
+use nomd_core::context::{Piece, RelatedAsk, RelatedRead};
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{
@@ -225,7 +229,7 @@ enum Way<'a> {
     /// it, or reopened, when none with it is open.
     Meta(&'a str),
     /// The id the harness passes in the environment
-    /// (`harness::session_from_env`): only a session open with it.
+    /// (`Harness::session_from_env`): only a session open with it.
     Env(&'a str),
     /// A session found otherwise: the call's record by the PreToolUse hook
     /// (#254), or the server's guess among its harness's (#61).
@@ -256,6 +260,11 @@ struct State {
     /// it is: its compactions are looked for at each call (#449), without
     /// reading it again from the database.
     external: Option<(i64, String)>,
+    /// This call opened its session, or reopened it: no SessionStart hook
+    /// did, nor its maintenance (#539).
+    opened: bool,
+    /// What that maintenance found and cannot repair, for the next `todo`.
+    attention: String,
 }
 
 impl State {
@@ -273,6 +282,19 @@ impl State {
             *fresh = true;
         }
         Ok(())
+    }
+
+    /// What the SessionStart hook does besides its context, for a session
+    /// this server opened, which had no such hook (#539): sessions left
+    /// open by servers killed with their client are ended and their claims
+    /// released, the light checks repair what they can, and the daily backup
+    /// and the slow checks go to a process of their own (`upkeep`). Never
+    /// fails the call.
+    fn maintain(&mut self) {
+        let dir = self.at.clone();
+        let notes = crate::hook::maintenance(&mut self.store, &self.db, &dir);
+        self.attention = crate::hook::attention(&notes);
+        crate::upkeep::spawn(&mut self.store, &self.db, &dir);
     }
 
     /// Enters the session `way` leads to and makes it the actor's: the one
@@ -414,6 +436,7 @@ impl State {
         if let Some(owner) = owner {
             own.insert(id, Own::Shared(owner));
         }
+        self.opened = true;
         Ok(Some(id))
     }
 }
@@ -473,6 +496,8 @@ impl Nomd {
                 told: None,
                 own: BTreeMap::new(),
                 external: None,
+                opened: false,
+                attention: String::new(),
             })),
             instructions,
             root,
@@ -509,7 +534,7 @@ impl Nomd {
         // came while the call waited (for a judge, for this lock) stops it
         // here, before it reads or writes anything.
         let cancelled = CALL.try_with(|c| Arc::clone(&c.cancelled)).ok();
-        state.store.set_interrupt(cancelled);
+        state.store.set_interrupt(cancelled.clone());
         state.store.check_interrupt().map_err(err)?;
         // A newer nomd may have migrated the database under this server
         // (#165): nothing is read or written in a schema it does not know.
@@ -553,7 +578,7 @@ impl Nomd {
                     // opened (#644), where a new session opens: this
                     // server's own (#317).
                     None => {
-                        let env = crate::harness::session_from_env();
+                        let env = self.harness.session_from_env();
                         let entered = match env.as_deref() {
                             Some(ext) => state.enter(Way::Env(ext), self.harness)?,
                             None => None,
@@ -565,6 +590,7 @@ impl Nomd {
                                 .map_err(err)?;
                             if started {
                                 state.own.insert(id, Own::Alone);
+                                state.opened = true;
                             } else {
                                 state.enter(Way::Found(id), self.harness)?;
                             }
@@ -615,6 +641,12 @@ impl Nomd {
             (None, None) => state.cwd.clone(),
         };
         state.go_to(&dir, write, &mut fresh)?;
+        // Not the call's work: it is done whole, cancelled call or not.
+        if std::mem::take(&mut state.opened) {
+            state.store.set_interrupt(None);
+            state.maintain();
+            state.store.set_interrupt(cancelled);
+        }
         let State { store, told, .. } = state;
         // When the call started, in its conversation: the session's log
         // records it once answered (#499), before what it gave and wrote.
@@ -656,20 +688,33 @@ impl Nomd {
         out.map_err(err)
     }
 
-    /// The decisions and notes the work on item `id` needs (#97), as
-    /// `claim` lists them, recorded as brought by `via`; empty when there
-    /// is none or they could not be worked out (the call stands anyway).
-    fn related(store: &mut Store, id: i64, via: &str) -> String {
-        let judge = crate::relevance::from_env();
-        store
-            .context_related(
-                id,
-                via,
-                &nomd_core::context::DEFAULT_COUNTER,
-                judge.as_deref(),
-            )
-            .map(|c| c.text)
-            .unwrap_or_default()
+    /// Asks the relevance judge about what `ask` found (#97), outside the
+    /// lock (seconds, #535): called between two [`Nomd::with`].
+    fn judged(ask: nomd_core::Result<RelatedAsk>) -> nomd_core::Result<RelatedRead> {
+        Ok(ask?.judge(crate::relevance::from_env().as_deref()))
+    }
+
+    /// The decisions and notes the work on an item needs (#97), as `claim`
+    /// lists them, recorded as brought by `via`. The call stands when the
+    /// judge or the lookup fails, and says so (#418).
+    fn related(store: &mut Store, read: nomd_core::Result<RelatedRead>, via: &str) -> Related {
+        let counter = &nomd_core::context::DEFAULT_COUNTER;
+        Related::of(read.and_then(|read| store.give_related(read, via, counter)))
+    }
+
+    /// The answer of a call that claimed an item, `head`, then what `rest`
+    /// adds once the judge read what is related, under the lock again. The
+    /// claim is written by then: when the store cannot be used, the answer
+    /// says so and stands.
+    fn after_claim(
+        &self,
+        head: String,
+        ask: nomd_core::Result<RelatedAsk>,
+        rest: impl FnOnce(&mut Store, &str, nomd_core::Result<RelatedRead>) -> nomd_core::Result<String>,
+    ) -> String {
+        let read = Self::judged(ask);
+        self.with(false, |s| rest(s, &head, read))
+            .unwrap_or_else(|e| with_note(head.trim_end().to_owned(), Some(not_looked_up(&e))))
     }
 
     /// `text` with the note the CLI prints when a command trigger needs
@@ -683,12 +728,15 @@ impl Nomd {
     }
 
     /// The one-line hint `piece` (#221), the first time in this
-    /// conversation; empty after that.
+    /// conversation; empty after that. One that could not be recorded is
+    /// left out, the reason on stderr: the call's work stands without it.
     fn hint(store: &mut Store, piece: Piece, via: &str, text: &str) -> String {
         store
             .hint_once(piece, via, text, &nomd_core::context::DEFAULT_COUNTER)
-            .ok()
-            .flatten()
+            .unwrap_or_else(|e| {
+                eprintln!("nomd: the hint of {via} was left out: {e}");
+                None
+            })
             .unwrap_or_default()
     }
 
@@ -703,6 +751,62 @@ impl Nomd {
 
     fn holder(store: &Store) -> String {
         store.actor().holder()
+    }
+}
+
+/// Why a call did not bring what is related to its item (#418).
+fn not_looked_up(e: &dyn std::fmt::Display) -> String {
+    format!(
+        "the related decisions and notes could not be looked up, so there may be some (search \
+         finds them): {e}"
+    )
+}
+
+/// The decisions and notes related to an item, as a call brings them
+/// ([`Nomd::related`]).
+struct Related {
+    /// The list; empty when there is none new.
+    list: String,
+    /// What went wrong (#418): the judge failed and the list is not
+    /// filtered, or there is no list because the lookup failed.
+    note: Option<String>,
+    /// The lookup went to its end: an empty list means there is none.
+    looked: bool,
+}
+
+impl Related {
+    /// For a call that does not bring them.
+    fn none() -> Self {
+        Self {
+            list: String::new(),
+            note: None,
+            looked: true,
+        }
+    }
+
+    fn of(found: nomd_core::Result<nomd_core::context::Context>) -> Self {
+        match found {
+            Ok(c) => Self {
+                list: c.text,
+                note: c.judge_error.map(|e| {
+                    format!("the relevance judge failed, so the related list was not filtered: {e}")
+                }),
+                looked: true,
+            },
+            Err(e) => Self {
+                list: String::new(),
+                note: Some(not_looked_up(&e)),
+                looked: false,
+            },
+        }
+    }
+
+    /// The list, then the note on a line of its own.
+    fn text(self) -> String {
+        match self.note {
+            Some(n) if self.list.is_empty() => format!("note: {n}"),
+            note => with_note(self.list.trim_end().to_owned(), note),
+        }
     }
 }
 
@@ -1379,7 +1483,8 @@ pub struct SetStatus {
     /// One line. Required for blocked: what the item waits on outside the
     /// tracker (blocking by another item is a `blocks` link instead). For
     /// awaiting_owner: the question for the owner. Returning work from review
-    /// (in_progress or open): what the review found missing.
+    /// (in_progress or open): what the review found missing. Optional for
+    /// discarded: why.
     #[serde(default)]
     reason: Option<String>,
     /// Returning work from review (in_progress or open), 0 (most urgent) to
@@ -1533,6 +1638,9 @@ pub struct ListItems {
     /// With tags: only items with every topic given.
     #[serde(default)]
     all_tags: bool,
+    /// How many items at most, most urgent first. Default: 100; 0 lists all.
+    #[serde(default, alias = "n", alias = "count")]
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1786,7 +1894,12 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges), with objective_version: the version of the objective you read."
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer names that one (not_same_as overrides, after looking). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges), with objective_version: the version of the objective you read.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn create_item(&self, Parameters(p): Parameters<CreateItem>) -> ToolResult {
         let kind = match &p.kind {
@@ -1943,7 +2056,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version and item_version (the version of the item's title and body you read, which the refusal shows)."
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version and item_version (the version of the item's title and body you read, which the refusal shows).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
         let own = agent_reading(p.objective.as_deref(), p.objective_version, p.item_version)?;
@@ -1999,7 +2117,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded. review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. Returning work from review (in_progress or open): what is missing in reason; Jev picks from it the priority of what is left, unless priority gives it (the current one stays when no judge runs). awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's."
+        description = "Move an item to open, in_progress, blocked (with reason), done (a task, bug or debt only from in_progress, with a summary of what was done and what it leaves to remember: the ids of the notes recorded from it in notes, or why there is nothing in no_notes) or discarded (why, in reason). review: done, waiting for another conversation to approve it (required where the project turned review on), with what done takes. Returning work from review (in_progress or open): what is missing in reason; Jev picks from it the priority of what is left, unless priority gives it (the current one stays when no judge runs). awaiting_owner: waits on a choice or go-ahead only the owner gives, the question in reason and the alternatives in choices; show them to the owner (in Claude Code, AskUserQuestion) and record the answer here with choice or answer. in_progress on an item no one holds also claims it for this session, with what claim brings. Refused on an item another session holds: its status is that session's.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
         let status = parse::<Status>(&p.status)?;
@@ -2007,19 +2130,23 @@ impl Nomd {
         let no_notes = given(p.no_notes);
         let (choice, answer) = (given(p.choice), given(p.answer));
         // Each option goes with one status, and a refusal names the one
-        // out of place (#315): the reason with blocked, awaiting_owner or
-        // a return from review; the summary, notes and no_notes with done
+        // out of place (#315): the reason with blocked, awaiting_owner,
+        // discarded (#711) or a return from review; the summary, notes and no_notes with done
         // or review; the choices with awaiting_owner; the owner's answer
         // when leaving it.
         if reason.is_some()
             && !matches!(
                 status,
-                Status::Blocked | Status::AwaitingOwner | Status::InProgress | Status::Open
+                Status::Blocked
+                    | Status::AwaitingOwner
+                    | Status::Discarded
+                    | Status::InProgress
+                    | Status::Open
             )
         {
             return Err(format!(
-                "reason is only accepted with status blocked or awaiting_owner (or in_progress \
-                 or open, returning work from review), not {status}"
+                "reason is only accepted with status blocked, awaiting_owner or discarded (or \
+                 in_progress or open, returning work from review), not {status}"
             ));
         }
         if !p.choices.is_empty() && status != Status::AwaitingOwner {
@@ -2070,7 +2197,7 @@ impl Nomd {
                 }),
             _ => None,
         };
-        self.with(true, |s| {
+        let (done, ask) = self.with(true, |s| {
             let before = s.get_item(p.id)?;
             let mut note = String::new();
             let mut done = format!("#{} -> {status}", p.id);
@@ -2170,30 +2297,40 @@ impl Nomd {
                 || before.status == Status::Review
                 || s.get_item(p.id)?.status != Status::InProgress
             {
-                return Ok(done);
+                return Ok((done, None));
             }
-            let holder = Self::holder(s);
-            let related = Self::related(s, p.id, "MCP set_status");
+            let claimed = if done.contains(", claimed by ") {
+                done
+            } else {
+                format!("{done}, claimed by {}", Self::holder(s))
+            };
+            Ok((claimed, Some(s.related_ask(p.id))))
+        })?;
+        let Some(ask) = ask else {
+            return Ok(done);
+        };
+        Ok(self.after_claim(done, ask, |s, done, read| {
+            let related = Self::related(s, read, "MCP set_status").text();
             let hint = Self::hint(
                 s,
                 Piece::HintDone,
                 "MCP set_status",
                 nomd_core::context::HINT_DONE,
             );
-            let claimed = if done.contains(", claimed by ") {
-                done
-            } else {
-                format!("{done}, claimed by {holder}")
-            };
             Ok(Self::with_hint(
-                format!("{claimed}\n{related}").trim_end().to_owned(),
+                format!("{done}\n{related}").trim_end().to_owned(),
                 hint,
             ))
-        })
+        }))
     }
 
     #[tool(
-        description = "Link two items (src blocks/related/supersedes/duplicates dst), or remove a link."
+        description = "Link two items (src blocks/related/supersedes/duplicates dst), or remove a link.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn link(&self, Parameters(p): Parameters<Link>) -> ToolResult {
         let kind = parse::<LinkKind>(&p.kind)?;
@@ -2207,7 +2344,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it (without id, the first that no one holds is taken). Without id, the list is todo's with the same options: tags, only some topics' items, whatever the worktree's focus (a worktree with a focus takes only from its topics unless all_topics; with tags, all_topics changes nothing, nor all_tags without tags). With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit; tags: only some topics' work)."
+        description = "Start work: the item given, or the first of the to-do list (the next one). Claims it for this session and moves it to in_progress in one step, then shows it as show does (whole, or only what changed if this conversation already got it), with the decisions and notes related to it. Fails if another session holds it (without id, the first that no one holds is taken). Without id, the list is todo's with the same options: tags, only some topics' items, whatever the worktree's focus (a worktree with a focus takes only from its topics unless all_topics; with tags, all_topics changes nothing, nor all_tags without tags). With review: takes work in review to review it instead (the item given, or the first that this conversation did not submit; tags: only some topics' work).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn start(&self, Parameters(p): Parameters<Start>) -> ToolResult {
         // The filters pick the item from a list (#635): the id names it.
@@ -2228,7 +2370,7 @@ impl Nomd {
         if p.review {
             return self.start_review(p.id, &p.tags, p.all_tags);
         }
-        self.with(true, |s| {
+        let (id, head, text, mark, ask) = self.with(true, |s| {
             let holder = Self::holder(s);
             let id = match p.id {
                 Some(id) => s.start_item(Some(id), &holder)?,
@@ -2239,33 +2381,45 @@ impl Nomd {
             // comes as what changed since (the start's own claim included),
             // not whole a second time (#493).
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
-            // Judged (seconds) before the item is recorded as given: a
-            // start cancelled meanwhile leaves it not given (#314).
-            let related = Self::related(s, id, "MCP start");
-            s.record_pull_seen(id, "MCP start", &text, mark)?;
-            let hint = Self::hint(
-                s,
-                Piece::HintDone,
-                "MCP start",
-                nomd_core::context::HINT_DONE,
-            );
             // Work returned from review: its priority, Jev's pick or to
             // reassess (#659, #691).
             let returned = returned_start_line(s, id, Via::Mcp)?;
-            Ok(Self::with_hint(
-                format!("#{id} -> in_progress, claimed by {holder}\n{returned}\n{text}\n{related}")
-                    .trim_end()
-                    .to_owned(),
-                hint,
-            ))
-        })
+            let head = format!("#{id} -> in_progress, claimed by {holder}\n{returned}\n{text}");
+            Ok((id, head, text, mark, s.related_ask(id)))
+        })?;
+        Ok(self.after_claim(head, ask, |s, head, read| {
+            Self::started(s, head, (id, &text, mark), read, Piece::HintDone)
+        }))
+    }
+
+    /// The end of `start`: what is related to item `id`, which `head` shows
+    /// with `text` read at `mark`, recorded as given only now: a start
+    /// cancelled while the judge read leaves it not given (#314).
+    fn started(
+        s: &mut Store,
+        head: &str,
+        (id, text, mark): (i64, &str, i64),
+        read: nomd_core::Result<RelatedRead>,
+        hint: Piece,
+    ) -> nomd_core::Result<String> {
+        let related = Self::related(s, read, "MCP start").text();
+        s.record_pull_seen(id, "MCP start", text, mark)?;
+        let line = match hint {
+            Piece::HintReview => nomd_core::context::HINT_REVIEW,
+            _ => nomd_core::context::HINT_DONE,
+        };
+        let hint = Self::hint(s, hint, "MCP start", line);
+        Ok(Self::with_hint(
+            format!("{head}\n{related}").trim_end().to_owned(),
+            hint,
+        ))
     }
 
     /// `start` with review (#553): takes work in review for this
     /// conversation to review, shown as `start` shows work; without an id,
     /// of the topics `tags` if any (#635).
     fn start_review(&self, id: Option<i64>, tags: &[String], all_tags: bool) -> ToolResult {
-        self.with(true, |s| {
+        let (id, head, text, mark, ask) = self.with(true, |s| {
             let holder = Self::holder(s);
             let id = match id {
                 Some(id) => s.start_review(Some(id), &holder)?,
@@ -2273,78 +2427,82 @@ impl Nomd {
             };
             let mark = s.event_mark()?;
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
-            let related = Self::related(s, id, "MCP start");
-            s.record_pull_seen(id, "MCP start", &text, mark)?;
             let by = s
                 .review_submitter(id)?
                 .unwrap_or_else(|| "the owner".to_owned());
-            let hint = Self::hint(
-                s,
-                Piece::HintReview,
-                "MCP start",
-                nomd_core::context::HINT_REVIEW,
+            let head = format!(
+                "#{id} in review (submitted by {by}), taken by {holder} to review it\n\n{text}"
             );
-            Ok(Self::with_hint(
-                format!(
-                    "#{id} in review (submitted by {by}), taken by {holder} to review it\n\n\
-                     {text}\n{related}"
-                )
-                .trim_end()
-                .to_owned(),
-                hint,
-            ))
-        })
+            Ok((id, head, text, mark, s.related_ask(id)))
+        })?;
+        Ok(self.after_claim(head, ask, |s, head, read| {
+            Self::started(s, head, (id, &text, mark), read, Piece::HintReview)
+        }))
     }
 
     #[tool(
-        description = "Claim a task, bug or debt for this session before working on it (fails if another session holds it; decisions and notes are not claimed), or release it. A claim is held on started work only: claiming an open item moves it to in_progress, like start. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new."
+        description = "Claim a task, bug or debt for this session before working on it (fails if another session holds it; decisions and notes are not claimed), or release it. A claim is held on started work only: claiming an open item moves it to in_progress, like start. A claim also lists, by title, the decisions and notes related to the item that this work needs (call show for one), or says there is none new.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn claim(&self, Parameters(p): Parameters<Claim>) -> ToolResult {
-        self.with(true, |s| {
+        let (head, ask) = self.with(true, |s| {
             let holder = Self::holder(s);
             if p.release {
                 s.release(p.id, Some(&holder))?;
-                Ok(format!("#{} released", p.id))
-            } else {
-                s.claim(p.id, &holder)?;
-                let mut related = Self::related(s, p.id, "MCP claim");
-                if related.is_empty() {
-                    // Said and recorded (#175): a claim that brought
-                    // nothing is told apart from one never made.
-                    related =
-                        "no related decision or note that this conversation does not have already"
-                            .to_owned();
-                    let _ = s.record_text(
-                        "pulled",
-                        Piece::Claim,
-                        Some("MCP claim"),
-                        &format!("#{}: {related}", p.id),
-                        &nomd_core::context::DEFAULT_COUNTER,
-                    );
-                }
-                let hint = Self::hint(
-                    s,
-                    Piece::HintDone,
-                    "MCP claim",
-                    nomd_core::context::HINT_DONE,
-                );
-                Ok(Self::with_hint(
-                    format!("#{} claimed by {holder}\n{related}", p.id)
-                        .trim_end()
-                        .to_owned(),
-                    hint,
-                ))
+                return Ok((format!("#{} released", p.id), None));
             }
-        })
+            s.claim(p.id, &holder)?;
+            let head = format!("#{} claimed by {holder}", p.id);
+            Ok((head, Some(s.related_ask(p.id))))
+        })?;
+        let Some(ask) = ask else {
+            return Ok(head);
+        };
+        Ok(self.after_claim(head, ask, |s, head, read| {
+            let mut related = Self::related(s, read, "MCP claim");
+            if related.list.is_empty() && related.looked {
+                // Said and recorded (#175): a claim that brought nothing is
+                // told apart from one never made. Not when the lookup
+                // failed (#418): there may be some.
+                related.list =
+                    "no related decision or note that this conversation does not have already"
+                        .to_owned();
+                // The claim stands without the record.
+                if let Err(e) = s.record_text(
+                    "pulled",
+                    Piece::Claim,
+                    Some("MCP claim"),
+                    &format!("#{}: {}", p.id, related.list),
+                    &nomd_core::context::DEFAULT_COUNTER,
+                ) {
+                    eprintln!("nomd: recording what the claim of #{} said: {e}", p.id);
+                }
+            }
+            let hint = Self::hint(
+                s,
+                Piece::HintDone,
+                "MCP claim",
+                nomd_core::context::HINT_DONE,
+            );
+            Ok(Self::with_hint(
+                format!("{head}\n{}", related.text()).trim_end().to_owned(),
+                hint,
+            ))
+        }))
     }
 
     #[tool(
-        description = "Start here: the project brief and objective, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. The brief, objective and handoffs this conversation already got (the start of the session brings them) come only as a line saying so. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics)."
+        description = "Start here: the project brief and objective, the handoffs not taken over yet, the work in progress, awaiting review, waiting on the owner and waiting on something outside, then the to-do list: the items that can be started now (open, no open blocker, no open child), most urgent first. The brief, objective and handoffs this conversation already got (the start of the session brings them) come only as a line saying so. limit: only the next N of them; tags: only some topics' items (a worktree with a focus lists only its topics unless all_topics).",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         // The instructions only point to the guide: the start brings it.
         let pointer = self.instructions == nomd_core::context::GUIDE_POINTER;
-        self.with(false, |s| {
+        let mut text = self.with(false, |s| {
             let mut out = String::new();
             let counter = &nomd_core::context::DEFAULT_COUNTER;
             // A start that never reached this conversation (the SessionStart
@@ -2441,10 +2599,22 @@ impl Nomd {
             ));
             out.push_str(&render::waiting_line(&s.waiting_on_items()?));
             Ok(out)
-        })
+        })?;
+        // What the maintenance of a session this server opened left (#539),
+        // once: with hooks, the start says it.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let attention = std::mem::take(&mut state.attention);
+        if !attention.is_empty() {
+            text.push('\n');
+            text.push_str(&attention);
+        }
+        Ok(text)
     }
 
-    #[tool(description = "List items by status, kind or topics (default: everything not closed).")]
+    #[tool(
+        description = "List items by status, kind or topics (default: everything not closed), the first 100 unless limit says otherwise; a line says how many more there are. Prefer a filter to a longer list; to find an item by its subject, search.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     fn list_items(&self, Parameters(p): Parameters<ListItems>) -> ToolResult {
         let filter = ItemFilter {
             statuses: parse_all(&p.status)?,
@@ -2453,11 +2623,14 @@ impl Nomd {
             all_tags: p.all_tags,
             include_archived: false,
         };
-        self.with(false, |s| Ok(render::item_list(&s.list_items(&filter)?)))
+        self.with(false, |s| {
+            Ok(render::filtered_list(&s.list_items(&filter)?, p.limit))
+        })
     }
 
     #[tool(
-        description = "Full-text search over items (closed ones included), most relevant first."
+        description = "Full-text search over items (closed ones included), most relevant first.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn search(&self, Parameters(p): Parameters<Search>) -> ToolResult {
         let limit = search_limit(p.limit)?;
@@ -2474,7 +2647,8 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so."
+        description = "Read the project's markdown files that `nomd md scan` archived out of the worktree, to convert them into the database. Without id: the inventory in the order to convert, the tracked files that cite or read them, and how. With id: one part (part, from 1) of about 6 000 characters, cut between paragraphs, never inside a sentence; refused while a file of an earlier step is open or one is not classified; skim: true, free at any step, gives only its outline and opening, to classify it. A part another conversation already read says so.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
         let root = self.root.clone();
@@ -2506,7 +2680,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Record what the skim of an archived markdown file found, before converting it: its main subject (rules, decisions, todo or other), which sets the order of the conversion, and one line on what it does."
+        description = "Record what the skim of an archived markdown file found, before converting it: its main subject (rules, decisions, todo or other), which sets the order of the conversion, and one line on what it does.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn md_classify(&self, Parameters(p): Parameters<MdClassify>) -> ToolResult {
         self.with(true, |s| {
@@ -2520,7 +2699,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. Files stay archived; keep: true puts one back, only when the user asks for it. Refused while a part is unread, and to a subagent that read only some of the parts (the agent that started it closes the file, with a note for all of it), unless force."
+        description = "Close an archived markdown file once converted into the database, with a one-line note of what it became. Files stay archived; keep: true puts one back, only when the user asks for it. Refused while a part is unread, and to a subagent that read only some of the parts (the agent that started it closes the file, with a note for all of it), unless force.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn md_done(&self, Parameters(p): Parameters<MdDone>) -> ToolResult {
         let root = self.root.clone();
@@ -2542,51 +2726,79 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Show one item in full: body, children, links, files, tags and dates; the first show of an open task, bug or debt this session has not claimed also lists, as claim does, its related decisions and notes. If this conversation already got the item (since its last compaction or /clear), only what changed since comes, or a line saying nothing did; full: true brings it whole again. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before."
+        description = "Show one item in full: body, children, links, files, tags and dates; the first show of an open task, bug or debt this session has not claimed also lists, as claim does, its related decisions and notes. If this conversation already got the item (since its last compaction or /clear), only what changed since comes, or a line saying nothing did; full: true brings it whole again. With history: true, also every change: when it was made (UTC), on which branch, by which session, and the value before and after; ask for it for when something changed, who changed it or what it was before.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn show(&self, Parameters(p): Parameters<Show>) -> ToolResult {
-        self.with(false, |s| {
+        let (text, mark, ask) = self.with(false, |s| {
             // Asked before the item is recorded as given.
             let brings = s.show_brings_related(p.id, &Self::holder(s))?;
             // Before the read: a change after it is not in the text.
             let mark = s.event_mark()?;
-            let mut text = s.show_text(
+            let text = s.show_text(
                 p.id,
                 render::History::from_flags(p.history, p.full_history),
                 p.full,
             )?;
+            if !brings {
+                return Ok((
+                    Self::shown(s, p.id, text, mark, Related::none())?,
+                    mark,
+                    None,
+                ));
+            }
             // Work may start from a show, without a claim (#175): the
             // first show of an open work item brings what a claim would.
-            // Judged (seconds) before the item is recorded as given: a show
-            // cancelled meanwhile leaves it not given (#314).
-            let related = if brings {
-                Self::related(s, p.id, "MCP show")
-            } else {
-                String::new()
-            };
-            s.record_pull_seen(p.id, "MCP show", &text, mark)?;
-            if !related.is_empty() {
-                text = format!("{}\n\n{related}", text.trim_end()) + "\n";
-            }
-            // How to start on it (#221): an open work item this
-            // conversation does not hold, once per conversation.
-            let item = s.get_item(p.id)?;
-            if matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
-                && !item.status.is_closed()
-                && item.claimed_by.as_deref() != Some(Self::holder(s).as_str())
-            {
-                let line = nomd_core::context::HINT_START.replace("{id}", &p.id.to_string());
-                let hint = Self::hint(s, Piece::HintStart, "MCP show", &line);
-                if !hint.is_empty() {
-                    text = format!("{}\n\n{hint}\n", text.trim_end());
-                }
-            }
-            Ok(text)
+            Ok((text, mark, Some(s.related_ask(p.id))))
+        })?;
+        let Some(ask) = ask else {
+            return Ok(text);
+        };
+        let read = Self::judged(ask);
+        self.with(false, |s| {
+            let related = Self::related(s, read, "MCP show");
+            Self::shown(s, p.id, text, mark, related)
         })
     }
 
+    /// The end of `show`: item `id`, whose `text` was read at `mark`,
+    /// recorded as given only now: a show cancelled while the judge read
+    /// leaves it not given (#314).
+    fn shown(
+        s: &mut Store,
+        id: i64,
+        mut text: String,
+        mark: i64,
+        related: Related,
+    ) -> nomd_core::Result<String> {
+        s.record_pull_seen(id, "MCP show", &text, mark)?;
+        let related = related.text();
+        if !related.is_empty() {
+            text = format!("{}\n\n{}", text.trim_end(), related.trim_end()) + "\n";
+        }
+        // How to start on it (#221): an open work item this conversation
+        // does not hold, once per conversation.
+        let item = s.get_item(id)?;
+        if matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
+            && !item.status.is_closed()
+            && item.claimed_by.as_deref() != Some(Self::holder(s).as_str())
+        {
+            let line = nomd_core::context::HINT_START.replace("{id}", &id.to_string());
+            let hint = Self::hint(s, Piece::HintStart, "MCP show", &line);
+            if !hint.is_empty() {
+                text = format!("{}\n\n{hint}\n", text.trim_end());
+            }
+        }
+        Ok(text)
+    }
+
     #[tool(
-        description = "Record this session's handoff: what was done and the next step. Call before ending. Include what is still open from the handoffs you received: recording takes them over."
+        description = "Record this session's handoff: what was done and the next step. Call before ending. Include what is still open from the handoffs you received: recording takes them over.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn record_session(&self, Parameters(p): Parameters<RecordSession>) -> ToolResult {
         let id = self.with(true, |s| s.record_session(&p.summary, &p.next_step))?;
@@ -2594,7 +2806,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Close a pending handoff whose next step is done or dropped, when you will not record a handoff that carries it on."
+        description = "Close a pending handoff whose next step is done or dropped, when you will not record a handoff that carries it on.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn close_handoff(&self, Parameters(p): Parameters<CloseHandoff>) -> ToolResult {
         self.with(true, |s| s.close_handoff(p.id))?;
@@ -2602,7 +2819,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Replace the project brief: what the project is, its stack and where things are, read at the start of every session."
+        description = "Replace the project brief: what the project is, its stack and where things are, read at the start of every session.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn set_brief(&self, Parameters(p): Parameters<SetBrief>) -> ToolResult {
         let changed = self.with(true, |s| s.set_brief(&p.text))?;
@@ -2615,7 +2837,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Replace the project objective: where the project wants to go, its mission, read below the brief at the start of every session. A new decision that diverges from it goes to the owner as a question. The owner's to set: write it in their words."
+        description = "Replace the project objective: where the project wants to go, its mission, read below the brief at the start of every session. A new decision that diverges from it goes to the owner as a question. The owner's to set: write it in their words.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn set_objective(&self, Parameters(p): Parameters<SetObjective>) -> ToolResult {
         let changed = self.with(true, |s| s.set_objective(&p.text))?;
@@ -2627,7 +2854,10 @@ impl Nomd {
         .to_owned())
     }
 
-    #[tool(description = "List the project's rules (the instructions CLAUDE.md used to hold).")]
+    #[tool(
+        description = "List the project's rules (the instructions CLAUDE.md used to hold).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     fn list_rules(&self, Parameters(p): Parameters<ListRules>) -> ToolResult {
         self.with(false, |s| {
             Ok(render::rule_list(&s.list_rules(p.include_inactive)?))
@@ -2635,7 +2865,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Create a rule: a standing instruction for future sessions. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers)."
+        description = "Create a rule: a standing instruction for future sessions. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
@@ -2647,7 +2882,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change a rule's text, scope or always; what is not given stays. What brings it: set_rule_triggers; to stop it: set_rule_active."
+        description = "Change a rule's text, scope or always; what is not given stays. What brings it: set_rule_triggers; to stop it: set_rule_active.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn update_rule(&self, Parameters(p): Parameters<UpdateRule>) -> ToolResult {
         let patch = nomd_core::RulePatch {
@@ -2668,7 +2908,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"; each is matched with every command of a line on its own, so one with `&`, `|`, `;`, braces or parentheses is refused), brought before it runs once `nomd init --hooks` installed the hook on shell commands. Both empty: the rule comes by search only."
+        description = "Replace what brings a rule at the right moment: when, words or phrases of the owner's message (matched by their stems); when_command, patterns of the shell command the agent is about to run (`*` any characters: \"git tag*\"; each is matched with every command of a line on its own, so one with `&`, `|`, `;`, braces or parentheses is refused), brought before it runs once `nomd init --hooks` installed the hook on shell commands. Both empty: the rule comes by search only.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
         let triggers = rule_triggers(&p.when, &p.when_command);
@@ -2683,7 +2928,8 @@ impl Nomd {
     }
 
     #[tool(
-        description = "The project's topics: the only values item tags take. Each has a description of what belongs under it, aliases and item counts by status. Read it before tagging; filter items by topic with list_items."
+        description = "The project's topics: the only values item tags take. Each has a description of what belongs under it, aliases and item counts by status. Read it before tagging; filter items by topic with list_items.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn list_topics(&self) -> ToolResult {
         self.with(false, |s| {
@@ -2693,7 +2939,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Register a new topic, only when no existing one fits (call list_topics first and pass its topics_version as seen_version). Refused when it is the same as or close to an existing topic, by name or by meaning (a language model compares it with the descriptions; takes a few seconds): synonyms as separate topics split the search."
+        description = "Register a new topic, only when no existing one fits (call list_topics first and pass its topics_version as seen_version). Refused when it is the same as or close to an existing topic, by name or by meaning (a language model compares it with the descriptions; takes a few seconds): synonyms as separate topics split the search.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     fn create_topic(&self, Parameters(p): Parameters<CreateTopic>) -> ToolResult {
         let new = NewTopic {
@@ -2703,15 +2954,27 @@ impl Nomd {
             distinct_from: p.distinct_from.into_iter().collect(),
             seen_version: p.seen_version,
         };
-        let judge = crate::judge::from_env();
-        let created = self.with(true, |s| s.create_topic(new, judge.as_ref()))?;
+        // The judge outside the lock (#535); the write checks the topics
+        // again.
+        let ask = self.with(false, |s| s.topic_ask(&new))?;
+        let reading = ask
+            .judge(crate::judge::from_env().as_ref())
+            .map_err(|e| e.to_string())?;
+        let created = self.with(true, |s| s.create_topic_read(new, &reading))?;
         Ok(with_note(
             format!("created topic {}", created.value),
             created.note,
         ))
     }
 
-    #[tool(description = "Change a topic's description or aliases.")]
+    #[tool(
+        description = "Change a topic's description or aliases.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
     fn update_topic(&self, Parameters(p): Parameters<UpdateTopic>) -> ToolResult {
         let patch = TopicPatch {
             description: p.description,
@@ -2721,8 +2984,11 @@ impl Nomd {
             seen_version: p.seen_version,
         };
         let name = p.name;
-        let judge = crate::judge::from_env();
-        let updated = self.with(true, |s| s.update_topic(&name, patch, judge.as_ref()))?;
+        let ask = self.with(false, |s| s.topic_update_ask(&name, &patch))?;
+        let reading = ask
+            .judge(crate::judge::from_env().as_ref())
+            .map_err(|e| e.to_string())?;
+        let updated = self.with(true, |s| s.update_topic_read(&name, patch, &reading))?;
         let text = if updated.value {
             format!("updated topic {name}")
         } else {
@@ -2732,7 +2998,12 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Merge two topics that mean the same: the items of `from` move to `into`, and `from` becomes an alias of `into`."
+        description = "Merge two topics that mean the same: the items of `from` move to `into`, and `from` becomes an alias of `into`.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     fn merge_topic(&self, Parameters(p): Parameters<MergeTopic>) -> ToolResult {
         let n = self.with(true, |s| s.merge_topic(&p.from, &p.into))?;
@@ -2742,7 +3013,14 @@ impl Nomd {
         ))
     }
 
-    #[tool(description = "Deactivate or reactivate a rule (rules are never deleted).")]
+    #[tool(
+        description = "Deactivate or reactivate a rule (rules are never deleted).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
     fn set_rule_active(&self, Parameters(p): Parameters<SetRuleActive>) -> ToolResult {
         self.with(true, |s| s.set_rule_active(p.id, p.active))?;
         let state = if p.active { "activated" } else { "deactivated" };

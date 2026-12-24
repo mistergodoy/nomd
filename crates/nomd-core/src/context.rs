@@ -619,6 +619,56 @@ pub trait RelevanceJudge {
     }
 }
 
+/// The decisions and notes that may be related to an item, and what the
+/// judge is asked about them: [`Store::context_related`] in steps, for a
+/// caller whose store others wait for while the judge reads (the MCP
+/// server's, #535).
+#[derive(Debug)]
+pub struct RelatedAsk {
+    id: i64,
+    /// Decisions and notes by id, strongest first.
+    ranked: Vec<i64>,
+    /// Those linked to the item: never judged.
+    linked: BTreeSet<i64>,
+    /// The others, up to [`JUDGE_MAX`].
+    candidates: Vec<Candidate>,
+    message: String,
+    handoff: Option<String>,
+}
+
+impl RelatedAsk {
+    /// Asks the judge, if there is one and anything to ask (seconds): the
+    /// one step that needs no store.
+    pub fn judge(self, judge: Option<&dyn RelevanceJudge>) -> RelatedRead {
+        let judge = judge.filter(|_| !self.candidates.is_empty());
+        // As in a message's context: with too little time left, as without
+        // a judge (#700).
+        let declined = judge.and_then(RelevanceJudge::declines);
+        let answer = judge.filter(|_| declined.is_none()).map(|judge| {
+            judge.relevant(&RelevanceAsk {
+                message: &self.message,
+                handoff: self.handoff.as_deref(),
+                candidates: &self.candidates,
+            })
+        });
+        RelatedRead {
+            ask: self,
+            answer,
+            declined,
+        }
+    }
+}
+
+/// What the judge made of a [`RelatedAsk`]: [`Store::give_related`] gives
+/// what is left.
+#[derive(Debug)]
+pub struct RelatedRead {
+    ask: RelatedAsk,
+    /// `None` when no judge was asked.
+    answer: Option<std::result::Result<Vec<String>, String>>,
+    declined: Option<String>,
+}
+
 /// Brought only by signals a judge may overrule: a text match or a file
 /// changed in the worktree (not a `#N` or a path the user wrote).
 fn weak(signals: &BTreeSet<Signal>) -> bool {
@@ -3089,6 +3139,23 @@ impl Store {
         counter: &dyn TokenCounter,
         judge: Option<&dyn RelevanceJudge>,
     ) -> Result<Context> {
+        let read = self.related_ask(id)?.judge(judge);
+        self.give_related(read, via, counter)
+    }
+
+    /// Whether `i` may come as related in what `b` builds: a decision or
+    /// note, live, that this conversation has not seen in this context
+    /// epoch.
+    fn may_relate(b: &Builder<'_>, i: &Item) -> Result<bool> {
+        Ok(matches!(i.kind, Kind::Decision | Kind::Note)
+            && enters_uncited(i)
+            && !b.already(Target::Item(i.id), &i.updated_at)?
+            && !b.listed(Target::Item(i.id))?)
+    }
+
+    /// The first step of [`Store::context_related`]: the decisions and
+    /// notes that may be related to item `id`, for the judge.
+    pub fn related_ask(&mut self, id: i64) -> Result<RelatedAsk> {
         self.check_atomic()?;
         let mark = self.event_mark()?;
         let conn = self.connection();
@@ -3159,101 +3226,120 @@ impl Store {
             }
         }
 
-        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark, "")?;
-        b.via = Some(via.to_owned());
-        // Decisions and notes, live, that reach the threshold and this
-        // session has not seen in this context epoch, strongest first.
+        // Only to tell what the conversation has: nothing is given here.
+        let b = Builder::new(self, &DEFAULT_COUNTER, "pulled", CLAIM_BUDGET, mark, "")?;
+        // Those that reach the threshold, strongest first.
         let mut ranked: Vec<(Item, f64)> = Vec::new();
         for (other, s) in scores {
             if s < THRESHOLD || other == id {
                 continue;
             }
             let i = self.get_item(other)?;
-            if !matches!(i.kind, Kind::Decision | Kind::Note)
-                || !enters_uncited(&i)
-                || b.already(Target::Item(other), &i.updated_at)?
-                || b.listed(Target::Item(other))?
-            {
-                continue;
+            if Self::may_relate(&b, &i)? {
+                ranked.push((i, s));
             }
-            ranked.push((i, s));
         }
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+        let candidates: Vec<Candidate> = ranked
+            .iter()
+            .filter(|(i, _)| !linked.contains(&i.id))
+            .take(JUDGE_MAX)
+            .map(|(i, _)| Candidate {
+                key: format!("#{}", i.id),
+                kind: i.kind.as_str().to_owned(),
+                title: i.title.clone(),
+                text: excerpt(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
+            })
+            .collect();
+        // Asked as the user would: what does this work need?
+        let message = format!(
+            "Work on #{id} ({}): {}. {}",
+            item.kind.as_str(),
+            item.title,
+            excerpt(item.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS)
+        );
+        Ok(RelatedAsk {
+            id,
+            ranked: ranked.iter().map(|(i, _)| i.id).collect(),
+            linked,
+            candidates,
+            message,
+            handoff: self.latest_handoff()?,
+        })
+    }
 
+    /// The last step of [`Store::context_related`]: gives what the judge
+    /// kept, recorded as brought by `via`. Each entry is read again: one
+    /// that another call gave this conversation while the judge read, or
+    /// that was discarded meanwhile, stays out.
+    pub fn give_related(
+        &mut self,
+        read: RelatedRead,
+        via: &str,
+        counter: &dyn TokenCounter,
+    ) -> Result<Context> {
+        self.check_atomic()?;
+        let mark = self.event_mark()?;
+        let RelatedRead {
+            ask,
+            answer,
+            declined,
+        } = read;
+        let id = ask.id;
+        let mut ranked = ask.ranked;
         let mut judged = Vec::new();
         let mut kept = Vec::new();
         let mut dropped = Vec::new();
         let mut judge_error = None;
-        let mut judge_declined = None;
-        if let Some(judge) = judge {
-            let candidates: Vec<Candidate> = ranked
-                .iter()
-                .filter(|(i, _)| !linked.contains(&i.id))
-                .take(JUDGE_MAX)
-                .map(|(i, _)| Candidate {
-                    key: format!("#{}", i.id),
-                    kind: i.kind.as_str().to_owned(),
-                    title: i.title.clone(),
-                    text: excerpt(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
-                })
-                .collect();
-            // As in a message's context: with too little time left, as
-            // without a judge (#700).
-            let declined = (!candidates.is_empty()).then(|| judge.declines()).flatten();
-            if let Some(why) = declined {
-                judge_declined = Some(why);
-            } else if !candidates.is_empty() {
-                // Asked as the user would: what does this work need?
-                let message = format!(
-                    "Work on #{id} ({}): {}. {}",
-                    item.kind.as_str(),
-                    item.title,
-                    excerpt(item.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS)
-                );
-                let handoff = self.latest_handoff()?;
-                let ask = RelevanceAsk {
-                    message: &message,
-                    handoff: handoff.as_deref(),
-                    candidates: &candidates,
-                };
-                match judge.relevant(&ask) {
-                    // Every weak entry it did not keep stays out, those
-                    // past the cap included.
-                    Ok(keep) => {
-                        kept = candidates
-                            .iter()
-                            .filter(|c| keep.contains(&c.key))
-                            .map(|c| c.key.clone())
-                            .collect();
-                        ranked.retain(|(i, _)| {
-                            let key = format!("#{}", i.id);
-                            let stays = linked.contains(&i.id) || keep.contains(&key);
-                            if !stays {
-                                dropped.push(key);
-                            }
-                            stays
-                        });
-                    }
-                    Err(e) => judge_error = Some(e),
+        if let Some(answer) = answer {
+            judged = ask.candidates.into_iter().map(|c| c.key).collect();
+            match answer {
+                // Every weak entry it did not keep stays out, those past
+                // the cap included.
+                Ok(keep) => {
+                    kept = judged
+                        .iter()
+                        .filter(|k| keep.contains(k))
+                        .cloned()
+                        .collect();
+                    ranked.retain(|i| {
+                        let key = format!("#{i}");
+                        let stays = ask.linked.contains(i) || keep.contains(&key);
+                        if !stays {
+                            dropped.push(key);
+                        }
+                        stays
+                    });
                 }
-                judged = candidates.into_iter().map(|c| c.key).collect();
+                Err(e) => judge_error = Some(e),
             }
         }
 
+        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark, "")?;
+        b.via = Some(via.to_owned());
         b.section(format!(
             "decisions and notes related to #{id} (titles only: call show for details)"
         ));
-        for (i, _) in ranked.iter().take(CLAIM_MAX) {
-            if !b.push_title(&render::item_line(i), Target::Item(i.id)) {
+        let mut listed = 0;
+        for other in ranked {
+            if listed == CLAIM_MAX {
                 break;
             }
+            let i = self.get_item(other)?;
+            if !Self::may_relate(&b, &i)? {
+                continue;
+            }
+            if !b.push_title(&render::item_line(&i), Target::Item(other)) {
+                break;
+            }
+            listed += 1;
         }
         let mut ctx = b.finish(false)?;
         ctx.judged = judged;
         ctx.kept = kept;
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
-        ctx.judge_declined = judge_declined;
+        ctx.judge_declined = declined;
         Ok(ctx)
     }
 

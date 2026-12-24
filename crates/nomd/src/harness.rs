@@ -75,7 +75,8 @@
 //! of nomd's own, which adapters (OpenCode's plugin) set, then each
 //! harness's. A harness started from another's shell inherits that one's
 //! variable: the first in the list wins, so an adapter sets the neutral
-//! one. The processes nomd starts (the judges' `claude -p`, the summary)
+//! one; the MCP server knows its harness (`--harness`) and passes over the
+//! others' ([`Harness::session_env`], #655). The processes nomd starts (the judges' `claude -p`, the summary)
 //! go without any of them ([`without_session`]): they are no session's.
 //! A tool call can also name its session in `_meta` ([`session_from_meta`]:
 //! [`META_SESSION`] for any harness, Codex's `sessionId` for Codex's
@@ -198,6 +199,28 @@ impl Harness {
             (Harness::Codex, _) if cfg!(windows) => Shell::PowerShell,
             _ => Shell::Bash,
         }
+    }
+
+    /// The variables of [`SESSION_ENV`] the MCP server of this harness
+    /// reads, in that order (#655): nomd's own and the harness's. Another
+    /// harness's is inherited from the shell this one was started from, and
+    /// names a conversation that is not this server's. ZCode sets Claude
+    /// Code's. Claude Code's server reads them all: it is also what another
+    /// harness runs when registered without `--harness`.
+    pub fn session_env(self) -> &'static [&'static str] {
+        match self {
+            Harness::ClaudeCode => &SESSION_ENV,
+            Harness::Codex => &["NOMD_SESSION_ID", crate::codex::SESSION_ENV],
+            Harness::Kimi => &["NOMD_SESSION_ID", "KIMI_CODE_SESSION_ID"],
+            Harness::OpenCode => &["NOMD_SESSION_ID", "OPENCODE_SESSION_ID"],
+            Harness::ZCode => &["NOMD_SESSION_ID", "CLAUDE_CODE_SESSION_ID"],
+        }
+    }
+
+    /// The session this harness's MCP server runs in, from its environment
+    /// ([`Harness::session_env`]).
+    pub fn session_from_env(self) -> Option<String> {
+        first_in(self.session_env(), |name| std::env::var(name).ok())
     }
 
     /// Where the PreToolUse input has the call's id.
@@ -410,7 +433,8 @@ pub const SESSION_ENV: [&str; 5] = [
     crate::codex::SESSION_ENV,
 ];
 
-/// The session this process runs in, from its environment ([`SESSION_ENV`]).
+/// The session this command runs in, from its environment
+/// ([`SESSION_ENV`]); the MCP server's is [`Harness::session_from_env`].
 pub fn session_from_env() -> Option<String> {
     session_in(|name| std::env::var(name).ok())
 }
@@ -418,7 +442,12 @@ pub fn session_from_env() -> Option<String> {
 /// The value of the first of [`SESSION_ENV`] that `var` gives with text,
 /// trimmed. One set but blank is passed over.
 pub(crate) fn session_in(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    SESSION_ENV.iter().find_map(|name| {
+    first_in(&SESSION_ENV, var)
+}
+
+/// [`session_in`] among `names`.
+fn first_in(names: &[&str], var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    names.iter().find_map(|name| {
         var(name)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())

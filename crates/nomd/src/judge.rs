@@ -323,22 +323,22 @@ fn read_lossy(mut pipe: impl Read) -> String {
 }
 
 /// The CLI's JSON result, whose `result` holds the model's JSON answer
-/// (sometimes inside a code fence).
+/// (sometimes inside a code fence). The answer has the shape asked for, or
+/// it is an error (#425): one with other fields, or another type in them,
+/// did not say there is no synonym.
 fn parse(stdout: &str) -> Result<Verdict, String> {
     let answer = answer_json(stdout)?;
-    let same_as = answer["same_as"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
-        .map(str::to_owned);
+    let same_as = match answer.get("same_as") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+            .map(str::to_owned),
+        _ => return Err("the answer has no 'same_as' that is a name or null".to_owned()),
+    };
     let close = answer["close"]
         .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_owned)).collect())
+        .ok_or("the answer has no 'close' that is a list of names")?;
     Ok(Verdict { same_as, close })
 }
 
@@ -411,6 +411,30 @@ mod tests {
         assert_eq!(parse(none).unwrap(), Verdict::default());
         assert!(parse(r#"{"is_error":true,"result":"rate limited"}"#).is_err());
         assert!(parse("not json").is_err());
+    }
+
+    /// #425: an answer of another shape is an error, which becomes the note
+    /// that the check did not run, not a "no synonym".
+    #[test]
+    fn an_answer_of_another_shape_is_not_no_synonym() {
+        for (answer, missing) in [
+            ("{}", "same_as"),
+            (r#"{"same": "busca", "related": ["busca"]}"#, "same_as"),
+            (r#"{"same_as": ["busca"], "close": []}"#, "same_as"),
+            (r#"{"same_as": {"name": "busca"}, "close": []}"#, "same_as"),
+            (r#"{"same_as": null}"#, "close"),
+            (r#"{"same_as": "busca", "close": "hooks"}"#, "close"),
+            (
+                r#"{"same_as": null, "close": [{"name": "busca"}]}"#,
+                "close",
+            ),
+        ] {
+            let out = serde_json::json!({"is_error": false, "result": answer}).to_string();
+            let e = parse(&out).unwrap_err();
+            assert!(e.contains(&format!("no '{missing}'")), "{answer}: {e}");
+        }
+        let out = serde_json::json!({"result": r#"{"same_as": "null", "close": []}"#}).to_string();
+        assert_eq!(parse(&out).unwrap(), Verdict::default());
     }
 
     /// #384: braces out of order in the model's text are an error the
@@ -539,6 +563,49 @@ mod tests {
                 && err.ends_with(": Invalid API key. Please run /login"),
             "{err}"
         );
+    }
+
+    /// #393: the topic judge on the CLI fails with why, whatever goes wrong:
+    /// it exits with an error, or answers something else.
+    #[test]
+    fn the_topic_judge_on_the_cli_says_why_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = [("busca".to_owned(), "Text search".to_owned())];
+        for (windows, unix, says) in [
+            (
+                "echo not signed in 1>&2\r\nexit /b 1",
+                "echo 'not signed in' >&2\nexit 1",
+                "claude exited with ",
+            ),
+            (
+                "echo hello",
+                "cat > /dev/null\necho hello",
+                "unexpected output",
+            ),
+            (
+                "echo {\"result\": \"none of them\"}",
+                "cat > /dev/null\necho '{\"result\": \"none of them\"}'",
+                "the answer had no JSON",
+            ),
+            (
+                "echo {\"is_error\": true, \"result\": \"rate limited\"}",
+                "cat > /dev/null\necho '{\"is_error\": true, \"result\": \"rate limited\"}'",
+                "claude reported an error: rate limited",
+            ),
+        ] {
+            let judge = Claude {
+                program: fake_claude(dir.path(), windows, unix),
+                model: DEFAULT_MODEL.to_owned(),
+            };
+            let e = judge.judge(&existing, "lexer", "Tokenizer").unwrap_err();
+            assert!(e.contains(says), "{says}: {e}");
+        }
+        let gone = Claude {
+            program: dir.path().join("gone"),
+            model: DEFAULT_MODEL.to_owned(),
+        };
+        let e = gone.judge(&existing, "lexer", "Tokenizer").unwrap_err();
+        assert!(e.starts_with("could not start "), "{e}");
     }
 
     /// #386: what the pipes bring that is not UTF-8 (`ã` in CP850, as

@@ -282,6 +282,9 @@ pub struct Reading {
     /// (text)`): not read as "no contradiction", nor as a reason to drop
     /// the rest of the answer, the objective's above all.
     pub unanswered: Vec<String>,
+    /// The items asked about as related that the answer left out, named the
+    /// same way (#425): not read as unrelated.
+    pub related_unanswered: Vec<String>,
 }
 
 pub trait SimilarJudge {
@@ -388,6 +391,9 @@ pub struct Found {
     /// What the judge was asked about as contradicted and did not answer
     /// ([`Reading::unanswered`]).
     pub unanswered: Vec<String>,
+    /// The same for what it was asked about as related
+    /// ([`Reading::related_unanswered`]).
+    pub related_unanswered: Vec<String>,
     /// The newest item when the candidates were read
     /// ([`Candidates::last`]); `None` when nothing was checked.
     pub last: Option<i64>,
@@ -508,7 +514,8 @@ impl Found {
     /// names is left out: its note says what to link.
     pub fn links(&self, id: i64, via: Via) -> String {
         let conflicting: Vec<i64> = self.conflicting().collect();
-        self.related
+        let mut out: String = self
+            .related
             .iter()
             .filter(|(i, p)| *p >= RELATED_MIN && i.id != id && !conflicting.contains(&i.id))
             .map(|(i, p)| {
@@ -522,7 +529,16 @@ impl Found {
                     via.link(id, "related", i.id)
                 )
             })
-            .collect()
+            .collect();
+        if !self.related_unanswered.is_empty() {
+            out.push_str(&format!(
+                "note: Jev did not say whether #{id} bears on {}: look at them yourself. Link \
+                 one only if work on one needs the other: {}.\n",
+                self.related_unanswered.join(", "),
+                via.link(id, "related", "<it>")
+            ));
+        }
+        out
     }
 
     /// What decision `id`, just created, diverges from or contradicts, from
@@ -1908,6 +1924,7 @@ pub fn judge(judge: &dyn SimilarJudge, new: &New<'_>, c: Candidates) -> Result<F
         rule_conflict,
         objective: c.objective.map(|o| (o, r.objective.unwrap_or(0.0))),
         unanswered: r.unanswered,
+        related_unanswered: r.related_unanswered,
         last: c.last,
     })
 }
@@ -2098,6 +2115,11 @@ fn noul(answers: &Value, name: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("Jev's answer has no '{name}'"))
 }
 
+/// An item the answer left out, as a note names it.
+fn named(i: &Item) -> String {
+    format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title))
+}
+
 fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, String> {
     let (same, related) = (&c.same, &c.related);
     let answers = answer
@@ -2118,20 +2140,34 @@ fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, String> {
         if !ps.is_object() {
             return Err("Jev's answer has no probabilities for 'same'".into());
         }
-        reading.same = same
-            .iter()
-            .map(|i| (i.id, ps[format!("#{}", i.id)].as_f64().unwrap_or(0.0)))
-            .collect();
+        // An option left out is no "not the same" (#425), unless what the
+        // others got leaves it under the bar whatever it is.
+        let given: f64 = ps
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, p)| p.as_f64())
+            .sum();
+        for i in same {
+            let name = format!("#{}", i.id);
+            let p = match ps[&name].as_f64() {
+                Some(p) => p,
+                None if 1.0 - given < SAME_MIN => 0.0,
+                None => {
+                    return Err(format!(
+                        "Jev's answer has no probability of 'same' for {name}"
+                    ));
+                }
+            };
+            reading.same.push((i.id, p));
+        }
     }
-    reading.related = related
-        .iter()
-        .map(|i| {
-            let p = answers[format!("related_{}", i.id)]["noul"]
-                .as_f64()
-                .unwrap_or(0.0);
-            (i.id, p)
-        })
-        .collect();
+    for i in related {
+        match noul(answers, &format!("related_{}", i.id)) {
+            Ok(p) => reading.related.push((i.id, p)),
+            Err(_) => reading.related_unanswered.push(named(i)),
+        }
+    }
     // What it contradicts: one left out is not read as "no contradiction",
     // or the note would say nothing where Jev said nothing; it is named as
     // unanswered, and the rest of the answer (the objective's above all)
@@ -2139,11 +2175,7 @@ fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, String> {
     for i in &c.conflict {
         match noul(answers, &format!("conflict_{}", i.id)) {
             Ok(p) => reading.conflict.push((i.id, p)),
-            Err(_) => {
-                reading
-                    .unanswered
-                    .push(format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title)))
-            }
+            Err(_) => reading.unanswered.push(named(i)),
         }
     }
     for r in &c.rules {
@@ -2289,10 +2321,33 @@ mod tests {
         assert_eq!(
             jev_parse(&json!({"answers": {}}), &only_related).unwrap(),
             Reading {
-                related: vec![(4, 0.0)],
+                related_unanswered: vec!["#4 (decision: Uploads go through the queue)".into()],
                 ..Reading::default()
             }
         );
+        // Left out is not a no (#425): the notes name it, and one of the
+        // same kind that could still be the same thing is an error.
+        let read = jev_parse(&json!({"answers": {}}), &only_related).unwrap();
+        let found = self::judge(&Fake(read), &NEW, only_related).unwrap();
+        let note = found.links(9, Via::Mcp);
+        assert!(
+            note.starts_with(
+                "note: Jev did not say whether #9 bears on #4 (decision: Uploads go through the \
+                 queue): look at them yourself."
+            ) && note.lines().count() == 1,
+            "{note}"
+        );
+        let same = |p: Value| {
+            jev_parse(
+                &json!({"answers": {"same": {"probabilities": p}}}),
+                &only_same,
+            )
+        };
+        assert_eq!(same(json!({"none": 0.99})).unwrap().same, [(1, 0.0)]);
+        for p in [json!({}), json!({"none": 0.2}), json!({"#1": "0.9"})] {
+            let e = same(p).unwrap_err();
+            assert!(e.contains("no probability of 'same' for #1"), "{e}");
+        }
     }
 
     #[test]
@@ -3900,9 +3955,12 @@ mod tests {
         assert!(req["questions"].get("objective").is_none());
         assert!(req["state"].get("objective").is_none());
         assert_eq!(
-            jev_parse(&json!({"answers": {"same": {"probabilities": {}}}}), &none)
-                .unwrap()
-                .objective,
+            jev_parse(
+                &json!({"answers": {"same": {"probabilities": {"none": 1.0}}}}),
+                &none
+            )
+            .unwrap()
+            .objective,
             None
         );
 
@@ -4038,6 +4096,7 @@ mod tests {
             rule_conflict: vec![(3, 0.92)],
             objective: None,
             unanswered: Vec::new(),
+            related_unanswered: Vec::new(),
         });
         let found = self::judge(
             &judge,

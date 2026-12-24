@@ -728,7 +728,7 @@ fn set_status_reads_an_empty_option_as_not_given() {
         json!({"id": 1, "status": "done", "summary": "Fixed", "no_notes": "x", "reason": "r"}),
     );
     assert!(
-        err.contains("reason is only accepted with status blocked or awaiting_owner")
+        err.contains("reason is only accepted with status blocked, awaiting_owner or discarded")
             && err.contains("not done"),
         "{err}"
     );
@@ -1862,12 +1862,32 @@ fn read_request(stream: &std::net::TcpStream) -> String {
 }
 
 /// Answers the request on `stream` with the JSON `body`.
-fn answer_request(mut stream: std::net::TcpStream, body: &str) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+fn answer_request(stream: std::net::TcpStream, body: &str) {
+    answer_as(&stream, "200 OK", body);
+}
+
+/// Answers the request on `stream` with `status` and `body`, whole (#748):
+/// written in pieces, since one write of megabytes may find no room in the
+/// system's buffers under load, and closed only once the client has read
+/// it and gone, since a reset drops what it has not read. Either left it
+/// with a piece of the answer (ureq's "Peer disconnected"). A client gone
+/// before, killed by its test, is no failure.
+fn answer_as(mut stream: &std::net::TcpStream, status: &str, body: &str) {
+    use std::io::Read;
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
         body.len()
     );
+    for piece in std::iter::once(head.as_bytes()).chain(body.as_bytes().chunks(16 * 1024)) {
+        if let Err(e) = stream.write_all(piece) {
+            eprintln!("the fake Jev could not write its answer: {e}");
+            return;
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.read_to_end(&mut Vec::new());
 }
 
 /// A Jev that answers every request with `body` and tells, with its body,
@@ -4807,12 +4827,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
         let stream = listener.accept().unwrap().0;
         read_request(&stream);
         let body = format!("{{\"detail\": \"bad input:\n{KEY}\"}}");
-        let _ = write!(
-            &stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        answer_as(&stream, "500 Internal Server Error", &body);
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 2, "review": true}));
@@ -5013,12 +5028,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
         }
         reader.read_exact(&mut vec![0; length]).unwrap();
         let body = format!("{{\"error\": \"upstream failed\", \"echo\": \"{auth}\"}}");
-        let _ = write!(
-            &stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        answer_as(&stream, "500 Internal Server Error", &body);
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 2, "review": true}));
@@ -5048,12 +5058,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
         let stream = listener.accept().unwrap().0;
         read_request(&stream);
         let body = "password=hunter22 ".repeat(400_000);
-        let _ = write!(
-            &stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        answer_as(&stream, "500 Internal Server Error", &body);
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 3, "review": true}));
@@ -6163,4 +6168,337 @@ fn create_item_says_when_the_judge_failed() {
             .get_item(2)
             .is_ok()
     );
+}
+
+/// A task and a decision about the same file, which `show`, `start` and
+/// `claim` of the task bring as related, through the relevance judge.
+fn a_task_with_a_related_decision(db: &Path) {
+    use nomd_core::{Kind, NewItem, RefKind};
+    let mut s = Store::open(db, Actor::default()).unwrap();
+    for (kind, title) in [
+        (Kind::Task, "The parser drops the last token"),
+        (Kind::Decision, "Errors carry the line and column"),
+    ] {
+        let mut new = NewItem::new(kind, title);
+        new.refs = vec![(RefKind::File, "src/parser.rs".into())];
+        s.create_item(new).unwrap();
+    }
+}
+
+/// #418: the relevance judge failing is said by every call that brings the
+/// related decisions, as by the CLI, with the list it did not filter.
+#[test]
+fn the_related_decisions_say_when_the_judge_failed() {
+    for (tool, args) in [
+        ("show", json!({"id": 1})),
+        ("start", json!({"id": 1})),
+        ("claim", json!({"id": 1})),
+        ("set_status", json!({"id": 1, "status": "in_progress"})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        a_task_with_a_related_decision(&db);
+        let (url, _) = serve_recorded(r#"{"answers": {}}"#);
+        let mut c = Client::spawn_with(
+            &db,
+            None,
+            &[
+                ("NOMD_RELEVANCE", "jev"),
+                ("NOMD_RELEVANCE_URL", &url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        let r = c.ok(tool, args);
+        let list = r.find("Errors carry the line and column");
+        let note = r.find(
+            "\nnote: the relevance judge failed, so the related list was not filtered: Jev's \
+             answer has no",
+        );
+        assert!(list.is_some() && list < note, "{tool}: {r}");
+        c.close();
+    }
+}
+
+/// #418: a lookup of the related decisions that failed is not an answer of
+/// none: the claim stands, says so, and does not record that there is none.
+#[test]
+fn a_claim_whose_lookup_failed_does_not_say_there_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    a_task_with_a_related_decision(&db);
+    Store::open(&db, Actor::default())
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER no_titles BEFORE INSERT ON injections WHEN NEW.title_only = 1
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let r = c.ok("claim", json!({"id": 1}));
+    assert!(r.starts_with("#1 claimed by "), "{r}");
+    assert!(
+        r.contains("note: the related decisions and notes could not be looked up")
+            && r.contains("the disk is full"),
+        "{r}"
+    );
+    assert!(!r.contains("no related decision"), "{r}");
+    c.close();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let said: i64 = s
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM injections WHERE text LIKE '%no related decision%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(said, 0);
+}
+
+/// #535: while a judge reads for one call, whichever tool asked it, the
+/// server answers another: the store is not held meanwhile.
+#[test]
+fn another_call_is_answered_while_a_judge_reads() {
+    const NO: &str = r#"{"answers": {"needed_0": {"noul": 0.9},
+        "same_as": {"choice": "(none)", "probabilities": {"(none)": 0.9}},
+        "close_0": {"noul": 0.1}}}"#;
+    let description = "Splitting the source into tokens, before the grammar";
+    for (tool, args, says) in [
+        ("show", json!({"id": 1}), "Errors carry the line"),
+        ("start", json!({"id": 1}), "Errors carry the line"),
+        ("claim", json!({"id": 1}), "Errors carry the line"),
+        (
+            "set_status",
+            json!({"id": 1, "status": "in_progress"}),
+            "Errors carry the line",
+        ),
+        (
+            "create_topic",
+            json!({"name": "lexer", "description": description, "seen_version": 2}),
+            "created topic lexer",
+        ),
+        (
+            "update_topic",
+            json!({"name": "storage", "add_aliases": ["disk"]}),
+            "updated topic storage",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        a_task_with_a_related_decision(&db);
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let seen = s.list_topics().unwrap().0;
+        s.create_topic(
+            nomd_core::topics::NewTopic {
+                name: "storage".into(),
+                description: "SQLite database, migrations, backups".into(),
+                seen_version: Some(seen),
+                ..Default::default()
+            },
+            &nomd_core::topics::NoJudge,
+        )
+        .unwrap();
+        assert_eq!(s.list_topics().unwrap().0, 2, "create_topic's seen_version");
+        drop(s);
+        let (url, arrivals, release) = serve_held(NO);
+        let mut c = Client::spawn_with(
+            &db,
+            None,
+            &[
+                ("NOMD_RELEVANCE", "jev"),
+                ("NOMD_RELEVANCE_URL", &url),
+                ("NOMD_JUDGE", "jev"),
+                ("NOMD_JUDGE_URL", &url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        c.send(json!({
+            "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}
+        }));
+        arrivals
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{tool}: the judge was not asked: {e}"));
+        c.ok("list_items", json!({}));
+        assert!(
+            c.skipped.is_empty(),
+            "{tool} answered before its judge: {:?}",
+            c.skipped
+        );
+        release.send(()).unwrap();
+        let resp = c.response(900);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            resp["result"]["isError"] != json!(true) && text.contains(says),
+            "{tool}: {resp}"
+        );
+        c.close();
+    }
+}
+
+/// #539: with no hooks, the first call of a server does the maintenance
+/// the SessionStart hook would: the daily backup, and the end of a session
+/// whose server was killed, quiet for a day, with its claims. What it
+/// cannot repair comes once, in `todo`.
+#[test]
+fn a_server_without_hooks_does_the_maintenance_of_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for title in ["Write the lexer", "Write the parser"] {
+        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
+            .unwrap();
+    }
+    let backups = || {
+        std::fs::read_dir(dir.path().join("backups")).map_or(0, |d| {
+            d.filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("daily-")
+            })
+            .count()
+        })
+    };
+    let mut dead = Client::spawn(&db);
+    dead.initialize();
+    // A health check opens no session, and does nothing.
+    assert_eq!(backups(), 0);
+    dead.ok("start", json!({"id": 1}));
+    assert_eq!(backups(), 1);
+    dead.kill();
+    // Two days later; and work in progress no one touched for a month.
+    s.set_status(2, nomd_core::Status::InProgress, None)
+        .unwrap();
+    s.connection()
+        .execute_batch(
+            "UPDATE sessions SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days'),
+                                 activity_at = NULL;
+             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');
+             UPDATE items SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 days')
+              WHERE id = 2;",
+        )
+        .unwrap();
+    assert_eq!(
+        s.get_item(1).unwrap().claimed_by.as_deref(),
+        Some("session-1")
+    );
+
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("claim", json!({"id": 1}));
+    assert!(s.get_session(1).unwrap().unwrap().ended_at.is_some());
+    assert_eq!(
+        s.get_item(1).unwrap().claimed_by.as_deref(),
+        Some("session-2")
+    );
+    let todo = c.ok("todo", json!({}));
+    assert!(
+        todo.contains("## needs attention (nomd verify)") && todo.contains("[stale work]"),
+        "{todo}"
+    );
+    let again = c.ok("todo", json!({}));
+    assert!(!again.contains("needs attention"), "{again}");
+    c.close();
+}
+
+/// #520: `list_items` gives the first 100 unless asked otherwise, and says
+/// how many more there are and how to see them.
+#[test]
+fn list_items_is_cut_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    for n in 1..=103 {
+        s.create_item(nomd_core::NewItem::new(
+            nomd_core::Kind::Task,
+            format!("Step {n}"),
+        ))
+        .unwrap();
+    }
+    drop(s);
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let how = " (filter by status, kind or tags; limit: 0 lists all)\n";
+    let list = c.ok("list_items", json!({}));
+    assert_eq!(list.lines().count(), 101, "{list}");
+    assert!(list.ends_with(&format!("... and 3 more{how}")), "{list}");
+    let list = c.ok("list_items", json!({"limit": 2}));
+    assert!(list.ends_with(&format!("... and 101 more{how}")), "{list}");
+    for limit in [0, 103] {
+        let list = c.ok("list_items", json!({"limit": limit}));
+        assert_eq!(list.lines().count(), 103, "{list}");
+        assert!(!list.contains(" more"), "{list}");
+    }
+    c.close();
+}
+
+/// #661: every tool says what it may do. Codex asks for approval before
+/// each call of one that neither only reads nor says it destroys nothing
+/// and stays in the project; only a merge of topics, which nothing undoes,
+/// is left for it to ask.
+#[test]
+fn every_tool_is_annotated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    let tools = c.request("tools/list", json!({}));
+    let (mut reads, mut destroys) = (Vec::new(), Vec::new());
+    for t in tools["result"]["tools"].as_array().unwrap() {
+        let (name, a) = (t["name"].as_str().unwrap(), &t["annotations"]);
+        assert_eq!(a["openWorldHint"], json!(false), "{t}");
+        if a["readOnlyHint"].as_bool().unwrap() {
+            reads.push(name);
+        } else if a["destructiveHint"].as_bool().unwrap() {
+            destroys.push(name);
+        }
+    }
+    reads.sort_unstable();
+    assert_eq!(
+        reads,
+        [
+            "list_items",
+            "list_rules",
+            "list_topics",
+            "md_read",
+            "search",
+            "show",
+            "todo"
+        ]
+    );
+    assert_eq!(destroys, ["merge_topic"]);
+    c.close();
+}
+
+/// #711: a discard takes its reason, shown with the item; and a topic
+/// refused for its version says that creations go one at a time.
+#[test]
+fn a_discard_takes_a_reason_and_a_topic_refusal_says_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(Store::open(&db, Actor::default()).unwrap());
+    let mut c = Client::spawn(&db);
+    c.initialize();
+    c.ok("create_item", json!({"title": "Fix the parser"}));
+    c.ok(
+        "set_status",
+        json!({"id": 1, "status": "discarded", "reason": "the code already does it"}),
+    );
+    let show = c.ok("show", json!({"id": 1, "full": true, "history": true}));
+    assert!(
+        show.contains("why discarded: the code already does it")
+            && show.contains("review_note: - -> the code already does it"),
+        "{show}"
+    );
+    let err = c.refused(
+        "create_topic",
+        json!({"name": "net", "seen_version": 0,
+               "description": "Networking: uploads, retries, HTTP errors and timeouts."}),
+    );
+    assert!(err.contains("one at a time, not in parallel"), "{err}");
+    c.close();
 }

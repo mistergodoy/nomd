@@ -164,6 +164,9 @@ pub struct Opinion {
     /// The topic it reads the item as mainly about, and how sure it is;
     /// none when there were no topics to pick from.
     pub topic: Option<(String, f64)>,
+    /// What it was asked and its answer left out (#425), as a note says it:
+    /// not read as a no.
+    pub unanswered: Vec<String>,
 }
 
 impl Opinion {
@@ -424,7 +427,38 @@ pub fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> Str
         ));
     }
     out.push_str(&topic_note(id, o, tags, via));
+    if !o.unanswered.is_empty() {
+        out.push_str(&format!(
+            "note: {} did not say of #{id}: {}. Look at it yourself.\n",
+            o.by,
+            o.unanswered.join("; ")
+        ));
+    }
     out
+}
+
+/// What an answer says of each kind looked for inside the item in `ask`
+/// (`inside_of`) and the `topic` it names, then what it left out
+/// ([`Opinion::unanswered`]).
+#[allow(clippy::type_complexity)]
+fn answered(
+    ask: &Ask<'_>,
+    inside_of: impl Fn(Kind) -> Option<f64>,
+    topic: Option<(String, f64)>,
+) -> (Vec<(Kind, f64)>, Option<(String, f64)>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut unanswered = Vec::new();
+    for k in INSIDE.into_iter().filter(|k| *k != ask.kind) {
+        match inside_of(k) {
+            Some(p) => found.push((k, p)),
+            None => unanswered.push(format!("whether it also holds {}", inside(k).0)),
+        }
+    }
+    let topic = topic.filter(|_| !ask.topics.is_empty());
+    if topic.is_none() && !ask.topics.is_empty() {
+        unanswered.push("which topic it is mainly about".to_owned());
+    }
+    (found, topic, unanswered)
 }
 
 /// The note on the item's topics, if any (see [`TOPIC_MIN`]).
@@ -532,7 +566,7 @@ impl KindJudge for Jev {
             &jev_request(&self.model, ask),
             JEV_TIMEOUT,
         )?;
-        jev_parse(&answer, &self.key)
+        jev_parse(&answer, ask, &self.key)
     }
 }
 
@@ -583,7 +617,7 @@ fn jev_request(model: &str, ask: &Ask<'_>) -> Value {
 /// quotes, and only its start (#691, the review of e8c3a09: with no minimum
 /// for the key, an answer of 200 that echoed a short one as the kind put it
 /// in the error as it was).
-fn jev_parse(answer: &Value, key: &str) -> Result<Opinion, String> {
+fn jev_parse(answer: &Value, ask: &Ask<'_>, key: &str) -> Result<Opinion, String> {
     let answers = answer
         .get("answers")
         .ok_or("Jev's answer has no 'answers'")?;
@@ -599,10 +633,6 @@ fn jev_parse(answer: &Value, key: &str) -> Result<Opinion, String> {
         .as_f64()
         .or_else(|| k["confidence"].as_f64())
         .unwrap_or(0.0);
-    let inside = INSIDE
-        .into_iter()
-        .filter_map(|k| Some((k, answers[format!("also_{k}")]["noul"].as_f64()?)))
-        .collect();
     let t = &answers["topic"];
     let topic = t["choice"].as_str().map(|name| {
         let p = t["probabilities"][name]
@@ -611,6 +641,11 @@ fn jev_parse(answer: &Value, key: &str) -> Result<Opinion, String> {
             .unwrap_or(0.0);
         (name.to_owned(), p)
     });
+    let (inside, topic, unanswered) = answered(
+        ask,
+        |k| answers[format!("also_{k}")]["noul"].as_f64(),
+        topic,
+    );
     Ok(Opinion {
         by: "Jev".to_owned(),
         scored: true,
@@ -618,6 +653,7 @@ fn jev_parse(answer: &Value, key: &str) -> Result<Opinion, String> {
         p,
         inside,
         topic,
+        unanswered,
     })
 }
 
@@ -634,7 +670,7 @@ impl KindJudge for Claude {
             &claude_prompt(ask),
             CLAUDE_TIMEOUT,
         )?;
-        claude_parse(&out, &self.model)
+        claude_parse(&out, ask, &self.model)
     }
 }
 
@@ -688,7 +724,7 @@ fn claude_prompt(ask: &Ask<'_>) -> String {
 }
 
 /// The answer of Claude `model` (it names the notes).
-fn claude_parse(stdout: &str, model: &str) -> Result<Opinion, String> {
+fn claude_parse(stdout: &str, ask: &Ask<'_>, model: &str) -> Result<Opinion, String> {
     let answer = answer_json(stdout)?;
     let choice = answer["kind"].as_str().ok_or("the answer has no kind")?;
     let kind: Kind = choice
@@ -697,14 +733,12 @@ fn claude_parse(stdout: &str, model: &str) -> Result<Opinion, String> {
         .map_err(|_| format!("the judge chose an unknown kind {choice:?}"))?;
     // Claude gives no probability: its answer counts whole, and the notes
     // show no number.
-    let inside = INSIDE
-        .into_iter()
-        .filter_map(|k| {
-            let yes = answer[format!("also_{k}")].as_bool()?;
-            Some((k, if yes { 1.0 } else { 0.0 }))
-        })
-        .collect();
+    let yes = |k| {
+        let yes = answer[format!("also_{k}")].as_bool()?;
+        Some(if yes { 1.0 } else { 0.0 })
+    };
     let topic = answer["topic"].as_str().map(|t| (t.trim().to_owned(), 1.0));
+    let (inside, topic, unanswered) = answered(ask, yes, topic);
     Ok(Opinion {
         by: claude_name(model),
         scored: false,
@@ -712,6 +746,7 @@ fn claude_parse(stdout: &str, model: &str) -> Result<Opinion, String> {
         p: 1.0,
         inside,
         topic,
+        unanswered,
     })
 }
 
@@ -774,6 +809,7 @@ mod tests {
             p,
             inside: inside.to_vec(),
             topic: None,
+            unanswered: Vec::new(),
         }))
     }
 
@@ -793,6 +829,7 @@ mod tests {
             p: 0.9,
             inside: Vec::new(),
             topic: Some((topic.to_owned(), p)),
+            unanswered: Vec::new(),
         }));
         let tags: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
         told(
@@ -926,6 +963,7 @@ mod tests {
             p: 0.9,
             inside: vec![(Kind::Decision, 0.9)],
             topic: Some(("storage".to_owned(), 0.9)),
+            unanswered: Vec::new(),
         };
         let n = notes(7, Kind::Note, &o, &[], Via::Cli);
         assert!(
@@ -1002,6 +1040,7 @@ mod tests {
                     p: 0.9,
                     inside: Vec::new(),
                     topic: None,
+                    unanswered: Vec::new(),
                 })
             }
         }
@@ -1092,8 +1131,13 @@ mod tests {
             "also_task": {"type": "noul", "noul": 0.1},
             "topic": {"type": "choice", "choice": "net", "probabilities": {"net": 0.7}},
         }});
+        let topics = topics();
+        let asked = Ask {
+            topics: &topics,
+            ..ask(Kind::Bug)
+        };
         assert_eq!(
-            jev_parse(&a, "test-key").unwrap(),
+            jev_parse(&a, &asked, "test-key").unwrap(),
             Opinion {
                 by: "Jev".into(),
                 scored: true,
@@ -1101,21 +1145,23 @@ mod tests {
                 p: 0.82,
                 inside: vec![(Kind::Task, 0.1), (Kind::Decision, 0.3)],
                 topic: Some(("net".into(), 0.7)),
+                unanswered: vec!["whether it also holds technical debt".into()],
             }
         );
         assert!(
             jev_parse(
                 &json!({"answers": {"kind": {"choice": "epic"}}}),
+                &asked,
                 "test-key"
             )
             .is_err()
         );
-        assert!(jev_parse(&json!({}), "test-key").is_err());
+        assert!(jev_parse(&json!({}), &asked, "test-key").is_err());
 
         let out =
             r#"{"is_error":false,"result":"{\"kind\": \"decision\", \"also_decision\": true}"}"#;
         assert_eq!(
-            claude_parse(out, "haiku").unwrap(),
+            claude_parse(out, &asked, "haiku").unwrap(),
             Opinion {
                 by: "Haiku".into(),
                 scored: false,
@@ -1123,7 +1169,31 @@ mod tests {
                 p: 1.0,
                 inside: vec![(Kind::Decision, 1.0)],
                 topic: None,
+                unanswered: vec![
+                    "whether it also holds a task".into(),
+                    "whether it also holds technical debt".into(),
+                    "which topic it is mainly about".into(),
+                ],
             }
+        );
+        // Another type in a field is no answer either (#425), and what was
+        // left out is said: not read as a no.
+        let out = json!({"result": r#"{"kind": "task", "also_bug": "true", "also_debt": false,
+            "also_decision": false, "topic": 3}"#})
+        .to_string();
+        let o = claude_parse(
+            &out,
+            &Ask {
+                topics: &topics,
+                ..ask(Kind::Task)
+            },
+            "haiku",
+        )
+        .unwrap();
+        assert_eq!(
+            notes(7, Kind::Task, &o, &["net".to_owned()], Via::Mcp),
+            "note: Haiku did not say of #7: whether it also holds a bug; which topic it is \
+             mainly about. Look at it yourself.\n"
         );
         let prompt = claude_prompt(&ask(Kind::Task));
         assert!(prompt.contains("- bug: a defect"), "{prompt}");
@@ -1137,7 +1207,6 @@ mod tests {
         );
         assert!(!prompt.contains("also_task"), "{prompt}");
         assert!(!claude_prompt(&ask(Kind::Note)).contains("also_note"));
-        let topics = topics();
         let prompt = claude_prompt(&Ask {
             topics: &topics,
             ..ask(Kind::Task)
@@ -1159,7 +1228,12 @@ mod tests {
             "also_decision": true, "topic": "storage",
         })).unwrap()})
         .to_string();
-        let o = claude_parse(&out, "haiku").unwrap();
+        let topics = topics();
+        let asked = Ask {
+            topics: &topics,
+            ..ask(Kind::Bug)
+        };
+        let o = claude_parse(&out, &asked, "haiku").unwrap();
         let n = notes(7, Kind::Note, &o, &[], Via::Mcp);
         let lines: Vec<&str> = n.lines().collect();
         assert_eq!(lines.len(), 3, "{n}");
@@ -1182,7 +1256,7 @@ mod tests {
             "{n}"
         );
         // Another model is named as NOMD_KIND_JUDGE_MODEL gives it.
-        let o = claude_parse(&out, "claude-sonnet-4-5").unwrap();
+        let o = claude_parse(&out, &asked, "claude-sonnet-4-5").unwrap();
         assert!(
             notes(7, Kind::Note, &o, &[], Via::Mcp)
                 .starts_with("note: claude-sonnet-4-5 reads #7 as a bug, not a note"),
@@ -1326,6 +1400,7 @@ mod tests {
         // The detector's secrets too, masked before the quotes.
         let e = jev_parse(
             &json!({"answers": {"kind": {"choice": r#"{"password":"riverstone"}"#}}}),
+            &ask(Kind::Task),
             "test-key",
         )
         .unwrap_err();
@@ -1333,6 +1408,7 @@ mod tests {
         // Of any size, only the start.
         let e = jev_parse(
             &json!({"answers": {"kind": {"choice": "epic ".repeat(100_000)}}}),
+            &ask(Kind::Task),
             "test-key",
         )
         .unwrap_err();

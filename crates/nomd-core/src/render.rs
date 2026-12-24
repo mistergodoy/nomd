@@ -70,7 +70,7 @@ pub fn item_line(i: &Item) -> String {
         }
     }
     if let Some(n) = &i.review_note {
-        let _ = write!(line, "  (returned from review: {})", one_line(n));
+        let _ = write!(line, "  ({}: {})", note_label(i), one_line(n));
     }
     if let Some(c) = &i.claimed_by {
         let _ = write!(line, "  [claimed by {c}]");
@@ -200,9 +200,29 @@ pub fn item_list(items: &[Item]) -> String {
 /// came (most urgent, then oldest); "… and N more" says what was left out,
 /// as the context's index does. No limit, or 0, is the whole list.
 pub fn todo_list(items: &[Item], limit: Option<usize>) -> String {
+    cut_list(items, limit, "")
+}
+
+/// How many items `list_items` gives when no limit is asked for (#520):
+/// ~14,000 characters. Whole, the list of a project with some 350 open
+/// items passes the 50,000 past which Claude Code writes a tool's result to
+/// a file and gives the agent its path.
+pub const LIST_LIMIT: usize = 100;
+
+/// [`item_list`] cut as [`todo_list`] is, [`LIST_LIMIT`] items without a
+/// limit, and the whole list with 0; the line of what was left out says how
+/// to get it (#520).
+pub fn filtered_list(items: &[Item], limit: Option<usize>) -> String {
+    let how = " (filter by status, kind or tags; limit: 0 lists all)";
+    cut_list(items, Some(limit.unwrap_or(LIST_LIMIT)), how)
+}
+
+/// The first `limit` items, and how many more there are, with `how` to see
+/// them; no limit, or 0, is all of them.
+fn cut_list(items: &[Item], limit: Option<usize>, how: &str) -> String {
     match limit.filter(|&n| n > 0 && n < items.len()) {
         Some(n) => format!(
-            "{}... and {} more\n",
+            "{}... and {} more{how}\n",
             item_list(&items[..n]),
             items.len() - n
         ),
@@ -275,6 +295,16 @@ pub fn resolution_label(i: &Item) -> &'static str {
     }
 }
 
+/// What an item's `review_note` is: why it was discarded (#711), or what a
+/// review found missing.
+pub fn note_label(i: &Item) -> &'static str {
+    if i.status == crate::model::Status::Discarded {
+        "why discarded"
+    } else {
+        "returned from review"
+    }
+}
+
 /// The whole item, with as much of its history as asked. Each change says
 /// when (UTC, or local time in the CLI), on which branch and by which
 /// session (`s12`).
@@ -298,7 +328,7 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         }
     }
     if let Some(n) = &i.review_note {
-        let _ = writeln!(out, "returned from review: {}", one_line(n));
+        let _ = writeln!(out, "{}: {}", note_label(i), one_line(n));
     }
     if let Some(due) = &i.due {
         let _ = writeln!(out, "due: {due}{}", every(i.every));
