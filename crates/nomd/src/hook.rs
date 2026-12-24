@@ -870,7 +870,10 @@ fn handle(
     let began = Instant::now();
     // The same, by the clock the session's hooks share (#700).
     let began_at = SystemTime::now();
-    let until = began + wait.within;
+    // Under the tests' gates, as long as a hook runs at most: hooks that
+    // meet there all wait for the database, and on a loaded machine one
+    // of them went past DB_WAIT (#728).
+    let until = began + gates().map_or(wait.within, |_| TIMEOUT);
     // Nor a git call (#629), past when the relevance judge must have
     // answered: what the hook has by then still goes out.
     git::end_by(if gate_open("git-ends-soon") {
@@ -1016,12 +1019,6 @@ fn handle(
     let out = 'hook: {
         match event {
             Event::SessionStart => {
-                // The session started before and its conversation still has
-                // that start (a resume): its guide in the current epoch. Not
-                // after a compaction, this one or one whose start failed,
-                // which the marks taken on opening already counted (#449).
-                let again =
-                    store.attach_session(session)?.is_some() && !compact && store.guide_given()?;
                 store.open_session(Some(session), harness.hook_opener())?;
                 if let Some(s) = input.source.as_deref() {
                     name = format!("SessionStart {s}");
@@ -1112,6 +1109,15 @@ fn handle(
                         if told {
                             return Ok(None);
                         }
+                        // The session started before and its conversation
+                        // still has that start (a resume): its guide in the
+                        // current epoch. Not after a compaction, this one or
+                        // one whose start failed, which the marks taken on
+                        // opening already counted (#449). Read in the
+                        // transaction that records this start: another of
+                        // the session's that ran beside it may have given
+                        // its own since this one opened the session (#740).
+                        let again = !compact && store.guide_given()?;
                         let mut text = store
                             .context_start_within(
                                 again,
@@ -1450,6 +1456,9 @@ const START_POLL: Duration = Duration::from_millis(50);
 /// waited for [`START_TAIL`] more. One whose decision this hook cannot
 /// make (said on stderr, once) is tried again at each look until then.
 /// None of it past `latest`, which leaves the relevance judge its least.
+/// Where the tests hold the hooks ([`GATES_ENV`]), the message gives up
+/// when they say, never by the clock (#728): on a loaded machine a start
+/// can take longer than all of it.
 /// Whether a start that decided to give its context still runs when the
 /// wait ends: it comes a turn late, recorded as given. One still undecided
 /// then, its decision never made here, is not: it may yet give its
@@ -1472,7 +1481,11 @@ fn wait_for_start(session: &str, latest: Instant) -> bool {
             waits = true;
         }
         let now = Instant::now();
-        if now >= decide_by || gate_open("message-gives-up") {
+        let gives_up = match gates() {
+            Some(_) => gate_open("message-gives-up"),
+            None => now >= decide_by,
+        };
+        if gives_up {
             for id in starts.running {
                 if let Err(e) = crate::session_dbs::mark_late(session, &id)
                     && !told.contains(&id)
@@ -2619,6 +2632,11 @@ mod tests {
         assert!(many.ends_with(" more: run nomd verify\n"), "{many}");
     }
 
+    /// The most a wait with a deadline (0.3 s in these tests) may take:
+    /// just under the least one without it does, SQLite's busy timeout
+    /// (5 s). A loaded machine went past a limit of 2 s (#755).
+    const UNDER_A_BUSY_TIMEOUT: Duration = Duration::from_millis(4900);
+
     /// #476: a hook waits for the locks on its database no longer than
     /// its deadline ([`DB_WAIT`] from its start, in a hook), opening it and
     /// finding it: here another connection holds it the whole time, and
@@ -2633,7 +2651,7 @@ mod tests {
                 format!("{err:#}").contains("database is locked"),
                 "{what}: {err:#}"
             );
-            assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
 
         // An old database, whose write lock another connection holds, as
@@ -2733,7 +2751,7 @@ mod tests {
                 said.contains("reading the schema version") && said.contains("database is locked"),
                 "{what}: {said}"
             );
-            assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
         let started = Instant::now();
         let Err(err) = open(found(), "s", soon(), false) else {
@@ -2774,13 +2792,13 @@ mod tests {
         let holder = rusqlite::Connection::open(&path).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
         let soon = || Instant::now() + Duration::from_millis(300);
-        let quick = |what: &str, started: Instant, err: anyhow::Error, within: Duration| {
+        let quick = |what: &str, started: Instant, err: anyhow::Error| {
             let took = started.elapsed();
             assert!(
                 format!("{err:#}").contains("database is locked"),
                 "{what}: {err:#}"
             );
-            assert!(took < within, "{what}: {took:?}");
+            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
 
         let place = Place {
@@ -2791,21 +2809,11 @@ mod tests {
         let started = Instant::now();
         let (_, mut store, _) = open(place, "new", soon(), false).unwrap();
         let err = store.open_session(Some("new"), opener).unwrap_err();
-        quick(
-            "the session's creation",
-            started,
-            err.into(),
-            Duration::from_secs(2),
-        );
+        quick("the session's creation", started, err.into());
         assert!(store.attach_session("s").unwrap().is_some());
         let started = Instant::now();
         let err = store.set_turn_open(true).unwrap_err();
-        quick(
-            "the next write",
-            started,
-            err.into(),
-            Duration::from_secs(1),
-        );
+        quick("the next write", started, err.into());
 
         let started = Instant::now();
         let Err(err) = record_call(
@@ -2818,12 +2826,7 @@ mod tests {
         ) else {
             panic!("recorded");
         };
-        quick(
-            "the record of a tool call",
-            started,
-            err,
-            Duration::from_secs(2),
-        );
+        quick("the record of a tool call", started, err);
         holder.execute_batch("ROLLBACK").unwrap();
     }
 

@@ -2677,6 +2677,21 @@ fn adding_moving_and_removing_worktrees() {
     assert_eq!(ok(&wt, &["focus", "imported"]), "focus: imported\n");
     ok(d, &["verify", "--fix"]);
     assert_eq!(ok(&wt, &["focus"]), "focus: imported\n", "untouched");
+    // The session is active for the next `verify`, however long the
+    // machine takes to get there: quiet for a minute in a folder that is
+    // gone, it would end there, not at the removal (#731).
+    let db = d.join(".git").join("nomd").join("state.db");
+    let last_seen = |when: &str| {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '{when}')
+                  WHERE ended_at IS NULL;
+                 UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '{when}');"
+            ))
+            .unwrap();
+    };
+    last_seen("+1 hour");
 
     // Moved: the focus follows the branch to the new root.
     let moved = side.path().join("moved");
@@ -2687,15 +2702,7 @@ fn adding_moving_and_removing_worktrees() {
 
     // Removed: the session left open there ends (after its quiet minute:
     // no hook and no call, #296).
-    let db = d.join(".git").join("nomd").join("state.db");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(
-            "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes')
-              WHERE ended_at IS NULL;
-             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 minutes');",
-        )
-        .unwrap();
+    last_seen("-5 minutes");
     git(
         d,
         &["worktree", "remove", "--force", moved.to_str().unwrap()],

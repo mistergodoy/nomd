@@ -26,7 +26,11 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 fn nomd_cmd() -> Command {
     let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
     without_callers_git_env(&mut cmd);
-    cmd.env("NOMD_STATE_DIR", state_dir());
+    let own = state_dir();
+    cmd.env("NOMD_STATE_DIR", &own);
+    // The user's `~/.claude/settings.json`, where the hooks are looked for
+    // too (#202), is not the developer's (#419).
+    cmd.env("USERPROFILE", &own).env("HOME", &own);
     // The start's slow checks run in it, not in a process left running
     // (#706), but where a test is about that.
     cmd.env("NOMD_UPKEEP", "wait");
@@ -2138,31 +2142,48 @@ fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
     assert!(apart != agent && external.is_none() && ended, "{out}");
 }
 
+/// How long the model of [`fake_claude`], `held`, waits to be let go.
+const HELD_SECS: u32 = 120;
+
 /// A stand-in for the `claude` CLI: saves the prompt it reads next to
-/// itself and, `wait` seconds later, answers like `claude -p
-/// --output-format json`. On Windows a `.cmd`, as npm installs it: the
-/// answer comes from a process under `cmd.exe`.
-fn fake_claude(dir: &Path, wait: u32) -> std::path::PathBuf {
+/// itself and answers like `claude -p --output-format json`. `held`, only
+/// once the file `go` is next to it; after [`HELD_SECS`] without it, it
+/// writes `gave-up` there and answers all the same. On Windows a `.cmd`,
+/// as npm installs it: the answer comes from a process under `cmd.exe`.
+fn fake_claude(dir: &Path, held: bool) -> std::path::PathBuf {
     let answer = r#"{"is_error":false,"result":"{\"done\": \"Fixed the parser (from the transcript)\", \"next\": \"Ship it\"}"}"#;
     if cfg!(windows) {
         let p = dir.join("fake-claude.cmd");
-        let pause = if wait > 0 {
-            format!("ping -n {} 127.0.0.1 > nul\r\n", wait + 1)
+        let wait = if held {
+            format!(
+                "set n=0\r\n:wait\r\nif exist \"%~dp0go\" goto answer\r\nset /a n+=1\r\n\
+                 if %n% gtr {HELD_SECS} goto late\r\nping -n 2 127.0.0.1 > nul\r\ngoto wait\r\n\
+                 :late\r\necho late > \"%~dp0gave-up\"\r\n:answer\r\n"
+            )
         } else {
             String::new()
         };
         std::fs::write(
             &p,
-            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\n{pause}echo {answer}\r\n"),
+            format!("@echo off\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\n{wait}echo {answer}\r\n"),
         )
         .unwrap();
         p
     } else {
         let p = dir.join("fake-claude");
+        let wait = if held {
+            format!(
+                "n=0\nwhile [ ! -e \"$d/go\" ]; do\n  n=$((n+1))\n  \
+                 if [ $n -gt {HELD_SECS} ]; then echo late > \"$d/gave-up\"; break; fi\n  \
+                 sleep 1\ndone\n"
+            )
+        } else {
+            String::new()
+        };
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\ncat > \"$(dirname \"$0\")/prompt.txt\"\nsleep {wait}\necho '{answer}'\n"
+                "#!/bin/sh\nd=$(dirname \"$0\")\ncat > \"$d/prompt.txt\"\n{wait}echo '{answer}'\n"
             ),
         )
         .unwrap();
@@ -2191,7 +2212,7 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
         .join("\n"),
     )
     .unwrap();
-    let fake = fake_claude(d, 0);
+    let fake = fake_claude(d, false);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -2277,8 +2298,7 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
         prompt.contains("created #1"),
         "the draft goes along: {prompt}"
     );
-    let log = std::fs::read_to_string(d.join("summary.log")).unwrap();
-    assert!(log.contains(&format!("session {sid}: summarized")), "{log}");
+    summary_logged(d, &format!("session {sid}: summarized"));
 
     // The next session gets it, marked automatic.
     let next = hook(
@@ -2292,12 +2312,172 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
     assert!(ctx.contains("next: Ship it"), "{ctx}");
 }
 
+/// Waits for the line `line` in the `summary.log` of the folder `dir`, the
+/// last thing a summary writes.
+fn summary_logged(dir: &Path, line: &str) {
+    let from = std::time::Instant::now();
+    loop {
+        let log = std::fs::read_to_string(dir.join("summary.log")).unwrap_or_default();
+        if log.contains(line) {
+            return;
+        }
+        assert!(
+            from.elapsed() < std::time::Duration::from_secs(120),
+            "no {line:?} in summary.log: {log:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Session `session` of Claude Code, with its transcript at `transcript`,
+/// that recorded an item and was left open, with no model to summarize it.
+fn session_with_a_transcript(d: &Path, db: &Path, session: &str, transcript: &Path) {
+    let input = json!({
+        "session_id": session, "cwd": d, "transcript_path": transcript,
+        "source": "startup", "prompt": "fix the parser",
+    });
+    hook(d, db, "session-start", input.clone());
+    hook(d, db, "prompt", input);
+    ok_as(d, db, &["add", &format!("Work of {session}")], session);
+}
+
+/// The id, the handoff and where it came from of session `session`.
+fn handoff_of(db: &Path, session: &str) -> (i64, Option<String>, Option<String>) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT id, summary, handoff_source FROM sessions WHERE external_id = ?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// #419: a summary that fails (no transcript, a model that fails or says
+/// it did, an answer with no JSON) says why in `summary.log` and leaves
+/// the draft handoff, and is not tried again.
+#[test]
+fn a_summary_that_fails_keeps_the_draft_and_says_why() {
+    const LOGIN: &str = "Invalid API key: run /login";
+    let limited = json!({"is_error": true, "result": "rate limited"}).to_string();
+    type Fake<'a> = &'a dyn Fn(&Path) -> std::path::PathBuf;
+    let cases: [(&str, bool, Fake<'_>, &str); 4] = [
+        (
+            "no transcript",
+            false,
+            &|d| fake_claude(d, false),
+            "reading the transcript",
+        ),
+        (
+            "claude fails",
+            true,
+            &|d| fake_claude_failing(d, LOGIN.as_bytes()),
+            LOGIN,
+        ),
+        (
+            "claude says it failed",
+            true,
+            &|d| fake_claude_printing(d, limited.as_bytes()),
+            "claude reported an error: rate limited",
+        ),
+        (
+            "no JSON",
+            true,
+            &|d| fake_claude_answering(d, "I fixed the parser."),
+            "the answer had no JSON",
+        ),
+    ];
+    for (case, transcript, fake, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let db = d.join("state.db");
+        ok(d, &db, &["init"]);
+        let path = d.join("transcript.jsonl");
+        if transcript {
+            let line = json!({"type": "user", "message": {"content": "fix the parser"}});
+            std::fs::write(&path, line.to_string()).unwrap();
+        }
+        session_with_a_transcript(d, &db, "cc-fail", &path);
+        hook(
+            d,
+            &db,
+            "session-end",
+            json!({"session_id": "cc-fail", "cwd": d}),
+        );
+        let (id, draft, source) = handoff_of(&db, "cc-fail");
+        assert!(draft.is_some(), "{case}");
+        assert_eq!(source.as_deref(), Some("draft"), "{case}");
+
+        let fake = fake(d);
+        let env = [
+            ("NOMD_SUMMARY", "claude"),
+            ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+        ];
+        let args = ["summarize-session", &id.to_string()];
+        let out = nomd_env(d, &db, &args, "", None, &env);
+        assert!(!out.status.success(), "{case}");
+        let log = std::fs::read_to_string(d.join("summary.log")).unwrap();
+        assert!(
+            log.contains(&format!("session {id}: failed: ")) && log.contains(why),
+            "{case}: {log}"
+        );
+        assert_eq!(handoff_of(&db, "cc-fail"), (id, draft, source), "{case}");
+
+        let again = nomd_env(d, &db, &args, "", None, &env);
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(said.contains("nothing to do"), "{case}: {said}");
+    }
+}
+
+/// #419: a session whose process died, with no SessionEnd, is ended by the
+/// next start, which starts its summary.
+#[test]
+fn a_start_summarizes_the_dead_session_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let path = d.join("transcript.jsonl");
+    let line = json!({"type": "user", "message": {"content": "fix the parser"}});
+    std::fs::write(&path, line.to_string()).unwrap();
+    session_with_a_transcript(d, &db, "cc-dead", &path);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET activity_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');
+             UPDATE calls SET at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days');",
+        )
+        .unwrap();
+    let fake = fake_claude(d, false);
+    let env = [
+        ("NOMD_SUMMARY", "claude"),
+        ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
+    ];
+    let input = json!({"session_id": "cc-next", "cwd": d, "source": "startup"}).to_string();
+    let out = nomd_env(d, &db, &["hook", "session-start"], &input, None, &env);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (id, ..) = handoff_of(&db, "cc-dead");
+    summary_logged(d, &format!("session {id}: summarized"));
+    let (_, summary, source) = handoff_of(&db, "cc-dead");
+    assert_eq!(source.as_deref(), Some("model"));
+    assert_eq!(
+        summary.as_deref(),
+        Some("Fixed the parser (from the transcript)")
+    );
+}
+
 /// #335: the summary the hook leaves running does not hold the hook's
 /// stdout and stderr. Claude Code reads them to the end: they close when
-/// the hook exits, not when the model answers.
+/// the hook exits, not when the model answers. Told by the order, not by a
+/// limit on the hook's time, which a loaded machine went past (#632): the
+/// model answers only once the test, with the hook's output closed, lets
+/// it.
 #[test]
 fn the_summary_left_running_does_not_hold_the_hooks_output() {
-    const MODEL_SECS: u32 = 6;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
@@ -2308,7 +2488,7 @@ fn the_summary_left_running_does_not_hold_the_hooks_output() {
         r#"{"type":"user","message":{"role":"user","content":"fix the parser"}}"#,
     )
     .unwrap();
-    let fake = fake_claude(d, MODEL_SECS);
+    let fake = fake_claude(d, true);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -2331,34 +2511,18 @@ fn the_summary_left_running_does_not_hold_the_hooks_output() {
     run("prompt", Some("fix the parser"));
     ok_as(d, &db, &["add", "Parser drops BOM", "-k", "bug"], "cc-slow");
 
-    // `nomd_env` reads stdout and stderr to the end, as Claude Code does.
-    let start = std::time::Instant::now();
+    // `nomd_env` reads stdout and stderr to the end, as Claude Code does:
+    // held by the model, they would close only once it gave up.
     run("session-end", None);
-    let took = start.elapsed();
+    let gave_up = d.join("gave-up").exists();
+    let (id, _, source) = handoff_of(&db, "cc-slow");
+    std::fs::write(d.join("go"), "").unwrap();
 
     // The summary still ends, and before the directory goes.
-    let store = Store::open(&db, Actor::default()).unwrap();
-    let summarized = || {
-        store
-            .connection()
-            .query_row(
-                "SELECT handoff_source = 'model' FROM sessions WHERE external_id = 'cc-slow'",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap()
-    };
-    for _ in 0..300 {
-        if summarized() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(summarized(), "the model's handoff never came");
-    assert!(
-        took < std::time::Duration::from_secs(u64::from(MODEL_SECS) / 2),
-        "the hook's output closed after {took:?}: it waited for the model"
-    );
+    summary_logged(d, &format!("session {id}: summarized"));
+    assert_eq!(handoff_of(&db, "cc-slow").2.as_deref(), Some("model"));
+    assert!(!gave_up, "the hook's output waited for the model");
+    assert_eq!(source.as_deref(), Some("draft"));
 }
 
 /// The text recorded in `injections` after row `after`, in order, and the
@@ -2868,8 +3032,14 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     // timeout. What each one gave. All in this thread's folder of the
     // user, as a session's hooks share the user's: a message finds there
     // the start still running among them, and waits for it (#700).
+    // Under the gates, with the start's open, no message gives up waiting
+    // for it by the clock, which would silence it, and none gives up on
+    // the database before the hooks' own time limit (#728).
     let state = state_dir();
-    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
+    let gates = Gates::new();
+    gates.open("start-decides");
+    gates.open("start-ends");
+    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap()), gates.env()];
     let all = |events: &[(&str, Value)]| -> Vec<String> {
         let p = &p;
         let state_env = &state_env;
@@ -2879,7 +3049,18 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
             let runs: Vec<_> = events
                 .iter()
                 .map(|(event, extra)| {
-                    s.spawn(move || p.run_on_env(&p.db, "s", event, extra, state_env))
+                    let run = s.spawn(move || p.run_on_env(&p.db, "s", event, extra, state_env));
+                    // The others run once the start has marked that it runs
+                    // and its compaction: a message that looked before
+                    // would find no start to wait for, and could tell the
+                    // new window, opened meanwhile, that it did not come
+                    // (#728).
+                    let from = std::time::Instant::now();
+                    while *event == "session-start" && p.marks().is_empty() {
+                        assert!(from.elapsed().as_secs() < 60, "the start made no mark");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    run
                 })
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -2918,9 +3099,7 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
         assert!(gave.contains(wanted), "{event} {extra}: {gave}");
     }
 
-    // The compaction's start among the hooks: one window more. A message
-    // may have read the marks before the start made its own: it goes by
-    // the window before, rightly, so only the start is looked at.
+    // The compaction's start among the hooks: one window more.
     let mut events = vec![("session-start", json!({"source": "compact"}))];
     for n in 0..5 {
         events.push(("prompt", json!({"prompt": format!("next {n}")})));
@@ -2929,8 +3108,7 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     assert!(gave[0].contains(BRIEF), "{}", gave[0]);
     assert_eq!(p.epoch(), 2, "once");
     assert!(p.marks().is_empty());
-    // None says the start did not come: one in the new window waited for
-    // it (#700), and the window before was already told.
+    // None says the start did not come: each waited for it (#700).
     for message in &gave[1..] {
         assert!(!message.contains(MISSED), "{message}");
     }
@@ -3476,6 +3654,36 @@ fn a_message_waits_for_each_start_of_its_session_still_running() {
     let message = context_of(&message.wait_with_output().unwrap());
     assert!(!message.contains(MISSED), "{message}");
     assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
+}
+
+/// #740: of two starts of a session that overlap, the one that records its
+/// context last does not give the guide and the brief again: it sees what
+/// the other gave since it opened the session, and gives what is new. A
+/// compaction's start is whole all the same.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test gates are in debug builds only"
+)]
+fn of_two_starts_at_once_one_gives_the_guide_and_the_brief() {
+    let p = Compacting::new();
+    for (source, whole) in [("resume", false), ("compact", true)] {
+        let given = p.guides("s");
+        let gates = Gates::new();
+        let env = [gates.env()];
+        let first = p.spawn("s", "session-start", &json!({"source": source}), &env);
+        gates.reached("start-decides");
+        if !whole {
+            let second = context_of(&p.run("session-start", json!({"source": "resume"})));
+            assert!(second.contains(BRIEF), "{second}");
+        }
+        gates.open("start-ends");
+        gates.open("start-decides");
+        let first = context_of(&first.wait_with_output().unwrap());
+        assert_eq!(first.contains(BRIEF), whole, "{source}: {first}");
+        assert_eq!(first.contains(ALWAYS), whole, "{source}: {first}");
+        assert_eq!(p.guides("s"), given + 1, "{source}");
+    }
 }
 
 /// #707: a start the message hook did not find running (it had not made
@@ -4636,7 +4844,7 @@ fn keys_written_in_the_draft_reach_the_summary_as_written() {
         .join("\n"),
     )
     .unwrap();
-    let fake = fake_claude(d, 0);
+    let fake = fake_claude(d, false);
     let env = [
         ("NOMD_SUMMARY", "claude"),
         ("NOMD_SUMMARY_CMD", fake.to_str().unwrap()),
@@ -4834,6 +5042,14 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
     );
 }
 
+/// A temporary folder that is a repository: a nomd given no database looks
+/// for one there and never above it (#290, #419).
+fn repo_of_its_own() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    dir
+}
+
 /// The hook `event` of a nomd given no database (no `NOMD_DB`), in `dir`,
 /// with `env` on top of `nomd_cmd`'s: given none, it looks for one with
 /// git, from `dir`.
@@ -4868,10 +5084,12 @@ fn hook_without_database(dir: &Path, event: &str, env: &[(&str, String)]) -> Out
 /// Given none (`NOMD_DB`), the hook looks for one with git: its nomd comes
 /// out of the git environment of whoever runs the tests (`nomd_cmd`), whose
 /// `GIT_DIR` would lead it to another repository's database, to write in
-/// it (#420, from its third review).
+/// it (#420, from its third review). In a repository, which takes no
+/// database of a folder above it: a developer's `~/.nomd` is one, where
+/// the temporary folder is inside the home (#419).
 #[test]
 fn hooks_without_a_database_do_not_block() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = repo_of_its_own();
     let d = dir.path();
     let run = |event: &str| hook_without_database(d, event, &[]);
     let out = run("prompt");
@@ -4928,9 +5146,11 @@ fn a_refused_command_line_fails_as_its_hook_does() {
 
 /// #289: `NOMD_DB` set but empty is not set: the database found from the
 /// folder, for the hooks and every command, not an empty `--db` refused.
+/// In a repository, as [`hooks_without_a_database_do_not_block`]: outside
+/// git it would take a developer's `~/.nomd` (#419).
 #[test]
 fn an_empty_nomd_db_is_the_default_database() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = repo_of_its_own();
     let d = dir.path();
     let empty = [("NOMD_DB", "")];
     let run = |args: &[&str], stdin: &str| nomd_env(d, Path::new(""), args, stdin, None, &empty);
@@ -4943,9 +5163,8 @@ fn an_empty_nomd_db_is_the_default_database() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    // Outside git: `.nomd/state.db`.
     ok(&["init"]);
-    assert!(d.join(".nomd").join("state.db").is_file());
+    assert!(d.join(".git").join("nomd").join("state.db").is_file());
     ok(&["add", "Found from the folder"]);
     assert!(ok(&["ls"]).contains("Found from the folder"));
 
