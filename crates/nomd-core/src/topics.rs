@@ -27,7 +27,11 @@
 //! like gate 2) or related to some (added to gate 3). It runs before the
 //! write transaction (it takes seconds) and the write checks the version
 //! again, for a new alias too: a verdict on topics that changed meanwhile
-//! is not used. Without a judge, or when it fails, the lexical gates still apply
+//! is not used. A caller whose store others wait for (the MCP server's, one
+//! for every call, #535) asks it with the store free: what to ask
+//! ([`Store::topic_ask`], [`Store::topic_update_ask`]), the judge
+//! ([`TopicAsk::judge`]), the write ([`Store::create_topic_read`],
+//! [`Store::update_topic_read`]). Without a judge, or when it fails, the lexical gates still apply
 //! and the result carries a note saying the semantic check did not run.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -182,7 +186,7 @@ pub struct Judged<T> {
 
 /// The judge's verdict, kept to topics that exist, each by its name (an
 /// answer with an alias is the topic's name, #424).
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Semantic {
     same_as: Option<String>,
     close: BTreeSet<String>,
@@ -241,6 +245,59 @@ fn ask(
         .filter(|n| Some(n) != same_as.as_ref())
         .collect();
     Ok(Semantic { same_as, close })
+}
+
+/// What the lexical checks let through of a topic to create or change, for
+/// the judge to read with no store at hand (#535).
+#[derive(Debug)]
+pub struct TopicAsk {
+    name: String,
+    /// The description to compare: a new topic's, or the new one of a topic
+    /// that exists; `None` when only aliases are to be read.
+    description: Option<String>,
+    /// The description the topic goes by, for its aliases.
+    own: String,
+    /// The aliases to add, as slugs.
+    aliases: Vec<String>,
+    /// The topics to compare with: all but the one that changes.
+    others: Vec<Known>,
+    /// The `topics_version` they were read at.
+    seen: i64,
+}
+
+/// What the judge made of a [`TopicAsk`], which the write goes by.
+#[derive(Debug)]
+pub struct TopicReading {
+    semantic: Semantic,
+    /// The semantic check did not run, and why.
+    note: Option<String>,
+    seen: i64,
+}
+
+impl TopicAsk {
+    /// Asks the judge (seconds): the description, then each new alias,
+    /// until it fails. Refuses an alias it places in another topic.
+    pub fn judge(&self, judge: &dyn TopicJudge) -> Result<TopicReading> {
+        let others: Vec<&Known> = self.others.iter().collect();
+        let (semantic, mut note) = match &self.description {
+            None => (Semantic::default(), None),
+            Some(d) => match ask(judge, &others, &self.name, d) {
+                Ok(s) => (s, None),
+                Err(n) => (Semantic::default(), Some(n)),
+            },
+        };
+        for a in &self.aliases {
+            if note.is_some() {
+                break;
+            }
+            note = check_alias_meaning(judge, a, &self.name, &self.own, &others)?;
+        }
+        Ok(TopicReading {
+            semantic,
+            note,
+            seen: self.seen,
+        })
+    }
 }
 
 /// Why a name or description looks like an existing topic.
@@ -358,6 +415,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 /// One existing topic as the checks see it.
+#[derive(Debug)]
 struct Known {
     name: String,
     description: String,
@@ -792,6 +850,13 @@ impl Store {
         new: NewTopic,
         judge: &dyn TopicJudge,
     ) -> Result<Judged<String>> {
+        let reading = self.topic_ask(&new)?.judge(judge)?;
+        self.create_topic_read(new, &reading)
+    }
+
+    /// The first step of [`Store::create_topic`]: what to ask the judge of
+    /// `new`, once the lexical checks let it through.
+    pub fn topic_ask(&self, new: &NewTopic) -> Result<TopicAsk> {
         let name = slug(&new.name);
         check_slug(&name, "topic name", &new.name)?;
         let k = key(&name);
@@ -824,26 +889,33 @@ impl Store {
         refuse_same_name(&name, &pool)?;
         let aliases = new_aliases(&new.aliases, &name, &all)?;
 
-        // Meaning: outside the write transaction.
-        let (semantic, mut note) = match ask(judge, &pool, &name, &description) {
-            Ok(s) => (s, None),
-            Err(n) => (Semantic::default(), Some(n)),
-        };
-        if note.is_none() {
-            for a in &aliases {
-                note = check_alias_meaning(judge, a, &name, &description, &pool)?;
-                if note.is_some() {
-                    break;
-                }
-            }
-        }
+        Ok(TopicAsk {
+            name,
+            own: description.clone(),
+            description: Some(description),
+            aliases,
+            others: all,
+            seen: new.seen_version.unwrap_or_default(),
+        })
+    }
 
+    /// The last step of [`Store::create_topic`]: the write, with what the
+    /// judge read. The checks run again: the topics may have changed since.
+    pub fn create_topic_read(
+        &mut self,
+        new: NewTopic,
+        reading: &TopicReading,
+    ) -> Result<Judged<String>> {
+        let name = slug(&new.name);
+        let description = check_description(&new.description)?;
+        check_reasons(&new.distinct_from)?;
         let name = self.write(|w| {
             check_seen(w.conn, new.seen_version)?;
             let all = known(w.conn)?;
             let desc = description_terms(&name, &description);
             let others: Vec<&Known> = all.iter().collect();
-            let distinctions = check_close(&name, &desc, &others, &new.distinct_from, &semantic)?;
+            let distinctions =
+                check_close(&name, &desc, &others, &new.distinct_from, &reading.semantic)?;
             let aliases = new_aliases(&new.aliases, &name, &all)?;
             w.conn.execute(
                 "INSERT INTO topics(name, description, distinctions) VALUES (?1, ?2, ?3)",
@@ -866,7 +938,10 @@ impl Store {
             w.bump_topics()?;
             Ok(name)
         })?;
-        Ok(Judged { value: name, note })
+        Ok(Judged {
+            value: name,
+            note: reading.note.clone(),
+        })
     }
 
     /// Changes a topic's description or aliases. Returns whether anything
@@ -877,6 +952,59 @@ impl Store {
         patch: TopicPatch,
         judge: &dyn TopicJudge,
     ) -> Result<Judged<bool>> {
+        let reading = self.topic_update_ask(name, &patch)?.judge(judge)?;
+        self.update_topic_read(name, patch, &reading)
+    }
+
+    /// The first step of [`Store::update_topic`]: what to ask the judge, the
+    /// new description against the other topics, and each new alias, once
+    /// the lexical checks let them through.
+    pub fn topic_update_ask(&self, name: &str, patch: &TopicPatch) -> Result<TopicAsk> {
+        let name = slug(name);
+        let description = patch
+            .description
+            .as_deref()
+            .map(check_description)
+            .transpose()?;
+        check_reasons(&patch.distinct_from)?;
+        // What the aliases are checked against. Read before the topics: one
+        // created between the two reads leaves the version old, and the
+        // write refuses.
+        let seen = match patch.seen_version {
+            Some(v) => v,
+            None => version(self.connection())?,
+        };
+        let mut all = known(self.connection())?;
+        let Some(at) = all.iter().position(|k| k.name == name) else {
+            return Err(Error::invalid(format!("no topic '{name}'")));
+        };
+        if !patch.add_aliases.is_empty() {
+            check_seen(self.connection(), Some(seen))?;
+        }
+        let changed = description.clone().filter(|d| *d != all[at].description);
+        if changed.is_some() {
+            check_seen(self.connection(), patch.seen_version)?;
+        }
+        let aliases = new_aliases(&patch.add_aliases, &name, &all)?;
+        let current = all.remove(at);
+        Ok(TopicAsk {
+            name,
+            own: description.unwrap_or(current.description),
+            description: changed,
+            aliases,
+            others: all,
+            seen,
+        })
+    }
+
+    /// The last step of [`Store::update_topic`]: the write, with what the
+    /// judge read, refused if the topics changed since.
+    pub fn update_topic_read(
+        &mut self,
+        name: &str,
+        patch: TopicPatch,
+        reading: &TopicReading,
+    ) -> Result<Judged<bool>> {
         let name = slug(name);
         let description = patch
             .description
@@ -885,56 +1013,26 @@ impl Store {
             .transpose()?;
         check_reasons(&patch.distinct_from)?;
 
-        // Meaning, before the write: the new description against the other
-        // topics, and each new alias.
-        let mut semantic = Semantic::default();
-        let mut note = None;
-        // What the aliases are checked against. Read before the topics: one
-        // created between the two reads leaves the version old, and the
-        // write refuses.
-        let seen = match patch.seen_version {
-            Some(v) => v,
-            None => version(self.connection())?,
-        };
-        {
-            let all = known(self.connection())?;
-            let Some(cur) = all.iter().find(|k| k.name == name) else {
-                return Err(Error::invalid(format!("no topic '{name}'")));
-            };
-            if !patch.add_aliases.is_empty() {
-                check_seen(self.connection(), Some(seen))?;
-            }
-            let others: Vec<&Known> = all.iter().filter(|k| k.name != name).collect();
-            if let Some(d) = description.as_ref().filter(|d| **d != cur.description) {
-                check_seen(self.connection(), patch.seen_version)?;
-                match ask(judge, &others, &name, d) {
-                    Ok(s) => semantic = s,
-                    Err(n) => note = Some(n),
-                }
-            }
-            let own = description.as_deref().unwrap_or(&cur.description);
-            for a in new_aliases(&patch.add_aliases, &name, &all)? {
-                if note.is_none() {
-                    note = check_alias_meaning(judge, &a, &name, own, &others)?;
-                }
-            }
-        }
-
         let changed = self.write(|w| {
             let all = known(w.conn)?;
             let Some(cur) = all.iter().find(|k| k.name == name) else {
                 return Err(Error::invalid(format!("no topic '{name}'")));
             };
             if !patch.add_aliases.is_empty() {
-                check_seen(w.conn, Some(seen))?;
+                check_seen(w.conn, Some(reading.seen))?;
             }
             let mut changed = false;
             if let Some(d) = description.filter(|d| *d != cur.description) {
                 check_seen(w.conn, patch.seen_version)?;
                 let desc = description_terms(&cur.slugs.join(" "), &d);
                 let others: Vec<&Known> = all.iter().filter(|k| k.name != name).collect();
-                let distinctions =
-                    check_close(&name, &desc, &others, &patch.distinct_from, &semantic)?;
+                let distinctions = check_close(
+                    &name,
+                    &desc,
+                    &others,
+                    &patch.distinct_from,
+                    &reading.semantic,
+                )?;
                 w.conn.execute(
                     "UPDATE topics SET description = ?1,
                             distinctions = coalesce(?2, distinctions),
@@ -981,7 +1079,7 @@ impl Store {
         })?;
         Ok(Judged {
             value: changed,
-            note,
+            note: reading.note.clone(),
         })
     }
 

@@ -6252,3 +6252,85 @@ fn a_claim_whose_lookup_failed_does_not_say_there_is_none() {
         .unwrap();
     assert_eq!(said, 0);
 }
+
+/// #535: while a judge reads for one call, whichever tool asked it, the
+/// server answers another: the store is not held meanwhile.
+#[test]
+fn another_call_is_answered_while_a_judge_reads() {
+    const NO: &str = r#"{"answers": {"needed_0": {"noul": 0.9},
+        "same_as": {"choice": "(none)", "probabilities": {"(none)": 0.9}},
+        "close_0": {"noul": 0.1}}}"#;
+    let description = "Splitting the source into tokens, before the grammar";
+    for (tool, args, says) in [
+        ("show", json!({"id": 1}), "Errors carry the line"),
+        ("start", json!({"id": 1}), "Errors carry the line"),
+        ("claim", json!({"id": 1}), "Errors carry the line"),
+        (
+            "set_status",
+            json!({"id": 1, "status": "in_progress"}),
+            "Errors carry the line",
+        ),
+        (
+            "create_topic",
+            json!({"name": "lexer", "description": description, "seen_version": 2}),
+            "created topic lexer",
+        ),
+        (
+            "update_topic",
+            json!({"name": "storage", "add_aliases": ["disk"]}),
+            "updated topic storage",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        a_task_with_a_related_decision(&db);
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let seen = s.list_topics().unwrap().0;
+        s.create_topic(
+            nomd_core::topics::NewTopic {
+                name: "storage".into(),
+                description: "SQLite database, migrations, backups".into(),
+                seen_version: Some(seen),
+                ..Default::default()
+            },
+            &nomd_core::topics::NoJudge,
+        )
+        .unwrap();
+        assert_eq!(s.list_topics().unwrap().0, 2, "create_topic's seen_version");
+        drop(s);
+        let (url, arrivals, release) = serve_held(NO);
+        let mut c = Client::spawn_with(
+            &db,
+            None,
+            &[
+                ("NOMD_RELEVANCE", "jev"),
+                ("NOMD_RELEVANCE_URL", &url),
+                ("NOMD_JUDGE", "jev"),
+                ("NOMD_JUDGE_URL", &url),
+                ("TYPESAFE_API_KEY", "test-key"),
+            ],
+        );
+        c.initialize();
+        c.send(json!({
+            "jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}
+        }));
+        arrivals
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{tool}: the judge was not asked: {e}"));
+        c.ok("list_items", json!({}));
+        assert!(
+            c.skipped.is_empty(),
+            "{tool} answered before its judge: {:?}",
+            c.skipped
+        );
+        release.send(()).unwrap();
+        let resp = c.response(900);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            resp["result"]["isError"] != json!(true) && text.contains(says),
+            "{tool}: {resp}"
+        );
+        c.close();
+    }
+}

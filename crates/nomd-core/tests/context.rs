@@ -2728,3 +2728,37 @@ fn an_item_that_cannot_be_read_is_an_error_not_an_empty_context() {
             .is_err()
     );
 }
+
+/// #535: the related decisions in steps, the judge reading with the store
+/// free: one that another call gave the conversation meanwhile is not
+/// listed again, nor is one discarded meanwhile, and the rest comes.
+#[test]
+fn related_decisions_given_while_the_judge_reads_do_not_come_twice() {
+    let mut s = store();
+    s.start_session(Some("a")).unwrap();
+    let first = item(&mut s, Kind::Task, "Tokenizer", None, &["src/lexer.rs"]);
+    let second = item(&mut s, Kind::Task, "Lookahead", None, &["src/parser.rs"]);
+    s.start_session(Some("b")).unwrap();
+    let both = item(
+        &mut s,
+        Kind::Decision,
+        "Spans are byte offsets",
+        None,
+        &["src/lexer.rs", "src/parser.rs"],
+    );
+    let gone = item(&mut s, Kind::Note, "Old", None, &["src/lexer.rs"]);
+    let stays = item(&mut s, Kind::Note, "Tabs", None, &["src/lexer.rs"]);
+    s.start_session(Some("a")).unwrap();
+
+    let read = s.related_ask(first).unwrap().judge(None);
+    let other = s
+        .context_related(second, "MCP show", &DEFAULT_COUNTER, None)
+        .unwrap();
+    assert!(other.text.contains(&format!("#{both} ")), "{}", other.text);
+    s.set_status(gone, Status::Discarded, None).unwrap();
+    let c = s.give_related(read, "MCP claim", &DEFAULT_COUNTER).unwrap();
+    assert!(c.text.contains(&format!("#{stays} ")), "{}", c.text);
+    for id in [both, gone] {
+        assert!(!c.text.contains(&format!("#{id} ")), "#{id}: {}", c.text);
+    }
+}
