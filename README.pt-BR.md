@@ -56,12 +56,7 @@ chave, a seleção é só mecânica.
 
 ## Como funciona
 
-```
- agente ──MCP──▶ nomd mcp ─┐
-                           ├──▶ nomd-core ──▶ <git-common-dir>/nomd/state.db
- você ────CLI──▶ nomd ─────┤                  (SQLite, WAL, FTS5)
- Claude Code ─hooks──▶ nomd hook ─┘
-```
+![Seu agente pelo MCP, você pela CLI e pela página web, e o harness pelos hooks chegam todos ao nomd-core, o único caminho de escrita, que guarda o banco SQLite state.db do repositório.](docs/images/architecture.pt-BR.svg)
 
 - **Um banco por repositório**, em `<git-common-dir>/nomd/state.db`: dentro do
   `.git`, compartilhado por todas as worktrees, nunca commitado. Fora do git:
@@ -118,16 +113,176 @@ chave, a seleção é só mecânica.
 
 Os hooks do Claude Code rodam `nomd hook <evento>`:
 
-| Hook | O que o nomd faz |
-| --- | --- |
-| `SessionStart` | Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual (local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto, as regras `always`, os handoffs pendentes com a idade de cada um, uma linha por outra sessão aberta, o que está em andamento ou esperando e desde quando, a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens conferido na gravação (handoff ou brief que passaria dele é recusado, e o handoff automático é cortado até caber, ou gravado já fechado quando sobra pouco espaço; a branch descartada devolve os handoffs de outras branches que fechou mesmo passando dele), então nada gravado é cortado na leitura; só as listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas. O texto inteiro fica abaixo dos 10.000 caracteres que o Claude Code repassa inteiros (acima disso o agente recebe só o caminho de um arquivo e os 2.000 primeiros): as listas de títulos cedem primeiro, e a peça gravada que ainda não couber fica de fora inteira e nomeada (as oito primeiras de cada tipo pelo id, depois quantas mais, se houver), para o `todo` (brief, handoffs) ou a próxima mensagem (regras) trazerem. Depois de uma compactação, abre uma janela de contexto nova, em que tudo pode vir de novo: antes de abrir qualquer banco, marca a compactação ao lado de cada um em que pode trabalhar (o da sessão pode estar ocupado, ou ser outro acima ou abaixo dele) e de cada um em que a sessão trabalhou, achado ou não de onde ela está agora (o de um repositório aninhado de onde ela saiu, em que o servidor MCP dela fica), para que, se falhar antes de chegar lá, o que da sessão chegar primeiro a cada banco abra a janela nele: outro hook dela (o da mensagem, o de antes das ferramentas do nomd ou, com regras de comando, o de antes dos comandos de shell, qualquer outro), o servidor MCP na chamada seguinte ou o nomd que o agente roda. Os bancos em que uma sessão trabalhou ficam anotados fora deles, um arquivo pequeno por sessão e banco, na pasta do nomd do usuário (`NOMD_STATE_DIR`; por padrão `%LOCALAPPDATA%\nomd` no Windows, `$XDG_STATE_HOME/nomd` ou `~/.local/state/nomd` nos outros): cada processo da sessão anota o banco que abre antes de entregar algo dele. Enquanto o início roda, a marca dele também fica ali, uma por início, para a primeira mensagem esperar por ele (veja `UserPromptSubmit`); ela só sai depois que a saída do início foi escrita. Cada compactação abre uma janela só, seja qual for quem toma a marca; marcas que não se leem fazem falhar o hook (o da mensagem bloqueia) e a chamada, em vez de deixá-los seguir numa janela que a conversa pode ter perdido. O backup diário e as checagens demoradas do `nomd verify --quick --fix` (integridade, índice de busca, branches, worktrees, segredos) rodam depois, num processo em segundo plano, para o início não esperar por eles (`NOMD_UPKEEP=wait` faz esperar); o que não puderam reparar vai para a seção "precisa de atenção" do início seguinte, com o que as checagens rápidas do próprio início acharam. |
-| `UserPromptSubmit` | Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais bloqueios e pais. Injeta o que passa do limiar (2), o urgente e o em andamento primeiro, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de contexto (recomeça depois de uma compactação). O que só a busca de texto ou o diff trouxe passa antes por um juiz de relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o agente trabalhar às cegas. Um início ainda rodando quando chega a primeira mensagem (o aplicativo desktop do Claude Code a manda depois de uns 5 s) é esperado: um início que termina antes do hook da mensagem ainda chega à primeira requisição, e um que termina depois dele ficaria retido até o turno seguinte. A mensagem espera até 10 s o início decidir se entrega o contexto, e mais 3 s para um que entrega escrevê-lo; um que não decidiu até lá não entrega nada e não registra nada como entregue, e deixa o turno da mensagem em paz. Quem decide entre os dois é o primeiro a tomar a decisão do início (um arquivo criado só se ainda não existe), nunca o relógio. Se o início não chegou à conversa (o hook `SessionStart` falhou, estourou o tempo ou não foi mais esperado), a mensagem seguinte avisa, uma vez, e aponta o `todo`, que traz o guia, o brief, os handoffs e a linha sobre os arquivos markdown a converter que a conversa não recebeu. Um início que só consegue registrar o contexto depois desse aviso (a mensagem não achou nenhum rodando) também não entrega nada: o Claude Code o mostraria um turno atrasado. Uma retomada que começa depois do aviso entrega o início como sempre. Um aviso cujo hook terminou antes de escrevê-lo é dito de novo pela mensagem seguinte. O juiz de relevância responde dentro do que sobra dos 30 s do hook àquela altura, contados do começo do hook, então uma espera longa (pelo início, pelo banco ou pelo git) corta o tempo do juiz, nunca o do hook; com menos de 5 s sobrando quando o juiz seria chamado, a mensagem segue sem ele. Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a notificação de uma tarefa em segundo plano) não recebe nada. |
-| `Stop` | Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente que chame `record_session` antes de parar. Uma vez. O que um subagente ainda rodando gravou só conta quando ele termina. Commit ou arquivo mudado entre os turnos dela (por outra sessão na mesma pasta, ou por você) não é da sessão. O Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff precisa estar em dia ao fim de cada turno. |
-| `PreCompact` | Antes de uma compactação (manual ou automática), diz ao resumo quais itens do nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou das mudanças enviadas depois. O nomd os manda de novo depois da compactação. |
-| `PreToolUse` | Nas ferramentas MCP do próprio nomd: registra qual conversa faz a chamada, e de qual pasta, para o servidor MCP trabalhar nela e na branch da worktree em que ela está, não na da pasta em que o servidor começou. O processo dele sobrevive a um `/clear`, depois do qual o Claude Code segue em outra sessão, e outra conversa na mesma worktree pode ter começado nesse meio-tempo. O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas não a conversa; assim cada subagente recebe inteiros os itens que ainda não viu, mesmo que a conversa principal já os tenha. Com regras de comando, roda também antes de cada comando de shell (as ferramentas `Bash`, `PowerShell` e `Monitor`): traz as regras que o comando dispara e registra de qual conversa é cada `nomd` do comando, para que o `nomd` que um subagente roda no shell também conte como dele (o shell só conhece a sessão). |
-| `SubagentStart` | Dá ao subagente um guia curto do nomd: a conversa dele começa sem o contexto da sessão, ele faz claim do que muda e deixa o handoff para o agente que o lançou. |
-| `SubagentStop` | Libera os claims que o subagente ainda segura. Um subagente faz claim como `session-N/<agente>`, então dois subagentes da mesma sessão não pegam o item um do outro; o `nomd stats` conta os subagentes à parte. |
-| `SessionEnd` | Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e um modelo o reescreve a partir da transcrição, em segundo plano. |
+![Uma sessão: SessionStart, depois cada turno com UserPromptSubmit, PreToolUse e Stop, e por fim SessionEnd. Em volta de uma compactação, PreCompact e SessionStart de novo; em volta de um subagente, SubagentStart e SubagentStop.](docs/images/session.pt-BR.svg)
+
+O que cada hook faz, em detalhe (clique para abrir):
+
+<details>
+<summary><b>SessionStart</b>: abre a sessão e traz o contexto dela</summary>
+
+Abre a sessão; injeta um guia curto de como trabalhar com o nomd, a hora atual
+(local e UTC) e o que está vencido ou vence em até 3 dias, o brief do projeto,
+as regras `always`, os handoffs pendentes com a idade de cada um, uma linha
+por outra sessão aberta, o que está em andamento ou esperando e desde quando,
+a lista do que fazer (uma linha cada) e quais itens esperam por outro, tudo
+inteiro: o brief e os handoffs pendentes dividem um orçamento de 3.500 tokens
+conferido na gravação (handoff ou brief que passaria dele é recusado, e o
+handoff automático é cortado até caber, ou gravado já fechado quando sobra
+pouco espaço; a branch descartada devolve os handoffs de outras branches que
+fechou mesmo passando dele), então nada gravado é cortado na leitura; só as
+listas de títulos têm espaço próprio, e uma linha avisa quando são cortadas.
+
+O texto inteiro fica abaixo dos 10.000 caracteres que o Claude Code repassa
+inteiros (acima disso o agente recebe só o caminho de um arquivo e os 2.000
+primeiros): as listas de títulos cedem primeiro, e a peça gravada que ainda
+não couber fica de fora inteira e nomeada (as oito primeiras de cada tipo pelo
+id, depois quantas mais, se houver), para o `todo` (brief, handoffs) ou a
+próxima mensagem (regras) trazerem.
+
+Depois de uma compactação, abre uma janela de contexto nova, em que tudo pode
+vir de novo: antes de abrir qualquer banco, marca a compactação ao lado de
+cada um em que pode trabalhar (o da sessão pode estar ocupado, ou ser outro
+acima ou abaixo dele) e de cada um em que a sessão trabalhou, achado ou não de
+onde ela está agora (o de um repositório aninhado de onde ela saiu, em que o
+servidor MCP dela fica), para que, se falhar antes de chegar lá, o que da
+sessão chegar primeiro a cada banco abra a janela nele: outro hook dela (o da
+mensagem, o de antes das ferramentas do nomd ou, com regras de comando, o de
+antes dos comandos de shell, qualquer outro), o servidor MCP na chamada
+seguinte ou o nomd que o agente roda.
+
+Os bancos em que uma sessão trabalhou ficam anotados fora deles, um arquivo
+pequeno por sessão e banco, na pasta do nomd do usuário (`NOMD_STATE_DIR`; por
+padrão `%LOCALAPPDATA%\nomd` no Windows, `$XDG_STATE_HOME/nomd` ou
+`~/.local/state/nomd` nos outros): cada processo da sessão anota o banco que
+abre antes de entregar algo dele. Enquanto o início roda, a marca dele também
+fica ali, uma por início, para a primeira mensagem esperar por ele (veja
+`UserPromptSubmit`); ela só sai depois que a saída do início foi escrita.
+
+Cada compactação abre uma janela só, seja qual for quem toma a marca; marcas
+que não se leem fazem falhar o hook (o da mensagem bloqueia) e a chamada, em
+vez de deixá-los seguir numa janela que a conversa pode ter perdido.
+
+O backup diário e as checagens demoradas do `nomd verify --quick --fix`
+(integridade, índice de busca, branches, worktrees, segredos) rodam depois,
+num processo em segundo plano, para o início não esperar por eles
+(`NOMD_UPKEEP=wait` faz esperar); o que não puderam reparar vai para a seção
+"precisa de atenção" do início seguinte, com o que as checagens rápidas do
+próprio início acharam.
+
+</details>
+
+<details>
+<summary><b>UserPromptSubmit</b>: traz o que a mensagem pede</summary>
+
+Pontua os itens contra a mensagem: `#12` citado (100), caminho de arquivo na
+mensagem (8), arquivo no diff do git (4), busca de texto (até 5), mais
+bloqueios e pais. Injeta o que passa do limiar (2), o urgente e o em andamento
+primeiro, até 2.000 tokens, nunca o mesmo item duas vezes numa janela de
+contexto (recomeça depois de uma compactação).
+
+O que só a busca de texto ou o diff trouxe passa antes por um juiz de
+relevância (abaixo). Um banco quebrado bloqueia a mensagem em vez de deixar o
+agente trabalhar às cegas.
+
+Um início ainda rodando quando chega a primeira mensagem (o aplicativo desktop
+do Claude Code a manda depois de uns 5 s) é esperado: um início que termina
+antes do hook da mensagem ainda chega à primeira requisição, e um que termina
+depois dele ficaria retido até o turno seguinte. A mensagem espera até 10 s o
+início decidir se entrega o contexto, e mais 3 s para um que entrega
+escrevê-lo; um que não decidiu até lá não entrega nada e não registra nada
+como entregue, e deixa o turno da mensagem em paz. Quem decide entre os dois é
+o primeiro a tomar a decisão do início (um arquivo criado só se ainda não
+existe), nunca o relógio.
+
+Se o início não chegou à conversa (o hook `SessionStart` falhou, estourou o
+tempo ou não foi mais esperado), a mensagem seguinte avisa, uma vez, e aponta
+o `todo`, que traz o guia, o brief, os handoffs e a linha sobre os arquivos
+markdown a converter que a conversa não recebeu. Um início que só consegue
+registrar o contexto depois desse aviso (a mensagem não achou nenhum rodando)
+também não entrega nada: o Claude Code o mostraria um turno atrasado. Uma
+retomada que começa depois do aviso entrega o início como sempre. Um aviso
+cujo hook terminou antes de escrevê-lo é dito de novo pela mensagem seguinte.
+
+O juiz de relevância responde dentro do que sobra dos 30 s do hook àquela
+altura, contados do começo do hook, então uma espera longa (pelo início, pelo
+banco ou pelo git) corta o tempo do juiz, nunca o do hook; com menos de 5 s
+sobrando quando o juiz seria chamado, a mensagem segue sem ele.
+
+Mensagem que o próprio Claude Code escreve (o relatório de um subagente, a
+notificação de uma tarefa em segundo plano) não recebe nada.
+
+</details>
+
+<details>
+<summary><b>Stop</b>: pede o handoff</summary>
+
+Se a sessão mudou o banco ou commitou depois do último handoff, pede ao agente
+que chame `record_session` antes de parar. Uma vez. O que um subagente ainda
+rodando gravou só conta quando ele termina. Commit ou arquivo mudado entre os
+turnos dela (por outra sessão na mesma pasta, ou por você) não é da sessão. O
+Claude Code não dá um turno ao agente antes de um `/clear`, então o handoff
+precisa estar em dia ao fim de cada turno.
+
+</details>
+
+<details>
+<summary><b>PreCompact</b>: prepara o resumo de uma compactação</summary>
+
+Antes de uma compactação (manual ou automática), diz ao resumo quais itens do
+nomd a conversa tem, com o estado atual de cada um: citá-los pelo número com o
+que o trabalho precisava, sem reconstruí-los a partir de versões antigas ou
+das mudanças enviadas depois. O nomd os manda de novo depois da compactação.
+
+</details>
+
+<details>
+<summary><b>PreToolUse</b>: diz quem chama, e traz as regras de um comando</summary>
+
+Nas ferramentas MCP do próprio nomd: registra qual conversa faz a chamada, e
+de qual pasta, para o servidor MCP trabalhar nela e na branch da worktree em
+que ela está, não na da pasta em que o servidor começou.
+O processo dele sobrevive a um `/clear`, depois do qual o Claude Code segue em
+outra sessão, e outra conversa na mesma worktree pode ter começado nesse
+meio-tempo.
+
+O subagente divide a sessão e o servidor MCP com o agente que o lançou, mas
+não a conversa; assim cada subagente recebe inteiros os itens que ainda não
+viu, mesmo que a conversa principal já os tenha.
+
+Com regras de comando, roda também antes de cada comando de shell (as
+ferramentas `Bash`, `PowerShell` e `Monitor`): traz as regras que o comando
+dispara e registra de qual conversa é cada `nomd` do comando, para que o
+`nomd` que um subagente roda no shell também conte como dele (o shell só
+conhece a sessão).
+
+</details>
+
+<details>
+<summary><b>SubagentStart</b>: orienta um subagente</summary>
+
+Dá ao subagente um guia curto do nomd: a conversa dele começa sem o contexto
+da sessão, ele faz claim do que muda e deixa o handoff para o agente que o
+lançou.
+
+</details>
+
+<details>
+<summary><b>SubagentStop</b>: libera os claims do subagente</summary>
+
+Libera os claims que o subagente ainda segura. Um subagente faz claim como
+`session-N/<agente>`, então dois subagentes da mesma sessão não pegam o item
+um do outro; o `nomd stats` conta os subagentes à parte.
+
+</details>
+
+<details>
+<summary><b>SessionEnd</b>: fecha a sessão</summary>
+
+Fecha a sessão com o commit em que ela terminou e libera os claims. Se ela não
+deixou handoff, o nomd escreve um a partir do rascunho da sessão (abaixo), e
+um modelo o reescreve a partir da transcrição, em segundo plano.
+
+</details>
 
 Todo hook, menos o `PreToolUse`, o `SubagentStart` e o `SubagentStop`, também
 mantém um **rascunho** da sessão: a última mensagem do usuário (cortada),
@@ -142,6 +297,8 @@ commitou ou mudou arquivos desde ele; senão, o antigo fica. Quando o brief e os
 handoffs pendentes deixam menos espaço que 200 caracteres de cada parte, o
 handoff automático é gravado inteiro, mas já fechado: fica na página web,
 não no início.
+
+![O que você apontou (um item citado, um caminho de arquivo, uma palavra que aciona regra) entra sem juiz; o que só a busca de texto ou o diff do git trouxe precisa de pontuação 2 e do juiz de relevância. Bloqueios e pais vêm junto, e tudo cabe num orçamento de 2.000 tokens.](docs/images/selection.pt-BR.svg)
 
 Palavras são um sinal fraco: "continuar" casa com todo item que diz
 "continua", e duas palavras comuns do projeto casam com metade do banco.
@@ -637,6 +794,8 @@ funciona como aquele harness permite.
 > agente, um `notes.md` tarefas. Todo `.md` é arquivado (dentro do `.git`,
 > nunca apagado) e continua arquivado; você decide o que volta.
 
+![A migração: scan, arquivamento, uma sessão nova em que o agente converte os arquivos em ordem fixa e põe cada pedaço onde pertence, e então você confere o resultado, traz de volta o que quiser e commita.](docs/images/migration.pt-BR.svg)
+
 **Antes de começar:** nomd instalado, `nomd init --hooks` e
 `claude mcp add nomd -- nomd mcp` feitos (o [início rápido](#início-rápido-claude-code)),
 e nada por commitar na worktree, para o arquivamento aparecer com clareza no
@@ -872,6 +1031,8 @@ nomd status 13 done --summary "Renomeada a opção (def5678)" --no-notes "um ren
 ### Revisão, e perguntas que só você responde
 
 Dois status evitam que trabalho termine, ou pare, fora de vista:
+
+![Os status de uma tarefa, bug ou dívida: a fazer, em andamento e depois fechado, passando antes pela revisão onde ela está ligada. A revisão devolve o trabalho com o que falta; o que está em andamento pode esperar o dono ou ficar bloqueado.](docs/images/status.pt-BR.svg)
 
 - **`review`**: onde a revisão está ligada (`nomd review on`;
   `nomd review on bug` para só alguns tipos; desligada por padrão), uma

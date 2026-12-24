@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" viewBox="0 0 840 424" width="840" height="424" role="img">
+  <title>The statuses of a task, bug or debt</title>
+  <style>
+    svg { color-scheme: light dark; }
+    text { font-family: -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 13px; fill: #1f2328; }
+    .t { font-size: 14px; font-weight: 600; }
+    .n { fill: #57606a; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .frame { fill: #f6f8fa; stroke: #d0d7de; }
+    .box { fill: #ffffff; stroke: #8c959f; }
+    .a { fill: #ddf4ff; stroke: #0969da; }
+    .g { fill: #dafbe1; stroke: #1a7f37; }
+    .y { fill: #fff8c5; stroke: #9a6700; }
+    .r { fill: #ffebe9; stroke: #cf222e; }
+    .l { fill: none; stroke: #57606a; stroke-width: 1.5; }
+    .d { stroke-dasharray: 5 4; }
+    .h { fill: #57606a; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .n { fill: #b7bfc8; }
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .frame { fill: #161b22; stroke: #30363d; }
+      .box { fill: #0d1117; stroke: #6e7681; }
+      .a { fill: #0c2d6b; stroke: #4493f8; }
+      .g { fill: #033a16; stroke: #3fb950; }
+      .y { fill: #4b2900; stroke: #d29922; }
+      .r { fill: #5d0f12; stroke: #f85149; }
+      .l { stroke: #9198a1; }
+      .h { fill: #9198a1; }
+    }
+  </style>
+  <defs>
+    <marker id="e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="h" d="M0 0 10 5 0 10z"/>
+    </marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="839" height="423" rx="10"/>
+  <rect class="box" x="20" y="120" width="120" height="60" rx="8"/>
+  <text x="80" y="145.5" class="m" text-anchor="middle">open</text>
+  <text x="80" y="163.5" class="n" text-anchor="middle">to do</text>
+  <rect class="a" x="236" y="120" width="160" height="60" rx="8"/>
+  <text x="316" y="145.5" class="m" text-anchor="middle">in_progress</text>
+  <text x="316" y="163.5" class="n" text-anchor="middle">claimed by a session</text>
+  <rect class="y" x="520" y="120" width="120" height="60" rx="8"/>
+  <text x="580" y="145.5" class="m" text-anchor="middle">review</text>
+  <text x="580" y="163.5" class="n" text-anchor="middle">submitted</text>
+  <rect class="g" x="720" y="120" width="100" height="60" rx="8"/>
+  <text x="770" y="145.5" class="m" text-anchor="middle">done</text>
+  <text x="770" y="163.5" class="n" text-anchor="middle">closed</text>
+  <path class="l" d="M140 150H234" marker-end="url(#e)"/>
+  <text x="187" y="142" class="m" text-anchor="middle">start</text>
+  <path class="l" d="M396 150H518" marker-end="url(#e)"/>
+  <text x="457" y="142" class="n" text-anchor="middle">review on</text>
+  <path class="l" d="M640 150H718" marker-end="url(#e)"/>
+  <text x="679" y="142" class="n" text-anchor="middle">approved</text>
+  <path class="l" d="M316 120V68H770V118" marker-end="url(#e)"/>
+  <text x="543" y="40" class="n" text-anchor="middle">review off: closes with a summary of what was done and the notes it leaves</text>
+  <text x="543" y="58" class="n" text-anchor="middle">(with review on, the submission takes the same)</text>
+  <path class="l" d="M580 180V222H372V182" marker-end="url(#e)"/>
+  <text x="476" y="214" class="n" text-anchor="middle">returned: what is missing</text>
+  <text x="596" y="204" class="n" text-anchor="start">another conversation approves or</text>
+  <text x="596" y="222" class="n" text-anchor="start">returns it, never the submitter</text>
+  <rect class="y" x="120" y="316" width="220" height="60" rx="8"/>
+  <text x="230" y="341.5" class="m" text-anchor="middle">awaiting_owner</text>
+  <text x="230" y="359.5" class="n" text-anchor="middle">a question only you answer</text>
+  <rect class="r" x="560" y="316" width="220" height="60" rx="8"/>
+  <text x="670" y="341.5" class="m" text-anchor="middle">blocked</text>
+  <text x="670" y="359.5" class="n" text-anchor="middle">waits on something outside</text>
+  <path class="l" d="M262 182V314" marker-start="url(#e)" marker-end="url(#e)"/>
+  <text x="252" y="252" class="n" text-anchor="end">question, answer</text>
+  <path class="l" d="M330 182V276H670V314" marker-start="url(#e)" marker-end="url(#e)"/>
+  <text x="500" y="268" class="n" text-anchor="middle">reason, release</text>
+  <path class="l" d="M340 346H558" marker-end="url(#e)"/>
+  <text x="449" y="338" class="n" text-anchor="middle">you choose to wait</text>
+  <text x="420" y="406" class="n" text-anchor="middle">A returned, answered or released item may also go back to open. Any of them can be discarded.</text>
+</svg>
