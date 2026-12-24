@@ -838,6 +838,65 @@ fn tag_refused_keeps_the_tag_removed_before() {
     assert_eq!(ok(d, &db, &["tag", "1", "--remove", "net"]), "updated #1\n");
 }
 
+/// #372: `nomd topic update` adds and removes aliases, and `nomd topic
+/// merge` refuses what is not two topics.
+#[test]
+fn topic_aliases_change_and_topics_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    let topics = || {
+        nomd_core::Store::open_read_only(&db)
+            .unwrap()
+            .list_topics()
+            .unwrap()
+    };
+    let aliases = |name: &str| {
+        let (_, topics) = topics();
+        topics.into_iter().find(|t| t.name == name).unwrap().aliases
+    };
+    for (name, description) in [
+        ("net", "Uploads, retries, HTTP errors and timeouts"),
+        ("parser", "Tokens, grammar and syntax of the source files"),
+    ] {
+        let seen = topics().0.to_string();
+        ok(
+            d,
+            &db,
+            &["topic", "add", name, description, "--seen", &seen],
+        );
+    }
+    let refused = |args: &[&str], why: &str| {
+        let out = nomd(d, &db, args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(why), "{args:?}: {err}");
+    };
+
+    let add = [
+        "topic", "update", "net", "--alias", "wire", "--alias", "sockets",
+    ];
+    ok(d, &db, &add);
+    assert_eq!(aliases("net"), ["sockets", "wire"]);
+    let remove = ["topic", "update", "net", "--remove-alias", "wire"];
+    let out = ok(d, &db, &remove);
+    assert!(out.starts_with("updated topic net\n"), "{out}");
+    assert_eq!(aliases("net"), ["sockets"]);
+    refused(&remove, "'wire' is not an alias of 'net'");
+
+    refused(&["topic", "merge", "net", "net"], "into a different one");
+    refused(
+        &["topic", "merge", "sockets", "parser"],
+        "no topic 'sockets'",
+    );
+    assert_eq!(
+        ok(d, &db, &["topic", "merge", "net", "parser"]),
+        "merged net into parser (0 item(s) retagged)\n"
+    );
+    assert_eq!(aliases("parser"), ["net", "sockets"]);
+}
+
 /// #379: a change that asks for nothing is refused, on an item that exists
 /// and on one that does not, instead of `#N: nothing changed` with code 0;
 /// and a change asked of an item that does not exist says so.

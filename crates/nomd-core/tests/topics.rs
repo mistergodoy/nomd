@@ -1,4 +1,4 @@
-use nomd_core::topics::{IMPORTED, NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
+use nomd_core::topics::{IMPORTED, MAX_TOPICS, NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
 use nomd_core::{Actor, Error, ItemFilter, ItemPatch, Kind, NewItem, RefKind, Status, Store};
 
 fn store() -> Store {
@@ -597,6 +597,44 @@ fn merging_moves_the_items_and_keeps_the_name_as_alias() {
     assert!(events >= 5, "{events}");
 }
 
+/// #372: only two different topics are merged, each by its name.
+#[test]
+fn a_merge_takes_two_different_topics() {
+    let mut s = seeded();
+    let before = s.list_topics().unwrap();
+    for (from, into, why) in [
+        ("busca", "busca", "into a different one"),
+        ("Busca", "busca", "into a different one"),
+        // An alias is not a topic, on either side.
+        ("pesquisa", "hooks", "no topic 'pesquisa'"),
+        ("hooks", "pesquisa", "no topic 'pesquisa'"),
+        ("deploy", "hooks", "no topic 'deploy'"),
+        ("hooks", "deploy", "no topic 'deploy'"),
+    ] {
+        let m = refused(s.merge_topic(from, into));
+        assert!(m.contains(why), "{from} into {into}: {m}");
+    }
+    assert_eq!(s.list_topics().unwrap(), before);
+}
+
+/// #372: the aliases of the merged topic go with it, and still find the
+/// items, now by the topic that stays.
+#[test]
+fn merging_takes_the_aliases_along() {
+    let mut s = seeded();
+    let mut n = NewItem::new(Kind::Task, "Ordenar os resultados");
+    n.tags = vec!["pesquisa".into()];
+    let id = s.create_item(n).unwrap();
+    assert_eq!(s.merge_topic("busca", "hooks").unwrap(), 1);
+    let (_, topics) = s.list_topics().unwrap();
+    let hooks = topics.iter().find(|t| t.name == "hooks").unwrap();
+    assert_eq!(hooks.aliases, ["busca", "pesquisa"]);
+    assert_eq!(s.show(id).unwrap().tags, ["hooks"]);
+    for name in ["busca", "pesquisa"] {
+        assert!(!s.add_tag(id, name).unwrap(), "{name} is hooks");
+    }
+}
+
 /// #370: `imported` says where an item came from, and import-md tags with
 /// that name: merged into a subject, it became its alias and the next import
 /// was tagged with the subject; the other way, the subject left the judge.
@@ -939,6 +977,127 @@ fn an_alias_judged_on_topics_that_changed_is_refused() {
         }
         assert_eq!(*judge.0.borrow(), ["consulta"]);
     }
+}
+
+/// #372: the version is checked again inside the write (#48). The one before
+/// the judge passes here: the topic it never saw is created while it answers,
+/// which is how two processes would register synonyms at the same time.
+#[test]
+fn a_topic_judged_on_topics_that_changed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    // With no other topic, there would be nothing to ask the judge.
+    let other = topic("hooks", "Integração com o Claude Code e seus eventos");
+    create(&mut s, other).unwrap();
+    let t = topic("backup", "Cópias do banco antes de migrar e diárias");
+    let m = refused(judged(&mut s, &Meanwhile(db), t.clone()));
+    assert!(m.contains("list_topics"), "{m}");
+    let (_, topics) = s.list_topics().unwrap();
+    let names: Vec<&str> = topics.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["hooks", IMPORTED, "query"], "not written");
+    // Read again, it goes in.
+    assert_eq!(create(&mut s, t).unwrap(), "backup");
+}
+
+/// #372: the same for a new description, judged against the other topics.
+#[test]
+fn a_description_judged_on_topics_that_changed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    // With no other topic, there would be nothing to ask the judge.
+    let other = topic("hooks", "Integração com o Claude Code e seus eventos");
+    create(&mut s, other).unwrap();
+    let old = "Achar itens pelo texto que contêm";
+    create(&mut s, topic("busca", old)).unwrap();
+    let new = "Localizar registros por palavras, com radicais e acentos";
+    let patch = |s: &Store| TopicPatch {
+        description: Some(new.into()),
+        seen_version: Some(version(s)),
+        ..Default::default()
+    };
+    let description = |s: &Store| {
+        let (_, topics) = s.list_topics().unwrap();
+        let t = topics.into_iter().find(|t| t.name == "busca").unwrap();
+        t.description
+    };
+    let read = patch(&s);
+    let m = refused(s.update_topic("busca", read, &Meanwhile(db)));
+    assert!(m.contains("list_topics"), "{m}");
+    assert_eq!(description(&s), old, "not written");
+    let read = patch(&s);
+    assert!(s.update_topic("busca", read, &NoJudge).unwrap().value);
+    assert_eq!(description(&s), new);
+}
+
+/// #372: an alias removed names nothing any more; one that is not of this
+/// topic is refused, and the request with it.
+#[test]
+fn aliases_are_removed_from_their_own_topic() {
+    let mut s = seeded();
+    let remove = |aliases: &[&str]| TopicPatch {
+        remove_aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        ..Default::default()
+    };
+    let before = s.list_topics().unwrap();
+    for (name, aliases, missing) in [
+        ("busca", &["procura"][..], "procura"),
+        // Another topic's alias.
+        ("hooks", &["pesquisa"], "pesquisa"),
+        // The first one is of this topic: it stays too.
+        ("busca", &["pesquisa", "procura"], "procura"),
+    ] {
+        let m = refused(s.update_topic(name, remove(aliases), &NoJudge));
+        assert!(
+            m.contains(&format!("'{missing}' is not an alias of '{name}'")),
+            "{m}"
+        );
+        assert_eq!(s.list_topics().unwrap(), before, "nothing written");
+    }
+
+    let r = s.update_topic("busca", remove(&["Pesquisa"]), &NoJudge);
+    assert!(r.unwrap().value);
+    let (now, topics) = s.list_topics().unwrap();
+    assert!(now > before.0, "the list changed: a version read is stale");
+    assert!(topics.iter().all(|t| t.aliases.is_empty()));
+    let id = s
+        .create_item(NewItem::new(Kind::Task, "Ordenar os resultados"))
+        .unwrap();
+    assert!(refused(s.add_tag(id, "pesquisa")).contains("not a topic"));
+}
+
+/// #372: the topic past the limit is refused before the judge is asked, and
+/// a merge makes room for it.
+#[test]
+fn a_project_has_a_limit_of_topics() {
+    let mut s = store();
+    // `imported` is one of them. Written directly: the checks of each are
+    // not what is tested here.
+    for i in s.list_topics().unwrap().1.len()..MAX_TOPICS - 1 {
+        s.connection()
+            .execute(
+                "INSERT INTO topics(name, description) VALUES (?1, 'Só preenche a lista até o limite')",
+                [format!("fase-{i}")],
+            )
+            .unwrap();
+    }
+    let last = topic("hooks", "Integração com o Claude Code e seus eventos");
+    create(&mut s, last).unwrap();
+    assert_eq!(s.list_topics().unwrap().1.len(), MAX_TOPICS);
+
+    let t = topic("backup", "Cópias do banco antes de migrar e diárias");
+    let judge = Asked::default();
+    let m = refused(judged(&mut s, &judge, t.clone()));
+    assert!(
+        m.contains(&format!("already has {MAX_TOPICS} topics")) && m.contains("merge_topic"),
+        "{m}"
+    );
+    assert!(judge.0.borrow().is_empty());
+    assert_eq!(s.list_topics().unwrap().1.len(), MAX_TOPICS);
+
+    s.merge_topic("fase-1", "fase-2").unwrap();
+    assert_eq!(create(&mut s, t).unwrap(), "backup");
 }
 
 /// #373: an alias given twice, as written or in another spelling of its
