@@ -18,6 +18,7 @@ mod hook;
 mod judge;
 mod kind_judge;
 mod mcp;
+mod opencode;
 mod output;
 mod owners;
 mod priority_judge;
@@ -79,9 +80,11 @@ enum Command {
         /// installs the Claude Code hooks, as --hooks; `codex` the hooks and
         /// the MCP server of Codex (its CLI, IDE extension and the ChatGPT
         /// desktop app) in .codex/ of this worktree, which git is told to
-        /// leave out; for kimi, opencode and zcode, whose hooks this nomd
-        /// does not install yet, it says how to register the MCP server
-        /// there.
+        /// leave out; `opencode` the plugin with the hooks and the MCP
+        /// server of OpenCode 2 in .opencode/plugins/nomd/, left out too;
+        /// for kimi and zcode, whose hooks this nomd does not install yet,
+        /// and dsh (DeepSeek Harness), it says how to register the MCP
+        /// server there.
         #[arg(long = "harness", value_enum, value_name = "HARNESS")]
         harnesses: Vec<Harness>,
         /// With --hooks (or --harness claude): leave Claude Code's auto
@@ -1587,6 +1590,10 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .contains(&Harness::Codex)
             .then(|| codex::Setup::read(&cwd))
             .transpose()?;
+        let opencode = set
+            .contains(&Harness::OpenCode)
+            .then(|| opencode::Setup::read(&cwd))
+            .transpose()?;
         init(&path, &cwd, actor)?;
         // The hook before every shell command only when a rule needs it
         // (#202).
@@ -1607,6 +1614,9 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         }
         if let Some(codex) = codex {
             codex.install(shell()?)?;
+        }
+        if let Some(opencode) = opencode {
+            opencode.install(shell()?)?;
         }
         // The harnesses whose hooks this nomd does not install yet: what
         // is left to the user (#648).
@@ -1675,7 +1685,14 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             | Command::Upkeep { .. }
     ) && let Some(ext) = harness::session_from_env()
     {
-        store.join_open_session(&ext)?;
+        // An OpenCode subagent's is its own id, not the session's: its start
+        // recorded it as the origin of its calls (#651).
+        if store.join_open_session(&ext)?.is_none()
+            && let Some(origin) = store.call_origin(&ext)?
+        {
+            store.set_session(Some(origin.session));
+            store.set_agent(origin.agent);
+        }
         // Its conversation's compactions first (#449): what it reads and
         // gives goes by the conversation's current context window, even
         // when no hook of the session took them.
@@ -2706,8 +2723,9 @@ fn dispatch(
             // A session the hooks opened, of whichever harness: the
             // variable does not say which (ZCode sets Claude Code's). Not
             // one an MCP server opened for a conversation of its own (#644).
+            // DeepSeek Harness has no hooks (#656): none open is its.
             let guess = match (&ext, store.actor().session_id) {
-                (Some(_), None) => store.newest_open_session(None)?,
+                (Some(_), None) if !harness::in_dsh() => store.newest_open_session(None)?,
                 _ => None,
             };
             if store.actor().session_id.is_some() {

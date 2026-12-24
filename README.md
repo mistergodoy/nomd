@@ -576,7 +576,52 @@ does not work on Windows: Codex (0.178.0, elevated sandbox or not) then
 refuses to run any of the agent's commands, a writable folder inside a
 read-only one being what it "cannot reopen". `init` does not write it.
 
-### Kimi Code, OpenCode, ZCode
+### OpenCode
+
+```sh
+cd your-repo
+nomd init --harness opencode  # database + .opencode/plugins/nomd/index.ts
+```
+
+OpenCode 2 has no hooks that run a command: `init --harness opencode` writes
+a plugin, which OpenCode loads from the project with nothing to install. It
+runs nomd's hooks (`nomd hook --harness opencode <event>`) and registers the
+MCP server, unless your `opencode.json`, which `init` does not touch,
+already has one named `nomd`. The plugin's folder goes into the repository's
+`.git/info/exclude`, unless git already leaves it out. Running `init` again
+updates the plugin; a file there that nomd did not write stops it, with
+nothing changed. Run it again too after the first rule with a command
+trigger: only then does nomd run before each shell command.
+
+With the plugin, OpenCode gets the start, the context of each message, the
+handoff asked for at the end of a turn, the start again after a compaction
+and the rules of a shell command, which reach the agent right after the
+command, not before it. A subagent, which in OpenCode is a session of its
+own, works in its parent's session, under its own id. Two things differ from
+Claude Code: when nomd fails, the message goes on with a note saying so,
+since a plugin has no way to hold it back; and what the Stop hook tells you
+alone (the items waiting on your decision) is not shown.
+
+The plugin was written for OpenCode 2.6.7, against its documentation and
+source, and tried only outside OpenCode; its API for sessions is still
+marked experimental there. In a remote workspace the plugin does nothing.
+
+### DeepSeek Harness
+
+```sh
+nomd init --harness dsh       # the database, and the lines for dsh's YAML
+```
+
+In DeepSeek Harness (`dsh`, a preview) nomd works through the MCP server
+alone: the bridge that would run its hooks is still experimental. The server
+goes in `~/.dsh/cordis.patch.yml`, which is yours, for every project: `init`
+says the lines and writes nothing there. Start `dsh` in the project's
+folder, where the server looks for the database. dsh does not tell the
+server which conversation makes a call, so the conversations of one dsh
+share one session of nomd's. The lines follow the documentation of dsh
+0.4.0-alpha.1 and were not tried in it.
+
+### Kimi Code, ZCode
 
 ```sh
 nomd init --harness kimi      # the database, and what is left to do in Kimi Code
@@ -598,14 +643,15 @@ died, keeps it open until then.
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
 | Codex (CLI, IDE extension, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
 | Kimi Code | stdio, `--harness kimi`; it does not read a server's instructions, so the guide does not reach the agent | not yet | `KIMI_CODE_SESSION_ID` |
-| OpenCode | stdio, `--harness opencode` | not yet (it takes a plugin) | `OPENCODE_SESSION_ID` |
+| OpenCode | `nomd init --harness opencode` (its plugin) | `nomd init --harness opencode` (its plugin) | `OPENCODE_SESSION_ID` |
 | ZCode (Z.ai) | stdio, `--harness zcode` | not yet | `CLAUDE_CODE_SESSION_ID`, which ZCode sets |
+| DeepSeek Harness | stdio, `--harness dsh` | not yet | `DSH_SESSION_ID` |
 | ChatGPT (web) | remote servers only: not supported | none | none |
 
 The agent's `nomd` commands take their session from the first of
 `NOMD_SESSION_ID` (nomd's own, for adapters), `CLAUDE_CODE_SESSION_ID`,
-`KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` and `CODEX_SESSION_ID` that is
-set; a tool call that names its session in `_meta` (OpenCode's
+`KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID`, `CODEX_SESSION_ID` and
+`DSH_SESSION_ID` that is set; a tool call that names its session in `_meta` (OpenCode's
 `ai.opencode/sessionID`, ChatGPT's `openai/session`, Codex's `sessionId` to
 `--harness codex`) works in it, before any variable, and the server opens it
 under that id when no hook has it open. The hooks themselves take each
@@ -615,6 +661,34 @@ event, so a nomd older than that fails without blocking (written after the
 event, the hook is refused: an older nomd would block the message on it).
 DeepSeek and GLM are models: used through Claude Code, Codex or OpenCode,
 nomd works as that harness allows.
+
+### DeepSeek and GLM as models
+
+DeepSeek and Z.ai document how to use their models in Claude Code, Codex and
+OpenCode. The hooks, the MCP server and the session are the harness's,
+whatever the model: set nomd up for the harness, as above.
+
+What changes is where nomd's own questions to a model go. The judges that
+run through the Claude Code CLI, and the summary of a session that left no
+handoff, use the environment of the Claude Code they run in: with
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` set as the provider says, they ask that
+provider, with the model it gives for Haiku. nomd leaves
+`CLAUDE_CODE_EFFORT_LEVEL` out of them: DeepSeek's recipe sets it to `max`,
+more than a judge's short answer needs.
+
+- In a terminal, outside Claude Code, variables that are only in the `env` of
+  `~/.claude/settings.json` do not reach them: they run without your
+  settings, and go to Anthropic or fail. Set the variables in the shell too.
+- In Codex and OpenCode the judges still use the Claude Code CLI, if there is
+  one, with what the shell gives them, not the harness's provider.
+- Z.ai limits its Coding Plan to the tools it lists as supported. nomd runs
+  Claude Code, which is one, but Z.ai does not say whether automated
+  requests like these are allowed: `NOMD_SUMMARY=off` and `NOMD_JUDGE=off`
+  turn them off.
+
+This follows the providers' documentation of December 2026; it was not tried
+with their endpoints.
 
 ## Migrating from markdown to the database
 
