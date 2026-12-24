@@ -757,14 +757,28 @@ fn a_file_one_session_converts_is_refused_to_another() {
     let err = a.md_part(&archive, id, 1).unwrap_err().to_string();
     assert!(err.contains(&format!("session-{two}")), "{err}");
 
-    // Taken over.
-    a.md_take_over(id).unwrap();
-    a.md_part(&archive, id, 1).unwrap();
+    // A reading refused takes nothing over (#781): a part it does not have,
+    // or the order of the conversion.
+    let err = a.md_take_over(&archive, id, 9).unwrap_err().to_string();
+    assert!(err.contains("ask for 1 to 1"), "{err}");
+    assert_eq!(a.md_file(id).unwrap().held_by, Some(two));
+    write(root, "why.md", "# Why\n\nBecause.\n");
+    let found = mdarchive::scan(&a, root, &[]).unwrap();
+    let why = mdarchive::archive(&mut a, root, &archive, &found).unwrap()[0].id;
+    let err = a.md_take_over(&archive, why, 1).unwrap_err().to_string();
+    assert!(err.contains("CLAUDE.md"), "{err}");
+    assert_eq!(a.md_file(why).unwrap().held_by, None);
+    b.md_part(&archive, id, 1).unwrap();
+
+    // Taken over, with the part read.
+    let text = a.md_take_over(&archive, id, 1).unwrap();
+    assert!(text.contains("Test first."), "{text}");
+    assert_eq!(b.md_file(id).unwrap().held_by, Some(one));
     assert!(b.md_part(&archive, id, 1).is_err());
     a.md_done(id, "rule R1", false).unwrap();
     assert_eq!(b.md_file(id).unwrap().held_by, None);
     b.md_part(&archive, id, 1).unwrap();
-    assert!(b.md_take_over(id).is_err());
+    assert!(b.md_take_over(&archive, id, 1).is_err());
 }
 
 /// #354: a file with nothing to read (no bytes, blank lines alone, a byte

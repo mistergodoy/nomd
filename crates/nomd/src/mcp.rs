@@ -2702,13 +2702,13 @@ impl Nomd {
             }
             Some(id) => {
                 let dir = s.md_archive_dir()?;
+                let part = p.part.unwrap_or(1);
                 if p.skim {
                     s.md_skim(&dir, id)
+                } else if p.take_over {
+                    s.md_take_over(&dir, id, part)
                 } else {
-                    if p.take_over {
-                        s.md_take_over(id)?;
-                    }
-                    s.md_part(&dir, id, p.part.unwrap_or(1))
+                    s.md_part(&dir, id, part)
                 }
             }
         })

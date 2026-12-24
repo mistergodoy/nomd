@@ -3015,9 +3015,13 @@ impl Store {
     }
 
     /// This session converts pending file `id` from now on, whichever held
-    /// it (#422): one that died without ending, or stopped halfway. The
-    /// parts read stay read, and each says who read it.
-    pub fn md_take_over(&mut self, id: i64) -> Result<()> {
+    /// it (#422): one that died without ending, or stopped halfway; and
+    /// reads part `part` of it, as [`Store::md_part`]. The parts read stay
+    /// read, and each says who read it. A reading refused (the order of the
+    /// conversion, a part it does not have) takes nothing over (#781): both
+    /// go in one transaction, or the session would hold a file it did not
+    /// read, and the one converting it would be refused.
+    pub fn md_take_over(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
         self.atomically(|s| {
             let f = s.md_file(id)?;
             if f.status != "pending" {
@@ -3027,7 +3031,7 @@ impl Store {
                 "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
                 params![s.actor().session_id, id],
             )?;
-            Ok(())
+            s.md_part(archive_root, id, part)
         })
     }
 

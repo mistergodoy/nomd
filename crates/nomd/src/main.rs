@@ -2634,10 +2634,9 @@ fn dispatch(
                 } => {
                     if skim {
                         out!("{}", store.md_skim(&archive, id)?);
+                    } else if take_over {
+                        out!("{}", store.md_take_over(&archive, id, part)?);
                     } else {
-                        if take_over {
-                            store.md_take_over(id)?;
-                        }
                         out!("{}", store.md_part(&archive, id, part)?);
                     }
                 }
