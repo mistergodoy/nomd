@@ -2070,8 +2070,8 @@ impl Store {
     /// was implemented or fixed, commits, files) becomes its resolution
     /// (#225), so the item says how it ended. Required on a task, bug or
     /// debt (the database refuses one without it), which must be in
-    /// progress (#229: started first); a decision or note may close
-    /// without one, from any status.
+    /// progress (#229: started first). A decision or note is refused, with
+    /// or without one: it is never done (#228).
     ///
     /// Work also says what it leaves to remember (#236): `kept`, the notes
     /// recorded from it (linked to it as `related`), or why there is
