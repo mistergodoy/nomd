@@ -1080,7 +1080,10 @@ fn prefixed_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
 /// its kind: the `secret` of `arn:aws:secretsmanager:…:secret:prod/db-…`
 /// names an identifier, not a value (the review of 938d23b). Only that field:
 /// a name further on, or one with `=`, is still an assignment. A field may
-/// be a placeholder with `:` of its own (`${AWS::Region}`, `<account>`).
+/// be a placeholder with `:` of its own (`${AWS::Region}`, `<account>`), and
+/// with spaces and quotes (#742: `${{ env.REGION }}`, `<your region>`,
+/// `{{ lookup('env', 'REGION') }}`), which out of one end the word. The
+/// `arn` may come right after an escape as JSON writes it (`\narn:…`).
 /// Reads back at most 256 characters, so a word of many names costs no more
 /// than its length.
 fn arn_resource(before: &str) -> bool {
@@ -1093,12 +1096,15 @@ fn arn_resource(before: &str) -> bool {
             ':' if depth == 0 => {
                 colons += 1;
                 if colons == 4 {
-                    return before[..i]
-                        .strip_suffix("arn")
-                        .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                    return before[..i].strip_suffix("arn").is_some_and(|b| {
+                        ends_escape(b) || !b.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    });
                 }
             }
-            c if c.is_whitespace() || matches!(c, '"' | '\'' | '`') => return false,
+            '\n' | '\r' => return false,
+            c if depth == 0 && (c.is_whitespace() || matches!(c, '"' | '\'' | '`')) => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -6543,6 +6549,13 @@ mod tests {
             "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3:password::",
             "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:db-a1B2c3",
             "arn:aws:secretsmanager:<region>:123456789012:secret:db-a1B2c3",
+            // #742: placeholders with spaces and quotes, and after an escape.
+            "arn:aws:secretsmanager:${{ env.AWS_REGION }}:123456789012:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:{{ region }}:{{ account }}:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:{{ lookup('env', \"REGION\") }}:123456789012:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:${self:custom.region, 'us-east-1'}:123456789012:secret:db-a1B2c3",
+            "arn:aws:secretsmanager:<your region>:<your account>:secret:db-a1B2c3",
+            r"see:\narn:aws:secretsmanager:us-east-1:123456789012:secret:db-a1B2c3",
         ] {
             assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
             assert!(refuse("the body", text).is_ok(), "{text}");
@@ -6555,6 +6568,10 @@ mod tests {
             "barn:a:b:c:d:secret:hunter2024",
             "a:b:c:d:e:secret:hunter2024",
             "arn:aws:s3:::x a:secret:hunter2024",
+            // A bracket that nothing opens, or opened on another line.
+            "arn:aws:x -> y:z:secret:hunter2024",
+            "arn:aws:{x\ny}:z:w:secret:hunter2024",
+            "arn:aws:x 'y':z:w:secret:hunter2024",
         ] {
             assert_eq!(scan(text).len(), 1, "{text}: {:?}", scan(text));
         }
