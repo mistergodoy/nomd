@@ -672,6 +672,72 @@ fn the_messages_the_judge_failed_on_count_apart() {
     assert_eq!(given(Signal::Judged), 0, "{st:?}");
 }
 
+/// A relevance judge that keeps the first `n` entries it is asked about.
+struct Keeps(usize);
+
+impl RelevanceJudge for Keeps {
+    fn relevant(&self, ask: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
+        let keys = ask.candidates.iter().map(|c| c.key.clone());
+        Ok(keys.take(self.0).collect())
+    }
+}
+
+/// #503: what the judge did on each message is on the hook's call: one it
+/// answered and left everything out of, which records nothing given,
+/// counts apart from one with nothing to ask and one with no judge.
+#[test]
+fn what_the_judge_did_on_each_message_is_counted() {
+    use nomd_core::session_log::{CallVia, JudgeOutcome, JudgeRun, NewCall};
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let new = |s: &mut Store, t: &str| s.create_item(NewItem::new(Kind::Note, t)).unwrap();
+    new(&mut s, "Sessões compartilhadas entre worktrees");
+    new(&mut s, "Parser de configuração");
+    new(&mut s, "Backups antes de cada migração");
+    let sid = s.start_session(Some("claude-1")).unwrap();
+    let mut message = |text: &str, judge: Option<&dyn RelevanceJudge>| {
+        let mark = s.call_mark().unwrap();
+        let ctx = s
+            .context_prompt_with(text, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, judge)
+            .unwrap();
+        let run = JudgeRun::of(&ctx, judge.is_some());
+        let mut call = NewCall::new(CallVia::Hook, "UserPromptSubmit");
+        call.judge = Some(&run);
+        s.log_call(&mark, &call).unwrap();
+        ctx.text.is_empty()
+    };
+    assert!(message("sessões em worktrees", Some(&Keeps(0))));
+    assert!(!message("sessões em worktrees", Some(&Keeps(1))));
+    assert!(message("xyzzy", Some(&Keeps(1))));
+    assert!(!message("parser de configuração", Some(&Failing)));
+    assert!(!message("backups da migração", None));
+    // An automatic message, or one from before v43: no count.
+    let mark = s.call_mark().unwrap();
+    s.log_call(&mark, &NewCall::new(CallVia::Hook, "UserPromptSubmit"))
+        .unwrap();
+
+    let judge = s.session_stat(sid).unwrap().unwrap().judge;
+    let n = |o| judge.count(o);
+    assert_eq!(
+        [
+            n(JudgeOutcome::Answered),
+            n(JudgeOutcome::Idle),
+            n(JudgeOutcome::Failed),
+            n(JudgeOutcome::NoJudge),
+            n(JudgeOutcome::Declined),
+        ],
+        [2, 1, 1, 1, 0]
+    );
+    assert_eq!((judge.asked, judge.kept, judge.waits.len()), (2, 1, 3));
+    let calls = s.session_calls(sid).unwrap();
+    let first = calls[0].judge.as_ref().unwrap();
+    assert_eq!((first.asked, first.kept, first.dropped), (1, 0, 1));
+    assert_eq!(
+        calls[3].judge.as_ref().unwrap().error.as_deref(),
+        Some("no answer")
+    );
+    assert_eq!(calls[5].judge, None);
+}
+
 fn topic(s: &mut Store, name: &str, description: &str) {
     let seen = s.list_topics().unwrap().0;
     s.create_topic(

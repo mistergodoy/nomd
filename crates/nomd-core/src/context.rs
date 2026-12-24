@@ -519,6 +519,9 @@ pub struct Context {
     /// The judge was not asked, having too little time left
     /// ([`RelevanceJudge::declines`]): the selection went as without one.
     pub judge_declined: Option<String>,
+    /// How long a message's judge took to answer, or to fail; `None` when
+    /// it was not asked (#503).
+    pub judge_took: Option<std::time::Duration>,
 }
 
 crate::model::str_enum!(
@@ -2816,6 +2819,7 @@ impl Store {
         let mut dropped_rules = Vec::new();
         let mut judge_error = None;
         let mut judge_declined = None;
+        let mut judge_took = None;
         if let Some(judge) = judge {
             // Weak entries the session was not given yet, strongest first.
             // The judge reads the first JUDGE_MAX of each; when it answers,
@@ -2884,7 +2888,10 @@ impl Store {
                     handoff: handoff.as_deref(),
                     candidates: &candidates,
                 };
-                match judge.relevant(&ask) {
+                let asked = std::time::Instant::now();
+                let answer = judge.relevant(&ask);
+                judge_took = Some(asked.elapsed());
+                match answer {
                     Ok(keep) => {
                         for (id, _) in weak_items {
                             let key = format!("#{id}");
@@ -3052,6 +3059,7 @@ impl Store {
         ctx.dropped = dropped;
         ctx.judge_error = judge_error;
         ctx.judge_declined = judge_declined;
+        ctx.judge_took = judge_took;
         Ok(ctx)
     }
 

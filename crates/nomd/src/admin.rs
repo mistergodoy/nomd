@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use nomd_core::branch::{DiscardPlan, Verdict};
 use nomd_core::import::{classify, describe, parse, source_path};
+use nomd_core::metrics::JudgeStats;
+use nomd_core::session_log::JudgeOutcome;
 use nomd_core::verify::{Severity, VerifyOptions};
 use nomd_core::{Store, db, git, render};
 
@@ -673,6 +675,14 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
                 sum(|s| s.prompts_with_context),
             );
         }
+        // What it did on every message, by the hook's calls (#503).
+        let mut judge = JudgeStats::default();
+        for s in &sessions {
+            judge.merge(&s.judge);
+        }
+        if let Some(line) = judge_line(judge) {
+            outln!("{line}");
+        }
         // Subagents get no context: their share stays apart (#150).
         let subagents = sum(|s| s.subagents);
         if subagents > 0 {
@@ -732,6 +742,37 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
         outln!("baseline: ~{total} tokens loaded every session (and every message, if re-read)");
     }
     Ok(())
+}
+
+/// The relevance judge over the messages recorded with what it did on them
+/// (#503); `None` when there is none.
+fn judge_line(mut judge: JudgeStats) -> Option<String> {
+    let total: i64 = judge.messages.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let n = |o| judge.count(o);
+    let mut line = format!(
+        "relevance judge by message ({total} recorded): answered {} (kept {} of {} entries), \
+         failed {}, no time left {}, nothing to ask {}, no judge {}",
+        n(JudgeOutcome::Answered),
+        judge.kept,
+        judge.asked,
+        n(JudgeOutcome::Failed),
+        n(JudgeOutcome::Declined),
+        n(JudgeOutcome::Idle),
+        n(JudgeOutcome::NoJudge),
+    );
+    judge.waits.sort_unstable();
+    if let Some(longest) = judge.waits.last() {
+        let secs = |ms: i64| ms as f64 / 1000.0;
+        line.push_str(&format!(
+            "; waited for it: median {:.1} s, longest {:.1} s",
+            secs(judge.waits[judge.waits.len() / 2]),
+            secs(*longest)
+        ));
+    }
+    Some(line)
 }
 
 #[cfg(test)]

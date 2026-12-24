@@ -339,6 +339,7 @@ const CAPTURED: &[(&str, &str)] = &[
     ("sessions", "last_prompt"),
     ("calls", "args"),
     ("calls", "error"),
+    ("calls", "judge_error"),
     ("calls", "commits"),
     ("rounds", "title"),
     ("round_candidates", "title"),
@@ -1896,6 +1897,7 @@ mod tests {
             "values nomd chooses",
             &[
                 "branches.state",
+                "calls.judge",
                 "calls.name",
                 "calls.via",
                 "events.action",

@@ -13,7 +13,9 @@
 //!   (`search`, `list_items`, a `show` of what had not changed) is only
 //!   here. With its arguments, what it failed with, what its answer
 //!   weighed (MCP) and, for a hook, the commits HEAD moved by since the
-//!   session's previous hook.
+//!   session's previous hook. For a message, what the relevance judge did
+//!   on it ([`JudgeRun`], #503), its answer that kept nothing included,
+//!   which no injection tells.
 //! - `injections`: everything nomd put into the session's conversations
 //!   ([`crate::metrics::Injection`]).
 //! - `events`: everything the session wrote, and the claims nomd released
@@ -45,7 +47,7 @@ use std::borrow::Cow;
 
 use rusqlite::params;
 
-use crate::context::{DEFAULT_COUNTER, TokenCounter};
+use crate::context::{Context, DEFAULT_COUNTER, TokenCounter};
 use crate::draft::cut;
 use crate::metrics::Injection;
 use crate::{Event, Result, Store, secrets, session_holder};
@@ -91,6 +93,64 @@ pub struct CallMark {
     pub seen_injection: i64,
 }
 
+crate::model::str_enum!(
+    /// What the relevance judge did on a message (`calls.judge`).
+    JudgeOutcome {
+        /// No judge runs: turned off, or with no key.
+        NoJudge => "none",
+        /// Nothing weak the conversation had not got: not asked.
+        Idle => "idle",
+        Answered => "answered",
+        /// The selection went in unfiltered.
+        Failed => "failed",
+        /// Not asked, with too little time left: unfiltered too.
+        Declined => "declined",
+    }
+);
+
+/// The relevance judge on one message, as its hook's call keeps it (#503).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeRun {
+    pub outcome: JudgeOutcome,
+    /// Entries sent to it, those of them it kept, and those left out by
+    /// its answer, past the cap of what it reads included.
+    pub asked: i64,
+    pub kept: i64,
+    pub dropped: i64,
+    /// How long the message waited for it, when it was asked.
+    pub ms: Option<i64>,
+    /// Why it failed, or was not asked with entries to ask about.
+    pub error: Option<String>,
+}
+
+impl JudgeRun {
+    /// What the judge did for `ctx`, a message's context; `judge`: whether
+    /// there was one.
+    pub fn of(ctx: &Context, judge: bool) -> Self {
+        let outcome = if ctx.judge_error.is_some() {
+            JudgeOutcome::Failed
+        } else if ctx.judge_declined.is_some() {
+            JudgeOutcome::Declined
+        } else if ctx.judge_took.is_some() {
+            JudgeOutcome::Answered
+        } else if judge {
+            JudgeOutcome::Idle
+        } else {
+            JudgeOutcome::NoJudge
+        };
+        Self {
+            outcome,
+            asked: ctx.judged.len() as i64,
+            kept: ctx.kept.len() as i64,
+            dropped: ctx.dropped.len() as i64,
+            ms: ctx
+                .judge_took
+                .map(|t| i64::try_from(t.as_millis()).unwrap_or(i64::MAX)),
+            error: ctx.judge_error.clone().or(ctx.judge_declined.clone()),
+        }
+    }
+}
+
 /// A call as its caller saw it, for [`Store::log_call`].
 #[derive(Debug, Clone, Copy)]
 pub struct NewCall<'a> {
@@ -106,6 +166,8 @@ pub struct NewCall<'a> {
     pub answer: Option<&'a str>,
     /// A hook: the commits HEAD moved by, one per line.
     pub commits: Option<&'a str>,
+    /// The message hook: what the relevance judge did.
+    pub judge: Option<&'a JudgeRun>,
 }
 
 impl<'a> NewCall<'a> {
@@ -117,6 +179,7 @@ impl<'a> NewCall<'a> {
             error: None,
             answer: None,
             commits: None,
+            judge: None,
         }
     }
 }
@@ -132,6 +195,9 @@ pub struct Call {
     /// What its answer weighed (MCP).
     pub tokens: Option<i64>,
     pub commits: Option<String>,
+    /// For a message: what the relevance judge did. `None` for any other
+    /// call, a message given no context, and one from before v43.
+    pub judge: Option<JudgeRun>,
     /// The subagent that made it; `None` for the main conversation.
     pub agent: Option<String>,
     pub seen_event: i64,
@@ -188,6 +254,22 @@ impl Entry {
     }
 }
 
+/// What the relevance judge did, in the six columns from `at` on; `None`
+/// when the first is NULL.
+pub(crate) fn judge_run(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<JudgeRun>> {
+    let Some(outcome) = r.get(at)? else {
+        return Ok(None);
+    };
+    Ok(Some(JudgeRun {
+        outcome,
+        asked: r.get(at + 1)?,
+        kept: r.get(at + 2)?,
+        dropped: r.get(at + 3)?,
+        ms: r.get(at + 4)?,
+        error: r.get(at + 5)?,
+    }))
+}
+
 impl Store {
     /// The time and the last event now: taken when a call starts, before
     /// its work, and given to [`Store::log_call`] when it is over.
@@ -227,11 +309,13 @@ impl Store {
             .commits
             .map(|c| secrets::mask(c.trim()).into_owned())
             .filter(|c| !c.is_empty());
+        let judge = call.judge;
         self.check_atomic()?;
         self.connection().execute(
             "INSERT INTO calls(session_id, agent, via, name, args, error, tokens, commits,
-                               seen_event, seen_injection, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                               seen_event, seen_injection, at, judge, judge_asked, judge_kept,
+                               judge_dropped, judge_ms, judge_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 session,
                 self.actor().agent,
@@ -243,7 +327,16 @@ impl Store {
                 commits,
                 mark.seen_event,
                 mark.seen_injection,
-                mark.at
+                mark.at,
+                judge.map(|j| j.outcome),
+                judge.map(|j| j.asked),
+                judge.map(|j| j.kept),
+                judge.map(|j| j.dropped),
+                judge.and_then(|j| j.ms),
+                kept(
+                    secrets::mask_opt(judge.and_then(|j| j.error.as_deref())),
+                    ERROR_CHARS
+                ),
             ],
         )?;
         Ok(())
@@ -253,7 +346,8 @@ impl Store {
     pub fn session_calls(&self, id: i64) -> Result<Vec<Call>> {
         let mut stmt = self.connection().prepare(
             "SELECT id, via, name, args, error, tokens, commits, agent, seen_event,
-                    seen_injection, at
+                    seen_injection, at, judge, judge_asked, judge_kept, judge_dropped,
+                    judge_ms, judge_error
                FROM calls WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -266,6 +360,7 @@ impl Store {
                     error: r.get(4)?,
                     tokens: r.get(5)?,
                     commits: r.get(6)?,
+                    judge: judge_run(r, 11)?,
                     agent: r.get(7)?,
                     seen_event: r.get(8)?,
                     seen_injection: r.get(9)?,

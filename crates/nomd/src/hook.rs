@@ -227,7 +227,7 @@ use nomd_core::context::{
     COMMAND_BUDGET, DEFAULT_COUNTER, PROMPT_BUDGET, Piece, START_BUDGET, START_CHARS, utf16_len,
 };
 use nomd_core::draft::Activity;
-use nomd_core::session_log::{COMMITS_MAX, CallVia, NewCall};
+use nomd_core::session_log::{COMMITS_MAX, CallVia, JudgeRun, NewCall};
 use nomd_core::verify::Finding;
 use nomd_core::{Actor, Store, db, git, location};
 use serde::Deserialize;
@@ -987,6 +987,7 @@ fn handle(
     let mut name = event.name().to_owned();
     let mut args: Option<String> = None;
     let mut commits: Option<String> = None;
+    let mut judged: Option<JudgeRun> = None;
     // Whether it says the session's start did not come (#707).
     let mut told = false;
     let out = 'hook: {
@@ -1217,6 +1218,7 @@ fn handle(
                     judge.as_deref(),
                 )?;
                 let mut text = format!("{}{}", missed.unwrap_or_default(), ctx.text);
+                judged = Some(JudgeRun::of(&ctx, judge.is_some()));
                 if let Some(why) = &ctx.judge_declined {
                     eprintln!("nomd: {why}, so it went without it and nothing was left out");
                 }
@@ -1335,6 +1337,7 @@ fn handle(
     let mut call = NewCall::new(CallVia::Hook, &name);
     call.args = args.as_deref();
     call.commits = commits.as_deref();
+    call.judge = judged.as_ref();
     if let Err(e) = store.log_call(&mark, &call) {
         eprintln!("nomd: recording the hook in the session's log: {e}");
     }
