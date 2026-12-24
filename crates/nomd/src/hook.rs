@@ -989,12 +989,6 @@ fn handle(
     let out = 'hook: {
         match event {
             Event::SessionStart => {
-                // The session started before and its conversation still has
-                // that start (a resume): its guide in the current epoch. Not
-                // after a compaction, this one or one whose start failed,
-                // which the marks taken on opening already counted (#449).
-                let again =
-                    store.attach_session(session)?.is_some() && !compact && store.guide_given()?;
                 store.open_session(Some(session), harness.hook_opener())?;
                 if let Some(s) = input.source.as_deref() {
                     name = format!("SessionStart {s}");
@@ -1082,6 +1076,15 @@ fn handle(
                         if told {
                             return Ok(None);
                         }
+                        // The session started before and its conversation
+                        // still has that start (a resume): its guide in the
+                        // current epoch. Not after a compaction, this one or
+                        // one whose start failed, which the marks taken on
+                        // opening already counted (#449). Read in the
+                        // transaction that records this start: another of
+                        // the session's that ran beside it may have given
+                        // its own since this one opened the session (#740).
+                        let again = !compact && store.guide_given()?;
                         let mut text = store
                             .context_start_within(
                                 again,

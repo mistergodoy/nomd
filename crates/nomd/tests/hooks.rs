@@ -3655,6 +3655,36 @@ fn a_message_waits_for_each_start_of_its_session_still_running() {
     assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
 }
 
+/// #740: of two starts of a session that overlap, the one that records its
+/// context last does not give the guide and the brief again: it sees what
+/// the other gave since it opened the session, and gives what is new. A
+/// compaction's start is whole all the same.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test gates are in debug builds only"
+)]
+fn of_two_starts_at_once_one_gives_the_guide_and_the_brief() {
+    let p = Compacting::new();
+    for (source, whole) in [("resume", false), ("compact", true)] {
+        let given = p.guides("s");
+        let gates = Gates::new();
+        let env = [gates.env()];
+        let first = p.spawn("s", "session-start", &json!({"source": source}), &env);
+        gates.reached("start-decides");
+        if !whole {
+            let second = context_of(&p.run("session-start", json!({"source": "resume"})));
+            assert!(second.contains(BRIEF), "{second}");
+        }
+        gates.open("start-ends");
+        gates.open("start-decides");
+        let first = context_of(&first.wait_with_output().unwrap());
+        assert_eq!(first.contains(BRIEF), whole, "{source}: {first}");
+        assert_eq!(first.contains(ALWAYS), whole, "{source}: {first}");
+        assert_eq!(p.guides("s"), given + 1, "{source}");
+    }
+}
+
 /// #707: a start the message hook did not find running (it had not made
 /// its mark yet when the message looked, or makes none: no folder of the
 /// user) gets to record its context after the message told the
