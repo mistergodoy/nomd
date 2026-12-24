@@ -278,6 +278,13 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   (`--judge jev --record crates/nomd/eval/jev.json` records them again), and
   CI runs it with the tests. `--out eval.db` writes the project's database,
   for the other commands to read.
+- `nomd calibrate`: the token estimate against Claude's own count, for who
+  develops nomd; no hook runs it. Alone, it shows the samples it would take
+  from the texts nomd injected, and sends nothing. `--send` sends them,
+  secrets masked, to Anthropic's `count_tokens` (free; a Claude Console key
+  in `ANTHROPIC_API_KEY`, set for this command only: Claude Code reads the
+  same variable) and prints the error by kind of text and the ratio to write
+  in the code. `--model` picks the tokenizer.
 
 ## Install
 
@@ -1102,7 +1109,7 @@ Token counts are estimated as characters / 2.2 behind a trait. Calibrated
 against Claude's real count (the same with Haiku, Sonnet and Opus): the
 Portuguese context nomd injects came to 2.24–2.41 characters per token, the
 English README to 2.81, so the estimate errs on the high side. The earlier
-characters / 3 counted about 20% too few.
+characters / 3 counted about 20% too few. `nomd calibrate` measures it again.
 
 ## Building
 

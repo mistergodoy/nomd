@@ -232,6 +232,29 @@ impl Store {
             .transpose()
     }
 
+    /// The texts injected into any conversation, each once, the newest
+    /// first: what `nomd calibrate` takes its samples from (#227).
+    pub fn injected_texts(&self) -> Result<Vec<InjectedText>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT target_type, title_only, piece, text
+               FROM injections
+              WHERE text IS NOT NULL AND trim(text) <> ''
+              GROUP BY target_type, title_only, piece, text
+              ORDER BY max(id) DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(InjectedText {
+                    target_type: r.get(0)?,
+                    title_only: r.get(1)?,
+                    piece: r.get(2)?,
+                    text: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// Everything injected into session `id`, in order: the context
     /// history the web page shows.
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
@@ -280,6 +303,15 @@ pub fn entry_tokens(tokens: Option<i64>, text: Option<&str>) -> Option<i64> {
         text.filter(|t| !t.trim().is_empty())
             .map(|t| DEFAULT_COUNTER.tokens(t) as i64)
     })
+}
+
+/// A text of `injections` and what it is, as [`Injection`] says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectedText {
+    pub target_type: String,
+    pub title_only: bool,
+    pub piece: Option<String>,
+    pub text: String,
 }
 
 /// One entry of `injections`.

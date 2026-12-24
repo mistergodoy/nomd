@@ -955,6 +955,22 @@ pub const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "calibrate",
+        pt: "Mede a estimativa de tokens contra a contagem do próprio Claude (comando de desenvolvimento)",
+        examples: &[
+            ex(
+                "nomd calibrate",
+                "What it would count, by kind of text; nothing is sent.",
+                "O que ele contaria, por tipo de texto; nada é enviado.",
+            ),
+            ex(
+                "nomd calibrate --send --model claude-opus-5-6 --file README.md",
+                "Counts the samples and the README with Anthropic's API (key in ANTHROPIC_API_KEY): the error by kind, and the ratio to write in the code.",
+                "Conta as amostras e o README com a API da Anthropic (chave em ANTHROPIC_API_KEY): o erro por tipo e a razão para escrever no código.",
+            ),
+        ],
+    },
+    Entry {
         name: "release",
         pt: "Solta o claim de um item (de quem quer que seja)",
         examples: &[ex(

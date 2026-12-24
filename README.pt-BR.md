@@ -292,6 +292,14 @@ branch base main` a troca à mão.
   rede: as respostas do Jev ficam gravadas (`--judge jev --record
   crates/nomd/eval/jev.json` grava de novo), e o CI o roda com os testes.
   `--out eval.db` grava o banco do projeto, para os outros comandos lerem.
+- `nomd calibrate`: a estimativa de tokens contra a contagem do próprio
+  Claude, para quem desenvolve o nomd; nenhum hook o roda. Sozinho, mostra as
+  amostras que tiraria dos textos que o nomd injetou, e não envia nada.
+  `--send` as envia, com os segredos mascarados, ao `count_tokens` da
+  Anthropic (grátis; chave do Claude Console em `ANTHROPIC_API_KEY`, definida
+  só para este comando: o Claude Code lê a mesma variável) e imprime o erro
+  por tipo de texto e a razão para escrever no código. `--model` escolhe o
+  tokenizador.
 
 ## Instalação
 
@@ -1125,7 +1133,8 @@ As contagens de tokens são estimadas como caracteres / 2,2, atrás de um
 trait. Calibrada contra a contagem real do Claude (a mesma com Haiku, Sonnet
 e Opus): o contexto em português que o nomd injeta deu 2,24–2,41 caracteres
 por token, o README em inglês 2,81, então a estimativa erra para mais. A
-anterior, caracteres / 3, contava cerca de 20% a menos.
+anterior, caracteres / 3, contava cerca de 20% a menos. `nomd calibrate` a
+mede de novo.
 
 ## Compilando
 

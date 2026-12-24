@@ -229,7 +229,7 @@ fn post_waiting(
 /// Whether `url` is on this machine. The proxy ureq takes from the
 /// environment (`HTTP_PROXY`, `ALL_PROXY`) does not reach it: the call would
 /// go to the proxy's own loopback (#393).
-fn local(url: &str) -> bool {
+pub(crate) fn local(url: &str) -> bool {
     let Ok(uri) = url.parse::<ureq::http::Uri>() else {
         return false;
     };

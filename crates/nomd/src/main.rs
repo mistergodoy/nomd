@@ -11,6 +11,7 @@
 #![warn(clippy::print_stdout)]
 
 mod admin;
+mod calibrate;
 mod codex;
 mod eval;
 mod harness;
@@ -618,6 +619,31 @@ enum Command {
         /// measured.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["judge", "record", "all"])]
         out: Option<PathBuf>,
+    },
+    /// Measure the token estimate against Claude's own count (#227): a
+    /// development command, never run by the hooks or the MCP server.
+    ///
+    /// Takes samples of the texts nomd injected, by kind, and prints what
+    /// it would count. With --send they go to Anthropic's API
+    /// (count_tokens, free of charge), their secrets masked, and it prints
+    /// the error of the estimate by kind and the ratio of characters per
+    /// token to write in the code. Reads the database only.
+    Calibrate {
+        /// Send the samples to Anthropic's API, with the key in the
+        /// environment variable ANTHROPIC_API_KEY.
+        #[arg(long)]
+        send: bool,
+        /// The model whose tokenizer counts.
+        #[arg(long, default_value = calibrate::DEFAULT_MODEL)]
+        model: String,
+        /// Samples of each kind of text, of about 6000 characters (1 or
+        /// more).
+        #[arg(long, default_value_t = 5, value_parser = at_least_one)]
+        samples: usize,
+        /// Count these files too (code, a README): shown, but the ratio
+        /// comes only from what nomd injects.
+        #[arg(long = "file", value_name = "FILE", num_args = 1..)]
+        files: Vec<PathBuf>,
     },
     /// Release an item's claim (whoever holds it).
     Release { id: i64 },
@@ -1661,6 +1687,17 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // store, as this terminal, with no session.
         return web::serve(store, port, web::Writes { db: path, actor });
     }
+    if let Command::Calibrate {
+        send,
+        model,
+        samples,
+        files,
+    } = cli.command
+    {
+        let store = Store::open_read_only(&path)
+            .with_context(|| format!("opening {} read-only", path.display()))?;
+        return calibrate::run(&store, &model, samples, &files, send);
+    }
     guard_migration(&path, explicit, None)?;
     let mut store =
         Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
@@ -1787,7 +1824,7 @@ fn command_line() -> String {
         .join(" ")
 }
 
-/// Runs a command other than init, hook, web, mcp and eval, on the
+/// Runs a command other than init, hook, web, mcp, eval and calibrate, on the
 /// database at `path`. Git and the project's files are read in `dir`, the
 /// worktree the database was found from ([`hook::locate`], #455), or given
 /// with `--db` (`explicit`); the paths the command line gives are from
@@ -1807,7 +1844,8 @@ fn dispatch(
         | Command::Hook { .. }
         | Command::Web { .. }
         | Command::Mcp { .. }
-        | Command::Eval { .. } => {
+        | Command::Eval { .. }
+        | Command::Calibrate { .. } => {
             unreachable!()
         }
         Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),
