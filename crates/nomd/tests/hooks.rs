@@ -3032,8 +3032,13 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     // timeout. What each one gave. All in this thread's folder of the
     // user, as a session's hooks share the user's: a message finds there
     // the start still running among them, and waits for it (#700).
+    // Under the gates, with the start's open, no message gives up waiting
+    // for it by the clock, which would silence it (#728).
     let state = state_dir();
-    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap())];
+    let gates = Gates::new();
+    gates.open("start-decides");
+    gates.open("start-ends");
+    let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap()), gates.env()];
     let all = |events: &[(&str, Value)]| -> Vec<String> {
         let p = &p;
         let state_env = &state_env;
@@ -3043,7 +3048,18 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
             let runs: Vec<_> = events
                 .iter()
                 .map(|(event, extra)| {
-                    s.spawn(move || p.run_on_env(&p.db, "s", event, extra, state_env))
+                    let run = s.spawn(move || p.run_on_env(&p.db, "s", event, extra, state_env));
+                    // The others run once the start has marked that it runs
+                    // and its compaction: a message that looked before
+                    // would find no start to wait for, and could tell the
+                    // new window, opened meanwhile, that it did not come
+                    // (#728).
+                    let from = std::time::Instant::now();
+                    while *event == "session-start" && p.marks().is_empty() {
+                        assert!(from.elapsed().as_secs() < 60, "the start made no mark");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    run
                 })
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -3082,9 +3098,7 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
         assert!(gave.contains(wanted), "{event} {extra}: {gave}");
     }
 
-    // The compaction's start among the hooks: one window more. A message
-    // may have read the marks before the start made its own: it goes by
-    // the window before, rightly, so only the start is looked at.
+    // The compaction's start among the hooks: one window more.
     let mut events = vec![("session-start", json!({"source": "compact"}))];
     for n in 0..5 {
         events.push(("prompt", json!({"prompt": format!("next {n}")})));
@@ -3093,8 +3107,7 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     assert!(gave[0].contains(BRIEF), "{}", gave[0]);
     assert_eq!(p.epoch(), 2, "once");
     assert!(p.marks().is_empty());
-    // None says the start did not come: one in the new window waited for
-    // it (#700), and the window before was already told.
+    // None says the start did not come: each waited for it (#700).
     for message in &gave[1..] {
         assert!(!message.contains(MISSED), "{message}");
     }

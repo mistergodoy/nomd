@@ -1420,6 +1420,9 @@ const START_POLL: Duration = Duration::from_millis(50);
 /// waited for [`START_TAIL`] more. One whose decision this hook cannot
 /// make (said on stderr, once) is tried again at each look until then.
 /// None of it past `latest`, which leaves the relevance judge its least.
+/// Where the tests hold the hooks ([`GATES_ENV`]), the message gives up
+/// when they say, never by the clock (#728): on a loaded machine a start
+/// can take longer than all of it.
 /// Whether a start that decided to give its context still runs when the
 /// wait ends: it comes a turn late, recorded as given. One still undecided
 /// then, its decision never made here, is not: it may yet give its
@@ -1442,7 +1445,11 @@ fn wait_for_start(session: &str, latest: Instant) -> bool {
             waits = true;
         }
         let now = Instant::now();
-        if now >= decide_by || gate_open("message-gives-up") {
+        let gives_up = match gates() {
+            Some(_) => gate_open("message-gives-up"),
+            None => now >= decide_by,
+        };
+        if gives_up {
             for id in starts.running {
                 if let Err(e) = crate::session_dbs::mark_late(session, &id)
                     && !told.contains(&id)
