@@ -1,6 +1,7 @@
 //! Migrating old databases: one that more than one connection opens
 //! (#243), one whose data a released migration does not handle (#246).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -1090,4 +1091,276 @@ fn an_event_is_marked_reverted_with_no_other_column_changed() {
         )
         .unwrap();
     assert_eq!(marked, 2);
+}
+
+/// What a user of the release with schema `version` (3, 10 or 14) could
+/// have in the database: rows in every table of that schema, and every
+/// column with a value in some row, so a copy that leaves one out shows.
+/// The older the schema, the fewer columns: what a later migration added
+/// is filled in apart.
+fn fill_released(conn: &Connection, version: usize) {
+    conn.execute_batch(
+        "INSERT INTO meta(key, value) VALUES ('base_branch', 'main');
+         INSERT INTO branches(name, worktree, state, created_at, resolved_at, start_commit) VALUES
+           ('feature/a', '/repo-a', 'merged', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 'aaa'),
+           ('feature/b', '/repo-b', 'active', '2026-12-03T00:00:00Z', NULL, 'bbb');
+         INSERT INTO sessions(id, external_id, started_at, ended_at, summary, next_step, branch,
+                              worktree, commit_hash, context_epoch, handoff_event) VALUES
+           (1, 'claude-1', '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z', 'Made A', 'Make B',
+            'main', '/repo', 'aaa', 2, 3),
+           (2, 'claude-2', '2026-12-02T00:00:00Z', '2026-12-02T01:00:00Z', 'Made B', 'Make C',
+            'feature/b', '/repo-b', 'bbb', 0, 5),
+           (3, NULL, strftime('%Y-%m-%dT%H:%M:%SZ','now'), NULL, NULL, NULL,
+            'main', '/repo', 'ccc', 0, NULL);
+         INSERT INTO items(id, kind, title, body, status, blocked_reason, priority, parent_id,
+                           archived, permanent, origin_branch, claimed_by, claimed_at,
+                           search_title, search_body, created_at, updated_at, closed_at) VALUES
+           (2, 'task', 'Phase', 'The body', 'open', NULL, 1, NULL, 0, 1, 'main', NULL, NULL,
+            'phase', 'body', '2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z', NULL),
+           (3, 'bug', 'Under it', NULL, 'in_progress', NULL, 0, 2, 0, 0, 'feature/b',
+            'session-3', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'under', NULL,
+            '2026-12-01T00:00:00Z', strftime('%Y-%m-%dT%H:%M:%SZ','now'), NULL),
+           (4, 'debt', 'Waits', NULL, 'blocked', 'the vendor', 3, NULL, 0, 0, NULL, NULL, NULL,
+            'waits', NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:02Z', NULL),
+           (5, 'task', 'Finished', 'Text' || char(10) || 'Done: it', 'done', NULL, 2, NULL, 1, 0,
+            NULL, NULL, NULL, 'finish', 'text done', '2026-12-01T00:00:00Z',
+            '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z'),
+           (6, 'task', 'Finished twice', NULL, 'discarded', NULL, 2, NULL, 0, 0,
+            NULL, NULL, NULL, 'finish twice', NULL, '2026-12-01T00:00:00Z',
+            '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z'),
+           (7, 'note', 'Holds', NULL, 'open', NULL, 2, NULL, 0, 0, NULL, NULL, NULL,
+            'hold', NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL),
+           (8, 'decision', 'Use X', NULL, 'done', NULL, 2, NULL, 1, 0, NULL, NULL, NULL,
+            'use x', NULL, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z',
+            '2026-12-02T00:00:00Z'),
+           (9, 'decision', 'Use Y', NULL, 'done', NULL, 2, NULL, 0, 0, NULL, NULL, NULL,
+            'use y', NULL, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z',
+            '2026-12-02T00:00:00Z');
+         INSERT INTO links(src_id, dst_id, kind, created_at) VALUES
+           (3, 4, 'blocks', '2026-12-01T00:00:00Z'), (2, 7, 'related', '2026-12-01T00:00:01Z'),
+           (8, 9, 'supersedes', '2026-12-01T00:00:02Z'),
+           (6, 5, 'duplicates', '2026-12-01T00:00:03Z');
+         INSERT INTO refs(item_id, kind, value) VALUES
+           (2, 'file', 'src/a.rs'), (2, 'commit', 'aaa'), (3, 'url', 'https://example.com/a');
+         INSERT INTO tags(item_id, name) VALUES (2, 'storage'), (3, 'storage');
+         INSERT INTO rules(id, scope, text, active, always, origin_branch, search_text,
+                           created_at, updated_at) VALUES
+           (1, 'project', 'Always this', 1, 1, 'main', 'always this',
+            '2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z'),
+           (2, 'src/**', 'No longer', 0, 0, NULL, 'no longer',
+            '2026-12-01T00:00:00Z', '2026-12-01T00:00:02Z');
+         INSERT INTO events(id, target_type, target_id, action, field, old_value, new_value,
+                            session_id, branch, at, reverted_at) VALUES
+           (1, 'item', '2', 'create', NULL, NULL, 'Phase', 1, NULL, '2026-12-01T00:00:00Z', NULL),
+           (2, 'link', '3:4:blocks', 'create', NULL, NULL, NULL, 1, NULL,
+            '2026-12-01T00:00:01Z', NULL),
+           (3, 'ref', '2', 'delete', 'file', 'src/old.rs', NULL, 1, NULL,
+            '2026-12-01T00:00:02Z', NULL),
+           (4, 'tag', '2', 'create', NULL, NULL, 'storage', 2, NULL, '2026-12-01T00:00:03Z', NULL),
+           (5, 'item', '3', 'update', 'priority', '2', '0', 2, 'feature/b',
+            '2026-12-01T00:00:04Z', '2026-12-01T00:00:05Z'),
+           (6, 'rule', '1', 'create', NULL, NULL, 'Always this', NULL, NULL,
+            '2026-12-01T00:00:06Z', NULL),
+           (7, 'session', '1', 'update', 'summary', NULL, 'Made A', 1, NULL,
+            '2026-12-01T00:00:07Z', NULL),
+           -- With a gap in the ids: they stay as they were.
+           (20, 'branch', 'feature/a', 'update', 'state', 'active', 'merged', NULL, NULL,
+            '2026-12-02T00:00:00Z', NULL);
+         INSERT INTO injections(id, session_id, origin, target_type, target_id, score, tokens,
+                                at, epoch) VALUES
+           (1, 1, 'start', 'rule', 1, NULL, 10, '2026-12-01T00:00:00Z', 0),
+           (2, 1, 'prompt', 'item', 2, 1.5, 20, '2026-12-01T00:00:01Z', 1),
+           (9, 2, 'pulled', 'session', 1, NULL, 30, '2026-12-02T00:00:00Z', 2),
+           (10, NULL, 'pulled', 'item', 3, NULL, NULL, '2026-12-02T00:00:01Z', 0);",
+    )
+    .unwrap();
+    if version >= 10 {
+        conn.execute_batch(
+            "INSERT INTO meta(key, value) VALUES ('brief', 'What the project is.');
+             UPDATE meta SET value = '3' WHERE key = 'topics_version';
+             INSERT INTO topics(name, description, distinctions, created_at, updated_at) VALUES
+               ('storage', 'What is kept, and in which tables.', 'imported: not about files',
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z');
+             INSERT INTO topic_aliases(alias, topic) VALUES ('database', 'storage');
+             UPDATE sessions SET taken_over_at = '2026-12-02T00:30:00Z', taken_over_by = 2,
+                    context_reset_at = '2026-12-01T00:30:00Z', last_prompt = 'do it',
+                    activity_at = '2026-12-01T00:59:00Z', start_commit = '999',
+                    start_files = 'src/z.rs', files = 'src/a.rs', transcript = '/gone/1.jsonl',
+                    handoff_source = 'model', summarized_at = '2026-12-01T01:00:00Z',
+                    handoff_commit = 'aaa'
+              WHERE id = 1;
+             INSERT INTO refs(item_id, kind, value) VALUES (2, 'image', 'shot.png');
+             INSERT INTO events(id, target_type, target_id, action, field, new_value) VALUES
+               (21, 'topic', 'storage', 'create', NULL, NULL),
+               (22, 'project', 'brief', 'update', 'brief', 'What the project is.');
+             UPDATE injections SET signals = 'cited,text' WHERE id = 2;",
+        )
+        .unwrap();
+    }
+    if version >= 14 {
+        conn.execute_batch(
+            "UPDATE injections SET via = 'UserPromptSubmit', message = 'do it',
+                    text = '#2 Phase', title_only = 1 WHERE id = 2;
+             INSERT INTO injections(id, session_id, origin, target_type, target_id, tokens,
+                                    via, text, piece) VALUES
+               (11, 1, 'stop', 'text', 0, 40, 'Stop', 'Record the session', 'stop');",
+        )
+        .unwrap();
+    }
+}
+
+/// The tables with data of the database, each with its columns: not the
+/// search index, nor the columns it is made of, which nomd writes again.
+fn tables(conn: &Connection) -> Vec<(String, Vec<String>)> {
+    conn.prepare(
+        "SELECT t.name, c.name FROM sqlite_master t JOIN pragma_table_info(t.name) c
+          WHERE t.type = 'table' AND t.name NOT LIKE '%\\_fts%' ESCAPE '\\'
+            AND c.name NOT LIKE 'search\\_%' ESCAPE '\\'
+          ORDER BY t.name, c.cid",
+    )
+    .unwrap()
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    .unwrap()
+    .map(Result::unwrap)
+    .fold(Vec::new(), |mut all, (table, column)| {
+        match all.last_mut() {
+            Some((last, columns)) if *last == table => columns.push(column),
+            _ => all.push((table, vec![column])),
+        }
+        all
+    })
+}
+
+/// Every row of `table`, as text, with only `columns`.
+fn rows(conn: &Connection, table: &str, columns: &[String]) -> BTreeSet<String> {
+    let row: Vec<String> = columns
+        .iter()
+        .map(|c| format!("'{c}=' || quote({c})"))
+        .collect();
+    conn.prepare(&format!("SELECT {} FROM {table}", row.join(" || ' ' || ")))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// #329: the way of who updates a released nomd: v0.1.0 left databases at
+/// schema 3, v0.2.0 at 10 and v0.3.0 at 14. With rows in every table, the
+/// migrations keep each one, in every column it had, but for what 0018
+/// corrects (decisions closed as done), and leave the schema of a new
+/// database, with nothing for `verify` to say. Before, 0006 and 0007
+/// (`events`), 0010 (`refs`), 0014 and 0015 (`injections`), which copy a
+/// table into a new one, only ran in the tests over empty tables.
+#[test]
+fn a_released_database_with_data_keeps_it_all() {
+    let tmp = tempfile::tempdir().unwrap();
+    let new = tmp.path().join("new.db");
+    drop(db::open(&new).unwrap());
+    for released in [3, 10, 14] {
+        let path = tmp.path().join(format!("v{released}")).join("state.db");
+        let files = path.parent().unwrap().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("shot.png"), "image").unwrap();
+        let conn = old_database(&path, released);
+        if released < 11 {
+            // 0001 as v0.1.0 and v0.2.0 had it: the to-do list was `ready`
+            // (0011 renames it).
+            let ready = db::MIGRATIONS[0]
+                .split_once("CREATE VIEW todo AS")
+                .map(|(_, view)| format!("DROP VIEW todo; CREATE VIEW ready AS{view}"))
+                .unwrap();
+            conn.execute_batch(&ready).unwrap();
+        }
+        fill_released(&conn, released);
+        let before: Vec<_> = tables(&conn)
+            .into_iter()
+            .map(|(table, columns)| {
+                for c in &columns {
+                    let filled: bool = conn
+                        .query_row(
+                            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {c} IS NOT NULL)"),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert!(filled, "v{released}: no row fills {table}.{c}");
+                }
+                let rows = rows(&conn, &table, &columns);
+                (table, columns, rows)
+            })
+            .collect();
+        drop(conn);
+
+        let mut s = Store::open(&path, Actor::default()).unwrap();
+        assert_eq!(version(&path), db::schema_version());
+        assert_eq!(schema(&path), schema(&new), "v{released}");
+        for (table, columns, before) in &before {
+            let after = rows(s.connection(), table, columns);
+            let changed: Vec<_> = before.difference(&after).collect();
+            let added: Vec<_> = after.difference(before).collect();
+            match table.as_str() {
+                // #8 and #9, checked below.
+                "items" => {
+                    let is = |row: &str| row.starts_with("id=8 ") || row.starts_with("id=9 ");
+                    assert!(
+                        changed.len() == 2 && changed.iter().all(|r| is(r)),
+                        "v{released}: {changed:#?}"
+                    );
+                    assert!(
+                        added.len() == 2 && added.iter().all(|r| is(r)),
+                        "v{released}: {added:#?}"
+                    );
+                }
+                // The history of that: two of the status, one of `archived`.
+                "events" => {
+                    assert!(changed.is_empty(), "v{released}: {changed:#?}");
+                    assert_eq!(added.len(), 3, "v{released}: {added:#?}");
+                }
+                // What nomd keeps for itself is added.
+                "meta" => assert!(changed.is_empty(), "v{released}: {changed:#?}"),
+                _ => assert!(
+                    changed.is_empty() && added.is_empty(),
+                    "v{released}, {table}: gone {changed:#?}, new {added:#?}"
+                ),
+            }
+        }
+
+        // 0018: what still holds is open again, what is superseded is not.
+        let (holds, superseded) = (s.get_item(8).unwrap(), s.get_item(9).unwrap());
+        assert_eq!((holds.status, holds.archived), (Status::Open, false));
+        assert_eq!(superseded.status, Status::Discarded);
+        assert_eq!(
+            superseded.closed_at.as_deref(),
+            Some("2026-12-02T00:00:00Z")
+        );
+        // 0007: a handoff with a later one was taken over by its session.
+        let taken: Vec<(i64, Option<i64>)> = s
+            .connection()
+            .prepare("SELECT id, taken_over_by FROM sessions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(taken, [(1, Some(2)), (2, None), (3, None)], "v{released}");
+
+        let found = s
+            .verify(
+                None,
+                VerifyOptions {
+                    full: true,
+                    fix: false,
+                },
+            )
+            .unwrap();
+        if released < 6 {
+            // Before the topics (0006) a tag was any word: the person
+            // registers it.
+            assert_eq!(found.len(), 1, "v{released}: {found:#?}");
+            assert_eq!(found[0].check, "topics");
+        } else {
+            assert_eq!(found, [], "v{released}");
+        }
+    }
 }
