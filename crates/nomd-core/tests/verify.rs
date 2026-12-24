@@ -236,6 +236,49 @@ fn each_finding_says_whether_fix_repairs_it() {
     assert!(s.get_session(never).unwrap().unwrap().ended_at.is_some());
 }
 
+/// #585: a repair of several things that fails for one is made for the
+/// others, the finding says of which it failed and why, and a session's
+/// start gives it even when it is only information.
+#[test]
+fn a_repair_that_fails_says_why_and_keeps_no_other_from_being_made() {
+    let mut s = store();
+    let open: Vec<i64> = ["a", "b", "c"]
+        .iter()
+        .map(|id| s.start_session(Some(id)).unwrap())
+        .collect();
+    s.set_session(None);
+    let refused = open[0];
+    sql(
+        &s,
+        &format!(
+            "UPDATE sessions SET started_at = '2020-01-01T00:00:00Z';
+             CREATE TRIGGER refuse_end BEFORE UPDATE OF ended_at ON sessions
+             WHEN NEW.id = {refused} BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ),
+    );
+    let f = s.verify(None, CHECK).unwrap();
+    let found = find(&f, "sessions").unwrap();
+    assert_eq!(found.repair_error, None, "{found:?}");
+    assert!(!found.needs_attention(), "{found:?}");
+
+    let f = s.verify_start().unwrap();
+    let found = find(&f, "sessions").unwrap();
+    assert!(found.fixable && !found.fixed, "{found:?}");
+    let why = found.repair_error.clone().expect("why it failed");
+    assert!(why.starts_with(&format!("{refused}: ")), "{why}");
+    assert!(why.ends_with("refused"), "{why}");
+    assert!(found.needs_attention(), "{found:?}");
+    assert!(
+        found.note().ends_with(&format!("(repair failed: {why})")),
+        "{found:?}"
+    );
+    let ended: Vec<bool> = open
+        .iter()
+        .map(|&id| s.get_session(id).unwrap().unwrap().ended_at.is_some())
+        .collect();
+    assert_eq!(ended, [false, true, true]);
+}
+
 /// Logs a call of session `id` that started `ago` (SQL modifier, such as
 /// `-2 minutes`), as the MCP server does for each tool call.
 fn call(s: &mut Store, id: i64, ago: &str) {

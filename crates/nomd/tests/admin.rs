@@ -233,7 +233,7 @@ fn verify_points_to_fix_only_for_what_it_repairs() {
         "{v}"
     );
 
-    // The repair fails: the line says so and the command fails.
+    // The repair fails: the line says so and why, and the command fails.
     sql(
         "CREATE TRIGGER refuse_merge BEFORE UPDATE OF state ON branches
           WHEN NEW.state = 'merged' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
@@ -245,7 +245,7 @@ fn verify_points_to_fix_only_for_what_it_repairs() {
     );
     assert!(!out.status.success(), "{stdout}");
     assert!(
-        line(&stdout, "feat is merged").ends_with("(repair failed)"),
+        line(&stdout, "feat is merged").ends_with("(repair failed: refused)"),
         "{stdout}"
     );
     assert!(stderr.contains("1 repair(s) failed"), "{stderr}");

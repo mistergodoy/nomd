@@ -29,13 +29,14 @@ pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<(
         return Ok(());
     }
     // What --fix does about each finding (#383): made the repair, failed
-    // at it, or would make it. A finding with no repair has no mark.
+    // at it (and why, #585), or would make it. A finding with no repair
+    // has no mark.
     for f in &findings {
-        let mark = match (f.fixable, f.fixed) {
-            (_, true) => "  (fixed)",
-            (true, false) if fix => "  (repair failed)",
-            (true, false) => "  (fixable)",
-            (false, false) => "",
+        let mark = match (&f.repair_error, f.fixed, f.fixable) {
+            (Some(why), ..) => format!("  (repair failed: {why})"),
+            (None, true, _) => "  (fixed)".to_owned(),
+            (None, false, true) => "  (fixable)".to_owned(),
+            (None, false, false) => String::new(),
         };
         outln!("{:<7} [{}] {}{mark}", f.severity, f.check, f.message);
     }
@@ -46,10 +47,7 @@ pub fn verify(store: &mut Store, cwd: &Path, fix: bool, quick: bool) -> Result<(
         .iter()
         .filter(|f| f.severity == Severity::Error && !f.fixed)
         .count();
-    let failed = findings
-        .iter()
-        .filter(|f| fix && f.fixable && !f.fixed)
-        .count();
+    let failed = findings.iter().filter(|f| f.repair_error.is_some()).count();
     match (errors, failed) {
         (0, 0) => Ok(()),
         (e, 0) => bail!("{e} error(s) found"),
