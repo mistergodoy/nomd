@@ -3,6 +3,7 @@
 //! translation keeps is compared: the headings, list items and table rows,
 //! in order, the commands of the code blocks and the names in inline code.
 //! A paragraph of prose alone, with none of these, is not seen.
+//! The diagrams they show go in pairs, one per language (#669).
 //! What the READMEs say of the MCP tools is read against the server (#396).
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
@@ -118,6 +119,33 @@ fn the_portuguese_readme_follows_the_english_one() {
         en.commands.len() > 50 && en.shape.len() > 100,
         "nothing read"
     );
+}
+
+/// The diagrams (#669): each README shows its own language's, the same ones
+/// in the same order, each a file of the repository, with a text for who does
+/// not see it; no file of `docs/images` is left without a README showing it.
+#[test]
+fn the_readmes_show_the_same_diagrams() {
+    let image = Regex::new(r"!\[([^\]]*)\]\(docs/images/([\w.-]+)\)").unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/images");
+    let shown = |name: &str| -> Vec<String> {
+        image
+            .captures_iter(&read(name))
+            .map(|m| {
+                assert!(m[1].len() > 40, "{name}: {} says too little", &m[2]);
+                m[2].to_owned()
+            })
+            .collect()
+    };
+    let (en, pt) = (shown("README.md"), shown("README.pt-BR.md"));
+    assert!(!en.is_empty(), "nothing read");
+    let translated: Vec<String> = en.iter().map(|f| f.replace(".svg", ".pt-BR.svg")).collect();
+    assert_eq!(translated, pt, "the diagrams of the two READMEs");
+    let files: BTreeSet<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(files, en.into_iter().chain(pt).collect(), "{dir:?}");
 }
 
 /// The answer of `nomd mcp` to `tools/list`.
