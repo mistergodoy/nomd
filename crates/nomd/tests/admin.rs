@@ -753,3 +753,63 @@ fn the_auto_memory_of_the_project_is_copied_into_the_archive() {
     let (_, out) = nomd(d, &["md", "scan"]);
     assert!(out.contains("move 0 file(s) and copy 1 to"), "{out}");
 }
+
+/// #382: `verify` lists an error and fails with code 1.
+#[test]
+fn verify_fails_on_an_error() {
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["add", "Parser"]);
+    ok(d, &["add", "Lexer", "--parent", "1"]);
+    rusqlite::Connection::open(d.join(".git/nomd/state.db"))
+        .unwrap()
+        .execute_batch("UPDATE items SET parent_id = 2 WHERE id = 1")
+        .unwrap();
+    let out = run(d, &["verify"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.starts_with("error   ["), "{stdout}");
+    assert!(stderr.contains("1 error(s) found"), "{stderr}");
+}
+
+/// #382: `backup --keep` keeps that many of the manual backups, the
+/// newest, and `export -o` writes what `export` prints.
+#[test]
+fn backup_keeps_what_it_is_told_and_export_writes_a_file() {
+    let tmp = repo();
+    let d = tmp.path();
+    ok(d, &["add", "Parser"]);
+    let name = |path: &str| {
+        let file = Path::new(path).file_name().unwrap();
+        file.to_str().unwrap().to_owned()
+    };
+    let backup = |keep: &str| {
+        let out = ok(d, &["backup", "--keep", keep]);
+        name(out.trim_end().strip_prefix("backup: ").unwrap())
+    };
+    let kept = || -> std::collections::BTreeSet<String> {
+        ok(d, &["backup", "--list"])
+            .lines()
+            .filter(|l| l.contains("manual-"))
+            .map(|l| name(l.rsplit_once("  ").unwrap().0))
+            .collect()
+    };
+    let first = backup("2");
+    let second = backup("2");
+    assert_eq!(kept(), [first, second.clone()].into());
+    let third = backup("2");
+    assert_eq!(kept(), [second, third].into());
+
+    assert_eq!(
+        ok(d, &["export", "-o", "state.txt"]),
+        "exported to state.txt\n"
+    );
+    let written = std::fs::read_to_string(d.join("state.txt")).unwrap();
+    assert!(written.contains("### #1 Parser"), "{written}");
+    assert_eq!(written, ok(d, &["export"]));
+    let out = run(d, &["export", "-o", "missing/state.txt"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("writing missing/state.txt"), "{err}");
+}

@@ -3043,3 +3043,122 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
     );
     assert!(ok(d, &db, &["show", "2"]).contains("status: open   priority: P1"));
 }
+
+/// #382: the one-line commands say what they did and fail with code 1,
+/// nothing on stdout, when there is nothing to do it to.
+#[test]
+fn one_line_commands_say_what_they_did_or_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    let refused = |args: &[&str], why: &str| {
+        let out = nomd(d, &db, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(err.contains(why), "{args:?}: {err}");
+    };
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Retry uploads"]);
+    ok(d, &db, &["add", "Ship it"]);
+
+    // tag
+    let topic = [
+        "topic",
+        "add",
+        "net",
+        "Uploads, retries and timeouts",
+        "--seen",
+        "1",
+    ];
+    assert!(ok(d, &db, &topic).starts_with("created topic net\n"));
+    let tag = ["tag", "1", "--add", "net"];
+    assert_eq!(ok(d, &db, &tag), "updated #1\n");
+    assert!(ok(d, &db, &["show", "1"]).contains("tags: net"));
+    assert_eq!(ok(d, &db, &tag), "#1: nothing changed\n");
+
+    // topic merge
+    let seen = nomd_core::Store::open_read_only(&db)
+        .unwrap()
+        .list_topics()
+        .unwrap()
+        .0
+        .to_string();
+    let topic = [
+        "topic",
+        "add",
+        "parser",
+        "Tokens, grammar and syntax",
+        "--seen",
+        &seen,
+    ];
+    ok(d, &db, &topic);
+    assert_eq!(
+        ok(d, &db, &["topic", "merge", "net", "parser"]),
+        "merged net into parser (1 item(s) retagged)\n"
+    );
+    assert!(ok(d, &db, &["show", "1"]).contains("tags: parser"));
+
+    // link and unlink
+    assert_eq!(ok(d, &db, &["link", "1", "blocks", "2"]), "#1 blocks #2\n");
+    let unlink = ["unlink", "1", "blocks", "2"];
+    assert_eq!(ok(d, &db, &unlink), "removed #1 blocks #2\n");
+    assert!(!ok(d, &db, &["show", "2"]).contains("blocks"));
+    refused(&unlink, "link 1 blocks 2 does not exist");
+
+    // release
+    ok(d, &db, &["start", "1"]);
+    assert!(ok(d, &db, &["show", "1"]).contains("claimed by:"));
+    assert_eq!(ok(d, &db, &["release", "1"]), "#1 released\n");
+    assert!(!ok(d, &db, &["show", "1"]).contains("claimed by:"));
+    refused(&["release", "1"], "item 1 is not claimed");
+
+    // rule off, on and when
+    ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
+    assert_eq!(ok(d, &db, &["rule", "off", "1"]), "R1 deactivated\n");
+    assert_eq!(ok(d, &db, &["rule", "ls"]), "(no rules)\n");
+    assert!(ok(d, &db, &["rule", "ls", "--all"]).contains("Answer in Portuguese"));
+    assert_eq!(ok(d, &db, &["rule", "on", "1"]), "R1 activated\n");
+    assert!(ok(d, &db, &["rule", "ls"]).contains("Answer in Portuguese"));
+    refused(&["rule", "off", "9"], "rule 9");
+    ok(d, &db, &["rule", "add", "Write the notes by hand"]);
+    assert_eq!(
+        ok(d, &db, &["rule", "when", "2", "--word", "release"]),
+        "R2 comes with: \"release\"\n"
+    );
+    assert_eq!(
+        ok(d, &db, &["rule", "when", "2"]),
+        "R2: no triggers, it comes by search only\n"
+    );
+
+    // handoff --close
+    ok(
+        d,
+        &db,
+        &["handoff", "--summary", "Did the lexer", "--next", "Go on"],
+    );
+    assert!(ok(d, &db, &["handoff"]).contains("Did the lexer"));
+    let close = ["handoff", "--close", "1"];
+    assert_eq!(ok(d, &db, &close), "handoff of session 1 closed\n");
+    assert_eq!(ok(d, &db, &["handoff"]), "(no pending handoff)\n");
+    refused(&close, "the handoff of session 1 was already taken over");
+    refused(&["handoff", "--close", "9"], "session 9 left no handoff");
+
+    // brief
+    assert!(ok(d, &db, &["brief"]).contains("(no brief yet"));
+    let set = ["brief", "--set", "A parser."];
+    assert_eq!(ok(d, &db, &set), "brief updated\n");
+    assert_eq!(ok(d, &db, &set), "brief unchanged\n");
+    assert_eq!(ok(d, &db, &["brief"]), "A parser.\n");
+    assert_eq!(ok(d, &db, &["brief", "--clear"]), "brief cleared\n");
+    assert!(ok(d, &db, &["brief"]).contains("(no brief yet"));
+
+    // reindex: what the index lost is found again.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("UPDATE items SET search_title = '' WHERE id = 2")
+        .unwrap();
+    assert_eq!(ok(d, &db, &["search", "ship"]), "(no matches)\n");
+    assert_eq!(ok(d, &db, &["reindex"]), "search index rebuilt\n");
+    assert!(ok(d, &db, &["search", "ship"]).contains("#2"));
+}

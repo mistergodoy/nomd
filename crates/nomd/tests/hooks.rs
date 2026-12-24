@@ -5274,3 +5274,178 @@ fn hooks_and_commands_go_into_the_sessions_log() {
     );
     assert!(add < created, "{log:#?}");
 }
+
+/// #382: each number of `nomd stats` under its name. A session of the
+/// hooks is given six items, changes one, reads two, and looks up four it
+/// was not given: no two counts are the same, so two fields swapped show.
+#[test]
+fn stats_puts_each_number_under_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let cwd = d.to_str().unwrap();
+    ok(d, &db, &["init"]);
+    assert_eq!(ok(d, &db, &["stats"]), "(no sessions with context yet)\n");
+
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "cc-1", "cwd": cwd, "source": "startup"}),
+    );
+    // After the start, so that it lists none of them.
+    for title in [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliett",
+    ] {
+        ok(d, &db, &["add", title, "--kind", "note"]);
+    }
+    let v = hook(
+        d,
+        &db,
+        "prompt",
+        json!({"session_id": "cc-1", "cwd": cwd, "prompt": "#1 #2 #3 #4 #5 #6"}),
+    );
+    assert!(context(&v).contains("foxtrot"), "{v}");
+    ok_as(d, &db, &["update", "1", "-p", "0"], "cc-1");
+    for id in ["2", "3", "7", "8", "9", "10"] {
+        ok_as(d, &db, &["show", id], "cc-1");
+    }
+    // A subagent's share is said apart.
+    let mut s = Store::open(&db, Actor::default()).unwrap();
+    s.set_session(Some(1));
+    s.set_agent(Some("agent-1".into()));
+    for id in [4, 5] {
+        s.record_pull(id, "MCP show", "the item").unwrap();
+    }
+    let st = s.session_stat(1).unwrap().unwrap();
+    drop(s);
+    let tokens = std::collections::BTreeSet::from([
+        st.start_tokens,
+        st.prompt_tokens,
+        st.pulled_tokens,
+        st.other_tokens,
+    ]);
+    assert_eq!(tokens.len(), 4, "all different: {st:?}");
+
+    std::fs::write(d.join("a.md"), "one two three four five six\n").unwrap();
+    std::fs::write(d.join("b.md"), "one two three\n").unwrap();
+    let args = ["stats", "--baseline", "a.md", "--baseline", "b.md"];
+    let out = ok(d, &db, &args);
+    let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        words(lines[0]),
+        "session started start prompt pulled other prompts items hit read noise miss"
+    );
+    let row = words(lines[1]);
+    assert!(row.starts_with("1 "), "{out}");
+    let numbers = format!(
+        " {} {} {} {} 1 6 1 2 3 4",
+        st.start_tokens, st.prompt_tokens, st.pulled_tokens, st.other_tokens
+    );
+    assert!(row.ends_with(&numbers), "{numbers}\n{out}");
+    let summary = format!(
+        "1 session(s): ~{} tokens of context per session; of 6 items given, 1 changed (17%), \
+         2 read (33%), 3 noise (50%); 4 looked up without being given",
+        st.tokens()
+    );
+    assert!(lines.contains(&summary.as_str()), "{summary}\n{out}");
+    let subagents = format!(
+        "subagents: 1 (not in the numbers above), ~{} tokens, 2 item(s) pulled",
+        st.subagent_tokens
+    );
+    assert!(lines.contains(&subagents.as_str()), "{subagents}\n{out}");
+    assert!(!out.contains("relevance judge"), "{out}");
+
+    let at = lines.iter().position(|l| l.starts_with("signal "));
+    let at = at.unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(words(lines[at]), "signal items hit read noise noise%");
+    assert_eq!(words(lines[at + 1]), "cited 6 1 2 3 50%", "{out}");
+
+    let weight = |name: &str| -> usize {
+        let start = format!("baseline {name}: ~");
+        let line = lines.iter().find_map(|l| l.strip_prefix(&start));
+        let n = line.and_then(|l| l.strip_suffix(" tokens"));
+        n.unwrap_or_else(|| panic!("{name}: {out}"))
+            .parse()
+            .unwrap()
+    };
+    let (a, b) = (weight("a.md"), weight("b.md"));
+    assert!(a > b && b > 0, "{out}");
+    let total = format!("baseline: ~{} tokens loaded every session", a + b);
+    assert!(lines.last().unwrap().starts_with(&total), "{out}");
+
+    let missing = nomd(d, &db, &["stats", "--baseline", "none.md"], "");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("reading none.md"));
+}
+
+/// #382: `nomd context --claim` prints the decisions and notes related to
+/// the item, or says there is none; `--judge off` overrides the judge of
+/// the environment, there and with `--prompt`; and `compare` with no judge
+/// to run says so of both, after the mechanical selection's numbers.
+#[test]
+fn context_for_a_claim_and_with_the_judge_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser de configuração"]);
+    let note = "Parser de configuração em TOML";
+    ok(d, &db, &["add", note, "--kind", "note"]);
+    ok(d, &db, &["add", "Zebra"]);
+    // The judge of the environment would leave everything out.
+    let fake = fake_relevance_claude(d);
+    let args = d.join("args.txt");
+    let env = [
+        ("NOMD_RELEVANCE", "claude"),
+        ("NOMD_JUDGE_CMD", fake.to_str().unwrap()),
+    ];
+    let run = |cmd: &[&str]| -> (String, bool) {
+        let _ = std::fs::remove_file(&args);
+        let out = nomd_env(d, &db, cmd, "", None, &env);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd:?}: {err}");
+        (String::from_utf8(out.stdout).unwrap(), args.exists())
+    };
+    let none = "(no related decision or note)\n";
+
+    let (out, judged) = run(&["context", "--claim", "1"]);
+    assert!(judged && out == none, "{judged} {out}");
+    let (out, judged) = run(&["context", "--claim", "1", "--judge", "off"]);
+    assert!(!judged && out.contains(note), "{judged} {out}");
+    let (out, _) = run(&["context", "--claim", "3", "--judge", "off"]);
+    assert_eq!(out, none);
+    let shown = ok(d, &db, &["show", "1"]);
+    assert!(!shown.contains("claimed by:"), "not claimed: {shown}");
+
+    let prompt = ["context", "--prompt", "parser de configuração", "--judge"];
+    let (out, judged) = run(&[&prompt[..], &["off"]].concat());
+    assert!(!judged && out.contains(note), "{judged} {out}");
+    assert!(out.lines().last().unwrap().starts_with("-- ~"), "{out}");
+
+    let mut cmd = nomd_cmd();
+    for var in [
+        "CLAUDE_CODE_SESSION_ID",
+        "TYPESAFE_API_KEY",
+        "NOMD_JUDGE_CMD",
+    ] {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .env("NOMD_DB", &db)
+        .env("PATH", d)
+        .args([&prompt[..], &["compare"]].concat())
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let out = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with("off "), "{out}");
+    assert!(lines[0].contains(" tokens injected, "), "{out}");
+    assert!(lines[1].starts_with("jev    unavailable: "), "{out}");
+    assert!(lines[2].starts_with("haiku  unavailable: "), "{out}");
+}
