@@ -16,6 +16,8 @@
 //! Stored files are never changed or removed, so an older backup still
 //! points at files that exist.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
@@ -26,6 +28,9 @@ use crate::{Error, Result, Store, db};
 
 /// Largest image taken.
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// First bytes [`kind_of`] needs to tell every kind.
+const HEAD_BYTES: usize = 12;
 
 /// Most characters of the original name kept in the stored one.
 const NAME_CHARS: usize = 40;
@@ -98,6 +103,42 @@ fn slug(name: &str) -> String {
     }
 }
 
+/// The image in `from` (the file `src`, of `len` bytes) and its extension.
+/// A file that is not an image is refused from its first bytes, and one
+/// over [`MAX_BYTES`] before the rest is read (#355). `len` may be wrong (a
+/// pipe, a file still growing), so the reading itself stops at the limit.
+fn read_image(mut from: impl Read, len: u64, src: &Path) -> Result<(Vec<u8>, &'static str)> {
+    let unread = |e| Error::invalid(format!("reading {}: {e}", src.display()));
+    let too_large = |size: String| {
+        Error::invalid(format!(
+            "{} is {size} bytes; images up to {MAX_BYTES} bytes",
+            src.display()
+        ))
+    };
+    let mut bytes = Vec::new();
+    from.by_ref()
+        .take(HEAD_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(unread)?;
+    let ext = kind_of(&bytes).ok_or_else(|| {
+        Error::invalid(format!(
+            "{} is not a PNG, JPEG, GIF or WebP image",
+            src.display()
+        ))
+    })?;
+    if len > MAX_BYTES as u64 {
+        return Err(too_large(len.to_string()));
+    }
+    // One byte past the limit tells a file over it.
+    from.take((MAX_BYTES + 1 - bytes.len()) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(unread)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(too_large(format!("over {MAX_BYTES}")));
+    }
+    Ok((bytes, ext))
+}
+
 impl Store {
     /// Copies the image at `src` into `files/` next to the database and
     /// adds it to item `id` as an `image` reference. Returns the stored
@@ -106,21 +147,10 @@ impl Store {
         get_item(self.connection(), id)?;
         let dir = db::files_dir(self.connection())
             .ok_or_else(|| Error::invalid("an in-memory database has no files"))?;
-        let bytes = std::fs::read(src)
-            .map_err(|e| Error::invalid(format!("reading {}: {e}", src.display())))?;
-        if bytes.len() > MAX_BYTES {
-            return Err(Error::invalid(format!(
-                "{} is {} bytes; images up to {MAX_BYTES} bytes",
-                src.display(),
-                bytes.len()
-            )));
-        }
-        let ext = kind_of(&bytes).ok_or_else(|| {
-            Error::invalid(format!(
-                "{} is not a PNG, JPEG, GIF or WebP image",
-                src.display()
-            ))
-        })?;
+        let unread = |e| Error::invalid(format!("reading {}: {e}", src.display()));
+        let file = File::open(src).map_err(unread)?;
+        let len = file.metadata().map_err(unread)?.len();
+        let (bytes, ext) = read_image(file, len, src)?;
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let name = format!("{:016x}-{}.{ext}", fnv1a(&bytes), slug(stem));
         // As the reference will be, before the file is copied (#325).
@@ -187,6 +217,43 @@ mod tests {
         assert_eq!(kind_of(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
         assert_eq!(kind_of(b"<svg xmlns=..."), None);
         assert_eq!(kind_of(b""), None);
+    }
+
+    /// Reads `from` as a file said to have `len` bytes: the result, and how
+    /// many bytes were read.
+    fn read(from: impl Read, len: u64) -> (Result<(Vec<u8>, &'static str)>, u64) {
+        const ENOUGH: u64 = 4 * MAX_BYTES as u64;
+        let mut from = from.take(ENOUGH);
+        let got = read_image(&mut from, len, Path::new("x"));
+        (got, ENOUGH - from.limit())
+    }
+
+    #[test]
+    fn refused_files_are_not_read_whole() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let endless = || PNG.chain(std::io::repeat(0));
+        let head = HEAD_BYTES as u64;
+        let max = MAX_BYTES as u64;
+
+        // Not an image, whatever its size: only the first bytes.
+        let (got, n) = read(std::io::repeat(0), max * 600);
+        assert!(got.unwrap_err().to_string().contains("not a PNG"));
+        assert_eq!(n, head);
+        // An image over the limit: refused by its size.
+        let (got, n) = read(endless(), max + 1);
+        let err = got.unwrap_err().to_string();
+        assert!(err.contains(&format!("is {} bytes", max + 1)), "{err}");
+        assert_eq!(n, head);
+        // A size that lies: the reading stops past the limit.
+        let (got, n) = read(endless(), 0);
+        let err = got.unwrap_err().to_string();
+        assert!(err.contains(&format!("over {max} bytes")), "{err}");
+        assert_eq!(n, max + 1);
+        // At the limit, and smaller than the first bytes: taken whole.
+        let (got, _) = read(endless().take(max), max);
+        let (bytes, ext) = got.unwrap();
+        assert_eq!((bytes.len(), ext), (MAX_BYTES, "png"));
+        assert_eq!(read(PNG, 8).0.unwrap(), (PNG.to_vec(), "png"));
     }
 
     #[test]
