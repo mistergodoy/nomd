@@ -2595,6 +2595,11 @@ mod tests {
         assert!(many.ends_with(" more: run nomd verify\n"), "{many}");
     }
 
+    /// The most a wait with a deadline (0.3 s in these tests) may take:
+    /// just under the least one without it does, SQLite's busy timeout
+    /// (5 s). A loaded machine went past a limit of 2 s (#755).
+    const UNDER_A_BUSY_TIMEOUT: Duration = Duration::from_millis(4900);
+
     /// #476: a hook waits for the locks on its database no longer than
     /// its deadline ([`DB_WAIT`] from its start, in a hook), opening it and
     /// finding it: here another connection holds it the whole time, and
@@ -2609,7 +2614,7 @@ mod tests {
                 format!("{err:#}").contains("database is locked"),
                 "{what}: {err:#}"
             );
-            assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
 
         // An old database, whose write lock another connection holds, as
@@ -2709,7 +2714,7 @@ mod tests {
                 said.contains("reading the schema version") && said.contains("database is locked"),
                 "{what}: {said}"
             );
-            assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
         let started = Instant::now();
         let Err(err) = open(found(), "s", soon(), false) else {
@@ -2750,13 +2755,13 @@ mod tests {
         let holder = rusqlite::Connection::open(&path).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
         let soon = || Instant::now() + Duration::from_millis(300);
-        let quick = |what: &str, started: Instant, err: anyhow::Error, within: Duration| {
+        let quick = |what: &str, started: Instant, err: anyhow::Error| {
             let took = started.elapsed();
             assert!(
                 format!("{err:#}").contains("database is locked"),
                 "{what}: {err:#}"
             );
-            assert!(took < within, "{what}: {took:?}");
+            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
 
         let place = Place {
@@ -2767,21 +2772,11 @@ mod tests {
         let started = Instant::now();
         let (_, mut store, _) = open(place, "new", soon(), false).unwrap();
         let err = store.open_session(Some("new"), opener).unwrap_err();
-        quick(
-            "the session's creation",
-            started,
-            err.into(),
-            Duration::from_secs(2),
-        );
+        quick("the session's creation", started, err.into());
         assert!(store.attach_session("s").unwrap().is_some());
         let started = Instant::now();
         let err = store.set_turn_open(true).unwrap_err();
-        quick(
-            "the next write",
-            started,
-            err.into(),
-            Duration::from_secs(1),
-        );
+        quick("the next write", started, err.into());
 
         let started = Instant::now();
         let Err(err) = record_call(
@@ -2794,12 +2789,7 @@ mod tests {
         ) else {
             panic!("recorded");
         };
-        quick(
-            "the record of a tool call",
-            started,
-            err,
-            Duration::from_secs(2),
-        );
+        quick("the record of a tool call", started, err);
         holder.execute_batch("ROLLBACK").unwrap();
     }
 

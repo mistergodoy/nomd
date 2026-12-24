@@ -369,36 +369,39 @@ pub(crate) mod tests {
     }
 
     /// #388: the retry gets what the first try left, not the whole limit
-    /// again (1 s + 0.2 s + 2 s before).
+    /// again (3 s + 0.2 s + 8 s then). Seconds of room on each side, for a
+    /// loaded machine (#755).
     #[test]
     fn the_retry_gets_only_what_is_left_of_the_limit() {
         let (url, count) =
-            serve_steps(vec![Step::Answer(Duration::from_secs(1), BUSY), Step::Hang]);
+            serve_steps(vec![Step::Answer(Duration::from_secs(3), BUSY), Step::Hang]);
         let start = Instant::now();
         let e = post_waiting(
             &url,
             "test-key",
             &json!({}),
-            Duration::from_secs(2),
+            Duration::from_secs(8),
             Duration::from_millis(200),
         )
         .unwrap_err();
         let took = start.elapsed();
         assert!(e.starts_with("calling Jev"), "{e}");
         assert_eq!(count.load(Ordering::SeqCst), 2, "tried again");
-        assert!(took < Duration::from_millis(2600), "{took:?}");
+        assert!(took < Duration::from_secs(11), "{took:?}");
     }
 
-    /// #388: no retry when the wait would leave no time for it.
+    /// #388: no retry when the wait would leave no time for it: here what
+    /// the first try left is under twice the wait, and the whole limit is
+    /// over it. The answer has most of the limit to come in (#755).
     #[test]
     fn no_retry_when_the_limit_has_no_room_for_it() {
-        let (url, count) = serve_steps(vec![Step::Answer(Duration::from_millis(1500), BUSY)]);
+        let (url, count) = serve_steps(vec![Step::Answer(Duration::from_secs(1), BUSY)]);
         let e = post_waiting(
             &url,
             "test-key",
             &json!({}),
-            Duration::from_secs(2),
-            Duration::from_millis(400),
+            Duration::from_secs(30),
+            Duration::from_millis(14_800),
         )
         .unwrap_err();
         assert!(e.starts_with("Jev answered 529"), "{e}");
