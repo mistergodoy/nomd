@@ -206,6 +206,8 @@ pub struct Nomd {
     /// which nomd hooks are installed; where an archived markdown file goes
     /// back outside git.
     root: PathBuf,
+    /// The database's file, as [`State::db`].
+    db: PathBuf,
     /// The harness that runs the server (`--harness`): the sessions it
     /// opens are that harness's, and it guesses only among the ones that
     /// harness's hooks opened (#644).
@@ -491,7 +493,7 @@ impl Nomd {
             state: Arc::new(Mutex::new(State {
                 store,
                 owners: Owners::of(&db),
-                db,
+                db: db.clone(),
                 // The store's location was read in `cwd` when it opened.
                 at: cwd.clone(),
                 cwd,
@@ -503,6 +505,7 @@ impl Nomd {
             })),
             instructions,
             root,
+            db,
             harness,
         }
     }
@@ -722,10 +725,16 @@ impl Nomd {
     }
 
     /// `text` with the note the CLI prints when a command trigger needs
-    /// the hook on shell commands and it was not installed in this worktree:
-    /// added now, or how to (#256, #708, [`crate::hook::ensure_shell_hook`]).
-    fn with_hook_note(&self, text: String, triggers: &[nomd_core::RuleTrigger]) -> String {
-        match crate::hook::ensure_shell_hook(&self.root, triggers) {
+    /// the hook on shell commands and it was not installed in `root`, the
+    /// worktree the call comes from ([`Self::root_for`]): added now, or how
+    /// to (#256, #708, [`crate::hook::ensure_shell_hook`]).
+    fn with_hook_note(
+        &self,
+        text: String,
+        root: &Path,
+        triggers: &[nomd_core::RuleTrigger],
+    ) -> String {
+        match crate::hook::ensure_shell_hook(root, &self.db, triggers) {
             Some(note) => format!("{text}\n{note}"),
             None => text,
         }
@@ -2899,11 +2908,12 @@ impl Nomd {
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
         let triggers = rule_triggers(&p.when, &p.when_command);
-        let text = self.with(true, |s| {
+        let (text, root) = self.with(true, |s| {
             let id = s.create_rule_with(&scope, &p.text, p.always, &triggers)?;
-            with_words_note(s, id, format!("created rule R{id}"))
+            let text = with_words_note(s, id, format!("created rule R{id}"))?;
+            Ok((text, self.root_for(s)))
         })?;
-        Ok(self.with_hook_note(text, &triggers))
+        Ok(self.with_hook_note(text, &root, &triggers))
     }
 
     #[tool(
@@ -2954,11 +2964,12 @@ impl Nomd {
             let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
             format!("R{} comes with: {}", p.id, list.join(", "))
         };
-        let text = self.with(true, |s| {
+        let (text, root, firing) = self.with(true, |s| {
             s.set_rule_triggers(p.id, &triggers)?;
-            with_words_note(s, p.id, text)
+            let text = with_words_note(s, p.id, text)?;
+            Ok((text, self.root_for(s), s.active_triggers(p.id)?))
         })?;
-        Ok(self.with_hook_note(text, &triggers))
+        Ok(self.with_hook_note(text, &root, &firing))
     }
 
     #[tool(
@@ -3048,7 +3059,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Deactivate or reactivate a rule (rules are never deleted).",
+        description = "Deactivate or reactivate a rule (rules are never deleted). Reactivating one with command triggers adds the hook they need, as set_rule_triggers does.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -3056,9 +3067,12 @@ impl Nomd {
         )
     )]
     fn set_rule_active(&self, Parameters(p): Parameters<SetRuleActive>) -> ToolResult {
-        self.with(true, |s| s.set_rule_active(p.id, p.active))?;
+        let (root, firing) = self.with(true, |s| {
+            s.set_rule_active(p.id, p.active)?;
+            Ok((self.root_for(s), s.active_triggers(p.id)?))
+        })?;
         let state = if p.active { "activated" } else { "deactivated" };
-        Ok(format!("R{} {state}", p.id))
+        Ok(self.with_hook_note(format!("R{} {state}", p.id), &root, &firing))
     }
 }
 

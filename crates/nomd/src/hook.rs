@@ -2489,12 +2489,31 @@ fn to_exec(hook: &mut serde_json::Value, event: Event) {
     *hook = serde_json::Value::Object(exec);
 }
 
+/// Whether Claude Code runs a group of `matcher` for the tool `name`, or
+/// it is `name` itself (nomd's own `mcp__nomd__.*`): every tool with none,
+/// blank or `*`; the names of a list split by `|` or `,` (`Bash|Monitor`);
+/// a regular expression otherwise.
+fn covers(matcher: Option<&str>, name: &str) -> bool {
+    match matcher {
+        None | Some("" | "*") => true,
+        Some(m) if m == name => true,
+        Some(m)
+            if m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | ',' | '|')) =>
+        {
+            m.split(['|', ',']).any(|n| n.trim() == name)
+        }
+        Some(m) => regex::Regex::new(m).is_ok_and(|r| r.is_match(name)),
+    }
+}
+
 /// Whether a group of a hook group list (`hooks.<Event>`) runs nomd's hook
 /// for `event`, in either form; with `matcher`, a group of that matcher
-/// (the PreToolUse hook has several, #202).
+/// (the PreToolUse hook has several, #202) or of one that takes in what it
+/// names ([`covers`]).
 fn has_command(groups: &[serde_json::Value], event: Event, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
-        (matcher.is_none() || g["matcher"].as_str() == matcher)
+        matcher.is_none_or(|m| covers(g["matcher"].as_str(), m))
             && g["hooks"]
                 .as_array()
                 .is_some_and(|hs| hs.iter().any(|h| form(h, event).is_some()))
@@ -2534,13 +2553,33 @@ pub fn shell_hook_installed(root: &Path) -> bool {
 /// by its own hooks: Codex (#649), ZCode (#652), OpenCode's plugin (#651),
 /// and Claude Code, also named when no harness's hooks are there. In a
 /// project set up for Kimi Code, whose hooks cannot bring a rule before a
-/// command (`kimi.rs`), the note says so.
-pub fn ensure_shell_hook(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Option<String> {
+/// command (`kimi.rs`), the note says so; and in ZCode, where the user
+/// turned that hook off, that it was left so. `db` is the rule's database:
+/// where it is not the one the hooks at `root` open (another, given with
+/// `--db`, which no hook carries), nothing is added, and the note says why.
+pub fn ensure_shell_hook(
+    root: &Path,
+    db: &Path,
+    triggers: &[nomd_core::RuleTrigger],
+) -> Option<String> {
     let command = triggers
         .iter()
         .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)));
     if !command {
         return None;
+    }
+    let theirs = match std::env::var_os(crate::DB_ENV).filter(|v| !v.is_empty()) {
+        Some(set) => Some(PathBuf::from(set)),
+        None => location::find(root).ok().flatten(),
+    };
+    if !theirs.as_deref().is_some_and(|t| same_file(t, db)) {
+        let theirs = theirs.map_or_else(|| "none".to_owned(), |t| t.display().to_string());
+        return Some(format!(
+            "note: this command trigger will not fire in {}: the rule is in {}, and nomd's hooks \
+             there open their own database ({theirs}); no hook was added",
+            root.display(),
+            db.display()
+        ));
     }
     let claude = start_hook_installed(root);
     let codex = crate::codex::start_hook_installed(root);
@@ -2599,7 +2638,11 @@ pub fn ensure_shell_hook(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Op
             ", from a new session on",
         );
     }
-    if zcode && !crate::zcode::shell_hook_installed(root) {
+    let zcode_missing = zcode && !crate::zcode::shell_hook_installed(root);
+    let zcode_off = zcode_missing
+        .then(|| crate::zcode::shell_hook_off(root))
+        .flatten();
+    if zcode_missing && zcode_off.is_none() {
         ensure(
             Harness::ZCode,
             true,
@@ -2621,6 +2664,14 @@ pub fn ensure_shell_hook(root: &Path, triggers: &[nomd_core::RuleTrigger]) -> Op
             "note: this command trigger will not fire: the hook that runs before shell commands \
              is not installed here (a PreToolUse on mcp__nomd__ tools is another hook). Missing: {}",
             missing.join("; ")
+        ));
+    }
+    if let Some(path) = zcode_off {
+        notes.push(format!(
+            "note: in ZCode this command trigger will not fire: the hook that runs before shell \
+             commands is turned off in {} (enabled: false), and nomd left it so; it is the \
+             user's to turn on",
+            path.display()
         ));
     }
     if kimi {

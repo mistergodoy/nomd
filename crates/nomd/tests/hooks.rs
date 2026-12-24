@@ -5294,9 +5294,26 @@ fn a_command_brings_its_rule_before_it_runs() {
         .truncate(2);
     std::fs::write(&settings, old.to_string()).unwrap();
     assert_eq!(shell_groups(), vec![json!("Bash")]);
+    // Not for a rule that is off, until it is on again.
+    ok(d, &db, &["rule", "off", "1"]);
     let out = when(&[]);
+    assert!(!out.contains("note:"), "{out}");
+    assert_eq!(shell_groups(), vec![json!("Bash")]);
+    let out = ok(d, &db, &["rule", "on", "1"]);
     assert!(out.contains("nomd added it"), "{out}");
     assert_eq!(shell_groups(), all);
+    // One group of the user's for the three tools is the hook too.
+    let split = read();
+    let mut joined = split.clone();
+    let groups = joined["hooks"]["PreToolUse"].as_array_mut().unwrap();
+    groups.truncate(2);
+    groups[1]["matcher"] = json!("Bash|PowerShell|Monitor");
+    std::fs::write(&settings, joined.to_string()).unwrap();
+    let out = when(&["--cmd", "gh release*"]);
+    assert!(!out.contains("note:"), "{out}");
+    ok(d, &db, &["init", "--hooks"]);
+    assert_eq!(shell_groups(), vec![json!("Bash|PowerShell|Monitor")]);
+    std::fs::write(&settings, split.to_string()).unwrap();
     ok(d, &db, &["init", "--hooks"]);
     assert_eq!(shell_groups(), all);
 

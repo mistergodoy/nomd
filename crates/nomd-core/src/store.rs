@@ -6866,6 +6866,16 @@ impl Store {
         }))
     }
 
+    /// What brings rule `id` now: its triggers, none while it is inactive.
+    pub fn active_triggers(&self, id: i64) -> Result<Vec<RuleTrigger>> {
+        Ok(self
+            .list_rules(false)?
+            .into_iter()
+            .find(|r| r.id == id)
+            .map(|r| r.triggers)
+            .unwrap_or_default())
+    }
+
     /// Rules, `always` ones first.
     pub fn list_rules(&self, include_inactive: bool) -> Result<Vec<Rule>> {
         let filter = if include_inactive {

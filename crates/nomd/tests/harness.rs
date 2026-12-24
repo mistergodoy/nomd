@@ -600,6 +600,24 @@ fn zcodes_files_hooks_and_server() {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(v["hooks"]["events"]["PreToolUse"][0]["matcher"], "Bash");
 
+    // The user turns that hook off: a new rule, and `init`, leave it so.
+    let mut off = v.clone();
+    off["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["enabled"] = json!(false);
+    std::fs::write(&config, off.to_string()).unwrap();
+    let rule = ["rule", "add", "Push by hand", "--when-cmd", "git push*"];
+    let said = ok(d, &db, &rule, &[]);
+    assert!(
+        said.contains("is turned off in") && !said.contains("nomd added it"),
+        "{said}"
+    );
+    let out = init();
+    assert!(
+        out.contains("nomd's hook of PreToolUse is turned off"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), off.to_string());
+    std::fs::write(&config, v.to_string()).unwrap();
+
     let guide = "memory lives in the nomd database";
     let z = |session: &str, event: &str, name: &str, more: Value| {
         let mut input = json!({"hook_event_name": name, "hookEventName": name,

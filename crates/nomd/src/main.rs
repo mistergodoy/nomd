@@ -992,7 +992,8 @@ enum RuleCommand {
         /// It is matched with each command of a line on its own (`cd x &&
         /// git tag v1` runs `git tag v1`), so one with `&`, `|`, `;`,
         /// braces or parentheses is refused: one pattern per command.
-        /// Then run `nomd init --hooks` for the hook on shell commands.
+        /// The hook on shell commands it needs is added where nomd's hooks
+        /// are installed without it.
         #[arg(long = "when-cmd", value_name = "PATTERN")]
         when_cmd: Vec<String>,
     },
@@ -2621,7 +2622,7 @@ fn dispatch(
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
                 unused_words_note(store, id)?;
-                ensure_shell_hook(&root(), &triggers);
+                ensure_shell_hook(&root(), path, &triggers);
             }
             RuleCommand::Edit {
                 id,
@@ -2661,7 +2662,7 @@ fn dispatch(
                     outln!("R{id} comes with: {}", list.join(", "));
                 }
                 unused_words_note(store, id)?;
-                ensure_shell_hook(&root(), &triggers);
+                ensure_shell_hook(&root(), path, &store.active_triggers(id)?);
             }
             RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
             RuleCommand::Off { id } => {
@@ -2671,6 +2672,7 @@ fn dispatch(
             RuleCommand::On { id } => {
                 store.set_rule_active(id, true)?;
                 outln!("R{id} activated");
+                ensure_shell_hook(&root(), path, &store.active_triggers(id)?);
             }
         },
         Command::Topic { command } => match command {
@@ -3093,8 +3095,8 @@ fn unused_words_note(store: &Store, id: i64) -> Result<()> {
 
 /// A command trigger needs the hook on shell commands: added where nomd's
 /// hooks are, and the note about it ([`hook::ensure_shell_hook`]).
-fn ensure_shell_hook(root: &Path, triggers: &[nomd_core::RuleTrigger]) {
-    if let Some(note) = hook::ensure_shell_hook(root, triggers) {
+fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[nomd_core::RuleTrigger]) {
+    if let Some(note) = hook::ensure_shell_hook(root, db, triggers) {
         outln!("{note}");
     }
 }

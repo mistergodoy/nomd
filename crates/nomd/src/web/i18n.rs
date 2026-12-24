@@ -261,9 +261,9 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "Words of a message that bring it, one per line" => {
             "Palavras de uma mensagem que a trazem, uma por linha"
         }
-        "Shell commands that bring it, one pattern per line (they need the hook that nomd init --hooks installs)" => {
-            "Comandos do shell que a trazem, um padrão por linha (precisam do hook que o \
-             nomd init --hooks instala)"
+        "Shell commands that bring it, one pattern per line (they need the hook on shell commands, which this page does not install: nomd init --hooks does)" => {
+            "Comandos do shell que a trazem, um padrão por linha (precisam do hook dos \
+             comandos do shell, que esta página não instala: o nomd init --hooks instala)"
         }
         "Always: goes into the start of every session" => "Sempre: entra no início de toda sessão",
         "Active" => "Ativa",

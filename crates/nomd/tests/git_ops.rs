@@ -1756,6 +1756,64 @@ fn mcp_writes_take_the_branch_of_the_worktree_the_call_comes_from() {
     assert!(status(&root).starts_with("open"), "{}", status(&root));
 }
 
+/// #708: a command trigger adds the hook on shell commands to the settings
+/// of the worktree the call comes from, not of the one the MCP server
+/// started in; and to none when the rule goes into another database
+/// (`--db`), which no hook opens.
+#[test]
+fn a_command_trigger_adds_the_hook_where_the_call_comes_from() {
+    let tmp = repo();
+    let d = tmp.path();
+    let settings = |root: &Path| root.join(".claude").join("settings.local.json");
+    let start = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "nomd", "args": ["hook", "session-start"]}]}]}})
+    .to_string();
+    let wt = d.join(".claude").join("worktrees").join("feat");
+    git(
+        d,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    for root in [d, wt.as_path()] {
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(settings(root), &start).unwrap();
+    }
+
+    let other = tempfile::tempdir().unwrap();
+    let db = other.path().join("other.db");
+    let db = db.to_str().unwrap();
+    ok(d, &["--db", db, "init"]);
+    let rule = [
+        "--db",
+        db,
+        "rule",
+        "add",
+        "By hand",
+        "--when-cmd",
+        "git tag*",
+    ];
+    let said = ok(d, &rule);
+    assert!(
+        said.contains("will not fire") && said.contains("no hook was added"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(settings(d)).unwrap(), start);
+
+    hook(d, "session-start", "cc-a");
+    let mut mcp = Mcp::start(d, "cc-a");
+    let said = mcp.call_from(
+        &wt,
+        "cc-a",
+        "tu-1",
+        "create_rule",
+        serde_json::json!({"text": "Tag by hand", "when_command": ["git tag*"]}),
+    );
+    mcp.close();
+    assert!(said.contains("nomd added it: Claude Code"), "{said}");
+    assert_eq!(std::fs::read_to_string(settings(d)).unwrap(), start);
+    let there = std::fs::read_to_string(settings(&wt)).unwrap();
+    assert!(there.contains("PowerShell"), "{there}");
+}
+
 /// #261: a session that goes into a repository nested in its project (a
 /// clone in vendor/, with no database of its own) keeps its database: no
 /// warning at every message, the project's commits make its Stop ask,

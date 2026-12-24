@@ -1446,8 +1446,8 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
         t("Words of a message that bring it, one per line"),
         esc(&shown["words"]),
         t(
-            "Shell commands that bring it, one pattern per line (they need the hook that \
-             nomd init --hooks installs)"
+            "Shell commands that bring it, one pattern per line (they need the hook on \
+             shell commands, which this page does not install: nomd init --hooks does)"
         ),
         esc(&shown["commands"]),
         checked(shown["always"] == "1"),

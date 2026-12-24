@@ -74,10 +74,12 @@ fn handler(event: Event) -> Value {
 /// Whether the hook entry `hook` runs nomd's hook for `event`: as argv, or
 /// as a shell command (`type: command`); not one turned off.
 fn runs(hook: &Value, event: Event) -> bool {
+    hook["enabled"] != json!(false) && is_nomds(hook, event)
+}
+
+/// Whether the hook entry `hook` is nomd's for `event`, on or off.
+fn is_nomds(hook: &Value, event: Event) -> bool {
     let words = Harness::ZCode.hook_args(event);
-    if hook["enabled"] == json!(false) {
-        return false;
-    }
     let command = hook["command"].as_str().unwrap_or_default().trim();
     match hook.get("args") {
         Some(args) => command == PROGRAM && *args == json!(words),
@@ -129,6 +131,21 @@ fn missing(groups: &[Value], event: Event) -> Option<Vec<&'static str>> {
     (nomds.is_empty() || !left.is_empty()).then_some(left)
 }
 
+/// Whether the user turned nomd's hook of `event` off in `groups`: it is
+/// there with `enabled: false`, for something it must run for and no other
+/// group runs it for. Theirs to turn on again, not a hook that is missing.
+fn turned_off(groups: &[Value], event: Event) -> bool {
+    let Some(left) = missing(groups, event) else {
+        return false;
+    };
+    groups.iter().any(|g| {
+        g["hooks"].as_array().is_some_and(|hs| {
+            hs.iter()
+                .any(|h| h["enabled"] == json!(false) && is_nomds(h, event))
+        }) && (left.is_empty() || left.iter().any(|n| covers(g["matcher"].as_str(), n)))
+    })
+}
+
 /// What [`merge`] did.
 #[derive(Debug, PartialEq, Eq)]
 struct Merged {
@@ -138,6 +155,8 @@ struct Merged {
     woke: bool,
     /// The user's `hooks.enabled: false`.
     off: bool,
+    /// The events whose hook of nomd's the user turned off, left so.
+    left_off: Vec<&'static str>,
     server: Server,
     changed: bool,
 }
@@ -156,6 +175,7 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
         .values()
         .any(|g| g.as_array().is_some_and(|g| !g.is_empty()));
     let mut added = 0;
+    let mut left_off = Vec::new();
     for event in Harness::ZCode.events() {
         if event == Event::PreToolUse && !shell {
             continue;
@@ -165,6 +185,10 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("its hooks.events.{} is not an array", event.name()))?;
+        if turned_off(groups, event) {
+            left_off.push(event.name());
+            continue;
+        }
         let Some(left) = missing(groups, event) else {
             continue;
         };
@@ -187,6 +211,7 @@ fn merge(value: &mut Value, shell: bool) -> Result<Merged> {
         hooks: added,
         woke: enabled.is_none() && others,
         off: enabled == Some(json!(false)),
+        left_off,
         server,
         changed: added > 0 || enabled.is_none() || server == Server::Added,
     })
@@ -234,6 +259,12 @@ impl Setup {
                  hooks, nomd's included, until you set it to true"
             );
         }
+        if !done.left_off.is_empty() {
+            outln!(
+                "note: nomd's hook of {} is turned off in {path} (enabled: false), and was left so",
+                done.left_off.join(", ")
+            );
+        }
         if done.woke {
             outln!(
                 "note: {path} had hooks but no hooks.enabled, without which ZCode runs none: now \
@@ -263,11 +294,9 @@ impl Setup {
     }
 }
 
-/// Whether ZCode's files run nomd's hook of `event` for the worktree at
-/// `root`: its `.zcode/config.json`, or the user's `~/.zcode/cli/config.json`,
-/// each with `hooks.enabled` true. Whether the user trusted them is not
-/// known: a start that does not run leaves the guide to `todo`.
-fn installed(root: &Path, event: Event) -> bool {
+/// The files ZCode reads hooks from for the worktree at `root`: its
+/// `.zcode/config.json` and the user's `~/.zcode/cli/config.json`.
+fn files(root: &Path) -> impl Iterator<Item = JsonFile> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| {
@@ -276,10 +305,18 @@ fn installed(root: &Path, event: Event) -> bool {
                 .join("cli")
                 .join("config.json")
         });
-    let groups: Vec<Value> = [Some(root.join(CONFIG)), home]
+    [Some(root.join(CONFIG)), home]
         .into_iter()
         .flatten()
         .filter_map(|path| JsonFile::read(path).ok())
+}
+
+/// Whether ZCode's files ([`files`]) run nomd's hook of `event` for the
+/// worktree at `root`, each with `hooks.enabled` true. Whether the user
+/// trusted them is not known: a start that does not run leaves the guide to
+/// `todo`.
+fn installed(root: &Path, event: Event) -> bool {
+    let groups: Vec<Value> = files(root)
         .filter(|f| f.value["hooks"]["enabled"] == json!(true))
         .filter_map(|f| f.value["hooks"]["events"][event.name()].as_array().cloned())
         .flatten()
@@ -296,6 +333,19 @@ pub fn start_hook_installed(root: &Path) -> bool {
 /// Whether nomd's hook before shell commands is (#202).
 pub fn shell_hook_installed(root: &Path) -> bool {
     installed(root, Event::PreToolUse)
+}
+
+/// The file where the user turned that hook off (`enabled: false`), if one
+/// did: it is not added again beside it (#708).
+pub fn shell_hook_off(root: &Path) -> Option<PathBuf> {
+    let event = Event::PreToolUse;
+    files(root)
+        .find(|f| {
+            f.value["hooks"]["events"][event.name()]
+                .as_array()
+                .is_some_and(|groups| turned_off(groups, event))
+        })
+        .map(|f| f.path)
 }
 
 /// Adds that hook alone to the `.zcode/config.json` of the worktree at
@@ -388,6 +438,20 @@ mod tests {
         assert_eq!(file["hooks"]["enabled"], false);
         assert_eq!(file["model"], "glm-5");
         assert_eq!(file["mcp"]["servers"]["nomd"], json!({"command": "other"}));
+
+        // One of nomd's the user turned off is not added again beside it.
+        let mut off = nomds("pre-tool-use");
+        off["enabled"] = json!(false);
+        let groups = |matcher| json!([{"matcher": matcher, "hooks": [off]}]);
+        let mut file =
+            json!({"hooks": {"enabled": true, "events": {"PreToolUse": groups("Bash")}}});
+        let done = merge(&mut file, true).unwrap();
+        assert_eq!((done.hooks, done.left_off), (3, vec!["PreToolUse"]));
+        assert_eq!(file["hooks"]["events"]["PreToolUse"], groups("Bash"));
+        // Off for another tool, it says nothing of the shell's.
+        file["hooks"]["events"]["PreToolUse"] = groups("Edit");
+        let done = merge(&mut file, true).unwrap();
+        assert_eq!((done.hooks, done.left_off), (1, vec![]));
 
         let mut asleep = json!({"hooks": {"events": {"Stop": [{"hooks": [{"command": "x"}]}]}}});
         assert!(merge(&mut asleep, false).unwrap().woke);
