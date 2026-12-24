@@ -141,8 +141,8 @@ and next to every one the session worked in, found from where it is now or not
 (a nested repository with a database of its own that it left, where its MCP
 server stays), so that if it fails before it gets there, whatever of the
 session gets to each database next opens the window there: another of its
-hooks (the message's, the one before nomd's tools or, with rules on commands,
-before shell commands, any other), the MCP server at its next call or the nomd
+hooks (the message's, the one before nomd's tools or before shell commands,
+any other), the MCP server at its next call or the nomd
 the agent runs.
 
 The databases a session worked in are noted outside them, one small file per
@@ -242,10 +242,9 @@ A subagent shares the session and the MCP server with the agent that started
 it, but not its conversation, so each subagent gets whole the items it has not
 seen yet, even if the main conversation has them.
 
-With rules on commands, it also runs before each shell command (the `Bash`,
-`PowerShell` and `Monitor` tools; the first such rule adds this hook to the
-settings, where nomd's hooks are installed): it brings the rules the command triggers,
-and records whose conversation each `nomd` in the command is, so the `nomd` a
+It also runs before each shell command (the `Bash`, `PowerShell` and `Monitor`
+tools), which costs about 21 ms per command on Windows: it brings the rules
+the command triggers, and records whose conversation each `nomd` in the command is, so the `nomd` a
 subagent runs in the shell counts as that subagent's too (its shell knows only
 the session).
 
@@ -658,7 +657,9 @@ between: on Windows, about 50 ms less per hook than through Git Bash. Hooks
 an earlier `init --hooks` wrote as `"command": "nomd hook <event>"` are moved
 to that form, not added twice. If an older Claude Code ignores `args` and
 runs `nomd` alone, nomd takes the event from the hook's input, so the hooks
-still work.
+still work. After updating nomd, run `init --hooks` again in each project: it
+adds the hooks an earlier version did not install, such as the one before
+shell commands.
 
 Claude Code reads MCP servers when a session starts and hooks right away:
 after `claude mcp add`, open a new session to get the tools. Without them the

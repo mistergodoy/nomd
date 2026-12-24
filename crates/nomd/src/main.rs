@@ -1662,7 +1662,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .transpose()?;
         init(&path, &cwd, actor)?;
         // The hook before every shell command only when a rule needs it
-        // (#202).
+        // (#202), but for Claude Code's, always installed (#688).
         let shell =
             || -> Result<bool> { Ok(Store::open_read_only(&path)?.has_command_triggers()?) };
         if let Some(settings) = settings {
@@ -1670,7 +1670,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             // An explicit true in the file is respected: still loaded.
             let memory_off =
                 !keep_auto_memory && settings.value.get("autoMemoryEnabled") != Some(&true.into());
-            install_hooks(settings, !keep_auto_memory, shell()?)?;
+            install_hooks(settings, !keep_auto_memory)?;
             // A note only: the hooks are in, whatever it finds.
             if memory_off
                 && let Ok(Some(note)) = admin::memory_note(&Store::open_read_only(&path)?, &root)
@@ -3187,7 +3187,7 @@ impl LocalSettings {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let value = hook::parse_settings(&raw)
             .with_context(|| format!("{} is not valid JSON", path.display()))?;
-        hook::install(&mut value.clone(), true).with_context(|| path.display().to_string())?;
+        hook::install(&mut value.clone()).with_context(|| path.display().to_string())?;
         Ok((value, raw.starts_with('\u{feff}')))
     }
 }
@@ -3195,7 +3195,7 @@ impl LocalSettings {
 /// Adds the nomd hooks to the worktree's `.claude/settings.local.json`
 /// ([`LocalSettings`]), keeping whatever else is there, and takes out the
 /// handoff skill's file of an earlier nomd.
-fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> Result<()> {
+fn install_hooks(settings: LocalSettings, no_auto_memory: bool) -> Result<()> {
     let LocalSettings {
         root,
         path,
@@ -3203,8 +3203,8 @@ fn install_hooks(settings: LocalSettings, no_auto_memory: bool, shell: bool) -> 
         bom,
     } = settings;
     retire_handoff_skill(&root)?;
-    let hook::Installed { added, converted } = hook::install(&mut settings, shell)
-        .with_context(|| format!("updating {}", path.display()))?;
+    let hook::Installed { added, converted } =
+        hook::install(&mut settings).with_context(|| format!("updating {}", path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
     // database. An explicit value already in the file is respected.
     let memory_off = no_auto_memory

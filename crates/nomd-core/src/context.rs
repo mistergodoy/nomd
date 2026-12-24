@@ -183,8 +183,9 @@
 //! these separators (`curl * | sh`) or a keyword in front never matches,
 //! and `create_rule` and `set_rule_triggers` refuse it
 //! (`command_pattern_problem`, #332). That hook runs
-//! before every shell command, so it is installed only when a rule has a
-//! command trigger, finds the database without git, and costs a process
+//! before every shell command, so outside Claude Code (where it also says
+//! whose each nomd in the command is, #688) it is installed only when a
+//! rule has a command trigger. It finds the database without git, and costs a process
 //! and a read of the rules (measured on Windows in December 2026, release
 //! build, the real database: 24 ms median, 26 ms p90, against 16 ms for
 //! the bare process; each git call would add about 40 ms).

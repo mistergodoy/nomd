@@ -257,8 +257,8 @@ const EVENTS: [(&str, &str); 8] = [
 /// #519: an install in shell form (`"command": "nomd hook <event>"`, what
 /// `init --hooks` wrote before) moves to exec form in place, not beside it:
 /// the two forms are two commands, and Claude Code would run both. Its
-/// other fields and the user's own hooks stay where they were; a group of a
-/// shell tool moves too, though no rule asks for one now.
+/// other fields and the user's own hooks stay where they were; the groups of
+/// the shell tools move too.
 #[test]
 fn an_install_in_shell_form_moves_to_exec_form() {
     let dir = tempfile::tempdir().unwrap();
@@ -275,6 +275,8 @@ fn an_install_in_shell_form_moves_to_exec_form() {
     hooks["PreToolUse"] = json!([
         {"matcher": "mcp__nomd__.*", "hooks": [shell("pre-tool-use")]},
         {"matcher": "Bash", "hooks": [shell("pre-tool-use")]},
+        {"matcher": "PowerShell", "hooks": [shell("pre-tool-use")]},
+        {"matcher": "Monitor", "hooks": [shell("pre-tool-use")]},
     ]);
     let echo = json!({"type": "command", "command": "echo bye"});
     hooks["Stop"] = json!([{"hooks": [echo, shell("stop")]}]);
@@ -285,7 +287,7 @@ fn an_install_in_shell_form_moves_to_exec_form() {
     .unwrap();
 
     let out = ok(d, &db, &["init", "--hooks"]);
-    assert!(out.contains("9 nomd hook(s) moved to exec form"), "{out}");
+    assert!(out.contains("11 nomd hook(s) moved to exec form"), "{out}");
     assert!(!out.contains("hooks installed"), "nothing added: {out}");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     for (event, arg) in EVENTS {
@@ -294,6 +296,8 @@ fn an_install_in_shell_form_moves_to_exec_form() {
             "PreToolUse" => json!([
                 {"matcher": "mcp__nomd__.*", "hooks": [exec(arg)]},
                 {"matcher": "Bash", "hooks": [exec(arg)]},
+                {"matcher": "PowerShell", "hooks": [exec(arg)]},
+                {"matcher": "Monitor", "hooks": [exec(arg)]},
             ]),
             _ => json!([{"hooks": [exec(arg)]}]),
         };
@@ -5205,9 +5209,10 @@ fn an_empty_nomd_db_is_the_default_database() {
 }
 
 /// #202: a rule with a command trigger comes before the agent runs the
-/// command (PreToolUse on shell commands), once per conversation; `init
-/// --hooks` adds the hook on shell commands only once a rule needs it, and
-/// a rule made after it adds it itself (#708).
+/// command (PreToolUse on shell commands), once per conversation. #688:
+/// `init --hooks` installs the hook on shell commands with no such rule,
+/// for the nomd a subagent runs there (#525), and adds it to an install
+/// from before; there, a rule made first adds it itself (#708).
 /// #264: for every tool that runs one (Bash, PowerShell, Monitor), and an
 /// install with only `Bash` gets the others. #458: each tool's command
 /// read as its shell writes it.
@@ -5220,11 +5225,32 @@ fn a_command_brings_its_rule_before_it_runs() {
     ok(d, &db, &["init", "--hooks"]);
     let read =
         || -> Value { serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap() };
-    assert_eq!(
-        read()["hooks"]["PreToolUse"].as_array().unwrap().len(),
-        1,
-        "no rule with a command trigger: no hook before every command"
-    );
+    let shell_groups = || -> Vec<Value> {
+        let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
+        for g in &groups {
+            assert_eq!(g["hooks"][0]["command"], json!("nomd"));
+            assert_eq!(g["hooks"][0]["args"], json!(["hook", "pre-tool-use"]));
+        }
+        groups
+            .into_iter()
+            .skip(1)
+            .map(|g| g["matcher"].clone())
+            .collect()
+    };
+    let all = vec![json!("Bash"), json!("PowerShell"), json!("Monitor")];
+    assert_eq!(shell_groups(), all, "with no rule");
+    // An install from before #688, with no hook on shell commands: `init
+    // --hooks` adds it, and so does a rule made first (below).
+    let mut before = read();
+    before["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    std::fs::write(&settings, before.to_string()).unwrap();
+    let out = ok(d, &db, &["init", "--hooks"]);
+    assert!(out.contains("hooks installed"), "{out}");
+    assert_eq!(shell_groups(), all);
+    std::fs::write(&settings, before.to_string()).unwrap();
 
     // #332: a pattern with a separator would be listed and never match.
     let out = nomd(
@@ -5263,19 +5289,6 @@ fn a_command_brings_its_rule_before_it_runs() {
         "{out}"
     );
     assert!(ok(d, &db, &["rule", "ls"]).contains("comes with: \"release\", `git tag*`"));
-    let shell_groups = || -> Vec<Value> {
-        let groups = read()["hooks"]["PreToolUse"].as_array().unwrap().clone();
-        for g in &groups {
-            assert_eq!(g["hooks"][0]["command"], json!("nomd"));
-            assert_eq!(g["hooks"][0]["args"], json!(["hook", "pre-tool-use"]));
-        }
-        groups
-            .into_iter()
-            .skip(1)
-            .map(|g| g["matcher"].clone())
-            .collect()
-    };
-    let all = vec![json!("Bash"), json!("PowerShell"), json!("Monitor")];
     // The rule added the hook itself (#708).
     assert_eq!(shell_groups(), all);
     ok(d, &db, &["init", "--hooks"]);

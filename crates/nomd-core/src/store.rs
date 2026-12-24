@@ -7011,8 +7011,8 @@ impl Store {
     }
 
     /// Whether an active rule has a command trigger (#202): only then
-    /// does `init --hooks` add the hook that runs before every shell
-    /// command.
+    /// does `init --harness` add the hook that runs before every shell
+    /// command, but for Claude Code, which always gets it (#688).
     pub fn has_command_triggers(&self) -> Result<bool> {
         Ok(self.list_rules(false)?.iter().any(|r| {
             r.triggers

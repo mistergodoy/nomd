@@ -11,8 +11,8 @@
 //! call from the PreToolUse hook, by the call's id (#153); the nomd of a
 //! shell command has no id to look it up by.
 //!
-//! So the hook before each shell command (PreToolUse, installed when a
-//! rule has a command trigger, #202), which Claude Code tells the subagent
+//! So the hook before each shell command (PreToolUse, always installed in
+//! Claude Code, #688; in Codex, when a rule has a command trigger, #202), which Claude Code tells the subagent
 //! that makes the call (`agent_id`), records each command of the line
 //! whose program is nomd ([`Store::record_shell_call`]): a row of
 //! `shell_calls` with its words, written again as the shell that reads it

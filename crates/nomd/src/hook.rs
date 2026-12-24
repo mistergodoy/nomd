@@ -87,8 +87,9 @@
 //!   items the conversation has, with their current state, named instead
 //!   of rebuilt from a delivery and the changes after it (#128, #129).
 //!   Nothing for a session without such items.
-//! - `pre-tool-use` (PreToolUse) on shell commands, installed only when a
-//!   rule has a command trigger: the rules the command about to run
+//! - `pre-tool-use` (PreToolUse) on shell commands, which `init --hooks`
+//!   always installs (#688; in the other harnesses, only once a rule has a
+//!   command trigger): the rules the command about to run
 //!   triggers, as context, once per conversation (#202, [`command_rules`]).
 //!   For every tool of the harness's that runs one
 //!   ([`Harness::shell_tools`]): in Claude Code, Bash, PowerShell (the main
@@ -290,22 +291,17 @@ impl Event {
     }
 
     /// The tools Claude Code runs the hook for, one settings group each
-    /// (the `matcher`); `[None]`: the event has no matcher. `shell`: the
-    /// hook also runs before every shell command (rules with a command
-    /// trigger, #202), one group per tool that runs one
-    /// ([`Harness::shell_tools`]): an install from before #264, with only
-    /// `Bash`, gets the others. Codex's are what its hooks run for, read
-    /// as it reads a matcher (`codex::install_hooks`).
-    pub(crate) fn matchers(self, shell: bool) -> Vec<Option<&'static str>> {
+    /// (the `matcher`); `[None]`: the event has no matcher. PreToolUse
+    /// also runs before every shell command, whatever the rules (#688: the
+    /// nomd a subagent runs there is told apart only by it, #525), one
+    /// group per tool that runs one ([`Harness::shell_tools`]): an install
+    /// from before #264, with only `Bash`, gets the others. Codex's are
+    /// what its hooks run for, read as it reads a matcher
+    /// (`codex::install_hooks`).
+    pub(crate) fn matchers(self) -> Vec<Option<&'static str>> {
         match self {
             Event::PreToolUse => std::iter::once(NOMD_TOOLS)
-                .chain(
-                    Harness::ClaudeCode
-                        .shell_tools()
-                        .iter()
-                        .copied()
-                        .filter(|_| shell),
-                )
+                .chain(Harness::ClaudeCode.shell_tools().iter().copied())
                 .map(Some)
                 .collect(),
             _ => vec![None],
@@ -2532,7 +2528,8 @@ pub fn shell_hook_installed(root: &Path) -> bool {
 
 /// What a rule's new triggers need when one of them is a shell command: the
 /// hook on shell commands, which `init` installs only once a rule has a
-/// command trigger (#202). In the usual order (hooks first, rule later) the
+/// command trigger (#202), but for Claude Code, where an install from
+/// before #688 may lack it. In the usual order (hooks first, rule later) the
 /// trigger would never fire, so where a harness's nomd hooks run for the
 /// worktree at `root` without that one, it is added here (#708), alone.
 /// The answer is the note that says so, or, where it was not added (no
@@ -2801,11 +2798,12 @@ fn group(event: Event, matcher: Option<&str>) -> serde_json::Value {
 /// form in place, not beside it: the two forms are two commands, and
 /// Claude Code would run both. Other hooks are kept.
 ///
-/// `shell`: also the PreToolUse hook on shell commands, for the rules
-/// with a command trigger (#202, [`Harness::shell_tools`]); without them, no
-/// process runs before every shell command. The events are Claude Code's
+/// The PreToolUse hook on shell commands ([`Harness::shell_tools`]) is one
+/// of them whether or not a rule has a command trigger (#202): it also says
+/// which conversation runs each nomd (#525). The owner chose that over its
+/// cost, about 21 ms per command (#688). The events are Claude Code's
 /// ([`Harness::events`]): all of them.
-pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installed> {
+pub fn install(settings: &mut serde_json::Value) -> Result<Installed> {
     let hooks = settings_hooks(settings)?;
     let mut done = Installed::default();
     for event in Harness::ClaudeCode.events() {
@@ -2821,7 +2819,7 @@ pub fn install(settings: &mut serde_json::Value, shell: bool) -> Result<Installe
                 done.converted += 1;
             }
         }
-        for matcher in event.matchers(shell) {
+        for matcher in event.matchers() {
             if has_command(groups, event, matcher) {
                 continue;
             }

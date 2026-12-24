@@ -3798,8 +3798,8 @@ fn a_command_trigger_adds_the_hook_on_shell_commands() {
     c.close();
 }
 
-/// #256: a command trigger needs the hook on shell commands, which `init
-/// --hooks` adds only once a rule has one (#202). Where nomd's start hook is
+/// #256: a command trigger needs the hook on shell commands, which an
+/// install from before #688 lacks if no rule had one (#202). Where nomd's start hook is
 /// not installed, nothing is added to the settings (#708). Without it (or with it
 /// on Bash only, #264), create_rule and set_rule_triggers say so, in the
 /// CLI's words; with it, or with words only, nothing is added.
@@ -3810,7 +3810,7 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
     drop(Store::open(&db, Actor::default()).unwrap());
     let settings = dir.path().join(".claude").join("settings.local.json");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    // What `init --hooks` writes before any rule has a command trigger.
+    // What `init --hooks` wrote before #688 with no rule on commands.
     let pre_tool_use = |groups: Value| {
         std::fs::write(
             &settings,
