@@ -2768,10 +2768,12 @@ fn dispatch(
         Command::Brief { set, file, clear } => {
             let text = match (set, file) {
                 (Some(t), _) => Some(t),
-                (None, Some(f)) => Some(
-                    std::fs::read_to_string(&f)
-                        .with_context(|| format!("reading {}", f.display()))?,
-                ),
+                (None, Some(f)) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?;
+                    // Not whitespace to the trim of what it becomes (#475).
+                    Some(nomd_core::import::strip_bom(&text).to_owned())
+                }
                 (None, None) if clear => Some(String::new()),
                 (None, None) => None,
             };
@@ -2797,10 +2799,12 @@ fn dispatch(
         Command::Objective { set, file, clear } => {
             let text = match (set, file) {
                 (Some(t), _) => Some(t),
-                (None, Some(f)) => Some(
-                    std::fs::read_to_string(&f)
-                        .with_context(|| format!("reading {}", f.display()))?,
-                ),
+                (None, Some(f)) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?;
+                    // Not whitespace to the trim of what it becomes (#475).
+                    Some(nomd_core::import::strip_bom(&text).to_owned())
+                }
                 (None, None) if clear => Some(String::new()),
                 (None, None) => None,
             };

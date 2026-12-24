@@ -220,7 +220,7 @@ const UNDER_MIN: usize = 40;
 /// (U+FEFF: the Notepad of older Windows, `Out-File -Encoding utf8` in
 /// PowerShell 5.1). It is not whitespace to `trim`, so left there it
 /// hides the first heading or bullet of the file (#275).
-pub(crate) fn strip_bom(text: &str) -> &str {
+pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 

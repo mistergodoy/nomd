@@ -3161,6 +3161,10 @@ fn one_line_commands_say_what_they_did_or_fail() {
     assert_eq!(ok(d, &db, &set), "brief updated\n");
     assert_eq!(ok(d, &db, &set), "brief unchanged\n");
     assert_eq!(ok(d, &db, &["brief"]), "A parser.\n");
+    // A file saved with a byte order mark (#475): the same text.
+    std::fs::write(d.join("brief.md"), "\u{feff}\r\n\r\nA parser.\r\n").unwrap();
+    let file = ["brief", "--file", "brief.md"];
+    assert_eq!(ok(d, &db, &file), "brief unchanged\n");
     assert_eq!(ok(d, &db, &["brief", "--clear"]), "brief cleared\n");
     assert!(ok(d, &db, &["brief"]).contains("(no brief yet"));
 
