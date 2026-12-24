@@ -181,6 +181,15 @@ fn attached_images_show_on_the_item_page() {
     // Nothing outside files/, nothing not attached.
     assert!(get(port, "/files/..%2Fstate.db").starts_with("HTTP/1.1 404"));
     assert!(get(port, "/files/0000000000000000-other.png").starts_with("HTTP/1.1 404"));
+    // Gone from files/: 404. There and not readable (a directory in its
+    // place): 500, not "no such image" (#409).
+    let file = d.join("files").join(&name);
+    std::fs::remove_file(&file).unwrap();
+    assert!(get(port, &format!("/files/{name}")).starts_with("HTTP/1.1 404"));
+    std::fs::create_dir(&file).unwrap();
+    let out = get(port, &format!("/files/{name}"));
+    assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+    assert!(out.contains("reading the image"), "{out}");
 }
 
 /// Past its limit the request is refused (#401): headers past 16 KiB with

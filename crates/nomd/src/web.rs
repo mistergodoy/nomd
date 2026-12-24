@@ -727,23 +727,31 @@ impl Page {
 }
 
 /// `/files/<name>`: an image attached to some item. Any other name, or a
-/// file gone from `files/`, is 404.
+/// file gone from `files/`, is 404; a database that cannot say, or a file
+/// that is there and cannot be read, is 500 and a line on the terminal
+/// (#409).
 fn image(store: &Store, name: &str) -> Page {
-    let found = store
-        .image_path(name)
-        .ok()
-        .flatten()
-        .zip(images::mime(name))
-        .and_then(|(path, mime)| std::fs::read(path).ok().map(|b| (b, mime)));
-    match found {
-        Some((bytes, mime)) => Page {
+    let failed = |why: String| {
+        eprintln!("nomd web: /files/{name}: {why}");
+        Page::plain(500, &why)
+    };
+    let found = match store.image_path(name) {
+        Ok(found) => found.zip(images::mime(name)),
+        Err(e) => return failed(e.to_string()),
+    };
+    let Some((path, mime)) = found else {
+        return Page::plain(404, "no such image");
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => Page {
             status: 200,
             content_type: mime,
             body: String::new(),
             image: Some(bytes),
             location: None,
         },
-        None => Page::plain(404, "no such image"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Page::plain(404, "no such image"),
+        Err(e) => failed(format!("reading the image: {e}")),
     }
 }
 
