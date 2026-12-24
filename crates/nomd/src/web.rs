@@ -205,7 +205,8 @@ struct Headers {
     origin: Option<String>,
     fetch_site: Option<String>,
     content_type: Option<String>,
-    content_length: Option<u64>,
+    /// As it was sent: [`body_len`] reads it.
+    content_length: Option<String>,
 }
 
 fn handle(
@@ -217,24 +218,31 @@ fn handle(
     stream.set_write_timeout(Some(TIMEOUT))?;
     let until = Instant::now() + TIMEOUT;
     let mut reader = BufReader::new(Read::take(Until { stream, until }, MAX_REQUEST));
-    let (request_line, h) = match read_head(&mut reader)? {
-        Received::Whole(head) => head,
+    let mut request_line = Vec::new();
+    let received = read_head(&mut reader, &mut request_line)?;
+    // A refusal answers a HEAD with its headers alone too (#618).
+    let head = request_line.starts_with(b"HEAD ");
+    let h = match received {
+        Received::Whole(h) => h,
         Received::Nothing => return Ok(()), // opened and closed without a request
-        Received::Cut => return write_page(stream, &Page::plain(400, CUT), false),
-        Received::TooLarge => return refuse(stream, Page::plain(431, HEADERS_TOO_LARGE)),
+        Received::Cut => return write_page(stream, &Page::plain(400, CUT), head),
+        Received::TooLarge => return refuse(stream, &Page::plain(431, HEADERS_TOO_LARGE), head),
     };
     // Not knowing the method, a body may still be coming.
     let Ok(request_line) = String::from_utf8(request_line) else {
-        return refuse(stream, Page::plain(400, NOT_UTF8));
+        return refuse(stream, &Page::plain(400, NOT_UTF8), head);
     };
     let lock = || store.lock().unwrap_or_else(|p| p.into_inner());
     let (page, head) = if request_line.starts_with("POST ") {
-        let body = match read_body(&mut reader, h.content_length.unwrap_or(0))? {
+        let Some(len) = body_len(h.content_length.as_deref()) else {
+            return refuse(stream, &Page::plain(400, BAD_LENGTH), false);
+        };
+        let body = match read_body(&mut reader, len)? {
             Received::Whole(body) => body,
             Received::Nothing | Received::Cut => {
                 return write_page(stream, &Page::plain(400, CUT), false);
             }
-            Received::TooLarge => return refuse(stream, Page::plain(413, BODY_TOO_LARGE)),
+            Received::TooLarge => return refuse(stream, &Page::plain(413, BODY_TOO_LARGE), false),
         };
         let body = String::from_utf8_lossy(&body);
         let page = post(&request_line, &h, &body, port, lock, || writes.open());
@@ -249,6 +257,7 @@ const CUT: &str = "the request ended before it was whole";
 const HEADERS_TOO_LARGE: &str = "the request's headers pass 16 KiB (cookies set by other servers \
                                  on localhost count: a cookie is sent to every port)";
 const BODY_TOO_LARGE: &str = "the form passes 256 KiB";
+const BAD_LENGTH: &str = "the Content-Length is not a number";
 const NOT_UTF8: &str = "the request line is not UTF-8 (a link's address goes percent-encoded)";
 
 /// What came of reading a request, or the body of one.
@@ -268,7 +277,8 @@ enum Received<T> {
 
 /// The request line and the headers, up to the blank line after them, out
 /// of what is left of [`MAX_REQUEST`] in `reader`. Running out of it is
-/// [`Received::TooLarge`], not the end of the headers (#401).
+/// [`Received::TooLarge`], not the end of the headers (#401). The request
+/// line goes in `request_line`, what came of it when it is refused too.
 ///
 /// Lines are read as bytes (#402): a header is bytes, and one this server
 /// does not read (a cookie in Latin-1 that another server on localhost
@@ -278,7 +288,8 @@ enum Received<T> {
 /// this machine's (403).
 fn read_head<R: Read>(
     reader: &mut BufReader<Take<R>>,
-) -> std::io::Result<Received<(Vec<u8>, Headers)>> {
+    request_line: &mut Vec<u8>,
+) -> std::io::Result<Received<Headers>> {
     // A line with no line break: the reader came to its end.
     let ended = |reader: &BufReader<Take<R>>| {
         if reader.get_ref().limit() == 0 {
@@ -287,8 +298,7 @@ fn read_head<R: Read>(
             Received::Cut
         }
     };
-    let mut request_line = Vec::new();
-    if let Err(e) = reader.read_until(b'\n', &mut request_line) {
+    if let Err(e) = reader.read_until(b'\n', request_line) {
         // Silent until the deadline, not a byte sent: a connection opened
         // ahead and not used, as one that closes (#403). A request begun
         // and not ended in time is still an error.
@@ -312,7 +322,7 @@ fn read_head<R: Read>(
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end();
         if line.is_empty() {
-            return Ok(Received::Whole((request_line, h)));
+            return Ok(Received::Whole(h));
         }
         if let Some((name, value)) = line.split_once(':') {
             let value = Some(value.trim().to_owned());
@@ -321,11 +331,21 @@ fn read_head<R: Read>(
                 "origin" => h.origin = value,
                 "sec-fetch-site" => h.fetch_site = value,
                 "content-type" => h.content_type = value,
-                "content-length" => h.content_length = value.and_then(|v| v.parse().ok()),
+                "content-length" => h.content_length = value,
                 _ => {}
             }
         }
     }
+}
+
+/// The bytes of body a `Content-Length` says: none without one, and `None`
+/// when it is not a number (#618: it was read as no body, and the form
+/// came empty). A number past `u64` is the largest one: too large.
+fn body_len(content_length: Option<&str>) -> Option<u64> {
+    let Some(v) = content_length else {
+        return Some(0);
+    };
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse().unwrap_or(u64::MAX))
 }
 
 /// A form's body of `len` bytes, up to [`MAX_FORM`] (#667), a limit of
@@ -385,9 +405,9 @@ impl Read for Until<'_> {
 }
 
 /// Refuses a request whose rest is still coming: the answer, then
-/// [`linger`].
-fn refuse(stream: &TcpStream, page: Page) -> std::io::Result<()> {
-    write_page(stream, &page, false)?;
+/// [`linger`]. `head`: headers only.
+fn refuse(stream: &TcpStream, page: &Page, head: bool) -> std::io::Result<()> {
+    write_page(stream, page, head)?;
     linger(stream);
     Ok(())
 }
@@ -7439,7 +7459,13 @@ mod tests {
         let max = MAX_REQUEST as usize;
         let head = |raw: &str| {
             let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
-            read_head(&mut r).unwrap()
+            let mut line = Vec::new();
+            match read_head(&mut r, &mut line).unwrap() {
+                Received::Whole(h) => Received::Whole((line, h)),
+                Received::Nothing => Received::Nothing,
+                Received::Cut => Received::Cut,
+                Received::TooLarge => Received::TooLarge,
+            }
         };
         let host = "Host: 127.0.0.1:7700\r\n";
         let ok = format!("GET /todo HTTP/1.1\r\n{host}\r\n");
@@ -7478,7 +7504,7 @@ mod tests {
         // whole or cut, and never past what it says it is.
         let form = |raw: &str, len: u64| {
             let mut r = BufReader::new(Read::take(raw.as_bytes(), MAX_REQUEST));
-            let Received::Whole(_) = read_head(&mut r).unwrap() else {
+            let Received::Whole(_) = read_head(&mut r, &mut Vec::new()).unwrap() else {
                 panic!("{raw}")
             };
             read_body(&mut r, len).unwrap()
@@ -7501,8 +7527,9 @@ mod tests {
     fn bytes_that_are_not_utf8_are_read() {
         let head = |raw: &[u8]| {
             let mut r = BufReader::new(Read::take(raw, MAX_REQUEST));
-            match read_head(&mut r).unwrap() {
-                Received::Whole(head) => head,
+            let mut line = Vec::new();
+            match read_head(&mut r, &mut line).unwrap() {
+                Received::Whole(h) => (line, h),
                 other => panic!("{other:?}"),
             }
         };
@@ -7547,7 +7574,7 @@ mod tests {
             },
             MAX_REQUEST,
         ));
-        let err = read_head(&mut r).unwrap_err();
+        let err = read_head(&mut r, &mut Vec::new()).unwrap_err();
         let took = start.elapsed();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
         assert!(
@@ -7586,7 +7613,7 @@ mod tests {
                 },
                 MAX_REQUEST,
             ));
-            let got = read_head(&mut r);
+            let got = read_head(&mut r, &mut Vec::new());
             assert!(start.elapsed() >= Duration::from_millis(300));
             drop(done);
             client.join().unwrap();
@@ -7595,6 +7622,25 @@ mod tests {
         assert!(matches!(read(b""), Ok(Received::Nothing)));
         let err = read(b"GET / HT").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+    }
+
+    /// A `Content-Length` that is no number is told from one that is not
+    /// there (#618), and one no `u64` holds is too large, not nothing.
+    #[test]
+    fn a_content_length_is_a_number_or_refused() {
+        for (sent, len) in [
+            (None, Some(0)),
+            (Some("0"), Some(0)),
+            (Some("13"), Some(13)),
+            (Some("99999999999999999999999"), Some(u64::MAX)),
+            (Some(""), None),
+            (Some("+5"), None),
+            (Some("-1"), None),
+            (Some("1\u{fffd}"), None),
+            (Some("5, 5"), None),
+        ] {
+            assert_eq!(body_len(sent), len, "{sent:?}");
+        }
     }
 
     /// The names of this machine, any case, on this port; on port 80 a

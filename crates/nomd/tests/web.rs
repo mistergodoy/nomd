@@ -290,6 +290,34 @@ fn requests_past_their_limit_are_refused_whole() {
         "{large}"
     );
     assert!(large.ends_with("the form passes 256 KiB\n"), "{large}");
+    // A length past what a number holds is too large, and one that is no
+    // number is refused, not read as an empty form (#618).
+    for (length, answer) in [
+        (
+            "99999999999999999999999",
+            "HTTP/1.1 413 Content Too Large\r\n",
+        ),
+        ("12x", "HTTP/1.1 400 Bad Request\r\n"),
+    ] {
+        let out = request(
+            port,
+            &format!(
+                "POST /owner HTTP/1.1\r\n{host}Content-Length: {length}\r\n\r\n{}",
+                "a".repeat(100_000)
+            ),
+        );
+        assert!(out.starts_with(answer), "{out}");
+    }
+    // A HEAD is refused with the headers alone (#618).
+    let head = request(
+        port,
+        &format!(
+            "HEAD /todo HTTP/1.1\r\n{host}Cookie: {}\r\n\r\n",
+            "a".repeat(40_000)
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 431 "), "{head}");
+    assert!(head.ends_with("\r\n\r\n"), "{head}");
     // The headers' end not sent before the client stops: 400.
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.write_all(format!("GET /todo HTTP/1.1\r\n{host}").as_bytes())
