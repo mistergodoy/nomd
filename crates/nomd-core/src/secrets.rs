@@ -3801,6 +3801,11 @@ mod tests {
                 format!("PRIVATE_KEY={pk}"),
             ),
             (pem(r"\r\n"), pk.to_string()),
+            // Real CRLF breaks, at the margin (#364).
+            (
+                format!("key:\r\n{}\r\nend", pem("\r\n")),
+                format!("key:\r\n{pk}\r\nend"),
+            ),
             // A JSON string inside another doubles the backslashes.
             (
                 format!(r#""{{\"private_key\": \"{}\\n\"}}""#, pem(r"\\n")),
@@ -6619,6 +6624,27 @@ mod tests {
             assert!(scan(&mask(&text)).is_empty(), "{text}");
             assert!(refuse("the body", &text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_key_is_apart_from_what_delimits_it_and_from_accented_text() {
+        // #364: each delimiter of a word, with letters of more than one
+        // byte around it: the mask takes the key and nothing else.
+        let gh = "[secret: a GitHub token]";
+        for d in "\"'`()<>[]{},;| \t\n\r\u{a0}\u{3000}".chars() {
+            let text = format!("não é{d}{GH}{d}ção");
+            assert_eq!(mask(&text), format!("não é{d}{gh}{d}ção"), "{d:?}");
+        }
+        // A value with accents is whole, and so is the text around it.
+        let a = "[secret: a password or token assigned to a name]";
+        assert_eq!(
+            mask("a conexão usa senha=coração22 até amanhã"),
+            format!("a conexão usa senha={a} até amanhã")
+        );
+        assert_eq!(
+            mask("vá em https://joão:coração22@bd.example.com/é"),
+            "vá em https://joão:[secret: a password in a URL]@bd.example.com/é"
+        );
     }
 
     #[test]

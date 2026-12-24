@@ -926,7 +926,7 @@ fn a_reference_stored_with_a_secret_is_found_and_comes_off() {
         .collect();
     assert_eq!(refs.len(), 2);
     assert_eq!(
-        nomd_core::render::changes(&d.item, &d.item.created_at, &refs, None),
+        nomd_core::render::changes(&d.item, &d.item.created_at, &refs),
         None
     );
 
@@ -1080,7 +1080,7 @@ fn the_history_masks_a_reference_read_from_its_target() {
         .filter(|e| e.target_type == "ref" && e.action == "delete")
         .collect();
     let since = d.item.created_at.clone();
-    let changed = changes(&d.item, &since, &removed, None).unwrap();
+    let changed = changes(&d.item, &since, &removed).unwrap();
     assert!(!leaks(&changed), "{changed}");
     assert!(
         changed.contains("-url:https://example.com/two?password=[secret: "),

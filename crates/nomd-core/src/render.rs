@@ -464,9 +464,8 @@ type FieldChange = (String, Option<String>, Option<String>, Option<i64>);
 /// out): each field from its first old value to its last new one, the body
 /// as a line diff (or whole, when the diff would be longer), and the tags,
 /// files and links added or removed. `None` when nothing changed in the end
-/// (a change and its undo). `body_max` cuts the body part, for a message's
-/// context.
-pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>) -> Option<String> {
+/// (a change and its undo).
+pub fn changes(i: &Item, since: &str, events: &[Event]) -> Option<String> {
     let id = i.id.to_string();
     // Fields: first old, last new, and who changed it last.
     let mut fields: Vec<FieldChange> = Vec::new();
@@ -536,13 +535,6 @@ pub fn changes(i: &Item, since: &str, events: &[Event], body_max: Option<usize>)
         let by = session.map(|s| format!(" (s{s})")).unwrap_or_default();
         if field == "body" {
             let body = body_change(old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""));
-            let body = match body_max {
-                Some(max) => match body.char_indices().nth(max) {
-                    Some((end, _)) => format!("{} …", &body[..end]),
-                    None => body,
-                },
-                None => body,
-            };
             lines.push(format!("  body{by}:\n{body}"));
         } else {
             lines.push(format!(

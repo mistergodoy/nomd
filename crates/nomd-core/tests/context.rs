@@ -1709,6 +1709,75 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     );
 }
 
+/// #364: a body with little left of the old one comes whole, not as a
+/// diff; the tags and files, as what was added and taken off, but one
+/// added and taken off again.
+#[test]
+fn a_rewritten_body_and_the_tags_and_files_come_as_changes() {
+    use nomd_core::render::History;
+    let mut s = store();
+    for (name, description) in [
+        ("parser", "Lexer, parser and syntax errors of the input"),
+        ("cli", "Command line flags, exit codes and terminal output"),
+        ("backup", "Copies of the database and how to restore them"),
+    ] {
+        let seen = s.list_topics().unwrap().0;
+        s.create_topic(
+            nomd_core::topics::NewTopic {
+                name: name.into(),
+                description: description.into(),
+                seen_version: Some(seen),
+                ..Default::default()
+            },
+            &nomd_core::topics::NoJudge,
+        )
+        .unwrap();
+    }
+    let id = item(
+        &mut s,
+        Kind::Task,
+        "Retry the upload",
+        Some("first old line\nsecond old line\nthird old line"),
+        &["src/old.rs"],
+    );
+    s.add_tag(id, "parser").unwrap();
+    s.start_session(Some("a")).unwrap();
+    let text = s.show_text(id, History::Hidden, false).unwrap();
+    s.record_pull(id, "MCP show", &text).unwrap();
+    age_injections(&s);
+
+    s.start_session(Some("b")).unwrap();
+    let b = s.actor().session_id.unwrap();
+    s.update_item(
+        id,
+        ItemPatch {
+            body: Some(Some("All new.\nIn two lines.".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.add_tag(id, "cli").unwrap();
+    s.remove_tag(id, "parser").unwrap();
+    s.add_tag(id, "backup").unwrap();
+    s.remove_tag(id, "backup").unwrap();
+    s.add_ref(id, RefKind::File, "src/new.rs").unwrap();
+    s.remove_ref(id, RefKind::File, "src/old.rs").unwrap();
+
+    s.start_session(Some("a")).unwrap();
+    let changes = s.show_text(id, History::Hidden, false).unwrap();
+    let (_, after) = changes.split_once("as you have it:\n").unwrap();
+    let want = [
+        &format!("  body (s{b}):"),
+        "    (rewritten; the new body:)",
+        "    All new.",
+        "    In two lines.",
+        "  tags: +cli, -parser",
+        "  files: +file:src/new.rs, -file:src/old.rs",
+        "",
+    ];
+    assert_eq!(after, want.join("\n"));
+}
+
 /// What came before a delivery goes by event id, not by time: a change
 /// made in the same second as the delivery is still seen as after it, and
 /// what was written before a compaction in the same second as before it.

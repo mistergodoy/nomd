@@ -2316,7 +2316,7 @@ impl Store {
             return Ok(render::detail(&d));
         };
         let events = self.item_events_since(id, &since, seen)?;
-        Ok(render::changes(&d.item, &since, &events, None)
+        Ok(render::changes(&d.item, &since, &events)
             .unwrap_or_else(|| render::unchanged(&d.item, &since))
             + "\n")
     }
@@ -3024,7 +3024,7 @@ impl Store {
                 Some((since, seen)) => {
                     let events = self.item_events_since(id, &since, seen)?;
                     // The new body whole, as the first one came (#174).
-                    match render::changes(i, &since, &events, None) {
+                    match render::changes(i, &since, &events) {
                         Some(changes) => changes,
                         None => continue,
                     }
