@@ -7597,6 +7597,33 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     }
 
+    /// The names of this machine, any case, on this port; on port 80 a
+    /// browser leaves the port out (#411). Anything else is refused, the
+    /// spellings no link of this page has too (a final dot, IPv6).
+    #[test]
+    fn only_the_names_of_this_machine_are_served() {
+        for (host, port, ok) in [
+            ("127.0.0.1:7700", 7700, true),
+            ("LocalHost:7700", 7700, true),
+            ("127.0.0.1", 80, true),
+            ("LOCALHOST", 80, true),
+            ("localhost:80", 80, true),
+            ("localhost", 7700, false),
+            ("localhost:80", 7700, false),
+            ("localhost:77000", 7700, false),
+            ("localhost.:7700", 7700, false),
+            ("localhost.", 80, false),
+            ("[::1]:7700", 7700, false),
+            ("[::1]", 80, false),
+            ("localhost:7700.evil.example", 7700, false),
+            ("evil.example", 80, false),
+            ("", 80, false),
+        ] {
+            assert_eq!(host_ok(Some(host), port), ok, "{host:?} on {port}");
+        }
+        assert!(!host_ok(None, 80));
+    }
+
     #[test]
     fn requests_are_checked() {
         let s = store();

@@ -192,6 +192,41 @@ fn attached_images_show_on_the_item_page() {
     assert!(out.contains("reading the image"), "{out}");
 }
 
+/// Every answer, a page, a refusal or an error, carries the
+/// headers that keep other sites and scripts out (#411).
+#[test]
+fn every_answer_carries_the_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    nomd(d, &db, &["init"]);
+    let (_server, port) = serve(d, &db);
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    for (raw, status) in [
+        (format!("GET / HTTP/1.1\r\n{host}\r\n"), "200"),
+        (format!("HEAD / HTTP/1.1\r\n{host}\r\n"), "200"),
+        (format!("GET /none HTTP/1.1\r\n{host}\r\n"), "404"),
+        (format!("GET /files/none HTTP/1.1\r\n{host}\r\n"), "404"),
+        (format!("PUT / HTTP/1.1\r\n{host}\r\n"), "405"),
+        ("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n".into(), "403"),
+    ] {
+        let out = request(port, &raw);
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert_eq!(body.is_empty(), raw.starts_with("HEAD"), "{raw}");
+        for header in [
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
+             img-src 'self'; form-action 'self'; frame-ancestors 'none'",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+            "Cache-Control: no-store",
+            "Connection: close",
+        ] {
+            assert!(head.lines().any(|l| l == header), "{header}: {head}");
+        }
+    }
+}
+
 /// Past its limit the request is refused (#401): headers past 16 KiB with
 /// 431 wherever the `Host` is, a form past 256 KiB (#667: an item's body
 /// goes whole in it) with 413; and the refusal arrives whole however much
