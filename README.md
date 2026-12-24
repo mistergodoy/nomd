@@ -491,8 +491,8 @@ agent is told to use the CLI, which does the same, handoff included
 
 ## Other harnesses
 
-`init --hooks` installs Claude Code's hooks, and `init --harness codex`
-Codex's. In any other harness that runs a stdio MCP server, nomd works
+`init --hooks` installs Claude Code's hooks, and `init --harness codex`,
+`kimi` or `zcode` that harness's. In any other harness that runs a stdio MCP server, nomd works
 through its MCP server: register `nomd mcp --harness <h>` there, and its
 instructions carry the whole usage guide (where nomd's start hook runs, they
 only point to the guide that hook brings).
@@ -576,10 +576,74 @@ does not work on Windows: Codex (0.178.0, elevated sandbox or not) then
 refuses to run any of the agent's commands, a writable folder inside a
 read-only one being what it "cannot reopen". `init` does not write it.
 
-### Kimi Code, OpenCode, ZCode
+### Kimi Code
 
 ```sh
-nomd init --harness kimi      # the database, and what is left to do in Kimi Code
+cd your-repo
+nomd init --harness kimi      # database + .kimi-code/mcp.json + the plugin's folder
+```
+
+Kimi Code has no hooks of a project, only yours and those of the plugins you
+install. So `init --harness kimi` writes the MCP server in the worktree's
+`.kimi-code/mcp.json`, merged into what is there and left out of git
+(`.git/info/exclude`), and a plugin with nomd's hooks in nomd's folder of
+the user, and prints the command that installs it in Kimi Code:
+`/plugins install <folder>`. Once is enough for every project: in one with
+no nomd database the hooks do nothing. Kimi Code runs its own copy, so
+install it again when `init` says it changed. It reads the project's
+`.kimi-code/mcp.json` only once you trust the project (`kimi -p` needs
+`KIMI_CODE_TRUST_WORKSPACE=1`), and asks before each call of nomd's tools
+unless a permission rule of yours allows `mcp__nomd__*`. Without the plugin
+the agent has nomd's tools but not its guide, since Kimi Code does not read a
+server's instructions: tell it in the project's `AGENTS.md` to call `todo`
+first and `record_session` before ending.
+
+Kimi Code then gets the start, the context of each message and the handoff
+asked for at the end of a turn. What differs there:
+
+- No start hook runs after a compaction, nor in a forked session: your next
+  message brings the start.
+- The rules triggered by shell commands do not reach the agent: Kimi Code
+  passes on nothing a hook says before a command. Give such a rule words
+  too.
+- What waits on you is not shown at the end of a turn; `nomd web` and `todo`
+  have it.
+- A tool call does not say which session makes it: with two sessions open
+  in one worktree, the server works in the newest.
+
+### ZCode (Z.ai)
+
+```sh
+cd your-repo
+nomd init --harness zcode     # database + .zcode/config.json
+```
+
+`init --harness zcode` writes nomd's hooks and its MCP server in the
+worktree's `.zcode/config.json`, merged into what is there and left out of
+git (`.git/info/exclude`). ZCode runs them only once you trust them, in
+Settings > Hooks and Settings > MCP Servers, or with `zcode hooks trust` for
+the hooks (one that changes asks again);
+then start a new session. If the project keeps its MCP servers in
+`.agents/mcp.json`, ZCode ignores that file once `.zcode/config.json` has
+one: `init` says so, and which file to copy them to. ZCode's own memory
+stays on, since a project cannot turn it off.
+
+ZCode gets what Claude Code gets: the start, also after a compaction, the
+context of each message, the rules before shell commands (run `init` again
+after the first rule with a command trigger) and the handoff asked for at
+the end of a turn. Each tool call names its session in `_meta`, and a
+subagent's its parent's too, where it works under its own id. ZCode has no
+hook for the end of a session: one stays open until a start's `verify` ends
+it, a day later.
+
+The setups of Kimi Code (2.11.0) and ZCode (0.18.4) follow their
+documentation and source code, and have not yet been run in the real
+programs.
+
+### OpenCode
+
+```sh
+nomd init --harness opencode  # the database, and what is left to do in OpenCode
 ```
 
 There nomd works through the MCP server alone: the agent starts from
@@ -597,9 +661,9 @@ died, keeps it open until then.
 |---|---|---|---|
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
 | Codex (CLI, IDE extension, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
-| Kimi Code | stdio, `--harness kimi`; it does not read a server's instructions, so the guide does not reach the agent | not yet | `KIMI_CODE_SESSION_ID` |
+| Kimi Code | `nomd init --harness kimi` (`.kimi-code/mcp.json`) | the plugin `nomd init --harness kimi` writes | `KIMI_CODE_SESSION_ID` |
 | OpenCode | stdio, `--harness opencode` | not yet (it takes a plugin) | `OPENCODE_SESSION_ID` |
-| ZCode (Z.ai) | stdio, `--harness zcode` | not yet | `CLAUDE_CODE_SESSION_ID`, which ZCode sets |
+| ZCode (Z.ai) | `nomd init --harness zcode` (`.zcode/config.json`) | `nomd init --harness zcode` (`.zcode/config.json`) | `CLAUDE_CODE_SESSION_ID`, which ZCode sets |
 | ChatGPT (web) | remote servers only: not supported | none | none |
 
 The agent's `nomd` commands take their session from the first of
@@ -607,8 +671,9 @@ The agent's `nomd` commands take their session from the first of
 `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` and `CODEX_SESSION_ID` that is
 set; a tool call that names its session in `_meta` (OpenCode's
 `ai.opencode/sessionID`, ChatGPT's `openai/session`, Codex's `sessionId` to
-`--harness codex`) works in it, before any variable, and the server opens it
-under that id when no hook has it open. The hooks themselves take each
+`--harness codex`, ZCode's `session_id` to `--harness zcode`) works in it,
+before any variable, and the server opens it under that id when no hook has
+it open. The hooks themselves take each
 harness's input in the format Codex, Kimi Code and ZCode copied from Claude
 Code, as `nomd hook --harness <h> <event>`: the harness goes before the
 event, so a nomd older than that fails without blocking (written after the

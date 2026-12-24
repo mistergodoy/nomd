@@ -54,17 +54,24 @@
 //! - whether nomd's start hook is installed for it, which decides between
 //!   the whole guide and a pointer to it in the MCP server's instructions
 //!   ([`Harness::start_hook_installed`]): Claude Code's in its settings,
-//!   Codex's in its `hooks.json` (`codex.rs`); `nomd mcp --harness <h>`
-//!   gives the whole guide to every other one.
+//!   Codex's in its `hooks.json` (`codex.rs`), ZCode's in its
+//!   `config.json` (`zcode.rs`), Kimi Code's in its plugins (`kimi.rs`);
+//!   `nomd mcp --harness <h>` gives the whole guide to every other one;
+//! - where the start comes from after a compaction: SessionStart, or in
+//!   Kimi Code, which marks it with PostCompact, the next message
+//!   ([`Harness::message_brings_start`]);
+//! - how the Stop hook keeps the turn going ([`Harness::keep_turn_open`]);
+//! - whether its hooks run in every project of the user's
+//!   ([`Harness::hooks_every_project`]), and whether a subagent is a
+//!   session of its own to them ([`Harness::child_session`]).
 //!
 //! Codex's hooks and MCP server are what `nomd init --harness codex`
 //! writes, in the project's `.codex/` (`codex.rs`, #649): its CLI, its IDE
-//! extension and the ChatGPT desktop app, which runs it, read them. Left to
-//! each other harness's integration, with the code that reads them: where
-//! SessionStart does not come after a compaction (Kimi Code), an event
-//! that marks it (PostCompact, #650); where each harness keeps its hooks,
-//! and what `nomd init --harness <h>` writes there (#650 to #652). Until
-//! then `init --harness <h>` makes the database and says what is left
+//! extension and the ChatGPT desktop app, which runs it, read them. Kimi
+//! Code's are in a plugin the user installs, and its server in the
+//! project's `.kimi-code/` (`kimi.rs`, #650); ZCode's in the project's
+//! `.zcode/` (`zcode.rs`, #652). For OpenCode, whose integration is still
+//! to come (#651), `init --harness <h>` makes the database and says what is left
 //! ([`Harness::left_to_do`]). Codex compacts under SessionStart's
 //! `compact`, which it runs before the next request to the model, even in
 //! the middle of a turn: the start hook opens the new context window there
@@ -80,7 +87,7 @@
 //! go without any of them ([`without_session`]): they are no session's.
 //! A tool call can also name its session in `_meta` ([`session_from_meta`]:
 //! [`META_SESSION`] for any harness, Codex's `sessionId` for Codex's
-//! server), which the MCP server works in per call, before the
+//! server, ZCode's `root_session_id` or `session_id` for ZCode's), which the MCP server works in per call, before the
 //! environment's: it joins it while open, and otherwise opens it under
 //! that id, or reopens it; one an MCP server opened, the servers that work
 //! in it end, the last of them to stop (`mcp.rs`, `owners.rs`, #644).
@@ -302,9 +309,20 @@ impl Harness {
     /// SubagentStart and SubagentStop where the harness has them (an
     /// OpenCode subagent is a session of its own, and ZCode has none);
     /// SessionEnd where it has one (OpenCode's plugin and ZCode have none
-    /// of nomd's).
+    /// of nomd's). Kimi Code's by what it does with their output
+    /// (`kimi.rs`): it drops SubagentStart's and PreToolUse's, and
+    /// PostCompact marks what SessionStart's `compact` does elsewhere.
     pub fn events(self) -> Vec<Event> {
-        let subagents = matches!(self, Harness::ClaudeCode | Harness::Codex | Harness::Kimi);
+        if self == Harness::Kimi {
+            return vec![
+                Event::SessionStart,
+                Event::Prompt,
+                Event::Stop,
+                Event::PostCompact,
+                Event::SessionEnd,
+            ];
+        }
+        let subagents = matches!(self, Harness::ClaudeCode | Harness::Codex);
         Event::ALL
             .into_iter()
             .filter(|e| match e {
@@ -313,6 +331,40 @@ impl Harness {
                 _ => true,
             })
             .collect()
+    }
+
+    /// Whether the user's message brings the start its conversation lacks,
+    /// whole, instead of saying that it did not come (`hook::MISSED_START`):
+    /// Kimi Code runs no SessionStart after a compaction, nor for a fork.
+    pub fn message_brings_start(self) -> bool {
+        self == Harness::Kimi
+    }
+
+    /// Whether nomd's hooks are the user's, run in every project: Kimi
+    /// Code's plugin. One with no nomd database is then no mistake to tell
+    /// of.
+    pub fn hooks_every_project(self) -> bool {
+        self == Harness::Kimi
+    }
+
+    /// Whether the hooks' session `session` is a subagent's, which is a
+    /// session of its own in ZCode ([`crate::zcode::child_session`]).
+    pub fn child_session(self, session: &str) -> bool {
+        self == Harness::ZCode && crate::zcode::child_session(session)
+    }
+
+    /// The Stop hook's output that keeps the turn going, with `reason` for
+    /// the agent: `decision: block`, which Kimi Code does not read
+    /// (`runHook.ts`: only exit 2 or `permissionDecision: deny`).
+    pub fn keep_turn_open(self, reason: &str) -> serde_json::Value {
+        match self {
+            Harness::Kimi => serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": Event::Stop.name(),
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }}),
+            _ => serde_json::json!({"decision": "block", "reason": reason}),
+        }
     }
 
     /// Whether `prompt` is a message the harness wrote itself, not the
@@ -365,21 +417,24 @@ impl Harness {
     /// worktree at `root`: then the MCP server's instructions only point to
     /// the guide, which the start brings (#82). Claude Code's in its
     /// settings (`hook::start_hook_installed`), Codex's in its `hooks.json`
-    /// (`codex::start_hook_installed`): this nomd installs no other's.
+    /// (`codex::start_hook_installed`), ZCode's in its `config.json`
+    /// (`zcode::start_hook_installed`), Kimi Code's in the user's plugins
+    /// (`kimi::start_hook_installed`): this nomd installs no other's.
     pub fn start_hook_installed(self, root: &Path) -> bool {
         match self {
             Harness::ClaudeCode => crate::hook::start_hook_installed(root),
             Harness::Codex => crate::codex::start_hook_installed(root),
-            Harness::Kimi | Harness::OpenCode | Harness::ZCode => false,
+            Harness::Kimi => crate::kimi::start_hook_installed(),
+            Harness::ZCode => crate::zcode::start_hook_installed(root),
+            Harness::OpenCode => false,
         }
     }
 
     /// What `nomd init --harness <h>` says of a harness whose hooks this
-    /// nomd does not install (Kimi Code, OpenCode, ZCode): how nomd works
-    /// there meanwhile, and what the user does. `None` for Claude Code and
-    /// Codex, whose hooks it installs.
+    /// nomd does not install (OpenCode): how nomd works there meanwhile, and
+    /// what the user does. `None` for the others, whose setup says it.
     pub fn left_to_do(self) -> Option<String> {
-        if matches!(self, Harness::ClaudeCode | Harness::Codex) {
+        if self != Harness::OpenCode {
             return None;
         }
         let (label, name) = (self.label(), self.name());
@@ -476,17 +531,41 @@ pub const META_SESSION: [&str; 2] = ["ai.opencode/sessionID", "openai/session"];
 /// sends it inside `x-codex-turn-metadata`, which is not read.
 pub const CODEX_META_SESSION: &str = "sessionId";
 
+/// Where ZCode names the call's session in `_meta` (`mcpRequestMeta` of its
+/// MCP adapter): the root session's, which a subagent's call has besides
+/// its own `session_id`, then the session's. Names that general are read
+/// only for ZCode's server.
+pub const ZCODE_META_SESSION: [&str; 2] = ["root_session_id", "session_id"];
+
 /// The session a tool call's `_meta` names, for the server of `harness`
-/// (Codex's [`CODEX_META_SESSION`] for Codex, then [`META_SESSION`]),
-/// trimmed; a key with no text, or with no string, names none.
+/// (Codex's [`CODEX_META_SESSION`] for Codex and [`ZCODE_META_SESSION`] for
+/// ZCode, then [`META_SESSION`]), trimmed; a key with no text, or with no string, names none.
 pub fn session_from_meta(
     meta: &serde_json::Map<String, serde_json::Value>,
     harness: Harness,
 ) -> Option<String> {
-    let own = (harness == Harness::Codex).then_some(CODEX_META_SESSION);
-    own.into_iter()
-        .chain(META_SESSION)
+    let own: &[&str] = match harness {
+        Harness::Codex => &[CODEX_META_SESSION],
+        Harness::ZCode => &ZCODE_META_SESSION,
+        _ => &[],
+    };
+    own.iter()
+        .chain(&META_SESSION)
         .find_map(|key| text_at(meta, key))
+}
+
+/// The subagent a tool call's `_meta` names, in the session of
+/// [`session_from_meta`]: in ZCode, whose subagent is a session of its own,
+/// the `session_id` that is not the root's.
+pub fn agent_from_meta(
+    meta: &serde_json::Map<String, serde_json::Value>,
+    harness: Harness,
+) -> Option<String> {
+    if harness != Harness::ZCode {
+        return None;
+    }
+    let [root, own] = ZCODE_META_SESSION.map(|key| text_at(meta, key));
+    own.filter(|own| root.is_some_and(|root| root != *own))
 }
 
 /// The text at `key` of `meta`, trimmed: none when it is not a string or
@@ -634,6 +713,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// #652: ZCode's session in `_meta` is the root's, and a subagent's own
+    /// is its agent; for ZCode's server only.
+    #[test]
+    fn a_zcode_call_names_its_session_and_its_subagent() {
+        let sub = json!({"session_id": "sess_subagent_1", "root_session_id": "sess_a"});
+        let sub = sub.as_object().unwrap();
+        assert_eq!(
+            session_from_meta(sub, Harness::ZCode).as_deref(),
+            Some("sess_a")
+        );
+        assert_eq!(
+            agent_from_meta(sub, Harness::ZCode).as_deref(),
+            Some("sess_subagent_1")
+        );
+        assert_eq!(session_from_meta(sub, Harness::ClaudeCode), None);
+        assert_eq!(agent_from_meta(sub, Harness::ClaudeCode), None);
+        for main in [
+            json!({"session_id": "sess_a"}),
+            json!({"session_id": "sess_a", "root_session_id": "sess_a"}),
+        ] {
+            let main = main.as_object().unwrap();
+            assert_eq!(
+                session_from_meta(main, Harness::ZCode).as_deref(),
+                Some("sess_a")
+            );
+            assert_eq!(agent_from_meta(main, Harness::ZCode), None);
+        }
+    }
+
     /// #649: the call's id in `_meta` is Claude Code's key for every server
     /// but Codex's, which reads `callId`.
     #[test]
@@ -767,7 +875,16 @@ pub(crate) mod tests {
             Event::SessionEnd,
         ];
         assert_eq!(Harness::Codex.events(), with_subagents);
-        assert_eq!(Harness::Kimi.events(), with_subagents);
+        assert_eq!(
+            Harness::Kimi.events(),
+            [
+                Event::SessionStart,
+                Event::Prompt,
+                Event::Stop,
+                Event::PostCompact,
+                Event::SessionEnd,
+            ]
+        );
         assert_eq!(Harness::OpenCode.events(), core);
         assert_eq!(Harness::ZCode.events(), core);
     }
@@ -787,16 +904,21 @@ pub(crate) mod tests {
             assert!(!h.automatic(report), "{h:?}");
             assert!(!h.claude_transcript(), "{h:?}");
         }
-        for h in [Harness::Kimi, Harness::OpenCode, Harness::ZCode] {
-            assert!(
-                h.left_to_do()
-                    .unwrap()
-                    .contains(&format!("`nomd mcp --harness {}`", h.name()))
-            );
-        }
+        assert!(
+            Harness::OpenCode
+                .left_to_do()
+                .unwrap()
+                .contains("`nomd mcp --harness opencode`")
+        );
         assert!(Harness::ClaudeCode.claude_transcript());
-        // Their hooks this nomd installs (#649).
-        assert_eq!(Harness::ClaudeCode.left_to_do(), None);
-        assert_eq!(Harness::Codex.left_to_do(), None);
+        // Their hooks this nomd installs (#649, #650, #652).
+        for h in [
+            Harness::ClaudeCode,
+            Harness::Codex,
+            Harness::Kimi,
+            Harness::ZCode,
+        ] {
+            assert_eq!(h.left_to_do(), None, "{h:?}");
+        }
     }
 }

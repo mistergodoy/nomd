@@ -501,8 +501,8 @@ elas, o agente é orientado a usar a CLI, que faz o mesmo, handoff inclusive
 
 ## Outros harnesses
 
-O `init --hooks` instala os hooks do Claude Code, e o `init --harness codex`
-os do Codex. Em qualquer outro harness que rode um servidor MCP stdio, o
+O `init --hooks` instala os hooks do Claude Code, e o `init --harness codex`,
+`kimi` ou `zcode`, os daquele harness. Em qualquer outro harness que rode um servidor MCP stdio, o
 nomd funciona pelo servidor MCP: registre lá `nomd mcp --harness <h>`, e as
 instruções dele levam o guia de uso inteiro (onde o hook de início do nomd
 roda, elas só apontam para o guia que esse hook traz).
@@ -588,10 +588,76 @@ o sandbox elevado ou não) passa a recusar todos os comandos do agente, por
 ser uma pasta gravável dentro de uma só de leitura o que ele "cannot
 reopen". O `init` não a escreve.
 
-### Kimi Code, OpenCode, ZCode
+### Kimi Code
 
 ```sh
-nomd init --harness kimi      # o banco, e o que falta fazer no Kimi Code
+cd seu-repo
+nomd init --harness kimi      # banco + .kimi-code/mcp.json + a pasta do plugin
+```
+
+O Kimi Code não tem hooks de projeto, só os seus e os dos plugins que você
+instala. Por isso o `init --harness kimi` grava o servidor MCP no
+`.kimi-code/mcp.json` da worktree, mesclado com o que já existe e deixado
+fora do git (`.git/info/exclude`), e um plugin com os hooks do nomd na pasta
+de usuário do nomd, e mostra o comando que o instala no Kimi Code:
+`/plugins install <pasta>`. Uma vez basta para todos os projetos: num que
+não tem banco do nomd, os hooks não fazem nada. O Kimi Code roda uma cópia
+própria, então instale de novo quando o `init` disser que ele mudou. Ele só
+lê o `.kimi-code/mcp.json` do projeto depois que você confia no projeto (o
+`kimi -p` precisa de `KIMI_CODE_TRUST_WORKSPACE=1`), e pergunta antes de cada
+chamada das ferramentas do nomd, a menos que uma regra de permissão sua
+libere `mcp__nomd__*`. Sem o plugin, o agente tem as ferramentas do nomd mas
+não o guia, porque o Kimi Code não lê as instruções de um servidor: diga a
+ele, no `AGENTS.md` do projeto, que chame `todo` primeiro e `record_session`
+antes de terminar.
+
+O Kimi Code recebe então o início, o contexto de cada mensagem e o pedido de
+handoff no fim do turno. O que muda lá:
+
+- Nenhum hook de início roda depois de uma compactação, nem numa sessão
+  bifurcada: a sua mensagem seguinte traz o início.
+- As regras disparadas por comandos de shell não chegam ao agente: o Kimi
+  Code não repassa nada do que um hook diz antes de um comando. Dê também
+  palavras a uma regra dessas.
+- O que espera por você não aparece no fim do turno; está no `nomd web` e no
+  `todo`.
+- Uma chamada de ferramenta não diz qual sessão a faz: com duas sessões
+  abertas na mesma worktree, o servidor trabalha na mais nova.
+
+### ZCode (Z.ai)
+
+```sh
+cd seu-repo
+nomd init --harness zcode     # banco + .zcode/config.json
+```
+
+O `init --harness zcode` grava os hooks e o servidor MCP do nomd no
+`.zcode/config.json` da worktree, mesclados com o que já existe e deixados
+fora do git (`.git/info/exclude`). O ZCode só os roda depois que você confia
+neles, em Settings > Hooks e Settings > MCP Servers, ou com `zcode hooks
+trust` para os hooks (um que muda pergunta de novo); depois abra uma sessão nova. Se o projeto guarda os servidores MCP em
+`.agents/mcp.json`, o ZCode ignora esse arquivo quando o
+`.zcode/config.json` tem algum: o `init` avisa, e diz para qual arquivo
+copiá-los. A memória própria do ZCode continua ligada, porque um projeto não
+consegue desligá-la.
+
+O ZCode recebe o que o Claude Code recebe: o início, também depois de uma
+compactação, o contexto de cada mensagem, as regras antes dos comandos de
+shell (rode o `init` de novo depois da primeira regra com gatilho de
+comando) e o pedido de handoff no fim do turno. Cada chamada de ferramenta
+nomeia a sessão dela no `_meta`, e a de um subagente também a de quem o
+abriu, onde ele trabalha com um id próprio. O ZCode não tem hook de fim de
+sessão: ela fica aberta até que o `verify` de um início a encerre, um dia
+depois.
+
+As configurações do Kimi Code (2.11.0) e do ZCode (0.18.4) seguem a
+documentação e o código-fonte deles, e ainda não foram rodadas nos programas
+de verdade.
+
+### OpenCode
+
+```sh
+nomd init --harness opencode  # o banco, e o que falta fazer no OpenCode
 ```
 
 Lá o nomd funciona só pelo servidor MCP: o agente começa pelo `todo` e
@@ -609,9 +675,9 @@ de ele cair, a mantém aberta até lá.
 |---|---|---|---|
 | Claude Code | `claude mcp add nomd -- nomd mcp` | `nomd init --hooks` | `CLAUDE_CODE_SESSION_ID` |
 | Codex (CLI, extensão de IDE, ChatGPT desktop) | `nomd init --harness codex` (`.codex/config.toml`) | `nomd init --harness codex` (`.codex/hooks.json`) | `CODEX_SESSION_ID` |
-| Kimi Code | stdio, `--harness kimi`; ele não lê as instruções do servidor, então o guia não chega ao agente | ainda não | `KIMI_CODE_SESSION_ID` |
+| Kimi Code | `nomd init --harness kimi` (`.kimi-code/mcp.json`) | o plugin que o `nomd init --harness kimi` grava | `KIMI_CODE_SESSION_ID` |
 | OpenCode | stdio, `--harness opencode` | ainda não (pede um plugin) | `OPENCODE_SESSION_ID` |
-| ZCode (Z.ai) | stdio, `--harness zcode` | ainda não | `CLAUDE_CODE_SESSION_ID`, que o ZCode define |
+| ZCode (Z.ai) | `nomd init --harness zcode` (`.zcode/config.json`) | `nomd init --harness zcode` (`.zcode/config.json`) | `CLAUDE_CODE_SESSION_ID`, que o ZCode define |
 | ChatGPT (web) | só servidores remotos: não suportado | nenhum | nenhuma |
 
 Os comandos `nomd` do agente tomam a sessão da primeira que estiver
@@ -619,7 +685,8 @@ definida entre `NOMD_SESSION_ID` (a do nomd, para adaptadores),
 `CLAUDE_CODE_SESSION_ID`, `KIMI_CODE_SESSION_ID`, `OPENCODE_SESSION_ID` e
 `CODEX_SESSION_ID`; a chamada de ferramenta que nomeia a sessão no `_meta`
 (o `ai.opencode/sessionID` do OpenCode, o `openai/session` do ChatGPT, o
-`sessionId` do Codex para o `--harness codex`) trabalha nela, antes de
+`sessionId` do Codex para o `--harness codex`, o `session_id` do ZCode para
+o `--harness zcode`) trabalha nela, antes de
 qualquer variável, e o servidor a abre com esse id quando nenhum hook a tem
 aberta. Os hooks em si recebem a entrada de cada harness no formato que
 Codex, Kimi Code e ZCode copiaram do Claude Code, como `nomd hook --harness

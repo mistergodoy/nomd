@@ -1026,41 +1026,53 @@ impl Setup {
             }
         }
 
-        let excluded = exclude(&root)?;
-        match &excluded {
-            Excluded::Added(file) => outln!(".codex/ added to {}", file.display()),
-            Excluded::Overridden { file, added } => outln!(
-                "note: .codex/ {} {}, but a line git reads before that file (a .gitignore's, \
-                 such as !/.codex/) takes it back in: git shows what nomd wrote there",
-                if *added {
-                    "was added to"
-                } else {
-                    "is already in"
-                },
-                file.display()
-            ),
-            Excluded::Present | Excluded::NoGit => {}
-        }
-        if !matches!(excluded, Excluded::Overridden { .. })
-            && nomd_core::git::ls_files(&root)
-                .is_some_and(|files| files.iter().any(|f| f.starts_with(".codex/")))
-        {
-            outln!(
-                "note: git has files of .codex/ in this repository: the exclude does not apply \
-                 to them, and what nomd wrote there shows as a change"
-            );
-        }
+        say_excluded(&root, EXCLUDED)?;
         outln!("{TRUST}");
         Ok(())
     }
 }
 
 /// The file's text, or none if it does not exist.
-fn read_or_empty(path: &Path) -> Result<String> {
+pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
     if !path.is_file() {
         return Ok(String::new());
     }
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// [`exclude`] of `entry` of the worktree at `root`, saying what it did.
+pub(crate) fn say_excluded(root: &Path, entry: &str) -> Result<()> {
+    let excluded = exclude(root, entry)?;
+    match &excluded {
+        Excluded::Added(file) => outln!("{entry} added to {}", file.display()),
+        Excluded::Overridden { file, added } => outln!(
+            "note: {entry} {} {}, but a line git reads before that file (a .gitignore's, \
+             such as !/{entry}) takes it back in: git shows what nomd wrote there",
+            if *added {
+                "was added to"
+            } else {
+                "is already in"
+            },
+            file.display()
+        ),
+        Excluded::Present | Excluded::NoGit => {}
+    }
+    if !matches!(excluded, Excluded::Overridden { .. })
+        && nomd_core::git::ls_files(root)
+            .is_some_and(|files| files.iter().any(|f| f.starts_with(entry)))
+    {
+        outln!(
+            "note: git has {}{entry} in this repository: the exclude does not apply to {}, and \
+             what nomd wrote there shows as a change",
+            if entry.ends_with('/') {
+                "files of "
+            } else {
+                ""
+            },
+            if entry.ends_with('/') { "them" } else { "it" },
+        );
+    }
+    Ok(())
 }
 
 /// What [`exclude`] did.
@@ -1068,14 +1080,14 @@ fn read_or_empty(path: &Path) -> Result<String> {
 pub enum Excluded {
     /// The line went into this file.
     Added(PathBuf),
-    /// git still does not leave `.codex/` out of the worktree, with the
+    /// git still does not leave the entry out of the worktree, with the
     /// line in `file`: a line it reads first takes it back in (a
     /// `.gitignore`'s `!/.codex/`, which comes before `info/exclude`).
     /// `added`: the line went in now; otherwise it was already the file's
-    /// last word on `.codex/` ([`excludes`]), and another would change
+    /// last word on it ([`excludes`]), and another would change
     /// nothing.
     Overridden { file: PathBuf, added: bool },
-    /// git already left `.codex/` out.
+    /// git already left it out.
     Present,
     /// Not in a git repository.
     NoGit,
@@ -1084,7 +1096,8 @@ pub enum Excluded {
 /// The worktree root's `.codex/`, as git is asked about it.
 const EXCLUDED: &str = ".codex/";
 
-/// `.codex/` added to the repository's `info/exclude` (in its common dir,
+/// `entry`, a folder of the worktree's root (`.codex/`) or a file in one
+/// (`.zcode/config.json`), added to the repository's `info/exclude` (in its common dir,
 /// which every worktree reads), unless git already leaves it out. git
 /// itself is asked (`git::ignored`), so that its exclude sources are read
 /// as it reads them: in its order of precedence, the last matching line of
@@ -1098,16 +1111,16 @@ const EXCLUDED: &str = ".codex/";
 /// line at each run (review of 5ccdc59). Then git is asked again: a
 /// `.gitignore` comes before `info/exclude`, and its `!/.codex/` still
 /// takes it back in ([`Excluded::Overridden`]).
-pub fn exclude(root: &Path) -> Result<Excluded> {
+pub fn exclude(root: &Path, entry: &str) -> Result<Excluded> {
     let Some(common) = nomd_core::git::common_dir(root) else {
         return Ok(Excluded::NoGit);
     };
-    if nomd_core::git::ignored(root, EXCLUDED) == Some(true) {
+    if nomd_core::git::ignored(root, entry) == Some(true) {
         return Ok(Excluded::Present);
     }
     let file = common.join("info").join("exclude");
     let text = read_or_empty(&file)?;
-    let added = !excludes(&text, nomd_core::git::ignore_case(root));
+    let added = !excludes(&text, entry, nomd_core::git::ignore_case(root));
     if added {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1116,15 +1129,12 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(EXCLUDED);
+        out.push_str(entry);
         out.push('\n');
         std::fs::write(&file, out).with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(
-        match (
-            nomd_core::git::ignored(root, EXCLUDED) == Some(false),
-            added,
-        ) {
+        match (nomd_core::git::ignored(root, entry) == Some(false), added) {
             (true, added) => Excluded::Overridden { file, added },
             (false, true) => Excluded::Added(file),
             (false, false) => Excluded::Present,
@@ -1140,12 +1150,12 @@ pub fn exclude(root: &Path) -> Result<Excluded> {
 /// and the same line at the end would change nothing. git ignores the
 /// spaces that end a line. `ignore_case`: git matches without case
 /// ([`takes_back`]).
-fn excludes(text: &str, ignore_case: bool) -> bool {
+fn excludes(text: &str, entry: &str, ignore_case: bool) -> bool {
     let mut excludes = false;
     for line in text.lines() {
-        if line.trim_end_matches(' ') == EXCLUDED {
+        if line.trim_end_matches(' ') == entry {
             excludes = true;
-        } else if takes_back(line, ignore_case) {
+        } else if takes_back(line, entry, ignore_case) {
             excludes = false;
         }
     }
@@ -1162,21 +1172,28 @@ fn excludes(text: &str, ignore_case: bool) -> bool {
 /// `core.ignoreCase` (`git::ignore_case`), as git matches then; with it
 /// otherwise (review of b6794c0: under `core.ignoreCase=false` a
 /// `!.CODEX/` takes nothing back, and taken to, it got the line written
-/// again). One that is no pattern nomd can read may: then the line goes in
+/// again). A pattern with no `/` in it matches the name of a file entry
+/// (`config.json`), another its path. One that is no pattern nomd can read may: then the line goes in
 /// again, at worst one more.
-fn takes_back(line: &str, ignore_case: bool) -> bool {
+fn takes_back(line: &str, entry: &str, ignore_case: bool) -> bool {
     let Some(pattern) = line.strip_prefix('!') else {
         return false;
     };
     let pattern = pattern.trim_end_matches(' ');
     let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+    let path = entry.trim_end_matches('/');
+    let path = if pattern.contains('/') {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    };
     let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
     globset::GlobBuilder::new(pattern)
         .literal_separator(true)
         .backslash_escape(true)
         .case_insensitive(ignore_case)
         .build()
-        .map_or(true, |g| g.compile_matcher().is_match(".codex"))
+        .map_or(true, |g| g.compile_matcher().is_match(path))
 }
 
 /// Codex's home: `$CODEX_HOME`, or `~/.codex`.
@@ -1841,7 +1858,11 @@ mod tests {
             (".codex/\n![\n", false),
         ] {
             for ignore_case in [false, true] {
-                assert_eq!(excludes(text, ignore_case), there, "{text:?} {ignore_case}");
+                assert_eq!(
+                    excludes(text, EXCLUDED, ignore_case),
+                    there,
+                    "{text:?} {ignore_case}"
+                );
             }
         }
         // Of other case: by core.ignoreCase.
@@ -1852,8 +1873,8 @@ mod tests {
             ".codex/\n!.C*\n",
             ".codex/\n![.]CODEX\n",
         ] {
-            assert!(excludes(text, false), "{text:?}");
-            assert!(!excludes(text, true), "{text:?}");
+            assert!(excludes(text, EXCLUDED, false), "{text:?}");
+            assert!(!excludes(text, EXCLUDED, true), "{text:?}");
         }
     }
 

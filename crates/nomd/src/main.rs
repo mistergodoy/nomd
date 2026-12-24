@@ -15,7 +15,9 @@ mod codex;
 mod eval;
 mod harness;
 mod hook;
+mod json_file;
 mod judge;
+mod kimi;
 mod kind_judge;
 mod mcp;
 mod output;
@@ -29,6 +31,7 @@ mod summary;
 mod upkeep;
 mod usage;
 mod web;
+mod zcode;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -79,9 +82,11 @@ enum Command {
         /// installs the Claude Code hooks, as --hooks; `codex` the hooks and
         /// the MCP server of Codex (its CLI, IDE extension and the ChatGPT
         /// desktop app) in .codex/ of this worktree, which git is told to
-        /// leave out; for kimi, opencode and zcode, whose hooks this nomd
-        /// does not install yet, it says how to register the MCP server
-        /// there.
+        /// leave out; `kimi` the MCP server of Kimi Code in .kimi-code/ of
+        /// this worktree and a plugin with its hooks, which it says how to
+        /// install; `zcode` both of ZCode's in .zcode/ of this worktree; for
+        /// opencode, whose hooks this nomd does not install yet, it says how
+        /// to register the MCP server there.
         #[arg(long = "harness", value_enum, value_name = "HARNESS")]
         harnesses: Vec<Harness>,
         /// With --hooks (or --harness claude): leave Claude Code's auto
@@ -1587,6 +1592,14 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .contains(&Harness::Codex)
             .then(|| codex::Setup::read(&cwd))
             .transpose()?;
+        let kimi = set
+            .contains(&Harness::Kimi)
+            .then(|| kimi::Setup::read(&cwd))
+            .transpose()?;
+        let zcode = set
+            .contains(&Harness::ZCode)
+            .then(|| zcode::Setup::read(&cwd))
+            .transpose()?;
         init(&path, &cwd, actor)?;
         // The hook before every shell command only when a rule needs it
         // (#202).
@@ -1607,6 +1620,12 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         }
         if let Some(codex) = codex {
             codex.install(shell()?)?;
+        }
+        if let Some(kimi) = kimi {
+            kimi.install()?;
+        }
+        if let Some(zcode) = zcode {
+            zcode.install(shell()?)?;
         }
         // The harnesses whose hooks this nomd does not install yet: what
         // is left to the user (#648).

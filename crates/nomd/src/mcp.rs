@@ -183,6 +183,8 @@ struct CallScope {
     id: Option<String>,
     /// The session the call's `_meta` names (`harness::session_from_meta`).
     session: Option<String>,
+    /// And its subagent there (`harness::agent_from_meta`).
+    agent: Option<String>,
     started: Arc<Mutex<Option<Started>>>,
     cancelled: Interrupt,
 }
@@ -566,11 +568,13 @@ impl Nomd {
             None => {
                 let cwd = state.cwd.clone();
                 state.go_to(&cwd, write, &mut fresh)?;
+                let mut agent = None;
                 match CALL.try_with(|c| c.session.clone()).ok().flatten() {
                     // Without the hook, the session the call names (#648,
                     // #644).
                     Some(ext) => {
                         state.enter(Way::Meta(&ext), self.harness)?;
+                        agent = CALL.try_with(|c| c.agent.clone()).ok().flatten();
                     }
                     // Then the harness's session, while open. After a
                     // /clear it has ended, and the server guesses from its
@@ -597,7 +601,7 @@ impl Nomd {
                         }
                     }
                 }
-                (None, None)
+                (agent, None)
             }
         };
         state.store.set_agent(agent);
@@ -3148,6 +3152,7 @@ impl Nomd {
         let call = self.harness.call_from_meta(&context.meta);
         let call_id = call.clone();
         let session = crate::harness::session_from_meta(&context.meta, self.harness);
+        let agent = crate::harness::agent_from_meta(&context.meta, self.harness);
         let tool = request.name.clone();
         let args = request.arguments.as_ref().map(call_args);
         let misplaced = misplaced(&tool, request.arguments.as_ref());
@@ -3159,6 +3164,7 @@ impl Nomd {
         let scope = CallScope {
             id: call,
             session,
+            agent,
             started: Arc::clone(&started),
             cancelled: Arc::clone(&cancelled),
         };
