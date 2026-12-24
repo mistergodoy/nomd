@@ -2834,6 +2834,21 @@ fn automatic_handoffs_never_take_the_start_past_its_budget() {
     assert!(without.contains(&last) && !without.contains(&a));
     let text = start(&mut s, "b");
     assert!(!text.contains(&format!("session {last} (")), "{text}");
+    // One line names them, the first eight and how many more (#489).
+    let said = "No room for the automatic handoff of session(s) ";
+    let crowded = s.handoffs_crowded_out().unwrap();
+    assert_eq!(crowded, without.iter().copied().collect::<Vec<_>>());
+    let mut names = crowded
+        .iter()
+        .take(8)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if closed > 8 {
+        names += &format!(" and {} more", closed - 8);
+    }
+    assert_eq!(text.matches(said).count(), 1, "{text}");
+    assert!(text.contains(&format!("{said}{names}: ")), "{text}");
 
     // Room again: the next one is pending.
     s.close_handoff(a).unwrap();
@@ -2841,6 +2856,17 @@ fn automatic_handoffs_never_take_the_start_past_its_budget() {
     let next = ends_without_a_handoff(&mut s, 11);
     assert!(pending(&s).contains(&next));
     assert!(start_tokens(&s) <= START_BUDGET);
+
+    // Those that took the room closed, the start says no more of it.
+    for id in pending(&s) {
+        if id != next {
+            s.close_handoff(id).unwrap();
+        }
+    }
+    assert_eq!(s.handoffs_without_room().unwrap(), without);
+    let text = start(&mut s, "c");
+    assert!(text.contains(&format!("session {next} (")), "{text}");
+    assert!(!text.contains(said), "{text}");
 }
 
 /// #286: the model's summary takes the place of the draft it rewrites. A

@@ -90,7 +90,10 @@
 //! first `LEFT_OUT_IDS` of a kind, then how many more, if any: a discard
 //! may put back any number of handoffs, #345): `todo` brings the brief
 //! and the handoffs this conversation was not given, and the next message
-//! brings the `always` rules it was not given.
+//! brings the `always` rules it was not given. An automatic handoff
+//! recorded closed, with no room beside the pending ones, is only named, in
+//! one line below them, while one of these is pending
+//! (`Store::handoffs_crowded_out`, #489).
 //!
 //! # Each prompt (`Store::context_prompt`, `PROMPT_BUDGET`)
 //!
@@ -1974,6 +1977,16 @@ impl LeftOut {
     }
 }
 
+/// The start's line on the automatic handoffs of sessions `ids`, recorded
+/// closed for lack of room beside the pending ones (#489).
+fn crowded_out_line(ids: &[i64]) -> String {
+    format!(
+        "No room for the automatic handoff of session(s) {}: `nomd web` has them. \
+         close_handoff the pending ones already done, to make room for the next.\n",
+        id_list("", ids)
+    )
+}
+
 /// `R3, R5, R8` (with `prefix` `R`): the first `LEFT_OUT_IDS`, then how
 /// many more if there are any (no "and 0 more" when it names them all, the
 /// review of ce390c6 on #345).
@@ -2616,6 +2629,15 @@ impl Store {
                 &BTreeSet::from([Signal::Handoff]),
             ) {
                 left.handoffs.push(s.id);
+            }
+        }
+        // The automatic ones recorded closed, with no room beside those
+        // still pending: one line names them, as nothing else tells the
+        // agent of them (#489, the owner's answer).
+        if full {
+            let crowded = self.handoffs_crowded_out()?;
+            if !crowded.is_empty() && !b.push_text(&crowded_out_line(&crowded), Piece::Note) {
+                left.lines.push("the automatic handoffs with no room");
             }
         }
 

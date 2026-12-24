@@ -289,7 +289,8 @@ questions leaves none. Resumed, a session with an automatic handoff gets a
 new one when it ends again if it wrote to the database, committed or changed
 files since; otherwise the old one stays. When the brief and the pending handoffs leave less
 room than 200 characters of each part, the automatic handoff is recorded
-whole but closed: it is on the web page, not at the start.
+whole but closed: it is on the web page, and the start only names its
+session, in one line, while the handoffs that took the room are pending.
 
 ![What you pointed at (a cited item, a file path, a trigger word) goes in without a judge; what only a text match or the git diff brought needs a score of 2 and the relevance judge. Blockers and parents come along, and all of it fits a budget of 2,000 tokens.](docs/images/selection.svg)
 

@@ -298,7 +298,8 @@ handoff automático ganha um novo quando termina de novo se escreveu no banco,
 commitou ou mudou arquivos desde ele; senão, o antigo fica. Quando o brief e os
 handoffs pendentes deixam menos espaço que 200 caracteres de cada parte, o
 handoff automático é gravado inteiro, mas já fechado: fica na página web,
-não no início.
+e o início só nomeia a sessão, numa linha, enquanto os que ocuparam o espaço
+estão pendentes.
 
 ![O que você apontou (um item citado, um caminho de arquivo, uma palavra que aciona regra) entra sem juiz; o que só a busca de texto ou o diff do git trouxe precisa de pontuação 2 e do juiz de relevância. Bloqueios e pais vêm junto, e tudo cabe num orçamento de 2.000 tokens.](docs/images/selection.pt-BR.svg)
 
