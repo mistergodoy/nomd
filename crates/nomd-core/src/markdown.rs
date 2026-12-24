@@ -20,8 +20,10 @@
 //! columns past the text of its list item. A line indented more
 //! (`    # install` at the margin: a shell comment in an indented code
 //! block) is indented code, or text continuing a paragraph; neither is a
-//! fence or a heading, so which of the two it is never matters here, and
-//! paragraphs are not tracked.
+//! fence or a heading. Which of the two it is says
+//! [`Line::indented_code`] (#566): code after a blank line, a heading, a
+//! fenced block or a line of indented code, or at the start of the text;
+//! right under a line of text, that line going on.
 //!
 //! The list item a line is in is the innermost one whose text starts at
 //! or before the line's indentation. A marker (`-`, `+`, `*`, `1.`, `1)`)
@@ -67,6 +69,9 @@ pub struct Line<'a> {
     /// The heading it is, outside code: its level (1 to 6) and its text,
     /// trimmed, without the `#`s.
     pub heading: Option<(usize, &'a str)>,
+    /// Whether it is code in an indented block: what looks like a list
+    /// item in it is none (#566).
+    pub indented_code: bool,
 }
 
 impl Line<'_> {
@@ -75,6 +80,7 @@ impl Line<'_> {
         Line {
             fenced,
             heading: None,
+            indented_code: false,
         }
     }
 }
@@ -98,12 +104,25 @@ pub struct Fences {
     /// outermost first.
     items: Vec<usize>,
     open: Option<Fence>,
+    /// The line before is text that an indented one goes on with, not a
+    /// blank line, a heading or code.
+    text_above: bool,
 }
 
 impl Fences {
     /// What `line`, the next line of the text without its line ending,
     /// is.
     pub fn read<'a>(&mut self, line: &'a str) -> Line<'a> {
+        let read = self.next(line);
+        self.text_above = !(read.fenced.is_code()
+            || read.heading.is_some()
+            || read.indented_code
+            || skip_blanks(line, 0).1.is_empty());
+        read
+    }
+
+    /// [`Fences::read`], but for what the line leaves for the next one.
+    fn next<'a>(&mut self, line: &'a str) -> Line<'a> {
         let (indent, rest) = skip_blanks(line, 0);
         if let Some(f) = self.open {
             let run = run_of(rest, f.mark);
@@ -128,8 +147,12 @@ impl Fences {
         loop {
             let base = self.items.last().copied().unwrap_or(0);
             if col - base > 3 {
-                // Indented code, or text continuing a paragraph (#358).
-                return Line::no_heading(Fenced::Outside);
+                // Indented code, or text continuing a paragraph (#358);
+                // past a marker of its own, the item's text.
+                return Line {
+                    indented_code: col == indent && !self.text_above,
+                    ..Line::no_heading(Fenced::Outside)
+                };
             }
             if let Some(f) = opening(rest, base) {
                 self.open = Some(f);
@@ -139,8 +162,8 @@ impl Fences {
                 // Only the line's own `#`, not one after a marker.
                 let heading = heading(rest).filter(|_| col == indent);
                 return Line {
-                    fenced: Fenced::Outside,
                     heading,
+                    ..Line::no_heading(Fenced::Outside)
                 };
             };
             let end = col + n;
@@ -344,5 +367,26 @@ mod tests {
             headings("- # a\n```\n# b\n```\n~~~~\n    # c\n~~~~"),
             [None; 7]
         );
+    }
+
+    /// #566: an indented line is code after a blank line, a heading, a
+    /// block of code or nothing, and text right under a line of text.
+    #[test]
+    fn an_indented_line_is_code_but_under_a_line_of_text() {
+        let code = |text: &str| -> Vec<bool> {
+            let mut f = Fences::default();
+            text.lines().map(|l| f.read(l).indented_code).collect()
+        };
+        assert_eq!(code("    a\n    b\n\n    c"), [true, true, false, true]);
+        assert_eq!(code("Text.\n    a\n    b"), [false; 3]);
+        assert_eq!(code("Text.\n\n\ta\nb"), [false, false, true, false]);
+        assert_eq!(code("# T\n    a"), [false, true]);
+        assert_eq!(code("```\nx\n```\n    a"), [false, false, false, true]);
+        // In a list item, from where its text starts.
+        assert_eq!(
+            code("- a\n\n    - b\n\n          c\n        d"),
+            [false, false, false, false, true, false]
+        );
+        assert_eq!(code("- a\n\n      - b"), [false, false, true]);
     }
 }

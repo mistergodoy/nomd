@@ -33,7 +33,9 @@
 //! heading shown in it is neither a task nor a section (#353). A `#` line
 //! indented four columns or more past the margin, or past the text of its
 //! list item, is indented code, or text going on with a paragraph, and no
-//! heading either (#358). Every imported item is tagged `imported` and
+//! heading either (#358); a checkbox or a bullet indented so is one right
+//! under a line of text, where a list was likely meant, and none after a
+//! blank line, where it is code (#566). Every imported item is tagged `imported` and
 //! references its file by its path from the root of the worktree, however
 //! the command named it ([`source_path`]). A section heading the file repeats
 //! (`## Context` in each ADR) is titled with the level-1 heading it falls
@@ -599,7 +601,8 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
             continue;
         }
         let blank_before = std::mem::take(&mut after_blank);
-        let b = bullet(line);
+        // One in indented code is an example (#566).
+        let b = bullet(line).filter(|_| !read.indented_code);
         let check = b.and_then(|(indent, t)| checkbox(t).map(|(d, t)| (indent, d, t)));
         // A box says itself whether it is done: an empty one under a
         // "done" heading is not (review of 508816d), nor is one under a
@@ -692,7 +695,7 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
                 if read.fenced == Fenced::Open && bullet_at.take().is_some() {
                     flush(&mut para, &mut out);
                 }
-                if read.fenced.is_code() {
+                if read.fenced.is_code() || read.indented_code {
                     para.push(line.trim());
                     continue;
                 }
@@ -2217,6 +2220,56 @@ mod tests {
             [
                 ("real task", None, false, None),
                 ("notes", Some("Exemplo:\n\n    ```rust"), false, None),
+            ]
+        );
+    }
+
+    /// #566: a checkbox or a bullet in an indented code block (after a
+    /// blank line) is an example, as in a fence; right under a line of
+    /// text it is taken for the list it was likely meant to be.
+    #[test]
+    fn an_example_in_indented_code_is_no_item() {
+        let md = "Formato:\n\n    - [ ] exemplo\n    - outro\n\n- [ ] real\n";
+        let e = parse(FileClass::Sections(Kind::Note), "notes", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(
+            got,
+            [
+                ("real", None, false, None),
+                (
+                    "notes",
+                    Some("Formato:\n\n    - [ ] exemplo\n    - outro"),
+                    false,
+                    None
+                ),
+            ]
+        );
+        // Under a task, its body; four columns past the margin and two past
+        // the text of the item, a subtask.
+        let md = "- [ ] a\n\n      - [ ] b\n- [ ] c\n\n    - [ ] d\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Some("- [ ] b"), false, None),
+                ("c", None, false, None),
+                ("d", None, false, Some(1)),
+            ]
+        );
+        let md = "Tarefas:\n    - [ ] a\n    - [ ] b\n";
+        let e = parse(FileClass::List(Kind::Task), "TODO", md);
+        let got: Vec<_> = e.iter().map(item).collect();
+        assert_eq!(got, [("a", None, false, None), ("b", None, false, None)]);
+
+        let md = "- Use o formato:\n\n      - um\n      - dois\n- Sem unwrap\n";
+        let rule = |t: &str| Entry::Rule { text: t.into() };
+        assert_eq!(
+            parse(FileClass::Rules, "CLAUDE", md),
+            [
+                rule("Use o formato:"),
+                rule("- um - dois"),
+                rule("Sem unwrap")
             ]
         );
     }
