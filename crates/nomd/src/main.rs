@@ -117,7 +117,7 @@ enum Command {
         #[arg(long)]
         due: Option<String>,
         /// Recurring: the due date moves this many days when reviewed
-        /// (`nomd due ID --reviewed`). Needs --due.
+        /// (`nomd due ID --reviewed`), up to 3650. Needs --due.
         #[arg(long, requires = "due")]
         every: Option<i64>,
         /// An item the judge read as the same thing that, looked at, is
@@ -298,7 +298,7 @@ enum Command {
         /// The due date, YYYY-MM-DD.
         #[arg(conflicts_with_all = ["clear", "reviewed"])]
         date: Option<String>,
-        /// Period in days (recurring); 0 makes it a one-off.
+        /// Period in days (recurring), up to 3650; 0 makes it a one-off.
         #[arg(long, conflicts_with_all = ["clear", "reviewed"])]
         every: Option<i64>,
         /// Remove the due date (and the period).
@@ -799,7 +799,7 @@ struct UpdateArgs {
     /// Remove the due date (and the period).
     #[arg(long, conflicts_with = "reviewed")]
     clear_due: bool,
-    /// Period in days (recurring); 0 makes it a one-off.
+    /// Period in days (recurring), up to 3650; 0 makes it a one-off.
     #[arg(long, conflicts_with = "reviewed")]
     every: Option<i64>,
     /// A recurring item was reviewed: its due date moves on, in the

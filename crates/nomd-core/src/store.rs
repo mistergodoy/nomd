@@ -1462,7 +1462,14 @@ impl Store {
                 None if due.is_none() => None,
                 None => cur.every,
             };
-            check_every(due.as_deref(), every)?;
+            // A period stored before the limit (#328) and left as it is does
+            // not refuse the change of another field.
+            let checked = if every == cur.every {
+                every.map(|n| n.min(MAX_EVERY))
+            } else {
+                every
+            };
+            check_every(due.as_deref(), checked)?;
             // A period never stands without a date, not even between the
             // two writes (the database checks each): it goes first when the
             // date is cleared and after when the date is set.
@@ -3806,13 +3813,20 @@ impl Writer<'_> {
                  set it done, or give it a new due date"
             )));
         };
-        let next: String = self.conn.query_row(
+        // NULL past the year 9999, SQLite's last (#328).
+        let next: Option<String> = self.conn.query_row(
             "SELECT date(?1, '+' || (?2 * MAX(1, CAST((julianday(date('now', 'localtime'))
                                                       - julianday(?1)) / ?2 AS INTEGER) + 1))
                              || ' days')",
             params![due, every],
             |r| r.get(0),
         )?;
+        let Some(next) = next else {
+            return Err(Error::invalid(format!(
+                "#{id}: due {due}, every {every} days, the next date is past the year 9999: \
+                 give it another due date or a shorter period (every, up to {MAX_EVERY})"
+            )));
+        };
         self.set_field(id, "due", &next, Some(due), Some(&next))?;
         Ok(next)
     }
@@ -4339,11 +4353,19 @@ fn check_due(conn: &Connection, due: &str) -> Result<String> {
     }
 }
 
-/// A period needs a due date to move, and is a positive number of days.
+/// The longest period of a recurring item, in days (ten years): more is a
+/// typing mistake, such as a date in the period's place (#328).
+const MAX_EVERY: i64 = 3650;
+
+/// A period needs a due date to move, and is a number of days from 1 to
+/// [`MAX_EVERY`].
 fn check_every(due: Option<&str>, every: Option<i64>) -> Result<()> {
     match every {
         Some(n) if n <= 0 => Err(Error::invalid(format!(
             "every {n}: the period is a number of days, 1 or more"
+        ))),
+        Some(n) if n > MAX_EVERY => Err(Error::invalid(format!(
+            "every {n}: the period is a number of days, up to {MAX_EVERY}"
         ))),
         Some(_) if due.is_none() => Err(Error::invalid(
             "every needs a due date: the first day it is due",

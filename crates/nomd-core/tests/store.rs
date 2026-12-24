@@ -972,6 +972,52 @@ fn due_dates_recur_and_the_start_warns_of_them() {
     assert_eq!(fields, ["due", "every", "due"]);
 }
 
+/// #328: a period is at most 3650 days, and a next date past the year 9999
+/// is refused by name, not with SQLite's error. An item stored with a
+/// longer period still takes other changes, and a shorter period.
+#[test]
+fn a_period_has_a_limit_and_reviewed_refuses_a_date_that_does_not_exist() {
+    let mut s = store();
+    let every = |n: i64| ItemPatch {
+        every: Some(Some(n)),
+        ..Default::default()
+    };
+    let mut n = NewItem::new(Kind::Task, "Metrics review");
+    n.due = Some("2026-12-31".into());
+    n.every = Some(20_261_231);
+    assert!(invalid(s.create_item(n.clone())).contains("up to 3650"));
+    n.every = Some(3650);
+    let id = s.create_item(n).unwrap();
+    assert!(invalid(s.update_item(id, every(3651))).contains("up to 3650"));
+    assert_eq!(s.get_item(id).unwrap().every, Some(3650));
+
+    // Stored before the limit.
+    s.connection()
+        .execute("UPDATE items SET every = 20261231 WHERE id = ?1", [id])
+        .unwrap();
+    let e = invalid(s.reviewed(id));
+    assert!(
+        e.contains("every 20261231 days") && e.contains("past the year 9999"),
+        "{e}"
+    );
+    let title = ItemPatch {
+        title: Some("Weekly metrics review".into()),
+        ..Default::default()
+    };
+    assert!(s.update_item(id, title).unwrap());
+    assert!(s.update_item(id, every(7)).unwrap());
+    s.reviewed(id).unwrap();
+
+    // The last days there are, with a period within the limit.
+    let last = ItemPatch {
+        due: Some(Some("9999-12-31".into())),
+        ..Default::default()
+    };
+    s.update_item(id, last).unwrap();
+    assert!(invalid(s.reviewed(id)).contains("past the year 9999"));
+    assert_eq!(s.get_item(id).unwrap().due.as_deref(), Some("9999-12-31"));
+}
+
 /// #316: reviewed with other fields writes them together; refused, it
 /// writes none of them.
 #[test]
