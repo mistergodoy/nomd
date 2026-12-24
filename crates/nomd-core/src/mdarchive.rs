@@ -48,7 +48,8 @@
 //!    scan, whichever row was put back (#474: two scans of the worktree may
 //!    record it twice before either takes it out, and one row be put back
 //!    while the other, still archived, keeps its copy, to convert as it
-//!    says). A duplicate is archived
+//!    says). It leaves by the folders of its path held open, checked and
+//!    removed by one handle (#643). A duplicate is archived
 //!    as converted, pointing at the first copy, and an empty file as
 //!    converted too, with the note [`EMPTY_NOTE`]: a session is never told
 //!    to read a file with no part. A first copy put back before it is
@@ -1292,11 +1293,11 @@ fn archive_one(
             .map_err(|e| format!("cannot read its row again ({e}); md #{id} stays recorded"))?;
         return Ok(Archived { row, left: None });
     }
-    take_out(store, id, f, from, is_link, &copied)
+    take_out(store, id, f, root, is_link, &copied)
 }
 
 /// Takes `f`, recorded as row `id` with its copy `copied`, out of the
-/// worktree, at `from` (#415). In a transaction that takes the database
+/// worktree at `root` ([`remove`], #415). In a transaction that takes the database
 /// first, as a put back does ([`Store::md_restore`]), which looks at the
 /// worktree and writes in it with that lock held: the two take turns, and
 /// neither sees the other halfway (#474). The rows are read again under
@@ -1325,7 +1326,7 @@ fn take_out(
     store: &Store,
     id: i64,
     f: &Found,
-    from: &Path,
+    root: &Path,
     is_link: bool,
     copied: &Copied,
 ) -> std::result::Result<Archived, String> {
@@ -1357,18 +1358,7 @@ fn take_out(
         return Ok(Archived { row, left });
     }
     meanwhile("taking");
-    let removed = if is_link {
-        std::fs::remove_file(from).map_err(|e| format!("cannot remove the symbolic link ({e})"))
-    } else {
-        match std::fs::read(from) {
-            Err(e) => Err(format!("cannot read it again before removing it ({e})")),
-            Ok(b) if sha256_hex(&b) != f.sha256 => {
-                Err("it changed while it was archived".to_owned())
-            }
-            Ok(_) => std::fs::remove_file(from)
-                .map_err(|e| format!("cannot remove it from the worktree ({e})")),
-        }
-    };
+    let removed = remove(root, f, is_link);
     // Out of the worktree, nothing to write: the lock goes with `tx`.
     let Err(why) = removed else {
         return Ok(Archived { row, left: None });
@@ -1381,6 +1371,78 @@ fn take_out(
     }
     copied.undo();
     Err(why)
+}
+
+/// Takes the file `f` of the worktree at `root` away, if it is still what
+/// was archived, or the link it is (#643). By the worktree's folders held
+/// open one by one, none followed if it is a link (symbolic, or a
+/// junction), as a put back goes in: by its path, a folder made a link
+/// since the scan would take away a file somewhere else with that content.
+/// The file is read and checked by the handle it is taken away by: on
+/// Windows nobody writes in it, moves it or puts another in its place from
+/// one to the other; on Unix what is at its name then must be the file
+/// read, and a file saved over it by a rename stays (what is left is the
+/// instant between that check and `unlinkat`, and one written in place
+/// after it is read, which no Unix call closes). `Err` says why it stays.
+fn remove(root: &Path, f: &Found, is_link: bool) -> std::result::Result<(), String> {
+    let cannot = |e: std::io::Error| {
+        let what = if is_link {
+            "the symbolic link"
+        } else {
+            "it from the worktree"
+        };
+        format!("cannot remove {what} ({e})")
+    };
+    let changed = || "it changed while it was archived".to_owned();
+    let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in Path::new(&f.path).components() {
+        match c {
+            std::path::Component::Normal(n) => names.push(n),
+            _ => return Err("not a path inside the worktree".to_owned()),
+        }
+    }
+    let Some((name, folders)) = names.split_last() else {
+        return Err("no path".to_owned());
+    };
+    // The root may be a link itself, given so by who runs the scan: the
+    // folder it leads to. All are held to the end, so that on Windows none
+    // moves.
+    let mut held = vec![Folder::open(&canonical(root)).map_err(cannot)?];
+    for n in folders {
+        let up = held.last().expect("the worktree's folder");
+        held.push(match up.sub(n).map_err(cannot)? {
+            Sub::Folder(dir) => dir,
+            Sub::Link => {
+                return Err(format!(
+                    "{} in its path is now a link (symbolic link or junction)",
+                    n.to_string_lossy()
+                ));
+            }
+            Sub::Missing | Sub::NotFolder => return Err(changed()),
+        });
+    }
+    let dir = held.last().expect("the worktree's folder");
+    meanwhile("reached");
+    if is_link {
+        return match dir.unlink(name).map_err(cannot)? {
+            true => Ok(()),
+            false => Err(changed()),
+        };
+    }
+    let Some(mut file) = dir.take(name).map_err(cannot)? else {
+        return Err(changed());
+    };
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut content)
+        .map_err(|e| format!("cannot read it again before removing it ({e})"))?;
+    if sha256_hex(&content) != f.sha256 {
+        return Err(changed());
+    }
+    meanwhile("checked");
+    match dir.remove(name, &file).map_err(cannot)? {
+        Removed::Done => Ok(()),
+        Removed::Moved | Removed::Replaced => Err(changed()),
+    }
 }
 
 /// Where archived file `f` goes back when the worktree at `root` asks for
@@ -2092,7 +2154,7 @@ impl Written {
 }
 
 /// A test's hook at a step of [`write_back`] (#421), of [`archive_one`]
-/// and [`take_out`] (#474), or of [`Store::md_done`] (#732): what it put
+/// and [`take_out`] (#474, #643), or of [`Store::md_done`] (#732): what it put
 /// for `step` runs there, once, on the thread of that operation.
 #[cfg(test)]
 fn meanwhile(step: &str) {
@@ -3728,7 +3790,6 @@ mod tests {
     }
 
     /// Takes away the link [`folder_link`] made, not what it points to.
-    #[cfg(unix)]
     fn unlink(link: &Path) {
         #[cfg(windows)]
         std::fs::remove_dir(link).unwrap();
@@ -4722,6 +4783,73 @@ mod tests {
             std::fs::read_to_string(root.join("todo.md")).unwrap(),
             "# Todo\n"
         );
+    }
+
+    /// #643: the file leaves by the folders held, not by its path: with a
+    /// folder of the path made a link to one outside after the scan read
+    /// it, the file there with the same content stays, and so does the one
+    /// of the worktree, with nothing recorded. One saved over (a new file
+    /// renamed to its name) once the old was read and checked stays too;
+    /// on Windows nobody can save over it then, and the old one leaves.
+    #[test]
+    fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        git(&root, &["init", "-q"]);
+        let (_, mut s, archive_dir) = store_in(dir.path());
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        for d in [&docs, &outside] {
+            std::fs::write(d.join("notes.md"), "# Notes\n").unwrap();
+        }
+        let found = scan(&s, &root, &[]).unwrap();
+
+        let kept = root.join("docs-kept");
+        {
+            let (docs, kept, outside) = (docs.clone(), kept.clone(), outside.clone());
+            at_step("taking", move || {
+                std::fs::rename(&docs, &kept).unwrap();
+                folder_link(&outside, &docs);
+            });
+        }
+        let err = archive(&mut s, &root, &archive_dir, &found)
+            .unwrap_err()
+            .to_string();
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert!(err.contains("docs in its path is now a link"), "{err}");
+        assert!(outside.join("notes.md").is_file(), "not the worktree's");
+        assert!(kept.join("notes.md").is_file());
+        assert!(s.md_files(None).unwrap().is_empty());
+        unlink(&docs);
+        std::fs::rename(&kept, &docs).unwrap();
+
+        // Saved over between the check and the removal.
+        let saved = std::rc::Rc::new(RefCell::new(false));
+        {
+            let (docs, saved) = (docs.clone(), std::rc::Rc::clone(&saved));
+            at_step("checked", move || {
+                let new = docs.join("notes.tmp");
+                std::fs::write(&new, "# New\n").unwrap();
+                *saved.borrow_mut() = std::fs::rename(&new, docs.join("notes.md")).is_ok();
+            });
+        }
+        let archived = archive(&mut s, &root, &archive_dir, &found);
+        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        assert_eq!(*saved.borrow(), cfg!(unix));
+        if cfg!(unix) {
+            let err = archived.unwrap_err().to_string();
+            assert!(err.contains("it changed while it was archived"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(docs.join("notes.md")).unwrap(),
+                "# New\n"
+            );
+            assert!(s.md_files(None).unwrap().is_empty());
+        } else {
+            assert_eq!(archived.unwrap().len(), 1);
+            assert!(!docs.join("notes.md").exists());
+        }
     }
 
     /// #732: `md_done` reads the row and writes it in one transaction. A put

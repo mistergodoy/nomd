@@ -217,6 +217,20 @@ impl Folder {
         sys::read(self, name)
     }
 
+    /// The file at `name`, open to read and to take away
+    /// ([`Folder::remove`]), if it is a file of its own, as
+    /// [`Folder::read`] gives it (#643). On Windows nobody writes in it,
+    /// moves it or deletes it from here to its removal.
+    pub(crate) fn take(&self, name: &OsStr) -> io::Result<Option<File>> {
+        sys::take(self, name)
+    }
+
+    /// Takes away the symbolic link at `name` here, itself; `false`, and
+    /// nothing done, when what is there is no link (#643).
+    pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<bool> {
+        sys::unlink(self, name)
+    }
+
     /// What `name` here leads to, a link there followed, as git follows a
     /// `.git` that is a link (#421): a folder, a file open to read, or
     /// anything else, which is not read. A FIFO or a device it leads to is
@@ -238,7 +252,8 @@ impl Folder {
     }
 
     /// Takes away `made`, a file or folder this put back made at `name`
-    /// here, held open ([`Folder::create`], [`Folder::make`]); a folder
+    /// here, held open ([`Folder::create`], [`Folder::make`]), or a file
+    /// there held to be taken away ([`Folder::take`]); a folder
     /// only when empty (`DirectoryNotEmpty`, or on some Unix
     /// `AlreadyExists`). Windows: by its handle, that one wherever it is.
     /// Unix: by its name here, once what is there is checked to be it.
@@ -405,6 +420,20 @@ mod sys {
         };
         let now = meta(&file)?;
         Ok((now.kind == Kind::File && now.id == seen.id).then_some(file))
+    }
+
+    pub(super) fn take(up: &Folder, name: &OsStr) -> io::Result<Option<File>> {
+        read(up, name)
+    }
+
+    /// Looked at, then unlinked: another link put there in between goes
+    /// in its place, and a folder does not.
+    pub(super) fn unlink(up: &Folder, name: &OsStr) -> io::Result<bool> {
+        if up.look(name)?.is_none_or(|m| m.kind != Kind::Link) {
+            return Ok(false);
+        }
+        rustix::fs::unlinkat(&up.0, name, AtFlags::empty())?;
+        Ok(true)
     }
 
     /// Looked at first, the link followed (`statat` without
@@ -580,13 +609,29 @@ mod sys {
         nomd_win::open_at(dir, name, At::NewFile)
     }
 
-    pub(super) fn read(up: &Folder, name: &OsStr) -> io::Result<Option<File>> {
-        let file = match nomd_win::open_at(&up.0, name, At::File) {
+    /// The entry at `name` opened as `at`, if it is of `kind`.
+    fn there(up: &Folder, name: &OsStr, at: At, kind: Kind) -> io::Result<Option<File>> {
+        let file = match nomd_win::open_at(&up.0, name, at) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        Ok((meta(&file)?.kind == Kind::File).then_some(file))
+        Ok((meta(&file)?.kind == kind).then_some(file))
+    }
+
+    pub(super) fn read(up: &Folder, name: &OsStr) -> io::Result<Option<File>> {
+        there(up, name, At::File, Kind::File)
+    }
+
+    pub(super) fn take(up: &Folder, name: &OsStr) -> io::Result<Option<File>> {
+        there(up, name, At::FileToDelete, Kind::File)
+    }
+
+    pub(super) fn unlink(up: &Folder, name: &OsStr) -> io::Result<bool> {
+        match there(up, name, At::FileToDelete, Kind::Link)? {
+            Some(link) => nomd_win::delete(&link).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// By its path, the link followed, shared every way as

@@ -167,6 +167,9 @@ pub enum At {
     /// A file there, to read, shared only for reading: while it is open
     /// nobody writes in it, moves it or deletes it.
     File,
+    /// [`At::File`], open for [`delete`] too (#643); a symbolic link there
+    /// is the link.
+    FileToDelete,
     /// Whatever is there, only to tell what it is ([`info`]). Shared every
     /// way, it stands in nobody's way.
     Entry,
@@ -246,6 +249,12 @@ pub fn open_at(
         ),
         At::File => (
             FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            own | FILE_NON_DIRECTORY_FILE,
+        ),
+        At::FileToDelete => (
+            FILE_GENERIC_READ | DELETE,
             FILE_SHARE_READ,
             FILE_OPEN,
             own | FILE_NON_DIRECTORY_FILE,
@@ -380,9 +389,10 @@ pub fn rename_at(_: &std::fs::File, _: &std::fs::File, _: &std::ffi::OsStr) -> s
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Deletes `file`, open for deleting ([`At::NewFile`], [`At::NewFolder`]),
-/// by its handle: that file, wherever it is, never what another process
-/// put at its name (#421). Its name goes at once where the file system
+/// Deletes `file`, open for deleting ([`At::NewFile`], [`At::NewFolder`],
+/// [`At::FileToDelete`]), by its handle: that file, wherever it is, never
+/// what another process put at its name (#421), a read-only one too, as
+/// std's `remove_file`. Its name goes at once where the file system
 /// can (POSIX semantics), or else when the last handle to it closes. A
 /// folder only when empty (`DirectoryNotEmpty`). Off Windows,
 /// `Unsupported`.
@@ -394,13 +404,15 @@ pub fn delete(file: &std::fs::File) -> std::io::Result<()> {
         ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-        FILE_DISPOSITION_INFO_EX, FileDispositionInfo, FileDispositionInfoEx,
-        SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
     };
     let handle = file.as_raw_handle();
     let posix = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     };
     // SAFETY: the handle is the open file's, valid while `file` is
     // borrowed; the class names the struct passed, of the size given,
