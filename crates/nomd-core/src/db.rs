@@ -979,7 +979,7 @@ pub fn backup_dir(conn: &Connection) -> Option<PathBuf> {
 /// have: [`backups`] and `nomd backup --list` pass over it.
 const UNFINISHED: &str = "tmp";
 /// How long since its last write an unfinished copy is left by a process
-/// that died, not being written by another.
+/// that died, not being written by another. The same for its journal.
 const UNFINISHED_KEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Consistent copy with `VACUUM INTO` (never a file copy: the WAL may hold
@@ -1045,15 +1045,17 @@ fn write_copy(conn: &Connection, unfinished: &Path, file: &Path) -> Result<()> {
 }
 
 /// Removes the copies processes that died left halfway
-/// ([`UNFINISHED_KEEP`]). One that cannot be removed does not keep a new
-/// copy from being made: the next backup tries again.
+/// ([`UNFINISHED_KEEP`]), and the rollback journal SQLite keeps beside one
+/// while `VACUUM INTO` writes it (#754). One that cannot be removed does
+/// not keep a new copy from being made: the next backup tries again.
 fn remove_unfinished(dir: &Path) {
-    let suffix = format!(".db.{UNFINISHED}");
+    let copy = format!(".db.{UNFINISHED}");
+    let journal = format!("{copy}-journal");
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let ours = entry
             .file_name()
             .to_str()
-            .is_some_and(|n| n.ends_with(&suffix));
+            .is_some_and(|n| n.ends_with(&copy) || n.ends_with(&journal));
         let left = || {
             let written = entry.metadata().and_then(|m| m.modified()).ok()?;
             Some(written.elapsed().ok()? > UNFINISHED_KEEP)
