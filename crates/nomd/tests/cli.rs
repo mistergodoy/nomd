@@ -3131,6 +3131,17 @@ fn one_line_commands_say_what_they_did_or_fail() {
         "R2: no triggers, it comes by search only\n"
     );
 
+    // Words on an always rule never bring it: said (#604).
+    let unused = "note: R1 is always injected, at the start of every session, so its words (\"x\")";
+    let said = ok(d, &db, &["rule", "when", "1", "--word", "x"]);
+    assert!(said.contains(unused), "{said}");
+    let said = ok(d, &db, &["rule", "edit", "1", "--always", "false"]);
+    assert_eq!(said, "updated R1\n");
+    let said = ok(d, &db, &["rule", "edit", "1", "--always", "true"]);
+    assert!(said.contains(unused), "{said}");
+    let said = ok(d, &db, &["rule", "add", "B", "--always", "--when", "y"]);
+    assert!(said.contains("note: R3 is always injected"), "{said}");
+
     // handoff --close
     ok(
         d,

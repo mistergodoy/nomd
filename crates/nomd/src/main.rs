@@ -2544,6 +2544,7 @@ fn dispatch(
                 let triggers = rule_triggers(&when, &when_cmd);
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
+                unused_words_note(store, id)?;
                 shell_hook_note(&root(), &triggers);
             }
             RuleCommand::Edit {
@@ -2566,6 +2567,9 @@ fn dispatch(
                 } else {
                     outln!("R{id}: nothing changed");
                 }
+                if always == Some(true) {
+                    unused_words_note(store, id)?;
+                }
             }
             RuleCommand::When {
                 id,
@@ -2580,6 +2584,7 @@ fn dispatch(
                     let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
                     outln!("R{id} comes with: {}", list.join(", "));
                 }
+                unused_words_note(store, id)?;
                 shell_hook_note(&root(), &triggers);
             }
             RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
@@ -2977,6 +2982,14 @@ fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTr
                 .map(|c| RuleTrigger::Command(c.trim().to_owned())),
         )
         .collect()
+}
+
+/// Says that the words of `always` rule `id` change nothing (#604).
+fn unused_words_note(store: &Store, id: i64) -> Result<()> {
+    if let Some(note) = store.unused_words_note(id)? {
+        outln!("{note}");
+    }
+    Ok(())
 }
 
 /// A command trigger needs the hook on shell commands, which `init

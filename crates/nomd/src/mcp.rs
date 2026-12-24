@@ -1764,6 +1764,15 @@ pub struct SetRuleTriggers {
     when_command: Vec<String>,
 }
 
+/// `text`, with the note that the words of `always` rule `id` change
+/// nothing (#604) when it has any.
+fn with_words_note(s: &Store, id: i64, text: String) -> nomd_core::Result<String> {
+    Ok(match s.unused_words_note(id)? {
+        Some(note) => format!("{text}\n{note}"),
+        None => text,
+    })
+}
+
 /// The triggers of `when` (words) and `when_command` (commands) (#202).
 fn rule_triggers(when: &[String], when_command: &[String]) -> Vec<nomd_core::RuleTrigger> {
     use nomd_core::RuleTrigger;
@@ -2647,10 +2656,11 @@ impl Nomd {
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
         let triggers = rule_triggers(&p.when, &p.when_command);
-        let id = self.with(true, |s| {
-            s.create_rule_with(&scope, &p.text, p.always, &triggers)
+        let text = self.with(true, |s| {
+            let id = s.create_rule_with(&scope, &p.text, p.always, &triggers)?;
+            with_words_note(s, id, format!("created rule R{id}"))
         })?;
-        Ok(self.with_hook_note(format!("created rule R{id}"), &triggers))
+        Ok(self.with_hook_note(text, &triggers))
     }
 
     #[tool(
@@ -2666,11 +2676,17 @@ impl Nomd {
         if patch.is_empty() {
             return Err("nothing to change: give text, scope or always".into());
         }
-        let changed = self.with(true, |s| s.update_rule(p.id, patch))?;
-        Ok(if changed {
-            format!("updated R{}", p.id)
-        } else {
-            format!("R{}: nothing changed", p.id)
+        self.with(true, |s| {
+            let text = if s.update_rule(p.id, patch)? {
+                format!("updated R{}", p.id)
+            } else {
+                format!("R{}: nothing changed", p.id)
+            };
+            if p.always == Some(true) {
+                with_words_note(s, p.id, text)
+            } else {
+                Ok(text)
+            }
         })
     }
 
@@ -2679,13 +2695,16 @@ impl Nomd {
     )]
     fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
         let triggers = rule_triggers(&p.when, &p.when_command);
-        self.with(true, |s| s.set_rule_triggers(p.id, &triggers))?;
         let text = if triggers.is_empty() {
             format!("R{}: no triggers, it comes by search only", p.id)
         } else {
             let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
             format!("R{} comes with: {}", p.id, list.join(", "))
         };
+        let text = self.with(true, |s| {
+            s.set_rule_triggers(p.id, &triggers)?;
+            with_words_note(s, p.id, text)
+        })?;
         Ok(self.with_hook_note(text, &triggers))
     }
 
