@@ -17,7 +17,8 @@
 //! #296), claims on what holds none (an open item claimed before v18) and
 //! decisions or notes neither open nor discarded, which the triggers of v18
 //! refuse only in new writes (#295), superseded items or duplicates open
-//! (reopened before v41 refused it, #322), claims of ended sessions, claims 3+
+//! (reopened before v41 refused it, #322), links made both ways round before
+//! that was refused (#331), claims of ended sessions, claims 3+
 //! days old, the base branch
 //! registered as a branch with pending writes (#330), the base branch
 //! gone from the repository (renamed, it is followed; #269), branches to
@@ -53,7 +54,8 @@
 //!
 //! - in any run: rebuilding the search index, ending those sessions (and
 //!   releasing their claims), releasing claims of ended sessions and those
-//!   on what holds none, and taking the base out of the branches;
+//!   on what holds none, taking the base out of the branches, and removing
+//!   the later of two `related` links between the same items;
 //! - with a repository to read: making the branch the base was renamed to
 //!   the base, marking branches the repository shows as merged, moving or
 //!   dropping the focus of a worktree that is gone, and ending the sessions
@@ -92,7 +94,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::branch::Verdict;
 use crate::search::{StaleRows, search_body, search_text};
-use crate::{Result, Store, git};
+use crate::{LinkKind, Result, Store, git};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -1128,6 +1130,63 @@ impl Store {
                         "superseded items or duplicates still open: {}; close the one replaced \
                          (set_status), or remove the link if it still holds",
                         replaced.join(", ")
+                    ),
+                    None,
+                );
+            }
+
+            // ---- links made both ways round (#331). `related` has no
+            // direction: the later one says nothing more, and goes. Of two
+            // items that replace each other, which one holds is for whoever
+            // reads them to say.
+            let mirrors: Vec<(i64, LinkKind, i64)> = self
+                .connection()
+                .prepare(
+                    "SELECT l.src_id, l.kind, l.dst_id FROM links l
+                       JOIN links m ON m.src_id = l.dst_id AND m.dst_id = l.src_id
+                                   AND m.kind = l.kind
+                      WHERE l.kind <> 'blocks'
+                        AND (l.created_at, l.src_id) > (m.created_at, m.src_id)
+                      ORDER BY l.src_id, l.dst_id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let (twice, both): (Vec<_>, Vec<_>) = mirrors
+                .into_iter()
+                .partition(|(_, kind, _)| *kind == LinkKind::Related);
+            if !twice.is_empty() {
+                let fixed = opts.fix
+                    && twice
+                        .iter()
+                        .all(|&(src, kind, dst)| self.unlink(src, kind, dst).is_ok());
+                let list: Vec<String> = twice
+                    .iter()
+                    .map(|(src, _, dst)| format!("#{dst} and #{src}"))
+                    .collect();
+                push(
+                    Severity::Warning,
+                    "links",
+                    format!(
+                        "items linked as related twice, once each way: {}",
+                        list.join(", ")
+                    ),
+                    Some(fixed),
+                );
+            }
+            if !both.is_empty() {
+                let list: Vec<String> = both
+                    .iter()
+                    .map(|(src, kind, dst)| {
+                        format!("#{dst} {kind} #{src} and #{src} {kind} #{dst}")
+                    })
+                    .collect();
+                push(
+                    Severity::Warning,
+                    "links",
+                    format!(
+                        "items that replace each other: {}; remove the link that is wrong (link \
+                         with remove; nomd unlink)",
+                        list.join(", ")
                     ),
                     None,
                 );

@@ -1951,7 +1951,8 @@ impl Store {
     }
 
     /// `src <kind> dst`. Refuses a `blocks` link that would close a cycle,
-    /// or one from a decision or note (#323).
+    /// or one from a decision or note (#323), and a link of another kind
+    /// that is already there the other way round (#331).
     pub fn link(&mut self, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
         self.write(|w| w.link(src, kind, dst))
     }
@@ -4554,6 +4555,35 @@ pub(crate) fn replaced_is_closed(
     Ok(())
 }
 
+/// Whether the link is there the other way round: `dst <kind> src`.
+pub(crate) fn mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3)",
+        params![dst, src, kind],
+        |r| r.get(0),
+    )?)
+}
+
+/// Refuses a link already there the other way round (#331): `related` has no
+/// direction, so it would be the same link twice, and two items cannot each
+/// replace the other. For `blocks` it is a cycle, which [`blocks_cycle`] finds.
+pub(crate) fn not_mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
+    if kind == LinkKind::Blocks || !mirrored(conn, src, kind, dst)? {
+        return Ok(());
+    }
+    Err(Error::invalid(if kind == LinkKind::Related {
+        format!(
+            "#{src} and #{dst} are already linked (#{dst} related #{src}): related has no \
+             direction, one link is enough"
+        )
+    } else {
+        format!(
+            "#{dst} {kind} #{src} already, and the two cannot hold both ways: if that one is \
+             wrong, remove it first (link with remove; nomd unlink)"
+        )
+    }))
+}
+
 /// The links that say item `id` is replaced by another, as (src, kind, dst).
 pub(crate) fn replacing_links(conn: &Connection, id: i64) -> Result<Vec<(i64, LinkKind, i64)>> {
     Ok(conn
@@ -4604,6 +4634,7 @@ impl Writer<'_> {
                 from.kind
             )));
         }
+        not_mirrored(w.conn, src, kind, dst)?;
         // What is replaced is closed first (audit of 10/12/2026).
         replaced_is_closed(w.conn, src, kind, dst)?;
         if kind == LinkKind::Blocks && blocks_cycle(w.conn, src, dst)? {

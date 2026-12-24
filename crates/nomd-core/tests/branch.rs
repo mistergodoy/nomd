@@ -1803,3 +1803,54 @@ fn the_base_is_never_a_branch_to_resolve() {
         .unwrap();
     assert_eq!(state, "active -> base");
 }
+
+/// #331: a link the branch turned around goes back as it was.
+#[test]
+fn a_link_turned_around_on_the_branch_is_turned_back() {
+    for kind in [LinkKind::Related, LinkKind::Supersedes] {
+        let mut s = store();
+        let a = task(&mut s, Kind::Decision, "Use X");
+        let b = task(&mut s, Kind::Decision, "Use Y");
+        for id in [a, b] {
+            s.set_status(id, Status::Discarded, None).unwrap();
+        }
+        // The one to put back comes first in the discard's order.
+        s.link(a, kind, b).unwrap();
+        on(&mut s, "feat");
+        s.unlink(a, kind, b).unwrap();
+        s.link(b, kind, a).unwrap();
+
+        on(&mut s, "main");
+        let d = s.discard_branch("feat").unwrap();
+        assert!(d.conflicts.is_empty(), "{:?}", d.conflicts);
+        assert_eq!(links(&s), 1);
+        s.unlink(a, kind, b).unwrap();
+        assert_eq!(unreverted(&s, "feat"), 0);
+    }
+}
+
+/// #331: a link the branch removed and main made the other way round is not
+/// put back beside it: `related` is there already, the others conflict.
+#[test]
+fn a_link_is_not_put_back_beside_its_mirror() {
+    for (kind, conflicts) in [(LinkKind::Related, 0), (LinkKind::Supersedes, 1)] {
+        let mut s = store();
+        let a = task(&mut s, Kind::Decision, "Use X");
+        let b = task(&mut s, Kind::Decision, "Use Y");
+        for id in [a, b] {
+            s.set_status(id, Status::Discarded, None).unwrap();
+        }
+        s.link(a, kind, b).unwrap();
+        on(&mut s, "feat");
+        s.unlink(a, kind, b).unwrap();
+        on(&mut s, "main");
+        s.link(b, kind, a).unwrap();
+
+        let plan = s.discard_plan("feat").unwrap();
+        let d = s.discard_branch("feat").unwrap();
+        assert_eq!(d.conflicts, plan.conflicts);
+        assert_eq!(d.conflicts.len(), conflicts, "{:?}", d.conflicts);
+        assert_eq!(links(&s), 1);
+        s.unlink(b, kind, a).unwrap();
+    }
+}

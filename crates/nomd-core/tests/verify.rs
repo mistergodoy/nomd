@@ -468,3 +468,48 @@ fn a_replaced_item_still_open_is_reported() {
     }
     assert_eq!(s.verify(None, CHECK).unwrap(), []);
 }
+
+/// #331: links made both ways round before that was refused. The later
+/// `related` goes with `--fix`; two items replacing each other are reported.
+#[test]
+fn links_made_both_ways_round_are_reported() {
+    let mut s = store();
+    for title in ["a", "b", "c", "d"] {
+        let id = s.create_item(NewItem::new(Kind::Task, title)).unwrap();
+        s.set_status(id, Status::Discarded, None).unwrap();
+    }
+    sql(
+        &s,
+        "INSERT INTO links(src_id, dst_id, kind, created_at) VALUES
+           (1, 2, 'related', '2026-12-02T00:00:00Z'), (2, 1, 'related', '2026-12-01T00:00:00Z'),
+           (3, 4, 'supersedes', '2026-12-01T00:00:00Z'), (4, 3, 'supersedes', '2026-12-01T00:00:00Z'),
+           (1, 3, 'related', '2026-12-01T00:00:00Z'), (3, 1, 'duplicates', '2026-12-01T00:00:00Z');",
+    );
+    let of = |f: Vec<Finding>| -> Vec<Finding> {
+        f.into_iter().filter(|x| x.check == "links").collect()
+    };
+    let f = of(s.verify(None, CHECK).unwrap());
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert!(f[0].fixable && !f[0].fixed, "{f:?}");
+    assert!(f[0].message.ends_with("each way: #2 and #1"), "{f:?}");
+    assert!(!f[1].fixable, "{f:?}");
+    assert!(
+        f[1].message
+            .contains("#3 supersedes #4 and #4 supersedes #3;"),
+        "{f:?}"
+    );
+
+    assert!(of(s.verify(None, FIX).unwrap())[0].fixed);
+    let left: String = s
+        .connection()
+        .query_row(
+            "SELECT group_concat(src_id || '-' || dst_id) FROM links WHERE kind = 'related'
+                AND 1 IN (src_id, dst_id) AND 2 IN (src_id, dst_id)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, "2-1", "the older one stays");
+    s.unlink(4, nomd_core::LinkKind::Supersedes, 3).unwrap();
+    assert_eq!(of(s.verify(None, CHECK).unwrap()), []);
+}

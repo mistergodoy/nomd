@@ -216,7 +216,7 @@ branch base main` a troca à mão.
   estrangeiras, consistência do FTS, colunas de busca desatualizadas, ciclos
   de dependência, claims em item que
   não é trabalho começado, decisões e notas fora de aberta ou descartada,
-  itens substituídos e duplicatas ainda abertos,
+  itens substituídos e duplicatas ainda abertos, ligações feitas nos dois sentidos,
   regras cujo escopo não é um glob válido,
   claims e sessões abandonados, branches a resolver, o
   arquivo morto dos .md contra o inventário. Os achados que o `--fix`

@@ -103,6 +103,9 @@
 //!   Nor is an item reopened while another replaces it (`supersedes`,
 //!   `duplicates`), or such a link put back over an item open again (#322):
 //!   conflicts, unless the same discard undoes the link, or closes the item.
+//!   Nor is a link put back beside its mirror (#331), made elsewhere since:
+//!   a `related` one is there already, nothing to do; `supersedes` or
+//!   `duplicates` the other way round is a conflict.
 //! - Items are discarded in decreasing id order (children before parents,
 //!   as they usually come), then fields are put back, then links. A step
 //!   may wait on one after it (#339): a parent created after its child,
@@ -280,8 +283,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{
-    NOW, Writer, blocks_cycle, check_reparent, get_item, replaced_by_link, replaced_is_closed,
-    replacing_links, stays_replaced,
+    NOW, Writer, blocks_cycle, check_reparent, get_item, link_id, mirrored, not_mirrored,
+    replaced_by_link, replaced_is_closed, replacing_links, stays_replaced,
 };
 use crate::{Actor, Error, Result, Store, git, secrets};
 
@@ -701,6 +704,23 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
             p.noop_events.extend(ids);
             continue;
         }
+        // Made the other way round elsewhere since (#331); one the branch
+        // made itself goes with this discard, and `apply` waits for it.
+        if change.recreate && kind != LinkKind::Blocks && mirrored(conn, src, kind, dst)? {
+            let mirror = link_id(dst, kind, src);
+            let own = events
+                .iter()
+                .any(|e| e.target_type == "link" && e.target_id == mirror);
+            if !own && kind == LinkKind::Related {
+                p.noop_events.extend(ids);
+                continue;
+            }
+            if !own && let Err(e) = not_mirrored(conn, src, kind, dst) {
+                p.conflicts
+                    .push(format!("link #{src} {kind} #{dst}: not restored: {e}"));
+                continue;
+            }
+        }
         // Over an item reopened elsewhere since (#322): `apply` finds it
         // too, and is the one to tell when the branch touched the item.
         if change.recreate
@@ -1057,6 +1077,7 @@ fn restore_link(w: &Writer<'_>, l: &LinkChange) -> Result<()> {
         if l.kind == LinkKind::Blocks && blocks_cycle(w.conn, l.src, l.dst)? {
             return Err(Error::invalid("would close a blocks cycle"));
         }
+        not_mirrored(w.conn, l.src, l.kind, l.dst)?;
         // The replaced item may have been reopened since, once the branch
         // took the link off (#322).
         replaced_is_closed(w.conn, l.src, l.kind, l.dst)?;
@@ -1127,9 +1148,10 @@ impl Step<'_> {
 /// back closes a cycle until the one the branch made the other way round
 /// is undone; a child reopened under a parent of greater id waits for the
 /// parent to be reopened too (#469); an item the branch closed and linked as
-/// replaced is reopened once the link is off (#322). So the steps that failed run again,
-/// as long as a pass gets one through; what still fails is returned, one
-/// conflict each.
+/// replaced is reopened once the link is off (#322); a link the branch turned
+/// around goes back once its mirror is off (#331). So the steps that failed
+/// run again, as long as a pass gets one through; what still fails is
+/// returned, one conflict each.
 fn apply(w: &Writer<'_>, mut pending: Vec<(Step<'_>, &[i64])>) -> Result<Vec<String>> {
     loop {
         let before = pending.len();

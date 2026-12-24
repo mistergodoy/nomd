@@ -2353,3 +2353,27 @@ fn what_atomically_returns_is_dropped_once_it_ended() {
         .unwrap();
     assert_eq!(title, "Parser, fast");
 }
+
+/// #331: a link already there the other way round is refused.
+#[test]
+fn a_link_is_not_made_again_the_other_way_round() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let b = task(&mut s, "b");
+    s.link(a, LinkKind::Related, b).unwrap();
+    let e = invalid(s.link(b, LinkKind::Related, a));
+    assert!(e.contains("already linked (#1 related #2)"), "{e}");
+    for id in [a, b] {
+        s.set_status(id, Status::Discarded, None).unwrap();
+    }
+    for kind in [LinkKind::Supersedes, LinkKind::Duplicates] {
+        s.link(a, kind, b).unwrap();
+        let e = invalid(s.link(b, kind, a));
+        assert!(e.contains(&format!("#1 {kind} #2 already")), "{e}");
+        // Turned around once the first is off.
+        s.unlink(a, kind, b).unwrap();
+        s.link(b, kind, a).unwrap();
+        s.unlink(b, kind, a).unwrap();
+    }
+    assert_eq!(s.show(a).unwrap().links.len(), 1);
+}
