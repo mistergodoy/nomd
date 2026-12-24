@@ -6,7 +6,7 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions, items in progress, in review and waiting on the owner, items blocked from outside, the to-do list and how many wait on another item |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions; items in progress, in review, waiting on the owner and blocked from outside, and the first of the to-do list, one title line each (#92), with how many wait on another item. The start's other lines are left out, and the page says so: the time, what is due, the Markdown files to convert, the index of the other rules (#201, on `/rules`) |
 //! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked, each with the form that changes it (#717, see below) |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
@@ -23,8 +23,8 @@
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
 //! Item bodies are rendered from the Markdown agents already write in them
-//! ([`markdown`]: paragraphs, lists, fences, headings, code, bold, http(s)
-//! links, `![alt](name)` for attached images), escaped throughout; other
+//! ([`markdown`]: paragraphs, lists, tables, fences, headings, code, bold,
+//! http(s) links, `![alt](name)` for attached images), escaped throughout; other
 //! texts (rules, handoffs) stay plain with line breaks kept. The context
 //! injected into the agent is never rendered: it carries the text.
 //!
@@ -1133,9 +1133,11 @@ fn start(store: &Store) -> Res {
         "start",
         t(
             "What an agent gets when a session starts: the usage guide, the project brief and \
-             objective, the always-on rules and the pending handoffs in full; the work in \
-             progress, what waits on something outside and the first to-do items (at least 5, \
-             most urgent, then oldest) as one title line each.",
+             objective, the always-on rules and the pending handoffs in full; the other open \
+             sessions; the work in progress, in review, waiting on you or on something outside \
+             and the first to-do items (at least 5, most urgent, then oldest) as one title line \
+             each. Not shown here: the current time, what is due soon, the Markdown files to \
+             convert and one line for each rule that is not always on (they are on Rules).",
         ),
         &c,
     ))
@@ -5850,6 +5852,11 @@ mod tests {
         assert!(p.body.contains("Did the first part"));
         assert!(p.body.contains("Write the rest"));
         assert_eq!(ids(&p), vec![1]);
+        // What a start brings and this page leaves out is said (#410).
+        assert!(
+            p.body
+                .contains("one line for each rule that is not always on")
+        );
     }
 
     #[test]
