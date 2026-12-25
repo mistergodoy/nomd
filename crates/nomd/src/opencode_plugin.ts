@@ -130,7 +130,15 @@ export default {
     // from the conversation: the event of its end can come after the step.
     const compacted = async (sessionID) => {
       if (!suspect.has(sessionID)) return false
-      const id = compactionOf(await ctx.session.context({ sessionID }))
+      let messages
+      try {
+        messages = await ctx.session.context({ sessionID })
+      } catch (e) {
+        // The message still goes with its memory: looked at again in the step.
+        console.error(`nomd: compaction: ${e}`)
+        return false
+      }
+      const id = compactionOf(messages)
       // Still being written, or failed: looked at again in the next step.
       if (!id || id === seen.get(sessionID)) return false
       suspect.delete(sessionID)
@@ -187,6 +195,13 @@ export default {
       }
     }
 
+    // OpenCode has no way to refuse a message: the failure goes with it.
+    const warn = (sessionID, error) =>
+      push(sessionID, {
+        text: `nomd: this message goes without the project's memory. Tell the user, and do not take the memory for empty: ${error}`,
+        description: "nomd failed on this message",
+      })
+
     await safely("registering the MCP server", () =>
       ctx.mcp.transform((editor) => {
         // One the user configured under this name stays.
@@ -207,16 +222,17 @@ export default {
       safely("prompt", async (event) => {
         working.add(event.sessionID)
         asked.delete(event.sessionID)
-        const input = await begin(event.sessionID)
+        let input
+        try {
+          input = await begin(event.sessionID)
+        } catch (e) {
+          warn(event.sessionID, e)
+          throw e
+        }
         // What a subagent is asked is the agent's text, not the user's.
         if (input.agent_id) return
         const result = await hook("prompt", event.sessionID, { ...input, prompt: event.prompt?.text ?? "" })
-        // OpenCode has no way to refuse the message: the failure goes with it.
-        if (result.error)
-          push(event.sessionID, {
-            text: `nomd: this message goes without the project's memory. Tell the user, and do not take the memory for empty: ${result.error}`,
-            description: "nomd failed on this message",
-          })
+        if (result.error) warn(event.sessionID, result.error)
       }),
     )
 
@@ -283,17 +299,30 @@ export default {
         }),
       )
 
+    // What an event ends, in the order the events came. One can come while
+    // the session is still starting: only then is it known, and what it is.
+    let ending = Promise.resolve()
+    const end = (sessionID, deleted) => {
+      const callback = safely("ending", async () => {
+        await starting.get(sessionID)?.catch(() => {})
+        // A turn begun meanwhile goes on.
+        if (deleted || (known.get(sessionID)?.agent_id && !working.has(sessionID))) await finish(sessionID)
+      })
+      ending = ending.then(callback)
+    }
+
     const events = new AbortController()
     const listen = safely("events", async () => {
       const types = ["session.execution.failed", "session.execution.interrupted", "session.deleted"]
       for await (const event of ctx.event.subscribe({ types, signal: events.signal })) {
         const sessionID = event.data?.sessionID
-        if (!known.has(sessionID)) continue
+        if (!known.has(sessionID) && !starting.has(sessionID)) continue
         // One stopped by OpenCode's own end goes on when it is back.
         if (event.data.reason === "shutdown") continue
-        // A turn that fails or is interrupted ends with no idle hook.
-        if (event.type === "session.deleted" || known.get(sessionID).agent_id) await finish(sessionID)
-        else working.delete(sessionID)
+        // A turn that fails or is interrupted ends with no idle hook. Taken
+        // off at once: the next message may come before the start is over.
+        working.delete(sessionID)
+        end(sessionID, event.type === "session.deleted")
       }
     })
     void listen()
