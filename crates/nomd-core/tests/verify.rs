@@ -101,7 +101,7 @@ fn a_resolution_left_out_of_the_index_is_outdated() {
             .unwrap()
             .fixed
     );
-    assert_eq!(s.search("afb8b30", 5).unwrap()[0].item.id, a);
+    assert_eq!(s.search("afb8b30", 5).unwrap()[0].id, a);
 }
 
 #[test]

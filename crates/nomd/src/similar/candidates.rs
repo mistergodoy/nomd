@@ -34,14 +34,13 @@ pub fn candidates(
     new: &New<'_>,
     exclude: Option<i64>,
 ) -> nomd_core::Result<Candidates> {
-    let hits = |h: Vec<nomd_core::SearchHit>| h.into_iter().map(|h| h.item).collect();
     let decision = new.kind == Kind::Decision;
     // Before the searches: an item created between is looked at twice,
     // never missed (#617).
     let last = store.last_item_id()?;
     Ok(Candidates {
-        same: hits(store.similar_items(new.kind, new.title, new.body, exclude, CANDIDATES)?),
-        related: hits(store.related_items(new.title, new.body, exclude, RELATED_CANDIDATES)?),
+        same: store.similar_items(new.kind, new.title, new.body, exclude, CANDIDATES)?,
+        related: store.related_items(new.title, new.body, exclude, RELATED_CANDIDATES)?,
         objective: if decision { store.objective()? } else { None },
         last: Some(last),
         ..match Subject::of(new.kind) {
@@ -62,11 +61,11 @@ pub(super) fn contradicted(
     body: Option<&str>,
     exclude: Option<i64>,
 ) -> nomd_core::Result<Candidates> {
-    let items =
+    let conflict =
         store.conflict_items(subject.against(), title, body, exclude, CONFLICT_CANDIDATES)?;
     Ok(Candidates {
         subject,
-        conflict: items.into_iter().map(|h| h.item).collect(),
+        conflict,
         rules: store.conflict_rules(title, body, subject.rules())?,
         ..Candidates::default()
     })

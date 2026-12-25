@@ -257,10 +257,7 @@ impl Nomd {
             if hits.is_empty() {
                 return Ok("(no matches)\n".to_owned());
             }
-            Ok(hits
-                .iter()
-                .map(|h| render::item_line(&h.item) + "\n")
-                .collect())
+            Ok(hits.iter().map(|i| render::item_line(i) + "\n").collect())
         })
     }
 

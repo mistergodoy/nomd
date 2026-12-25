@@ -8,7 +8,7 @@ use super::items::{ITEM_COLUMN_COUNT, ITEM_COLUMNS, item_from_row};
 use super::rules::get_rule;
 use crate::Result;
 use crate::db;
-use crate::model::{Kind, Rule, SearchHit};
+use crate::model::{Item, Kind, Rule};
 use crate::search::{ITEMS_RANK, any_of, fts_query, terms};
 
 /// Terms of a new item or rule that the searches for what is close to it
@@ -33,7 +33,7 @@ impl Store {
     /// Full-text search over title, body and resolution (#288), most
     /// relevant first.
     /// Includes closed and archived items.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Item>> {
         self.search_tagged(query, &[], false, limit)
     }
 
@@ -46,7 +46,7 @@ impl Store {
         tags: &[String],
         all: bool,
         limit: usize,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<Item>> {
         let Some(q) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -57,22 +57,17 @@ impl Store {
             format!("AND {}", self.tag_clause(tags, all, &mut values)?)
         };
         let sql = format!(
-            "SELECT {ITEM_COLUMNS}, {ITEMS_RANK} AS rank
+            "SELECT {ITEM_COLUMNS}
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
               WHERE items_fts MATCH ?1 {tag_clause}
-              ORDER BY rank, i.id
+              ORDER BY {ITEMS_RANK}, i.id
               LIMIT ?2"
         );
         db::rows(
             &self.conn,
             &sql,
             rusqlite::params_from_iter(values.iter()),
-            |r| {
-                Ok(SearchHit {
-                    item: item_from_row(r)?,
-                    score: -r.get::<_, f64>(ITEM_COLUMN_COUNT)?,
-                })
-            },
+            item_from_row,
         )
     }
 
@@ -90,7 +85,7 @@ impl Store {
         body: Option<&str>,
         exclude: Option<i64>,
         max: usize,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<Item>> {
         self.alike(&[kind], false, title, body, exclude, max)
     }
 
@@ -105,7 +100,7 @@ impl Store {
         body: Option<&str>,
         exclude: Option<i64>,
         max: usize,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<Item>> {
         self.alike(&[], true, title, body, exclude, max)
     }
 
@@ -121,7 +116,7 @@ impl Store {
         body: Option<&str>,
         exclude: Option<i64>,
         max: usize,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<Item>> {
         self.alike(kinds, false, title, body, exclude, max)
     }
 
@@ -166,7 +161,7 @@ impl Store {
         body: Option<&str>,
         exclude: Option<i64>,
         max: usize,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<Item>> {
         let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
         let Some(q) = any_of(&terms) else {
             return Ok(Vec::new());
@@ -179,33 +174,24 @@ impl Store {
             format!("AND i.kind IN ({})", names.join(", "))
         };
         let sql = format!(
-            "SELECT {ITEM_COLUMNS}, {ITEMS_RANK} AS rank,
-                    i.search_title || ' ' || coalesce(i.search_body, '')
+            "SELECT {ITEM_COLUMNS}, i.search_title || ' ' || coalesce(i.search_body, '')
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
               WHERE items_fts MATCH ?1 {kind_clause} AND i.id <> ?2
                 AND NOT i.archived AND i.status <> 'discarded'
                 AND (?4 OR i.status <> 'done')
-              ORDER BY rank, i.id
+              ORDER BY {ITEMS_RANK}, i.id
               LIMIT ?3"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
             params![q, exclude.unwrap_or(0), SIMILAR_CANDIDATES as i64, done_too],
-            |r| {
-                Ok((
-                    SearchHit {
-                        item: item_from_row(r)?,
-                        score: -r.get::<_, f64>(ITEM_COLUMN_COUNT)?,
-                    },
-                    r.get::<_, String>(ITEM_COLUMN_COUNT + 1)?,
-                ))
-            },
+            |r| Ok((item_from_row(r)?, r.get::<_, String>(ITEM_COLUMN_COUNT)?)),
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let (hit, text) = row?;
+            let (item, text) = row?;
             if shares_enough(&terms, &text) {
-                out.push(hit);
+                out.push(item);
                 if out.len() == max {
                     break;
                 }

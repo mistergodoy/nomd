@@ -1186,7 +1186,7 @@ fn filters_take_several_topics_any_or_all() {
     let found = |tags: &[&str], all: bool| {
         let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
         s.search_tagged("busca", &tags, all, 10).map(|v| {
-            let mut v = v.iter().map(|h| h.item.id).collect::<Vec<_>>();
+            let mut v = v.iter().map(|i| i.id).collect::<Vec<_>>();
             v.sort();
             v
         })
@@ -1227,7 +1227,7 @@ fn every_filter_reads_a_tag_as_tagging_does() {
     };
     let search = |s: &Store, tag: &str| {
         s.search_tagged("busca", &[tag.into()], false, 10)
-            .map(|v| v.iter().map(|h| h.item.id).collect::<Vec<_>>())
+            .map(|v| v.iter().map(|i| i.id).collect::<Vec<_>>())
     };
     let todo = |s: &Store, tag: &str| {
         s.todo_view(&[tag.into()], false, false)

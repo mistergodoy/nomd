@@ -214,7 +214,7 @@ fn discard_reverts_work_and_keeps_knowledge() {
     assert_eq!(s.list_rules(false).unwrap().len(), 1, "rule kept");
     assert!(s.show(a.id).unwrap().links.is_empty(), "link undone");
     // Search follows the restored title.
-    assert_eq!(s.search("existing task", 5).unwrap()[0].item.id, a.id);
+    assert_eq!(s.search("existing task", 5).unwrap()[0].id, a.id);
 
     let branches = s.list_branches().unwrap();
     assert_eq!(branches[0].state, "discarded");
@@ -1642,7 +1642,7 @@ fn a_resolution_put_back_is_the_one_searched() {
 
     on(&mut s, "feat");
     finish(&mut s, "commit cf07733");
-    assert_eq!(s.search("cf07733", 5).unwrap()[0].item.id, a);
+    assert_eq!(s.search("cf07733", 5).unwrap()[0].id, a);
 
     on(&mut s, "main");
     let done = s.discard_branch("feat").unwrap();
@@ -1650,7 +1650,7 @@ fn a_resolution_put_back_is_the_one_searched() {
     let r = s.get_item(a).unwrap().resolution.unwrap();
     assert!(r.starts_with("commit afb8b30"), "{r}");
     assert!(s.search("cf07733", 5).unwrap().is_empty());
-    assert_eq!(s.search("afb8b30", 5).unwrap()[0].item.id, a);
+    assert_eq!(s.search("afb8b30", 5).unwrap()[0].id, a);
 }
 
 /// #270: a discard run from a worktree of another branch (verify asks at

@@ -715,10 +715,3 @@ pub struct Session {
     /// session ended without one; `model` a model, from the transcript.
     pub handoff_source: Option<String>,
 }
-
-#[derive(Debug, Clone)]
-pub struct SearchHit {
-    pub item: Item,
-    /// Higher is more relevant (negated BM25).
-    pub score: f64,
-}

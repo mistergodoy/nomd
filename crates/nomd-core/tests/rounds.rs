@@ -147,7 +147,7 @@ fn candidates_stay_out_of_everything_that_reads_the_items() {
     hidden(&mut s);
 
     let made = promote(&mut s, ids[0]).unwrap().item;
-    assert_eq!(s.search(word, 20).unwrap()[0].item.id, made);
+    assert_eq!(s.search(word, 20).unwrap()[0].id, made);
     assert!(nomd_core::export::export(&s).unwrap().contains(word));
     assert!(s.todo().unwrap().iter().any(|i| i.id == made));
 }

@@ -784,8 +784,8 @@ fn search_is_accent_insensitive_and_follows_updates() {
     task(&mut s, "outra coisa");
 
     let hits = s.search("configuracao", 10).unwrap();
-    assert_eq!(hits.iter().map(|h| h.item.id).collect::<Vec<_>>(), vec![a]);
-    assert!(hits[0].score > 0.0);
+    assert_eq!(hits.iter().map(|i| i.id).collect::<Vec<_>>(), vec![a]);
+
     assert_eq!(s.search("wal", 10).unwrap().len(), 1);
     assert!(s.search("::", 10).unwrap().is_empty());
 
@@ -1796,7 +1796,7 @@ fn similar_items_are_live_items_of_the_kind_close_in_words() {
         s.similar_items(kind, title, Some("retry the upload"), exclude, 5)
             .unwrap()
             .into_iter()
-            .map(|h| h.item.id)
+            .map(|i| i.id)
             .collect()
     };
     assert_eq!(
@@ -1849,7 +1849,7 @@ fn related_items_are_of_any_kind_done_ones_too() {
         .related_items("Upload retry loops on 503 errors", None, None, 6)
         .unwrap()
         .into_iter()
-        .map(|h| h.item.id)
+        .map(|i| i.id)
         .collect();
     found.sort_unstable();
     assert_eq!(found, [task, decision]);
@@ -1904,7 +1904,7 @@ fn conflict_candidates_are_live_decisions_notes_and_rules() {
         )
         .unwrap()
         .into_iter()
-        .map(|h| h.item.id)
+        .map(|i| i.id)
         .collect();
     found.sort_unstable();
     assert_eq!(found, [decision, note]);
@@ -1919,7 +1919,7 @@ fn conflict_candidates_are_live_decisions_notes_and_rules() {
         )
         .unwrap()
         .into_iter()
-        .map(|h| h.item.id)
+        .map(|i| i.id)
         .collect::<Vec<_>>(),
         [decision]
     );

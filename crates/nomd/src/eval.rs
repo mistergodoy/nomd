@@ -586,17 +586,14 @@ fn run_case(store: &mut Store, case: &Case, judge: Option<&dyn RelevanceJudge>) 
         }
         Tool::Search => {
             let hits = store.search(input, crate::mcp::SEARCH_LIMIT)?;
-            let text: String = hits
-                .iter()
-                .map(|h| render::item_line(&h.item) + "\n")
-                .collect();
+            let text: String = hits.iter().map(|i| render::item_line(i) + "\n").collect();
             Outcome {
                 entries: hits
                     .iter()
-                    .map(|h| {
-                        let line = render::item_line(&h.item);
+                    .map(|i| {
+                        let line = render::item_line(i);
                         Entry {
-                            key: format!("#{}", h.item.id),
+                            key: format!("#{}", i.id),
                             signals: BTreeSet::new(),
                             tokens: DEFAULT_COUNTER.tokens(&line),
                             full: true,

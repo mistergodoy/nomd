@@ -1134,8 +1134,8 @@ pub(super) fn dispatch(
                     outln!("{hint}");
                 }
             }
-            for h in hits {
-                outln!("{}", render::item_line(&h.item));
+            for item in &hits {
+                outln!("{}", render::item_line(item));
             }
         }
         Command::Md { command } => {

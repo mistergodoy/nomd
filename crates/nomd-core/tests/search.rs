@@ -30,11 +30,7 @@ fn store_with(items: &[(&str, Option<&str>)]) -> (Store, Vec<i64>) {
 }
 
 fn ids(s: &Store, q: &str) -> Vec<i64> {
-    s.search(q, 50)
-        .unwrap()
-        .into_iter()
-        .map(|h| h.item.id)
-        .collect()
+    s.search(q, 50).unwrap().into_iter().map(|i| i.id).collect()
 }
 
 #[test]

@@ -690,7 +690,7 @@ fn items_rebuilt_by_0027_keep_their_rows_links_search_and_rules() {
     )
     .unwrap();
     let hits = |s: &Store, q: &str| -> Vec<i64> {
-        s.search(q, 10).unwrap().iter().map(|h| h.item.id).collect()
+        s.search(q, 10).unwrap().iter().map(|i| i.id).collect()
     };
     assert_eq!(hits(&s, "quokka"), [2]);
     assert_eq!(hits(&s, "wombat"), [5]);

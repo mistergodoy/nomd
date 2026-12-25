@@ -147,7 +147,6 @@ impl Found {
         Ok(store
             .similar_items(new.kind, title, body, None, CANDIDATES)?
             .into_iter()
-            .map(|h| h.item)
             .filter(|i| i.id > last)
             .collect())
     }

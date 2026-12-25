@@ -80,11 +80,7 @@ pub(super) fn items(store: &Store, q: &Query) -> Res {
     };
 
     let mut found: Vec<Item> = match &f.text {
-        Some(text) => store
-            .search(text, 10_000)?
-            .into_iter()
-            .map(|h| h.item)
-            .collect(),
+        Some(text) => store.search(text, 10_000)?,
         None => store.list_items(&ItemFilter {
             statuses: Status::ALL.to_vec(),
             include_archived: true,
