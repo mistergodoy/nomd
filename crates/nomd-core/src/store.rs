@@ -5673,11 +5673,6 @@ fn check_scope(scope: &str) -> Result<()> {
     }
 }
 
-/// `rules.triggers` for `triggers` (#202): one per line, repeats dropped;
-/// `None` for none. Refuses a blank one, one with a line break, and a
-/// command pattern that never matches (#332,
-/// [`command_pattern_problem`](crate::context::command_pattern_problem)):
-/// it would be listed with the rule and never bring it.
 /// What [`Writer::rule_fits_command`] refuses, of a rule not written yet too
 /// ([`Store::check_new_rule`]).
 fn fits_command(r: &Rule, what: &str) -> Result<()> {
@@ -5703,6 +5698,11 @@ fn fits_command(r: &Rule, what: &str) -> Result<()> {
     )))
 }
 
+/// `rules.triggers` for `triggers` (#202): one per line, repeats dropped;
+/// `None` for none. Refuses a blank one, one with a line break, and a
+/// command pattern that never matches (#332,
+/// [`command_pattern_problem`](crate::context::command_pattern_problem)):
+/// it would be listed with the rule and never bring it.
 fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
     let mut lines: Vec<String> = Vec::new();
     for t in triggers {
