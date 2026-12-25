@@ -113,7 +113,7 @@ impl Writer<'_> {
             .optional()?;
         match self.pending_branch(set)? {
             Some(branch) => Ok(Some(branch)),
-            None => Ok(base_branch_of(self.conn)?),
+            None => base_branch_of(self.conn),
         }
     }
 

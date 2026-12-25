@@ -31,7 +31,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, Params, Row, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior};
 
 use crate::{Error, Result};
 
@@ -680,15 +680,10 @@ fn back_up_if_needed(conn: &Connection, found: i64, patience: Patience) -> Resul
 /// The mark of a migration under way or stopped ([`MIGRATING`]): `None`
 /// when there is none, or no `meta`.
 fn migration_mark(conn: &Connection) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
     if !has_table(conn, "meta")? {
         return Ok(None);
     }
-    Ok(conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [MIGRATING], |r| {
-            r.get(0)
-        })
-        .optional()?)
+    meta(conn, MIGRATING)
 }
 
 /// Marks that this binary's migration reached `version` ([`MIGRATING`]),
@@ -698,21 +693,15 @@ fn migration_mark(conn: &Connection) -> Result<Option<String>> {
 /// creation by an earlier build ([`CREATING`]) goes in any step (`meta`
 /// comes with the first one).
 fn migration_reached(conn: &Connection, version: i64, supported: i64, keep: bool) -> Result<()> {
-    conn.execute("DELETE FROM meta WHERE key = ?1", [CREATING])?;
+    set_meta(conn, CREATING, None)?;
     if version >= supported {
-        conn.execute("DELETE FROM meta WHERE key = ?1", [MIGRATING])?;
-        return Ok(());
+        return set_meta(conn, MIGRATING, None);
     }
     if !keep {
         return Ok(());
     }
     let mark = format!("{supported} {version} {}", fingerprint(conn)?);
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        rusqlite::params![MIGRATING, mark],
-    )?;
-    Ok(())
+    set_meta(conn, MIGRATING, Some(&mark))
 }
 
 /// `PRAGMA data_version` of `conn`: another connection's commit changes
@@ -854,6 +843,26 @@ pub(crate) fn rows<T>(
         .prepare(sql)?
         .query_map(params, read)?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The value of `key` in `meta`, if it is there.
+pub(crate) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+/// Sets `key` in `meta`; `None` takes it out.
+pub(crate) fn set_meta(conn: &Connection, key: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(value) => conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?,
+        None => conn.execute("DELETE FROM meta WHERE key = ?1", [key])?,
+    };
+    Ok(())
 }
 
 /// The rows that break a foreign key: `table row N -> parent`.

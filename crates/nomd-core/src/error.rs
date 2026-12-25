@@ -20,6 +20,12 @@ pub enum Error {
     #[error("{0}")]
     Invalid(String),
 
+    /// A text that the start of every session reads whole was refused: with
+    /// it the start would go past its budget
+    /// ([`START_BUDGET`](crate::context::START_BUDGET), #172).
+    #[error("{0}")]
+    PastStartBudget(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

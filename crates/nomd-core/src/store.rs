@@ -47,7 +47,7 @@ mod upkeep;
 pub use atomic::Interrupt;
 pub(crate) use atomic::check_interrupt;
 pub use claims::{conversation_holder, session_holder};
-pub(crate) use handoffs::handoff_seen;
+pub(crate) use handoffs::{handoff_seen, start_budget_used};
 pub use items::item_version;
 pub(crate) use items::{
     EVENT_COLUMN_COUNT, EVENT_COLUMNS, ITEM_COLUMN_COUNT, ITEM_COLUMNS, clean_opt, clean_title,

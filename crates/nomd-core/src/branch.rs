@@ -963,10 +963,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
     // `put_back` holds the ones on the state the item stands in (#271).
     // The savepoint around this function takes the mark back with a
     // failure.
-    w.conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('restoring', '1')",
-        [],
-    )?;
+    db::set_meta(w.conn, "restoring", Some("1"))?;
     w.conn.execute(
         &format!(
             "UPDATE items SET kind = ?1, title = ?2, body = ?3, priority = ?4, parent_id = ?5,
@@ -999,8 +996,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             next.owner_wait
         ],
     )?;
-    w.conn
-        .execute("DELETE FROM meta WHERE key = 'restoring'", [])?;
+    db::set_meta(w.conn, "restoring", None)?;
     // The mark of the owner's wait is recorded as it was written: `put_back`
     // may take it off with the status.
     for c in changes.iter().filter(|c| c.field != "owner_wait") {

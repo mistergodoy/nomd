@@ -1,10 +1,15 @@
 //! What the project says of itself: the brief, the objective below it (#668),
 //! and the base branch.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
-use super::Store;
-use crate::{Error, Result, secrets};
+use super::{Store, Writer};
+use crate::{Error, Result, db, secrets};
+
+/// The keys of `meta` this part writes.
+const BASE_BRANCH: &str = "base_branch";
+const BRIEF: &str = "brief";
+const OBJECTIVE: &str = "objective";
 
 /// The brief is read at the start of every session (~700 tokens at most).
 pub const BRIEF_MAX_CHARS: usize = 2000;
@@ -33,20 +38,43 @@ pub fn objective_heading(objective: &str) -> String {
 /// fab0c21). Equal texts have one version: an objective changed and then
 /// changed back still takes a reading of it.
 pub fn objective_version(text: &str) -> String {
-    let mut hex = crate::mdarchive::sha256_hex(text.trim().as_bytes());
+    version_of(text.trim())
+}
+
+/// What a reading of `text` names it by: the first 8 hex digits of its
+/// SHA-256.
+pub(super) fn version_of(text: &str) -> String {
+    let mut hex = crate::mdarchive::sha256_hex(text.as_bytes());
     hex.truncate(8);
     hex
 }
 
 /// The base branch as `conn` reads it now ([`Store::base_branch`] keeps
 /// it).
-pub(super) fn base_branch_of(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key = 'base_branch'",
-        [],
-        |r| r.get(0),
-    )
-    .optional()
+pub(super) fn base_branch_of(conn: &Connection) -> Result<Option<String>> {
+    db::meta(conn, BASE_BRANCH)
+}
+
+impl Writer<'_> {
+    /// Sets `key` of `meta`, a setting of the project (`None` takes it out),
+    /// and records the change from `old` under `target`, the setting's name
+    /// in the history.
+    pub(super) fn set_project(
+        &self,
+        target: &str,
+        key: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<()> {
+        db::set_meta(self.conn, key, new)?;
+        let action = match (old, new) {
+            (None, _) => "create",
+            // A brief cleared is an update in the history.
+            (Some(_), None) if key != BRIEF => "delete",
+            _ => "update",
+        };
+        self.event("project", target, action, Some(key), old, new)
+    }
 }
 
 impl Store {
@@ -84,11 +112,7 @@ impl Store {
             if old.as_deref() == Some(name) {
                 return Ok(());
             }
-            w.conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('base_branch', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [name],
-            )?;
+            db::set_meta(w.conn, BASE_BRANCH, Some(name))?;
             // The base is never pending.
             w.conn
                 .execute("DELETE FROM branches WHERE name = ?1", [name])?;
@@ -117,19 +141,12 @@ impl Store {
     }
 }
 
-/// The value of `key` in `meta`, if any.
-fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-        .optional()?)
-}
-
 /// The brief and, below it, the objective under [`objective_heading`]
 /// (#668), as the start of a session and `todo` show them: one text, the
 /// `project` piece. `None` when there is neither.
 pub(crate) fn project_text(conn: &Connection) -> Result<Option<String>> {
-    let brief = meta_value(conn, "brief")?;
-    let Some(objective) = meta_value(conn, "objective")? else {
+    let brief = db::meta(conn, BRIEF)?;
+    let Some(objective) = db::meta(conn, OBJECTIVE)? else {
         return Ok(brief);
     };
     let above = brief.map(|b| format!("{b}\n\n")).unwrap_or_default();
@@ -141,7 +158,7 @@ impl Store {
     /// The project brief: what the project is, shown first at the start of
     /// every session.
     pub fn brief(&self) -> Result<Option<String>> {
-        meta_value(&self.conn, "brief")
+        db::meta(&self.conn, BRIEF)
     }
 
     /// The project's objective (#668): where it wants to go, its mission.
@@ -151,7 +168,7 @@ impl Store {
     /// judge) goes to the owner as a question
     /// ([`Store::create_item_asking_owner`]).
     pub fn objective(&self) -> Result<Option<String>> {
-        meta_value(&self.conn, "objective")
+        db::meta(&self.conn, OBJECTIVE)
     }
 
     /// The brief and the objective as the start of a session shows them:
@@ -167,123 +184,58 @@ impl Store {
     /// [`START_BUDGET`](crate::context::START_BUDGET) (#172): the start of
     /// every session reads it whole.
     pub fn set_objective(&mut self, text: &str) -> Result<bool> {
+        self.set_start_text(
+            OBJECTIVE,
+            text,
+            OBJECTIVE_MAX_CHARS,
+            "where the project wants to go, its mission; what the project is goes in the brief, \
+             the rest in decisions",
+        )
+    }
+
+    /// Replaces the brief (an empty text clears it). Returns `false` when
+    /// nothing changed. Refused past [`BRIEF_MAX_CHARS`], with a secret, or
+    /// if it, the objective and the pending handoffs would go past
+    /// [`START_BUDGET`](crate::context::START_BUDGET) (#172).
+    pub fn set_brief(&mut self, text: &str) -> Result<bool> {
+        self.set_start_text(
+            BRIEF,
+            text,
+            BRIEF_MAX_CHARS,
+            "what the project is, its stack and where things are; move details into notes, \
+             decisions or rules",
+        )
+    }
+
+    /// Sets `key`, the brief or the objective, to `text`, of `max`
+    /// characters at most; `keep` is what one longer is told to keep.
+    fn set_start_text(&mut self, key: &str, text: &str, max: usize, keep: &str) -> Result<bool> {
         let text = text.trim();
-        secrets::refuse("the objective", text)?;
+        let what = format!("the {key}");
+        secrets::refuse(&what, text)?;
         let chars = text.chars().count();
-        if chars > OBJECTIVE_MAX_CHARS {
+        if chars > max {
             return Err(Error::invalid(format!(
-                "the objective has {chars} characters, more than {OBJECTIVE_MAX_CHARS}: it is \
-                 read at the start of every session. Keep where the project wants to go, its \
-                 mission; what the project is goes in the brief, the rest in decisions"
+                "{what} has {chars} characters, more than {max}: it is read at the start of \
+                 every session. Keep {keep}"
             )));
         }
         let new = (!text.is_empty()).then_some(text);
-        if self.objective()?.as_deref() == new {
+        if db::meta(&self.conn, key)?.as_deref() == new {
             return Ok(false);
         }
         self.write(|w| {
             // Read again under the lock: another connection may have
             // written it since, and the event says what this write changed
             // (two first writes are a create and an update, not two creates).
-            let old = meta_value(w.conn, "objective")?;
+            let old = db::meta(w.conn, key)?;
             if old.as_deref() == new {
                 return Ok(false);
             }
-            match new {
-                Some(t) => w.conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('objective', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [t],
-                )?,
-                None => w
-                    .conn
-                    .execute("DELETE FROM meta WHERE key = 'objective'", [])?,
-            };
+            w.set_project(key, key, old.as_deref(), new)?;
             if new.is_some() {
-                w.within_start_budget("the objective", None)?;
+                w.within_start_budget(&what, None)?;
             }
-            let action = match (&old, new) {
-                (None, _) => "create",
-                (Some(_), None) => "delete",
-                (Some(_), Some(_)) => "update",
-            };
-            w.event(
-                "project",
-                "objective",
-                action,
-                Some("objective"),
-                old.as_deref(),
-                new,
-            )?;
-            Ok(true)
-        })
-    }
-
-    /// Replaces the brief (an empty text clears it). Returns `false` when
-    /// nothing changed. Refused if it and the pending handoffs would go
-    /// past [`START_BUDGET`](crate::context::START_BUDGET) (#172).
-    pub fn set_brief(&mut self, text: &str) -> Result<bool> {
-        self.put_brief(text, &mut false)
-    }
-
-    /// [`Store::set_brief`] for a brief an import takes from a file: one
-    /// that would take the start of a session past
-    /// [`START_BUDGET`](crate::context::START_BUDGET) is not refused but
-    /// left out, nothing written, and `None` comes back (the import keeps
-    /// it as a note, #279).
-    pub(crate) fn set_brief_if_fits(&mut self, text: &str) -> Result<Option<bool>> {
-        let mut over = false;
-        match self.put_brief(text, &mut over) {
-            Err(_) if over => Ok(None),
-            written => written.map(Some),
-        }
-    }
-
-    /// [`Store::set_brief`]; on an error, `over` says whether it was the
-    /// start budget's refusal.
-    fn put_brief(&mut self, text: &str, over: &mut bool) -> Result<bool> {
-        use crate::context::START_BUDGET;
-        let text = text.trim();
-        secrets::refuse("the brief", text)?;
-        let chars = text.chars().count();
-        if chars > BRIEF_MAX_CHARS {
-            return Err(Error::invalid(format!(
-                "the brief has {chars} characters, more than {BRIEF_MAX_CHARS}: it is read at the \
-                 start of every session. Keep what the project is, its stack and where things \
-                 are; move details into notes, decisions or rules"
-            )));
-        }
-        let new = (!text.is_empty()).then_some(text);
-        if self.brief()?.as_deref() == new {
-            return Ok(false);
-        }
-        self.write(|w| {
-            // Read again under the lock, as the objective is.
-            let old = meta_value(w.conn, "brief")?;
-            if old.as_deref() == new {
-                return Ok(false);
-            }
-            match new {
-                Some(t) => w.conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('brief', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [t],
-                )?,
-                None => w.conn.execute("DELETE FROM meta WHERE key = 'brief'", [])?,
-            };
-            if new.is_some() {
-                *over = w.start_budget_used(None)? > START_BUDGET;
-                w.within_start_budget("the brief", None)?;
-            }
-            let action = if old.is_none() { "create" } else { "update" };
-            w.event(
-                "project",
-                "brief",
-                action,
-                Some("brief"),
-                old.as_deref(),
-                new,
-            )?;
             Ok(true)
         })
     }

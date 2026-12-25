@@ -435,7 +435,7 @@ impl Store {
             .into_iter()
             .filter(|k| kinds.contains(k))
             .collect();
-        let old = review_kinds_text(&self.conn)?;
+        let old = db::meta(&self.conn, REVIEW_KINDS)?;
         let new = (!kinds.is_empty()).then(|| {
             kinds
                 .iter()
@@ -443,34 +443,9 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(",")
         });
-        if old == new {
-            return Ok(kinds);
+        if old != new {
+            self.write(|w| w.set_project("review", REVIEW_KINDS, old.as_deref(), new.as_deref()))?;
         }
-        self.write(|w| {
-            match &new {
-                Some(v) => w.conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('review_kinds', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [v],
-                )?,
-                None => w
-                    .conn
-                    .execute("DELETE FROM meta WHERE key = 'review_kinds'", [])?,
-            };
-            let action = match (&old, &new) {
-                (None, _) => "create",
-                (_, None) => "delete",
-                _ => "update",
-            };
-            w.event(
-                "project",
-                "review",
-                action,
-                Some("review_kinds"),
-                old.as_deref(),
-                new.as_deref(),
-            )
-        })?;
         Ok(kinds)
     }
 }
@@ -686,20 +661,13 @@ pub(super) fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<S
     Ok(open.then(|| session_holder(sid)))
 }
 
-/// `meta.review_kinds`, as stored: `task,bug,debt` or part of it.
-fn review_kinds_text(conn: &Connection) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'review_kinds'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
+/// The key of `meta` with the kinds whose done needs review:
+/// `task,bug,debt` or part of it.
+const REVIEW_KINDS: &str = "review_kinds";
 
 /// The kinds whose done needs review (#553).
 pub(crate) fn review_kinds(conn: &Connection) -> Result<Vec<Kind>> {
-    Ok(review_kinds_text(conn)?
+    Ok(db::meta(conn, REVIEW_KINDS)?
         .unwrap_or_default()
         .split(',')
         .filter_map(|k| k.trim().parse().ok())

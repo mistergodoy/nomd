@@ -19,13 +19,12 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use rust_stemmers::{Algorithm, Stemmer};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::Result;
-use crate::db;
+use crate::{Result, db};
 
 /// Version of the normalization below. Bump it whenever [`search_text`]
 /// changes, or what goes into the `search_*` columns: databases with
@@ -351,13 +350,7 @@ pub fn any_of(terms: &[String]) -> Option<String> {
 
 /// Whether the `search_*` columns were built with this [`SEARCH_VERSION`].
 pub(crate) fn index_current(conn: &Connection) -> Result<bool> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'search_version'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let stored = db::meta(conn, "search_version")?;
     Ok(stored.as_deref() == Some(SEARCH_VERSION.to_string().as_str()))
 }
 
@@ -404,11 +397,7 @@ pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
         "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
          INSERT INTO rules_fts(rules_fts) VALUES ('rebuild');",
     )?;
-    tx.execute(
-        "INSERT INTO meta(key, value) VALUES ('search_version', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [SEARCH_VERSION.to_string()],
-    )?;
+    db::set_meta(&tx, "search_version", Some(&SEARCH_VERSION.to_string()))?;
     tx.commit()?;
     Ok(())
 }

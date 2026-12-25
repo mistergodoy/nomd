@@ -1,10 +1,9 @@
 //! The topics a worktree focuses on (#167), which its to-do list keeps to.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use super::Store;
-use crate::Result;
-use crate::db;
+use crate::{Result, db};
 
 impl Store {
     /// The topics this worktree focuses on (#167): `todo` and the start of
@@ -52,39 +51,11 @@ impl Store {
             }
         }
         let key = focus_key(self.actor.worktree.as_deref());
-        let old: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let old = db::meta(&self.conn, &key)?;
         let new = (!names.is_empty()).then(|| names.join(","));
-        if old == new {
-            return Ok(names);
+        if old != new {
+            self.write(|w| w.set_project("focus", &key, old.as_deref(), new.as_deref()))?;
         }
-        self.write(|w| {
-            match &new {
-                Some(v) => w.conn.execute(
-                    "INSERT INTO meta(key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [&key, v],
-                )?,
-                None => w.conn.execute("DELETE FROM meta WHERE key = ?1", [&key])?,
-            };
-            let action = match (&old, &new) {
-                (None, _) => "create",
-                (_, None) => "delete",
-                _ => "update",
-            };
-            w.event(
-                "project",
-                "focus",
-                action,
-                Some(&key),
-                old.as_deref(),
-                new.as_deref(),
-            )
-        })?;
         Ok(names)
     }
 
@@ -92,7 +63,10 @@ impl Store {
     pub fn focused_worktrees(&self) -> Result<Vec<(String, String)>> {
         db::rows(
             &self.conn,
-            "SELECT substr(key, 7), value FROM meta WHERE key LIKE 'focus:%' ORDER BY key",
+            &format!(
+                "SELECT substr(key, {}), value FROM meta WHERE key LIKE '{FOCUS}%' ORDER BY key",
+                FOCUS.len() + 1
+            ),
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -102,29 +76,15 @@ impl Store {
     /// it with `None` (#192). Each key change is an event, as in
     /// [`Store::set_focus`].
     pub fn move_focus(&mut self, from: &str, to: Option<&str>) -> Result<()> {
-        let old_key = format!("focus:{from}");
+        let old_key = focus_key(Some(from));
         self.write_with(false, |w| {
-            let value: Option<String> = w
-                .conn
-                .query_row("SELECT value FROM meta WHERE key = ?1", [&old_key], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            let Some(value) = value else {
+            let Some(value) = db::meta(w.conn, &old_key)? else {
                 return Ok(());
             };
-            w.conn
-                .execute("DELETE FROM meta WHERE key = ?1", [&old_key])?;
-            w.event(
-                "project",
-                "focus",
-                "delete",
-                Some(&old_key),
-                Some(&value),
-                None,
-            )?;
+            w.set_project("focus", &old_key, Some(&value), None)?;
             if let Some(to) = to {
-                let new_key = format!("focus:{to}");
+                let new_key = focus_key(Some(to));
+                // Not in place of a focus the worktree already has.
                 w.conn.execute(
                     "INSERT INTO meta(key, value) VALUES (?1, ?2)
                      ON CONFLICT(key) DO NOTHING",
@@ -161,19 +121,16 @@ fn focus_topics(conn: &Connection, value: &str) -> Vec<String> {
     out
 }
 
+/// What the `meta` key of a focus begins with, before the worktree's root.
+const FOCUS: &str = "focus:";
+
 /// The `meta` key of the focus of the worktree whose root is `worktree`.
 fn focus_key(worktree: Option<&str>) -> String {
-    format!("focus:{}", worktree.unwrap_or(""))
+    format!("{FOCUS}{}", worktree.unwrap_or(""))
 }
 
 /// [`Store::focus`] on `conn`, for the worktree whose root is `worktree`.
 pub(super) fn focus_of(conn: &Connection, worktree: Option<&str>) -> Result<Vec<String>> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            [focus_key(worktree)],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let value = db::meta(conn, &focus_key(worktree))?;
     Ok(focus_topics(conn, value.as_deref().unwrap_or("")))
 }

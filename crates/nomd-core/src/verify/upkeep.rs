@@ -16,13 +16,13 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use super::VerifyOptions;
 use super::checks::Part;
 use super::finding::{Finding, REPAIR_FAILED, Repair, Severity, note};
 use super::stored_secrets::{FIX_MASKS, REWRITE, UNWRITABLE, WRITTEN};
-use crate::{Result, Store, git};
+use crate::{Result, Store, db, git};
 
 /// The keys of `meta` where the slow checks after a start (#706) leave
 /// what the next one gives: when the last run was asked for, in seconds
@@ -63,26 +63,11 @@ impl UpkeepNote {
     }
 }
 
-fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-        .optional()?)
-}
-
-fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [key, value],
-    )?;
-    Ok(())
-}
-
 /// Whether the slow checks were asked for and did not end, and if so,
 /// whether they still run: asked for a moment ago, or their process holds
 /// the lock ([`UpkeepRound`]), however long it takes.
 fn upkeep_running(conn: &Connection) -> Result<Option<bool>> {
-    let Some(since) = meta(conn, UPKEEP_SINCE)?.and_then(|v| v.parse::<i64>().ok()) else {
+    let Some(since) = db::meta(conn, UPKEEP_SINCE)?.and_then(|v| v.parse::<i64>().ok()) else {
         return Ok(None);
     };
     let starting = (0..UPKEEP_SECONDS).contains(&(epoch(conn)? - since));
@@ -157,9 +142,9 @@ impl Store {
             s.upkeep(|s| s.checks(repo.as_deref(), opts, current, Part::Light))
         };
         let mut failed = None;
-        if crate::db::daily_backup_due(self.connection())?
+        if db::daily_backup_due(self.connection())?
             && light(self, false)?.iter().any(|f| f.fixable)
-            && let Err(e) = crate::db::daily_backup(self.connection())
+            && let Err(e) = db::daily_backup(self.connection())
         {
             failed = Some(Finding::new(
                 Severity::Warning,
@@ -180,7 +165,7 @@ impl Store {
             if upkeep_running(w.conn)? == Some(true) {
                 return Ok(false);
             }
-            set_meta(w.conn, UPKEEP_SINCE, &epoch(w.conn)?.to_string())?;
+            db::set_meta(w.conn, UPKEEP_SINCE, Some(&epoch(w.conn)?.to_string()))?;
             Ok(true)
         })
     }
@@ -199,7 +184,7 @@ impl Store {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
-        let done = asked && meta(self.connection(), UPKEEP_SINCE)?.is_none();
+        let done = asked && db::meta(self.connection(), UPKEEP_SINCE)?.is_none();
         Ok((!done).then_some(round))
     }
 
@@ -216,7 +201,7 @@ impl Store {
             branch: None,
         };
         let mut notes = Vec::new();
-        if let Err(e) = crate::db::daily_backup(self.connection()) {
+        if let Err(e) = db::daily_backup(self.connection()) {
             notes.push(failed("backup", format!("daily backup failed: {e}")));
         }
         let current = self.actor().session_id;
@@ -229,7 +214,7 @@ impl Store {
             Ok(_) => repo.is_none() && n.check == "branches",
             Err(_) => !matches!(n.check.as_str(), "backup" | "verify"),
         };
-        let kept = meta(self.connection(), UPKEEP_NOTES)?.unwrap_or_default();
+        let kept = db::meta(self.connection(), UPKEEP_NOTES)?.unwrap_or_default();
         notes.extend(kept.lines().filter_map(UpkeepNote::read).filter(unseen));
         match checked {
             Ok(found) => {
@@ -245,10 +230,8 @@ impl Store {
         }
         self.write_with(false, |w| {
             let lines: Vec<String> = notes.iter().map(UpkeepNote::line).collect();
-            set_meta(w.conn, UPKEEP_NOTES, &lines.join("\n"))?;
-            w.conn
-                .execute("DELETE FROM meta WHERE key = ?1", [UPKEEP_SINCE])?;
-            Ok(())
+            db::set_meta(w.conn, UPKEEP_NOTES, Some(&lines.join("\n")))?;
+            db::set_meta(w.conn, UPKEEP_SINCE, None)
         })?;
         drop(round);
         Ok(())
@@ -262,7 +245,7 @@ impl Store {
     /// missed in silence.
     pub fn upkeep_notes(&self) -> Result<Vec<String>> {
         let conn = self.connection();
-        let kept = meta(conn, UPKEEP_NOTES)?.unwrap_or_default();
+        let kept = db::meta(conn, UPKEEP_NOTES)?.unwrap_or_default();
         let mut out = Vec::new();
         // Read once, and only with a note about a branch.
         let mut branches: Option<Vec<String>> = None;
@@ -289,7 +272,7 @@ impl Store {
                 message.map(|m| note(severity, check, &m))
             };
             out.extend(match n.check.as_str() {
-                "backup" if crate::db::backed_up_today(conn)? => None,
+                "backup" if db::backed_up_today(conn)? => None,
                 "integrity" => again(
                     Severity::Error,
                     "integrity",

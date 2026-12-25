@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::items::clean_opt;
-use super::project::project_text;
+use super::project::{base_branch_of, project_text};
 use super::sessions::{SESSION_COLUMNS, session_from_row};
 use super::{Actor, NOW, Store, Writer};
 use crate::model::Session;
@@ -75,19 +75,14 @@ pub(crate) fn handoff_tokens(s: &Session) -> usize {
 }
 
 impl Writer<'_> {
-    /// [`start_budget_used`] in the write's transaction.
-    pub(crate) fn start_budget_used(&self, skip: Option<i64>) -> Result<usize> {
-        start_budget_used(self.conn, skip)
-    }
-
-    /// Refuses the write (its transaction rolls back) if the brief, the
-    /// objective and the pending handoffs now go past
-    /// [`START_BUDGET`](crate::context::START_BUDGET): the start of every
-    /// session reads them whole (#172). `what` names what is being
+    /// Refuses the write ([`Error::PastStartBudget`]; its transaction rolls
+    /// back) if the brief, the objective and the pending handoffs now go
+    /// past [`START_BUDGET`](crate::context::START_BUDGET): the start of
+    /// every session reads them whole (#172). `what` names what is being
     /// written, `own` the session writing its handoff.
-    pub(crate) fn within_start_budget(&self, what: &str, own: Option<i64>) -> Result<()> {
+    pub(super) fn within_start_budget(&self, what: &str, own: Option<i64>) -> Result<()> {
         use crate::context::{DEFAULT_COUNTER, START_BUDGET};
-        let used = self.start_budget_used(None)?;
+        let used = start_budget_used(self.conn, None)?;
         if used <= START_BUDGET {
             return Ok(());
         }
@@ -104,7 +99,7 @@ impl Writer<'_> {
                 others.join(", ")
             )
         };
-        Err(Error::invalid(format!(
+        Err(Error::PastStartBudget(format!(
             "the brief, the objective and the pending handoffs would take {used} tokens, past \
              the {START_BUDGET} the start of every session reads whole: shorten {what} by \
              about {over} tokens (~{} characters){close}",
@@ -217,14 +212,7 @@ impl Writer<'_> {
         // change (#333). And given to the conversation that records
         // (#258), as `handoff_given` counts it: one only a subagent read
         // never was in the main conversation, which cannot carry it on.
-        let base = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'base_branch'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
+        let base = base_branch_of(self.conn)?;
         let received: Vec<i64> = db::rows(
             self.conn,
             &format!(
@@ -299,8 +287,8 @@ impl Store {
 
     /// Records the handoff of the current session: what was done and what
     /// comes next. Replaces any previous summary of the same session.
-    /// Refused if the brief and the pending handoffs would then go past
-    /// [`START_BUDGET`](crate::context::START_BUDGET) (#172).
+    /// Refused if the brief, the objective and the pending handoffs would
+    /// then go past [`START_BUDGET`](crate::context::START_BUDGET) (#172).
     pub fn record_session(&mut self, summary: &str, next_step: &str) -> Result<i64> {
         let (summary, next_step) = handoff_texts(summary, next_step)?;
         let id = self.ensure_session()?;
@@ -335,37 +323,6 @@ impl Store {
         summary: &str,
         next_step: &str,
     ) -> Result<i64> {
-        self.handoff_apart(external_id, summary, next_step, &mut false)
-    }
-
-    /// [`Store::record_handoff_apart`] for a handoff that may be too long
-    /// for the start of a session, one an import takes from a file: past
-    /// [`START_BUDGET`](crate::context::START_BUDGET) it is not refused but
-    /// left out, nothing written, and `None` comes back (the import keeps
-    /// it as a note, #279).
-    pub(crate) fn record_handoff_apart_if_fits(
-        &mut self,
-        external_id: Option<&str>,
-        summary: &str,
-        next_step: &str,
-    ) -> Result<Option<i64>> {
-        let mut over = false;
-        match self.handoff_apart(external_id, summary, next_step, &mut over) {
-            Err(_) if over => Ok(None),
-            written => written.map(Some),
-        }
-    }
-
-    /// [`Store::record_handoff_apart`]; on an error, `over` says whether
-    /// it was the start budget's refusal.
-    fn handoff_apart(
-        &mut self,
-        external_id: Option<&str>,
-        summary: &str,
-        next_step: &str,
-        over: &mut bool,
-    ) -> Result<i64> {
-        use crate::context::START_BUDGET;
         let (summary, next_step) = handoff_texts(summary, next_step)?;
         let external_id = clean_opt(external_id);
         let head = self.head();
@@ -382,7 +339,6 @@ impl Store {
             };
             w.write_handoff(id, summary, next_step, head.as_deref())?;
             w.close_session(id, None, None, None)?;
-            *over = w.start_budget_used(None)? > START_BUDGET;
             w.within_start_budget("this handoff", Some(id))?;
             Ok(id)
         })

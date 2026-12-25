@@ -912,6 +912,15 @@ pub struct LeftOpen {
     pub waits_on: String,
 }
 
+/// Whether the start of a session had room for what was `written`, a brief
+/// or a handoff: what it has none for is kept as a note (#279).
+fn fits<T>(written: Result<T>) -> Result<bool> {
+    match written {
+        Err(Error::PastStartBudget(_)) => Ok(false),
+        written => written.map(|_| true),
+    }
+}
+
 impl Store {
     /// The item an entry of `kind` and `title` under `parent`, from
     /// `source`, already is: one of that kind and title (case aside) that
@@ -1182,10 +1191,7 @@ impl Store {
                         report.skipped += 1;
                         continue;
                     }
-                    if self
-                        .record_handoff_apart_if_fits(Some(&external), summary, next_step)?
-                        .is_some()
-                    {
+                    if fits(self.record_handoff_apart(Some(&external), summary, next_step))? {
                         report.handoffs += 1;
                         continue;
                     }
@@ -1206,7 +1212,7 @@ impl Store {
                         report.skipped += 1;
                         continue;
                     }
-                    if self.set_brief_if_fits(text)?.is_some() {
+                    if fits(self.set_brief(text))? {
                         report.brief = true;
                         continue;
                     }

@@ -81,7 +81,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::context::{DEFAULT_COUNTER, START_BUDGET, TokenCounter};
 use crate::model::Session;
-use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row};
+use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row, start_budget_used};
 use crate::text::{cut, cut_chars, ids};
 use crate::verify::SEEN;
 use crate::{Result, Store, db, session_holder};
@@ -463,7 +463,7 @@ impl Writer<'_> {
         // A draft is pending again; a model's text only takes the place of
         // the draft it rewrites, pending or not.
         let fitted = if source == "draft" || session.taken_over_at.is_none() {
-            let room = START_BUDGET.saturating_sub(self.start_budget_used(Some(id))?);
+            let room = START_BUDGET.saturating_sub(start_budget_used(self.conn, Some(id))?);
             session.handoff_source = Some(source.to_owned());
             fit_handoff(&session, &summary, &next_step, room)
         } else {

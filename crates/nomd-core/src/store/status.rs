@@ -13,7 +13,7 @@ use super::review::{
 use super::{NOW, Store, Writer, flag};
 use crate::model::{Choice, Kind, LinkKind, PriorityBy, ReturnedPriority, Status};
 use crate::search::search_body;
-use crate::{Error, Result, secrets, text};
+use crate::{Error, Result, db, secrets, text};
 
 /// What closing a piece of work leaves to remember (#236), for
 /// [`Store::finish_item`].
@@ -613,10 +613,7 @@ impl Writer<'_> {
         // Done without the review its kind requires: an import closing
         // what a file checks as done is not work done now.
         if ch.unreviewed {
-            w.conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES ('unreviewed', '1')",
-                [],
-            )?;
+            db::set_meta(w.conn, "unreviewed", Some("1"))?;
         }
         let indexed_sql = if indexed.is_some() {
             ", search_body = ?11"
@@ -665,8 +662,7 @@ impl Writer<'_> {
             )?,
         };
         if ch.unreviewed {
-            w.conn
-                .execute("DELETE FROM meta WHERE key = 'unreviewed'", [])?;
+            db::set_meta(w.conn, "unreviewed", None)?;
         }
 
         let sid = id.to_string();

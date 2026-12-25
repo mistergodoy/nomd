@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
 use super::links::check_reparent;
 use super::lists::ORDER;
+use super::project::version_of;
 use super::{NOW, Store, Writer, flag};
 use crate::model::{
     Choice, Event, Item, ItemDetail, ItemPatch, Kind, LinkInfo, NewItem, RefKind, Status,
@@ -81,10 +82,11 @@ pub(crate) const ITEM_COLUMN_COUNT: usize = 24;
 /// rewritten before the update made a decision of a text the agent never
 /// read).
 pub fn item_version(title: &str, body: Option<&str>) -> String {
-    let text = format!("{}\n\n{}", title.trim(), body.unwrap_or("").trim());
-    let mut hex = crate::mdarchive::sha256_hex(text.as_bytes());
-    hex.truncate(8);
-    hex
+    version_of(&format!(
+        "{}\n\n{}",
+        title.trim(),
+        body.unwrap_or("").trim()
+    ))
 }
 
 impl Store {
