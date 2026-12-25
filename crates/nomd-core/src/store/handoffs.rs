@@ -342,15 +342,9 @@ impl Store {
     /// Handoffs not taken over yet, newest first: what the start of a
     /// session shows.
     pub fn pending_handoffs(&self) -> Result<Vec<Session>> {
-        db::rows(
-            &self.conn,
-            &format!(
-                "SELECT {SESSION_COLUMNS} FROM sessions
-              WHERE summary IS NOT NULL AND taken_over_at IS NULL ORDER BY id DESC"
-            ),
-            [],
-            session_from_row,
-        )
+        let mut pending = pending_sessions(&self.conn, None)?;
+        pending.reverse();
+        Ok(pending)
     }
 
     /// Closes a pending handoff by hand (its next step was done or dropped),

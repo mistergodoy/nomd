@@ -155,6 +155,34 @@ pub enum Compaction {
     NoSession,
 }
 
+/// The session with external id `ext`, if there is one; with `open`, only
+/// while it has not ended.
+pub(crate) fn session_named(conn: &Connection, ext: &str, open: bool) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM sessions WHERE external_id = ?1 AND (NOT ?2 OR ended_at IS NULL)",
+            params![ext.trim(), open],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether session `id` is open; `None` when there is no such session.
+pub(super) fn session_open(conn: &Connection, id: i64) -> Result<Option<bool>> {
+    Ok(conn
+        .query_row(
+            "SELECT ended_at IS NULL FROM sessions WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// [`Store::event_mark`] on `conn`.
+pub(super) fn last_event(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+}
+
 /// Advances the context epoch of session `?1`: its conversation lost what
 /// was injected ([`Store::reset_context`], [`Store::take_compaction`]).
 const RESET_CONTEXT: &str = "UPDATE sessions SET context_epoch = context_epoch + 1,
@@ -443,14 +471,7 @@ impl Store {
     /// Makes the session with `external_id` the actor's, without creating
     /// or reopening it. Returns its id, if it exists.
     pub fn attach_session(&mut self, external_id: &str) -> Result<Option<i64>> {
-        let id = self
-            .conn
-            .query_row(
-                "SELECT id FROM sessions WHERE external_id = ?1",
-                [external_id.trim()],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?;
+        let id = session_named(&self.conn, external_id, false)?;
         if id.is_some() {
             self.actor.session_id = id;
         }
@@ -461,18 +482,10 @@ impl Store {
     /// has not ended (a CLI command or the MCP server run by the agent of
     /// that Claude Code session). Returns its id when it joined.
     pub fn join_open_session(&mut self, external_id: &str) -> Result<Option<i64>> {
-        let external_id = external_id.trim();
-        if external_id.is_empty() {
+        if external_id.trim().is_empty() {
             return Ok(None);
         }
-        let id = self
-            .conn
-            .query_row(
-                "SELECT id FROM sessions WHERE external_id = ?1 AND ended_at IS NULL",
-                [external_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?;
+        let id = session_named(&self.conn, external_id, true)?;
         if id.is_some() {
             self.actor.session_id = id;
         }
@@ -527,16 +540,10 @@ impl Store {
     /// it may take the other's (#254). Never another harness's, nor one an
     /// MCP server opened under the id of another conversation (#644).
     pub fn join_or_start_session(&mut self, harness: &str) -> Result<(i64, bool)> {
-        if let Some(id) = self.actor.session_id {
-            let ended: Option<Option<String>> = self
-                .conn
-                .query_row("SELECT ended_at FROM sessions WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if matches!(ended, Some(None)) {
-                return Ok((id, false));
-            }
+        if let Some(id) = self.actor.session_id
+            && session_open(&self.conn, id)? == Some(true)
+        {
+            return Ok((id, false));
         }
         match self.newest_open_session(Some(harness))? {
             Some(id) => {
@@ -687,15 +694,7 @@ impl Store {
     /// a session or a token that the next write of the store undoes.
     pub fn take_compaction(&mut self, external_id: &str, token: &str) -> Result<Compaction> {
         self.check_atomic()?;
-        let Some(id) = self
-            .conn
-            .query_row(
-                "SELECT id FROM sessions WHERE external_id = ?1",
-                [external_id.trim()],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-        else {
+        let Some(id) = session_named(&self.conn, external_id, false)? else {
             return Ok(Compaction::NoSession);
         };
         let taken: bool = self.conn.query_row(
@@ -815,8 +814,6 @@ impl Store {
     /// sees. Event ids follow the commit order and never tie, unlike the
     /// times, which have one-second resolution.
     pub fn event_mark(&self) -> Result<i64> {
-        Ok(self
-            .conn
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+        last_event(&self.conn)
     }
 }

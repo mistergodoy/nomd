@@ -1,10 +1,7 @@
 //! What only the owner decides (#554): the questions put to them, on their own
 //! or with the write that raises them, and the answers.
 
-use rusqlite::params;
-
-use super::items::{clean_opt, clean_title, get_item};
-use super::links::link_id;
+use super::items::{clean_opt, clean_title, get_item, tags_of};
 use super::status::{ClaimTo, StatusChange};
 use super::{Store, Writer};
 use crate::model::{
@@ -165,12 +162,7 @@ impl Store {
             };
             let task = s.write(|w| {
                 let item = get_item(w.conn, id)?;
-                let tags: Vec<String> = db::rows(
-                    w.conn,
-                    "SELECT name FROM tags WHERE item_id = ?1 ORDER BY name",
-                    [id],
-                    |r| r.get(0),
-                )?;
+                let tags = tags_of(w.conn, id)?;
                 w.put_owner_question(id, item.priority, tags, ask(id))
             })?;
             Ok((changed, Some(task)))
@@ -393,18 +385,7 @@ impl Writer<'_> {
         asking.priority = priority;
         asking.tags = tags;
         let task = self.insert_item(&asking, title, body, None)?;
-        self.conn.execute(
-            "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
-            params![task, id, LinkKind::Related],
-        )?;
-        self.event(
-            "link",
-            link_id(task, LinkKind::Related, id),
-            "create",
-            None,
-            None,
-            None,
-        )?;
+        self.link(task, LinkKind::Related, id)?;
         self.change_status(
             task,
             Status::AwaitingOwner,

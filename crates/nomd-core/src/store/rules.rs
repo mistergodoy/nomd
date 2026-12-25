@@ -1,7 +1,7 @@
 //! The project's rules, their scopes and what brings each at the right moment
 //! (#202).
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{NOW, Store, Writer, flag};
 use crate::model::{Rule, RulePatch, RuleTrigger};
@@ -15,12 +15,8 @@ impl Writer<'_> {
     /// command it would only ever come as its index line (#251). `what`
     /// names the rule in the error.
     pub(crate) fn rule_fits_command(&self, id: i64, what: &str) -> Result<()> {
-        let r = self.conn.query_row(
-            &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
-            [id],
-            rule_from_row,
-        )?;
-        fits_command(&r, what)
+        let (rule, _) = get_rule(self.conn, id)?;
+        fits_command(&rule, what)
     }
 }
 
@@ -40,11 +36,7 @@ fn check_scope(scope: &str) -> Result<()> {
 /// ([`Store::check_new_rule`]).
 fn fits_command(r: &Rule, what: &str) -> Result<()> {
     use crate::context::{COMMAND_BUDGET, DEFAULT_COUNTER, command_cost};
-    if !r
-        .triggers
-        .iter()
-        .any(|t| matches!(t, RuleTrigger::Command(_)))
-    {
+    if !r.triggers.iter().any(RuleTrigger::is_command) {
         return Ok(());
     }
     let cost = command_cost(r, &DEFAULT_COUNTER);
@@ -109,6 +101,18 @@ pub(super) fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
             .map(|t| t.lines().filter_map(RuleTrigger::parse).collect())
             .unwrap_or_default(),
     })
+}
+
+/// Rule `id`, and its triggers as they are stored: a line there that is no
+/// trigger is not in [`Rule::triggers`].
+pub(super) fn get_rule(conn: &Connection, id: i64) -> Result<(Rule, Option<String>)> {
+    conn.query_row(
+        &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
+        [id],
+        |r| Ok((rule_from_row(r)?, r.get(8)?)),
+    )
+    .optional()?
+    .ok_or_else(|| Error::invalid(format!("rule {id} not found")))
 }
 
 impl Store {
@@ -199,11 +203,7 @@ impl Store {
 
     pub fn set_rule_active(&mut self, id: i64, active: bool) -> Result<()> {
         self.write(|w| {
-            let cur: bool = w
-                .conn
-                .query_row("SELECT active FROM rules WHERE id = ?1", [id], |r| r.get(0))
-                .optional()?
-                .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+            let cur = get_rule(w.conn, id)?.0.active;
             if cur == active {
                 let state = if active { "active" } else { "inactive" };
                 return Err(Error::invalid(format!("rule {id} is already {state}")));
@@ -226,13 +226,7 @@ impl Store {
     pub fn set_rule_triggers(&mut self, id: i64, triggers: &[RuleTrigger]) -> Result<()> {
         let new = triggers_text(triggers)?;
         self.write(|w| {
-            let cur: Option<String> = w
-                .conn
-                .query_row("SELECT triggers FROM rules WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+            let (_, cur) = get_rule(w.conn, id)?;
             if cur == new {
                 return Err(Error::invalid(format!(
                     "rule {id} already has these triggers"
@@ -268,15 +262,7 @@ impl Store {
         secrets::refuse_opt("the rule's scope", scope.as_deref())?;
         let triggers = patch.triggers.as_deref().map(triggers_text).transpose()?;
         self.write(|w| {
-            let (cur, cur_triggers) = w
-                .conn
-                .query_row(
-                    &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
-                    [id],
-                    |r| Ok((rule_from_row(r)?, r.get::<_, Option<String>>(8)?)),
-                )
-                .optional()?
-                .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+            let (cur, cur_triggers) = get_rule(w.conn, id)?;
             let new_text = text.unwrap_or_else(|| cur.text.clone());
             let new_scope = scope.unwrap_or_else(|| cur.scope.clone());
             // One stored before the check does not hold back the other fields.
@@ -328,15 +314,7 @@ impl Store {
     /// command triggers do have an effect: they bring it to a subagent,
     /// which starts without the `always` rules.
     pub fn unused_words_note(&self, id: i64) -> Result<Option<String>> {
-        let rule = self
-            .conn
-            .query_row(
-                &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
-                [id],
-                rule_from_row,
-            )
-            .optional()?
-            .ok_or_else(|| Error::invalid(format!("rule {id} not found")))?;
+        let (rule, _) = get_rule(&self.conn, id)?;
         let words: Vec<String> = rule
             .triggers
             .iter()
@@ -357,11 +335,10 @@ impl Store {
     /// does `init --harness` add the hook that runs before every shell
     /// command, but for Claude Code, which always gets it (#688).
     pub fn has_command_triggers(&self) -> Result<bool> {
-        Ok(self.list_rules(false)?.iter().any(|r| {
-            r.triggers
-                .iter()
-                .any(|t| matches!(t, RuleTrigger::Command(_)))
-        }))
+        Ok(self
+            .list_rules(false)?
+            .iter()
+            .any(|r| r.triggers.iter().any(RuleTrigger::is_command)))
     }
 
     /// What brings rule `id` now: its triggers, none while it is inactive.

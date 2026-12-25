@@ -170,9 +170,7 @@ pub fn ensure_shell_hook(
     db: &Path,
     triggers: &[nomd_core::RuleTrigger],
 ) -> Option<String> {
-    let command = triggers
-        .iter()
-        .any(|t| matches!(t, nomd_core::RuleTrigger::Command(_)));
+    let command = triggers.iter().any(nomd_core::RuleTrigger::is_command);
     if !command {
         return None;
     }

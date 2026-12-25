@@ -5,7 +5,7 @@ use rusqlite::types::Value;
 
 use super::Store;
 use super::items::{ITEM_COLUMN_COUNT, ITEM_COLUMNS, item_from_row};
-use super::rules::{RULE_COLUMNS, rule_from_row};
+use super::rules::get_rule;
 use crate::Result;
 use crate::db;
 use crate::model::{Kind, Rule, SearchHit};
@@ -19,6 +19,14 @@ const SIMILAR_TERMS: usize = 48;
 const SIMILAR_CANDIDATES: usize = 30;
 /// Terms an item shares with the new one to be a candidate.
 const SIMILAR_MIN_TERMS: usize = 3;
+
+/// Whether `text`, as the search columns keep it, has enough of `terms` to be
+/// a candidate.
+fn shares_enough(terms: &[String], text: &str) -> bool {
+    let words: std::collections::HashSet<&str> = text.split(' ').collect();
+    let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
+    shared >= SIMILAR_MIN_TERMS.min(terms.len())
+}
 
 impl Store {
     /// Full-text search over title, body and resolution (#288), most
@@ -137,14 +145,8 @@ impl Store {
         )?;
         let mut out = Vec::new();
         for (id, text) in hits {
-            let words: std::collections::HashSet<&str> = text.split(' ').collect();
-            let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
-            if shared >= SIMILAR_MIN_TERMS.min(terms.len()) {
-                out.push(self.conn.query_row(
-                    &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
-                    [id],
-                    rule_from_row,
-                )?);
+            if shares_enough(&terms, &text) {
+                out.push(get_rule(&self.conn, id)?.0);
                 if out.len() == max {
                     break;
                 }
@@ -201,9 +203,7 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (hit, text) = row?;
-            let words: std::collections::HashSet<&str> = text.split(' ').collect();
-            let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
-            if shared >= SIMILAR_MIN_TERMS.min(terms.len()) {
+            if shares_enough(&terms, &text) {
                 out.push(hit);
                 if out.len() == max {
                     break;

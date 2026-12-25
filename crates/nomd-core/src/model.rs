@@ -674,6 +674,10 @@ impl RuleTrigger {
             RuleTrigger::Command(p) => format!("{}{p}", Self::COMMAND_PREFIX),
         }
     }
+
+    pub fn is_command(&self) -> bool {
+        matches!(self, RuleTrigger::Command(_))
+    }
 }
 
 impl std::fmt::Display for RuleTrigger {

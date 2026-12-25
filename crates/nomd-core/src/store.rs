@@ -55,7 +55,7 @@ pub(crate) use items::{
     event_from_row, get_item, item_from_row,
 };
 pub(crate) use links::{
-    blocks_cycle, check_reparent, link_id, mirrored, not_mirrored, replaced_by_link,
+    blocks_cycle, check_reparent, link_exists, link_id, mirrored, not_mirrored, replaced_by_link,
     replaced_is_closed, replacing_links, stays_replaced,
 };
 pub use lists::TodoView;
@@ -63,7 +63,7 @@ pub use owner::{Answered, AskOwner, OwnerQuestion, WAIT_MARK, choice_line};
 pub use project::{BRIEF_MAX_CHARS, OBJECTIVE_MAX_CHARS, objective_heading, objective_version};
 pub use review::{CHANGED_WHILE_READ, JudgedPriority, ReturnCheck, ReturnPriority};
 pub use sessions::{CallOrigin, Compaction, OpenedBy, Opener, SessionKey, SessionSeen};
-pub(crate) use sessions::{SESSION_COLUMNS, session_from_row};
+pub(crate) use sessions::{SESSION_COLUMNS, session_from_row, session_named};
 pub use status::Kept;
 pub(crate) use status::waiting_reason;
 

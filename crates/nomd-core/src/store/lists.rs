@@ -34,32 +34,14 @@ impl Store {
     pub fn list_items(&self, filter: &ItemFilter) -> Result<Vec<Item>> {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<Value> = Vec::new();
-        let placeholders = |vals: Vec<String>, values: &mut Vec<Value>| -> String {
-            let start = values.len();
-            values.extend(vals.into_iter().map(Value::Text));
-            (start + 1..=values.len())
-                .map(|n| format!("?{n}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         if filter.statuses.is_empty() {
             clauses.push("i.status NOT IN ('done','discarded')".into());
         } else {
-            let p = placeholders(
-                filter
-                    .statuses
-                    .iter()
-                    .map(|s| s.as_str().to_owned())
-                    .collect(),
-                &mut values,
-            );
+            let p = placeholders(&mut values, filter.statuses.iter().map(|s| s.as_str()));
             clauses.push(format!("i.status IN ({p})"));
         }
         if !filter.kinds.is_empty() {
-            let p = placeholders(
-                filter.kinds.iter().map(|k| k.as_str().to_owned()).collect(),
-                &mut values,
-            );
+            let p = placeholders(&mut values, filter.kinds.iter().map(|k| k.as_str()));
             clauses.push(format!("i.kind IN ({p})"));
         }
         if !filter.tags.is_empty() {
@@ -95,12 +77,7 @@ impl Store {
             names.insert(self.filter_tag(tag)?);
         }
         let wanted = names.len();
-        let first = values.len() + 1;
-        values.extend(names.into_iter().map(Value::Text));
-        let p = (first..=values.len())
-            .map(|n| format!("?{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let p = placeholders(values, names);
         Ok(if all {
             format!(
                 "(SELECT COUNT(DISTINCT t.name) FROM tags t \
@@ -239,6 +216,18 @@ impl Store {
         }
         Ok(entered)
     }
+}
+
+/// Appends `texts` to `values`, and says the placeholders they are read by:
+/// `?n, ?n+1`.
+fn placeholders(
+    values: &mut Vec<Value>,
+    texts: impl IntoIterator<Item = impl Into<String>>,
+) -> String {
+    let first = values.len() + 1;
+    values.extend(texts.into_iter().map(|t| Value::Text(t.into())));
+    let places: Vec<String> = (first..=values.len()).map(|n| format!("?{n}")).collect();
+    places.join(", ")
 }
 
 /// [`Store::tags_by_item`] on `conn`.

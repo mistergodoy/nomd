@@ -69,7 +69,7 @@ use std::fmt::Write as _;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::model::str_enum;
-use crate::store::{NOW, Writer, clean_opt, clean_title, get_item, link_id};
+use crate::store::{NOW, Writer, clean_opt, clean_title, get_item};
 use crate::{AskOwner, Error, Kind, LinkKind, NewItem, RefKind, Result, Store, db, secrets};
 
 str_enum!(
@@ -1434,18 +1434,7 @@ fn link_related(w: &Writer<'_>, src: i64, dst: i64) -> Result<bool> {
     if has {
         return Ok(false);
     }
-    w.conn.execute(
-        "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
-        params![src, dst, LinkKind::Related],
-    )?;
-    w.event(
-        "link",
-        link_id(src, LinkKind::Related, dst),
-        "create",
-        None,
-        None,
-        None,
-    )?;
+    w.link(src, LinkKind::Related, dst)?;
     Ok(true)
 }
 

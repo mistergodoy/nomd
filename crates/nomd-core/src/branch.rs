@@ -288,8 +288,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{
-    NOW, Writer, blocks_cycle, check_reparent, get_item, link_id, mirrored, not_mirrored,
-    replaced_by_link, replaced_is_closed, replacing_links, stays_replaced,
+    NOW, Writer, blocks_cycle, check_reparent, get_item, link_exists, link_id, mirrored,
+    not_mirrored, replaced_by_link, replaced_is_closed, replacing_links, stays_replaced,
 };
 use crate::{Actor, Error, Result, Store, db, git, secrets};
 
@@ -458,14 +458,6 @@ fn parse_link(id: &str) -> Option<(i64, i64, LinkKind)> {
     let dst = parts.next()?.parse().ok()?;
     let kind = parts.next()?.parse().ok()?;
     Some((src, dst, kind))
-}
-
-fn link_exists(conn: &Connection, l: &LinkChange) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3)",
-        params![l.src, l.dst, l.kind],
-        |r| r.get(0),
-    )?)
 }
 
 /// Is there an unreverted event on the same target (and field) after
@@ -705,7 +697,7 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
         let ids: Vec<i64> = levs.iter().map(|e| e.id).collect();
         // As it was before the branch already: nothing to keep or undo,
         // whoever else changed it since (#803).
-        if link_exists(conn, &change)? == change.recreate {
+        if link_exists(conn, src, kind, dst)? == change.recreate {
             p.noop_events.extend(ids);
             continue;
         }

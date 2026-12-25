@@ -459,18 +459,12 @@ impl Store {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let tags = db::rows(
-            &self.conn,
-            "SELECT name FROM tags WHERE item_id = ?1 ORDER BY name",
-            [id],
-            |r| r.get(0),
-        )?;
         Ok(ItemDetail {
             item,
             children,
             links,
             refs,
-            tags,
+            tags: tags_of(&self.conn, id)?,
             events: self.item_events(id)?,
             returns: self.return_records(id)?,
         })
@@ -677,12 +671,7 @@ impl Writer<'_> {
 
     fn remove_tag(&self, id: i64, tag: &str) -> Result<bool> {
         let raw = tag.trim();
-        let stored: Vec<String> = db::rows(
-            self.conn,
-            "SELECT name FROM tags WHERE item_id = ?1",
-            [id],
-            |r| r.get(0),
-        )?;
+        let stored = tags_of(self.conn, id)?;
         let slug = crate::topics::slug(raw);
         let name = match stored.iter().find(|s| *s == raw || **s == slug) {
             Some(s) => s.clone(),
@@ -757,13 +746,28 @@ fn check_every(due: Option<&str>, every: Option<i64>) -> Result<()> {
 }
 
 pub(crate) fn get_item(conn: &Connection, id: i64) -> Result<Item> {
-    conn.query_row(
-        &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1"),
+    find_item(conn, id)?.ok_or(Error::NotFound(id))
+}
+
+/// Item `id`, if there is one.
+pub(super) fn find_item(conn: &Connection, id: i64) -> Result<Option<Item>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1"),
+            [id],
+            item_from_row,
+        )
+        .optional()?)
+}
+
+/// The tags of item `id`, sorted.
+pub(super) fn tags_of(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    db::rows(
+        conn,
+        "SELECT name FROM tags WHERE item_id = ?1 ORDER BY name",
         [id],
-        item_from_row,
+        |r| r.get(0),
     )
-    .optional()?
-    .ok_or(Error::NotFound(id))
 }
 
 /// The columns [`event_from_row`] reads.

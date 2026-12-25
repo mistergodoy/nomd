@@ -3,9 +3,12 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::claims::{conversation_holder, held_elsewhere, refuse_ended_holder, session_holder};
+use super::claims::{
+    conversation_holder, held_elsewhere, holder_session, refuse_ended_holder, session_holder,
+};
 use super::items::{ITEM_COLUMNS, check_priority, clean_opt, get_item, item_from_row};
 use super::lists::{ORDER, with_topics_of};
+use super::sessions::session_open;
 use super::status::{ClaimTo, Kept, StatusChange, check_reason, checked_notes, kept_resolution};
 use super::{NOW, Store, Writer};
 use crate::model::{Event, Item, Kind, PriorityBy, ReturnedPriority, Status};
@@ -247,7 +250,7 @@ impl Store {
                 )));
             }
             let by = w.actor.holder();
-            if w.actor.session_id.is_some() && submitter(w.conn, id)?.as_deref() == Some(&by) {
+            if submitted_by(w.conn, id, &by)? {
                 return Err(Error::invalid(format!(
                     "#{id} was submitted for review by this conversation: another one approves \
                      it (start with review, in another conversation or a reviewer subagent), or \
@@ -640,17 +643,10 @@ pub(super) fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<S
     if submitter.contains('/') {
         return Ok(None);
     }
-    let Some(sid) = submitter
-        .strip_prefix("session-")
-        .and_then(|n| n.parse::<i64>().ok())
-    else {
+    let Some(sid) = holder_session(submitter) else {
         return Ok(None);
     };
-    let open: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND ended_at IS NULL)",
-        [sid],
-        |r| r.get(0),
-    )?;
+    let open = session_open(conn, sid)? == Some(true);
     Ok(open.then(|| session_holder(sid)))
 }
 

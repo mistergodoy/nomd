@@ -93,6 +93,7 @@ use rusqlite::OptionalExtension;
 
 use crate::markdown::{Fenced, Fences, Line};
 use crate::model::{ItemPatch, Kind, NewItem, RefKind, Status};
+use crate::store::session_named;
 use crate::text::cut_chars;
 use crate::{AskOwner, Error, Kept, Result, Store, db};
 
@@ -1180,11 +1181,7 @@ impl Store {
                 // the import would stop halfway.
                 Entry::Handoff { summary, next_step } => {
                     let external = format!("import:{source}");
-                    let exists: bool = self.connection().query_row(
-                        "SELECT EXISTS (SELECT 1 FROM sessions WHERE external_id = ?1)",
-                        [&external],
-                        |r| r.get(0),
-                    )?;
+                    let exists = session_named(self.connection(), &external, false)?.is_some();
                     let title =
                         title_and_body(&format!("Handoff imported from {}", name(source))).0;
                     if exists || self.kept_note(&title, source)?.is_some() {

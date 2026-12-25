@@ -1,10 +1,11 @@
 //! Who works on an item: claiming it, starting it and releasing it, one
 //! conversation at a time.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::items::get_item;
 use super::lists::{TodoView, todo_view_of};
+use super::sessions::session_open;
 use super::status::waiting_error;
 use super::{Actor, NOW, Store, Writer};
 use crate::model::{Item, Kind, Status};
@@ -134,7 +135,7 @@ impl Store {
             };
             if let Some(by) = by.map(str::trim)
                 && by != holder
-                && holder.split_once('/').is_none_or(|(s, _)| s != by)
+                && main_holder(holder) != by
             {
                 return Err(Error::invalid(format!(
                     "item {id} is claimed by {holder}, not {by}"
@@ -187,16 +188,17 @@ fn holder_given(by: &str) -> Result<&str> {
     Ok(by)
 }
 
+/// The main conversation of a claim holder: `session-N` of
+/// `session-N/<agent>` ([`conversation_holder`]), and any other as it is.
+fn main_holder(holder: &str) -> &str {
+    holder.split_once('/').map_or(holder, |(main, _)| main)
+}
+
 /// The session whose conversation the claim holder `holder` is
 /// (`session-N`, `session-N/<agent>`: [`conversation_holder`]); `None` for
 /// another holder (`cli`, a name given).
-fn holder_session(holder: &str) -> Option<i64> {
-    holder
-        .strip_prefix("session-")?
-        .split('/')
-        .next()?
-        .parse()
-        .ok()
+pub(super) fn holder_session(holder: &str) -> Option<i64> {
+    main_holder(holder).strip_prefix("session-")?.parse().ok()
 }
 
 /// Refuses the claim of item `id` for `holder` when it is a conversation of
@@ -210,20 +212,13 @@ pub(super) fn refuse_ended_holder(conn: &Connection, id: i64, holder: &str) -> R
     let Some(session) = holder_session(holder) else {
         return Ok(());
     };
-    let ended: Option<Option<String>> = conn
-        .query_row(
-            "SELECT ended_at FROM sessions WHERE id = ?1",
-            [session],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match ended {
-        Some(Some(_)) => Err(Error::invalid(format!(
+    if session_open(conn, session)? == Some(false) {
+        return Err(Error::invalid(format!(
             "item {id} is not claimed for {holder}: session {session} has ended, and its end \
              released its claims; none would release this one. Nothing was written"
-        ))),
-        _ => Ok(()),
+        )));
     }
+    Ok(())
 }
 
 /// Why [`Store::start_next`] found nothing to start in `view`, the list
@@ -302,9 +297,9 @@ impl Writer<'_> {
             Some(holder) if holder == by => Ok(()),
             // A subagent works for its session's main conversation: the
             // main one's claim covers it (#150).
-            Some(holder) if by.split_once('/').is_some_and(|(s, _)| s == holder) => Ok(()),
+            Some(holder) if main_holder(by) == holder => Ok(()),
             // The main conversation takes back its own subagent's claim.
-            Some(holder) if holder.split_once('/').is_some_and(|(s, _)| s == by) => {
+            Some(holder) if main_holder(holder) == by => {
                 self.conn.execute(
                     &format!("UPDATE items SET claimed_by = ?1, updated_at = {NOW} WHERE id = ?2"),
                     params![by, id],
@@ -325,7 +320,7 @@ impl Writer<'_> {
 /// session) may. The owner's answer is the owner's, and does not ask.
 pub(super) fn held_elsewhere(actor: &Actor, cur: &Item) -> Result<()> {
     if let (Some(sid), Some(holder)) = (actor.session_id, cur.claimed_by.as_deref())
-        && holder.split('/').next() != Some(session_holder(sid).as_str())
+        && main_holder(holder) != session_holder(sid)
     {
         let id = cur.id;
         return Err(Error::invalid(format!(

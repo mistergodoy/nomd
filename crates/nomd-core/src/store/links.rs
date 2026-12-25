@@ -1,9 +1,9 @@
 //! Links between items, the parent of an item, and the items a text cites as
 //! `#N` with no link.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
-use super::items::{ITEM_COLUMNS, get_item, item_from_row};
+use super::items::{find_item, get_item};
 use super::{Store, Writer};
 use crate::model::{Item, LinkKind, Status};
 use crate::{Error, Result, db};
@@ -45,25 +45,13 @@ impl Store {
             if n == id || old.contains(&n) || me.parent_id == Some(n) {
                 continue;
             }
-            let found: Option<Item> = self
-                .conn
-                .query_row(
-                    &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1"),
-                    [n],
-                    item_from_row,
-                )
-                .optional()?;
-            let Some(item) = found else { continue };
+            let Some(item) = find_item(&self.conn, n)? else {
+                continue;
+            };
             if item.status == Status::Discarded || item.parent_id == Some(id) {
                 continue;
             }
-            let linked: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM links WHERE (src_id = ?1 AND dst_id = ?2) \
-                 OR (src_id = ?2 AND dst_id = ?1))",
-                params![id, n],
-                |r| r.get(0),
-            )?;
-            if !linked {
+            if !links_between(&self.conn, id, n)? {
                 out.push(item);
             }
         }
@@ -187,13 +175,18 @@ pub(crate) fn replaced_is_closed(
     Ok(())
 }
 
-/// Whether the link is there the other way round: `dst <kind> src`.
-pub(crate) fn mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<bool> {
+/// Whether the link `src <kind> dst` is there.
+pub(crate) fn link_exists(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM links WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3)",
-        params![dst, src, kind],
+        params![src, dst, kind],
         |r| r.get(0),
     )?)
+}
+
+/// Whether the link is there the other way round: `dst <kind> src`.
+pub(crate) fn mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<bool> {
+    link_exists(conn, dst, kind, src)
 }
 
 /// Refuses a link already there the other way round (#331): `related` has no

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::{OptionalExtension, params};
 
 use super::project::base_branch_of;
+use super::sessions::last_event;
 use super::{Store, Writer};
 use crate::{Error, Result};
 
@@ -502,8 +503,7 @@ impl Store {
                 )?;
             }
         }
-        let mark: i64 =
-            tx.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
+        let mark = last_event(tx)?;
         let w = Writer {
             conn: tx,
             actor: &*actor,
