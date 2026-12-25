@@ -1,12 +1,41 @@
 //! A message against the items: the ids and paths it names, and the words it
 //! shares with them.
 
+use rusqlite::{Connection, params};
+
 use super::signal::{PATH_CHANGED, PATH_IN_PROMPT, Signal, TEXT, TEXT_MIN_RATIO};
+use crate::Result;
 use crate::model::{Item, Status};
+use crate::search::{any_of, name_terms, terms};
 
-pub(super) const MAX_TERMS: usize = 48;
+/// Words of a text the full-text search looks for, at most.
+const MAX_TERMS: usize = 48;
 
-pub(super) const TEXT_CANDIDATES: usize = 30;
+/// Hits of the full-text search that are scored, best first.
+const TEXT_CANDIDATES: usize = 30;
+
+/// A message, and what it names.
+pub(super) struct Message<'a> {
+    /// What the user wrote, its secrets masked (#389).
+    pub(super) text: &'a str,
+    /// The ids it cites (`#N`).
+    pub(super) cited: Vec<i64>,
+    /// The paths it writes.
+    pub(super) paths: Vec<String>,
+    /// The worktree's changed files.
+    pub(super) changed: &'a [String],
+}
+
+impl<'a> Message<'a> {
+    pub(super) fn read(text: &'a str, changed: &'a [String]) -> Self {
+        Self {
+            text,
+            cited: cited_ids(text),
+            paths: paths_in(text),
+            changed,
+        }
+    }
+}
 
 /// `#12` references in free text (not `abc#12`, not `#12a`).
 pub(crate) fn cited_ids(text: &str) -> Vec<i64> {
@@ -42,7 +71,7 @@ pub(super) fn normalize_path(p: &str) -> String {
 /// Things in the prompt that look like file paths: contain a slash, or end
 /// in `.ext`. The `:line` and `:line:column` suffixes (rustc, clippy and
 /// test output) are dropped before the test.
-pub(super) fn paths_in(text: &str) -> Vec<String> {
+fn paths_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;".contains(c)) {
         let mut w = raw.trim_end_matches(['.', ':', '!', '?']);
@@ -74,20 +103,22 @@ pub(super) fn paths_in(text: &str) -> Vec<String> {
 
 /// Same file, allowing one side to be a suffix of the other
 /// (`store.rs` ~ `crates/nomd-core/src/store.rs`).
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     a == b
         || a.strip_suffix(b).is_some_and(|p| p.ends_with('/'))
         || b.strip_suffix(a).is_some_and(|p| p.ends_with('/'))
 }
 
-pub(super) fn path_score(
-    value: &str,
-    prompt_paths: &[String],
+/// What the first path that `matches` gives, and its points: one the
+/// message writes (`written`), else one changed in the worktree.
+pub(super) fn path_signal(
+    written: &[String],
     changed: &[String],
+    matches: impl Fn(&str) -> bool,
 ) -> Option<(f64, Signal)> {
-    if prompt_paths.iter().any(|p| same_file(value, p)) {
+    if written.iter().any(|p| matches(p)) {
         Some((PATH_IN_PROMPT, Signal::PathInPrompt))
-    } else if changed.iter().any(|p| same_file(value, &normalize_path(p))) {
+    } else if changed.iter().any(|p| matches(&normalize_path(p))) {
         Some((PATH_CHANGED, Signal::PathChanged))
     } else {
         None
@@ -108,11 +139,73 @@ pub(super) fn enters_uncited(item: &Item) -> bool {
 /// neither takes the `TEXT_CANDIDATES` places nor sets the best score that
 /// `TEXT_MIN_RATIO` is measured against. Closed work never leaves the
 /// index and only grows.
-pub(super) const UNCITED_SQL: &str = "NOT i.archived AND i.status <> 'discarded'
+const UNCITED_SQL: &str = "NOT i.archived AND i.status <> 'discarded'
                     AND NOT (i.status = 'done' AND i.kind IN ('task', 'debt', 'bug'))";
 
+/// The items whose text matches `text`, with their points, among those that
+/// may enter uncited (#249): a cited item enters by its citation, and the
+/// rest would take the candidates' places and set the best score the ratios
+/// are measured against. With `related_to`, an item, only decisions and
+/// notes, that item left out: either would be the best hit and squeeze every
+/// ratio.
+pub(super) fn text_items(
+    conn: &Connection,
+    text: &str,
+    related_to: Option<i64>,
+) -> Result<Vec<(i64, f64)>> {
+    let among = related_to.map_or(String::new(), |id| {
+        format!("AND i.id <> {id} AND i.kind IN ('decision', 'note')")
+    });
+    text_search(
+        conn,
+        text,
+        &format!(
+            "SELECT i.id, bm25(items_fts, 10.0, 1.0),
+                    i.search_title || ' ' || coalesce(i.search_body, ''), i.title
+               FROM items_fts JOIN items i ON i.id = items_fts.rowid
+              WHERE items_fts MATCH ?1 AND {UNCITED_SQL} {among}
+              ORDER BY 2, i.id LIMIT ?2"
+        ),
+    )
+}
+
+/// The rules whose text matches `text`, with their points, among those that
+/// are not `always`.
+pub(super) fn text_rules(conn: &Connection, text: &str) -> Result<Vec<(i64, f64)>> {
+    text_search(
+        conn,
+        text,
+        "SELECT r.id, bm25(rules_fts), r.search_text, r.text
+           FROM rules_fts JOIN rules r ON r.id = rules_fts.rowid
+          WHERE rules_fts MATCH ?1 AND r.active = 1 AND r.always = 0
+          ORDER BY 2, r.id LIMIT ?2",
+    )
+}
+
+/// Runs the full-text query `sql` for the words of `text` (`?1` the query,
+/// `?2` how many hits), whose columns are those of a [`Hit`], and scores
+/// what it finds.
+fn text_search(conn: &Connection, text: &str, sql: &str) -> Result<Vec<(i64, f64)>> {
+    let terms = terms(text, MAX_TERMS);
+    let Some(q) = any_of(&terms) else {
+        return Ok(Vec::new());
+    };
+    let hits = conn
+        .prepare(sql)?
+        .query_map(params![q, TEXT_CANDIDATES as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                -r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+                name_terms(&r.get::<_, String>(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<Hit>>>()?;
+    Ok(text_scores(&terms, &hits))
+}
+
 /// One full-text hit: id, BM25 score (higher is better), its normalized
-/// text and the terms its title writes as names ([`name_terms`](crate::search::name_terms)).
+/// text and the terms its title writes as names ([`name_terms`]).
 type Hit = (i64, f64, String, Vec<String>);
 
 /// Text score per hit: `TEXT × score / best`, kept only when the ratio is
@@ -120,7 +213,7 @@ type Hit = (i64, f64, String, Vec<String>);
 /// prompt's terms (or the only one): one common word is not enough. A
 /// single term is enough when the hit's title writes it as a name
 /// (PostgreSQL, FTS5): then it says what the item is about.
-pub(super) fn text_scores(terms: &[String], hits: &[Hit]) -> Vec<(i64, f64)> {
+fn text_scores(terms: &[String], hits: &[Hit]) -> Vec<(i64, f64)> {
     let Some(best) = hits.iter().map(|h| h.1).reduce(f64::max) else {
         return Vec::new();
     };
@@ -146,8 +239,6 @@ pub(super) fn text_scores(terms: &[String], hits: &[Hit]) -> Vec<(i64, f64)> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-
-    use rusqlite::params;
 
     use crate::Store;
     use crate::model::Kind;

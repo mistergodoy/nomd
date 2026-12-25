@@ -36,16 +36,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use rusqlite::params;
-
 use super::Context;
-use super::budget::{DEFAULT_COUNTER, TokenCounter};
+use super::budget::TokenCounter;
 use super::builder::{Builder, Target};
-use super::judge::{Candidate, JUDGE_BODY_CHARS, JUDGE_MAX, RelevanceAsk, RelevanceJudge, excerpt};
-use super::matching::{MAX_TERMS, TEXT_CANDIDATES, UNCITED_SQL, enters_uncited, text_scores};
+use super::given::Conversation;
+use super::judge::{Candidate, JUDGE_MAX, JudgeAnswer, JudgeAsk, RelevanceJudge, item_key};
+use super::matching::{enters_uncited, text_items};
 use super::signal::{CITED, THRESHOLD};
-use crate::model::{Item, Kind, Status};
-use crate::search::{any_of, name_terms, terms};
+use crate::model::{Item, Kind};
 use crate::{Result, Store, render};
 
 /// Claiming an item (#97): a decision or note sharing a file reference, or
@@ -67,31 +65,19 @@ pub struct RelatedAsk {
     ranked: Vec<i64>,
     /// Those linked to the item: never judged.
     linked: BTreeSet<i64>,
-    /// The others, up to [`JUDGE_MAX`].
-    candidates: Vec<Candidate>,
-    message: String,
-    handoff: Option<String>,
+    /// About the others, up to [`JUDGE_MAX`].
+    ask: JudgeAsk,
 }
 
 impl RelatedAsk {
     /// Asks the judge, if there is one and anything to ask (seconds): the
     /// one step that needs no store.
     pub fn judge(self, judge: Option<&dyn RelevanceJudge>) -> RelatedRead {
-        let judge = judge.filter(|_| !self.candidates.is_empty());
-        // As in a message's context: with too little time left, as without
-        // a judge (#700).
-        let declined = judge.and_then(RelevanceJudge::declines);
-        let answer = judge.filter(|_| declined.is_none()).map(|judge| {
-            judge.relevant(&RelevanceAsk {
-                message: &self.message,
-                handoff: self.handoff.as_deref(),
-                candidates: &self.candidates,
-            })
-        });
         RelatedRead {
-            ask: self,
-            answer,
-            declined,
+            id: self.id,
+            ranked: self.ranked,
+            linked: self.linked,
+            answer: self.ask.judge(judge),
         }
     }
 }
@@ -100,10 +86,23 @@ impl RelatedAsk {
 /// what is left.
 #[derive(Debug)]
 pub struct RelatedRead {
-    ask: RelatedAsk,
-    /// `None` when no judge was asked.
-    answer: Option<std::result::Result<Vec<String>, String>>,
-    declined: Option<String>,
+    id: i64,
+    ranked: Vec<i64>,
+    linked: BTreeSet<i64>,
+    answer: JudgeAnswer,
+}
+
+/// Whether `i` may come as related to `conversation`: a decision or note,
+/// live, that it has not seen in its current epoch.
+fn may_relate(conversation: Option<&Conversation<'_>>, i: &Item) -> Result<bool> {
+    if !(matches!(i.kind, Kind::Decision | Kind::Note) && enters_uncited(i)) {
+        return Ok(false);
+    }
+    let Some(c) = conversation else {
+        return Ok(true);
+    };
+    let t = Target::Item(i.id);
+    Ok(!c.has(t, &i.updated_at)? && !c.listed(t)?)
 }
 
 impl Store {
@@ -126,8 +125,8 @@ impl Store {
     /// brought them.
     pub fn show_brings_related(&self, id: i64, holder: &str) -> Result<bool> {
         let item = self.get_item(id)?;
-        Ok(matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
-            && !matches!(item.status, Status::Done | Status::Discarded)
+        Ok(item.kind.is_work()
+            && !item.status.is_closed()
             && item.claimed_by.as_deref() != Some(holder)
             && self.item_given_at(id)?.is_none())
     }
@@ -145,128 +144,76 @@ impl Store {
         self.give_related(read, via, counter)
     }
 
-    /// Whether `i` may come as related in what `b` builds: a decision or
-    /// note, live, that this conversation has not seen in this context
-    /// epoch.
-    fn may_relate(b: &Builder<'_>, i: &Item) -> Result<bool> {
-        Ok(matches!(i.kind, Kind::Decision | Kind::Note)
-            && enters_uncited(i)
-            && !b.already(Target::Item(i.id), &i.updated_at)?
-            && !b.listed(Target::Item(i.id))?)
-    }
-
     /// The first step of [`Store::context_related`]: the decisions and
     /// notes that may be related to item `id`, for the judge.
     pub fn related_ask(&mut self, id: i64) -> Result<RelatedAsk> {
         self.check_atomic()?;
-        let mark = self.event_mark()?;
         let conn = self.connection();
         let item = self.get_item(id)?;
+        let about = Candidate::item(&item);
         let mut scores: HashMap<i64, f64> = HashMap::new();
-        // Linked either way: never judged.
-        let mut linked: BTreeSet<i64> = BTreeSet::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT dst_id FROM links WHERE src_id = ?1
-                 UNION SELECT src_id FROM links WHERE dst_id = ?1",
-            )?;
+        let mut add = |sql: &str, points: f64| -> Result<BTreeSet<i64>> {
+            let mut found = BTreeSet::new();
+            let mut stmt = conn.prepare(sql)?;
             for other in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
                 let other = other?;
-                *scores.entry(other).or_default() += CITED;
-                linked.insert(other);
+                *scores.entry(other).or_default() += points;
+                found.insert(other);
             }
-        }
-        {
-            let mut stmt = conn.prepare(
-                "SELECT o.item_id FROM refs r
-                   JOIN refs o ON o.kind = 'file' AND o.value = r.value AND o.item_id <> r.item_id
-                  WHERE r.item_id = ?1 AND r.kind = 'file'",
-            )?;
-            for other in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
-                *scores.entry(other?).or_default() += CLAIM_SAME_FILE;
-            }
-        }
-        {
-            let mut stmt = conn.prepare(
-                "SELECT o.item_id FROM tags t JOIN tags o ON o.name = t.name AND o.item_id <> t.item_id
-                  WHERE t.item_id = ?1",
-            )?;
-            for other in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
-                *scores.entry(other?).or_default() += CLAIM_SAME_TOPIC;
-            }
-        }
-        let about = format!(
-            "{} {}",
-            item.title,
-            excerpt(item.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS)
-        );
-        let terms = terms(&about, MAX_TERMS);
-        if let Some(q) = any_of(&terms) {
-            // Among decisions and notes that may enter only, the item
-            // itself left out: either would be the best hit and squeeze
-            // every ratio (#249).
-            let mut stmt = conn.prepare(&format!(
-                "SELECT i.id, bm25(items_fts, 10.0, 1.0), i.search_title, coalesce(i.search_body, ''),
-                        i.title
-                   FROM items_fts JOIN items i ON i.id = items_fts.rowid
-                  WHERE items_fts MATCH ?1 AND i.id <> ?3 AND i.kind IN ('decision', 'note')
-                    AND {UNCITED_SQL}
-                  ORDER BY 2, i.id LIMIT ?2"
-            ))?;
-            let hits = stmt
-                .query_map(params![q, TEXT_CANDIDATES as i64, id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        -r.get::<_, f64>(1)?,
-                        format!("{} {}", r.get::<_, String>(2)?, r.get::<_, String>(3)?),
-                        name_terms(&r.get::<_, String>(4)?),
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (other, s) in text_scores(&terms, &hits) {
-                *scores.entry(other).or_default() += s;
-            }
+            Ok(found)
+        };
+        // Linked either way: never judged.
+        let linked = add(
+            "SELECT dst_id FROM links WHERE src_id = ?1
+             UNION SELECT src_id FROM links WHERE dst_id = ?1",
+            CITED,
+        )?;
+        add(
+            "SELECT o.item_id FROM refs r
+               JOIN refs o ON o.kind = 'file' AND o.value = r.value AND o.item_id <> r.item_id
+              WHERE r.item_id = ?1 AND r.kind = 'file'",
+            CLAIM_SAME_FILE,
+        )?;
+        add(
+            "SELECT o.item_id FROM tags t JOIN tags o ON o.name = t.name AND o.item_id <> t.item_id
+              WHERE t.item_id = ?1",
+            CLAIM_SAME_TOPIC,
+        )?;
+        let text = format!("{} {}", about.title, about.text);
+        for (other, points) in text_items(conn, &text, Some(id))? {
+            *scores.entry(other).or_default() += points;
         }
 
-        // Only to tell what the conversation has: nothing is given here.
-        let b = Builder::new(self, &DEFAULT_COUNTER, "pulled", CLAIM_BUDGET, mark, "")?;
         // Those that reach the threshold, strongest first.
-        let mut ranked: Vec<(Item, f64)> = Vec::new();
-        for (other, s) in scores {
-            if s < THRESHOLD || other == id {
-                continue;
-            }
+        let mut ranked: Vec<(i64, f64)> = scores
+            .into_iter()
+            .filter(|&(other, points)| points >= THRESHOLD && other != id)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let conversation = self.conversation()?;
+        let mut related: Vec<Item> = Vec::new();
+        for (other, _) in ranked {
             let i = self.get_item(other)?;
-            if Self::may_relate(&b, &i)? {
-                ranked.push((i, s));
+            if may_relate(conversation.as_ref(), &i)? {
+                related.push(i);
             }
         }
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
-        let candidates: Vec<Candidate> = ranked
+        let candidates = related
             .iter()
-            .filter(|(i, _)| !linked.contains(&i.id))
+            .filter(|i| !linked.contains(&i.id))
             .take(JUDGE_MAX)
-            .map(|(i, _)| Candidate {
-                key: format!("#{}", i.id),
-                kind: i.kind.as_str().to_owned(),
-                title: i.title.clone(),
-                text: excerpt(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
-            })
+            .map(Candidate::item)
             .collect();
         // Asked as the user would: what does this work need?
         let message = format!(
-            "Work on #{id} ({}): {}. {}",
-            item.kind.as_str(),
-            item.title,
-            excerpt(item.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS)
+            "Work on {} ({}): {}. {}",
+            about.key, about.kind, about.title, about.text
         );
         Ok(RelatedAsk {
             id,
-            ranked: ranked.iter().map(|(i, _)| i.id).collect(),
+            ranked: related.iter().map(|i| i.id).collect(),
             linked,
-            candidates,
-            message,
-            handoff: self.latest_handoff()?,
+            ask: self.judge_ask(message, candidates)?,
         })
     }
 
@@ -283,39 +230,20 @@ impl Store {
         self.check_atomic()?;
         let mark = self.event_mark()?;
         let RelatedRead {
-            ask,
+            id,
+            mut ranked,
+            linked,
             answer,
-            declined,
         } = read;
-        let id = ask.id;
-        let mut ranked = ask.ranked;
-        let mut judged = Vec::new();
-        let mut kept = Vec::new();
         let mut dropped = Vec::new();
-        let mut judge_error = None;
-        if let Some(answer) = answer {
-            judged = ask.candidates.into_iter().map(|c| c.key).collect();
-            match answer {
-                // Every weak entry it did not keep stays out, those past
-                // the cap included.
-                Ok(keep) => {
-                    kept = judged
-                        .iter()
-                        .filter(|k| keep.contains(k))
-                        .cloned()
-                        .collect();
-                    ranked.retain(|i| {
-                        let key = format!("#{i}");
-                        let stays = ask.linked.contains(i) || keep.contains(&key);
-                        if !stays {
-                            dropped.push(key);
-                        }
-                        stays
-                    });
-                }
-                Err(e) => judge_error = Some(e),
+        ranked.retain(|&i| {
+            let key = item_key(i);
+            let stays = linked.contains(&i) || answer.keeps(&key);
+            if !stays {
+                dropped.push(key);
             }
-        }
+            stays
+        });
 
         let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark, "")?;
         b.via = Some(via.to_owned());
@@ -328,7 +256,7 @@ impl Store {
                 break;
             }
             let i = self.get_item(other)?;
-            if !Self::may_relate(&b, &i)? {
+            if !may_relate(b.conversation.as_ref(), &i)? {
                 continue;
             }
             if !b.push_title(&render::item_line(&i), Target::Item(other)) {
@@ -337,11 +265,7 @@ impl Store {
             listed += 1;
         }
         let mut ctx = b.finish(false)?;
-        ctx.judged = judged;
-        ctx.kept = kept;
-        ctx.dropped = dropped;
-        ctx.judge_error = judge_error;
-        ctx.judge_declined = declined;
+        answer.note(&mut ctx, dropped);
         Ok(ctx)
     }
 }

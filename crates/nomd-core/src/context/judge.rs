@@ -29,13 +29,19 @@
 //! judge (`relevance.rs` in the `nomd` crate), and the message hook tells
 //! the conversation once that it failed ([`Piece::JudgeFailed`](super::Piece::JudgeFailed)).
 
+use std::time::{Duration, Instant};
+
 use rusqlite::OptionalExtension;
 
+use super::Context;
+use super::signal::{Scores, Signal};
+use crate::draft::cut;
+use crate::model::{Item, Rule};
 use crate::{Result, Store};
 
 /// At most this many items, and this many rules, go to the judge.
 pub(super) const JUDGE_MAX: usize = 12;
-pub(super) const JUDGE_BODY_CHARS: usize = 400;
+const JUDGE_BODY_CHARS: usize = 400;
 const JUDGE_HANDOFF_CHARS: usize = 700;
 
 /// An entry the relevance judge decides on: `key` is `#12` for an item,
@@ -48,6 +54,36 @@ pub struct Candidate {
     pub title: String,
     /// The start of the body (empty for a rule: its text is the title).
     pub text: String,
+}
+
+impl Candidate {
+    pub(super) fn item(i: &Item) -> Self {
+        Self {
+            key: item_key(i.id),
+            kind: i.kind.as_str().to_owned(),
+            title: i.title.clone(),
+            text: cut(i.body.as_deref().unwrap_or(""), JUDGE_BODY_CHARS),
+        }
+    }
+
+    pub(super) fn rule(r: &Rule) -> Self {
+        Self {
+            key: rule_key(r.id),
+            kind: "rule".to_owned(),
+            title: cut(&r.text, JUDGE_BODY_CHARS),
+            text: String::new(),
+        }
+    }
+}
+
+/// The key of item `id` ([`Candidate::key`]).
+pub(super) fn item_key(id: i64) -> String {
+    format!("#{id}")
+}
+
+/// The key of rule `id` ([`Candidate::key`]).
+pub(super) fn rule_key(id: i64) -> String {
+    format!("R{id}")
 }
 
 /// What the judge reads: the user's message, the newest handoff (what the
@@ -74,22 +110,150 @@ pub trait RelevanceJudge {
     }
 }
 
-/// The first `max` characters on one line, with `…` when cut.
-pub(super) fn excerpt(text: &str, max: usize) -> String {
-    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() <= max {
-        one
-    } else {
-        let mut s: String = one.chars().take(max).collect();
-        s.push('…');
-        s
+/// What the judge is asked, owned: whoever asks it may have let go of the
+/// store (#535).
+#[derive(Debug)]
+pub(super) struct JudgeAsk {
+    message: String,
+    handoff: Option<String>,
+    candidates: Vec<Candidate>,
+}
+
+impl JudgeAsk {
+    /// Asks the judge, if there is one and anything to ask (seconds).
+    pub(super) fn judge(self, judge: Option<&dyn RelevanceJudge>) -> JudgeAnswer {
+        let Some(judge) = judge.filter(|_| !self.candidates.is_empty()) else {
+            return JudgeAnswer::NotAsked;
+        };
+        if let Some(why) = judge.declines() {
+            return JudgeAnswer::Declined(why);
+        }
+        let begun = Instant::now();
+        let answer = judge.relevant(&RelevanceAsk {
+            message: &self.message,
+            handoff: self.handoff.as_deref(),
+            candidates: &self.candidates,
+        });
+        JudgeAnswer::Asked {
+            took: begun.elapsed(),
+            keys: self.candidates.into_iter().map(|c| c.key).collect(),
+            answer,
+        }
+    }
+}
+
+/// What came of asking the judge.
+#[derive(Debug)]
+pub(super) enum JudgeAnswer {
+    /// There is no judge, or nothing to ask it.
+    NotAsked,
+    /// It has too little time left, and says so (#700): the selection goes
+    /// as without a judge.
+    Declined(String),
+    Asked {
+        /// The keys of the candidates it read.
+        keys: Vec<String>,
+        /// Those it keeps, or why it failed.
+        answer: std::result::Result<Vec<String>, String>,
+        took: Duration,
+    },
+}
+
+impl JudgeAnswer {
+    /// Whether the entry of `key`, one the judge decides on, goes in: not
+    /// when the judge answered and did not keep it, even one past the cap,
+    /// which it did not read (it would rank below those it read).
+    pub(super) fn keeps(&self, key: &str) -> bool {
+        match self {
+            JudgeAnswer::Asked {
+                answer: Ok(kept), ..
+            } => kept.iter().any(|k| k == key),
+            _ => true,
+        }
+    }
+
+    /// Whether the mechanical selection stands because the judge did not
+    /// answer: it failed or declined.
+    pub(super) fn missed(&self) -> bool {
+        matches!(
+            self,
+            JudgeAnswer::Declined(_) | JudgeAnswer::Asked { answer: Err(_), .. }
+        )
+    }
+
+    /// Does to the entries it decides on, `ids` of `scores`, what it says:
+    /// one it keeps gets the `judged` signal, one it was to decide on and
+    /// failed `judge_failed` (#291), and one it did not keep leaves with its
+    /// signals. So one that comes back as the blocker or parent of an entry
+    /// that stays comes by that signal alone, not by the match the judge
+    /// refused (#303). Returns those that left.
+    pub(super) fn apply(
+        &self,
+        scores: &mut Scores,
+        ids: &[i64],
+        key: fn(i64) -> String,
+    ) -> Vec<i64> {
+        let mark = match self {
+            JudgeAnswer::NotAsked | JudgeAnswer::Declined(_) => None,
+            JudgeAnswer::Asked { answer: Ok(_), .. } => Some(Signal::Judged),
+            JudgeAnswer::Asked { answer: Err(_), .. } => Some(Signal::JudgeFailed),
+        };
+        let mut left = Vec::new();
+        for &id in ids {
+            if !self.keeps(&key(id)) {
+                scores.remove(id);
+                left.push(id);
+            } else if let Some(signal) = mark {
+                scores.mark(id, signal);
+            }
+        }
+        left
+    }
+
+    /// Says it in `ctx`; `dropped` are the keys of the entries it left out
+    /// that stay out.
+    pub(super) fn note(self, ctx: &mut Context, dropped: Vec<String>) {
+        ctx.dropped = dropped;
+        match self {
+            JudgeAnswer::NotAsked => {}
+            JudgeAnswer::Declined(why) => ctx.judge_declined = Some(why),
+            JudgeAnswer::Asked { keys, answer, took } => {
+                match answer {
+                    Ok(kept) => {
+                        ctx.kept = keys.iter().filter(|k| kept.contains(k)).cloned().collect();
+                    }
+                    Err(e) => ctx.judge_error = Some(e),
+                }
+                ctx.judged = keys;
+                ctx.judge_took = Some(took);
+            }
+        }
     }
 }
 
 impl Store {
+    /// The question to the judge about `candidates`, for `message`. The
+    /// handoff is read only when there is something to ask.
+    pub(super) fn judge_ask(
+        &self,
+        message: String,
+        candidates: Vec<Candidate>,
+    ) -> Result<JudgeAsk> {
+        let handoff = if candidates.is_empty() {
+            None
+        } else {
+            self.handoff_for_judge()?
+        };
+        Ok(JudgeAsk {
+            message,
+            handoff,
+            candidates,
+        })
+    }
+
     /// The newest recorded handoff, as the judge reads it: what the
     /// conversation is probably continuing.
-    pub(super) fn latest_handoff(&self) -> Result<Option<String>> {
+    fn handoff_for_judge(&self) -> Result<Option<String>> {
         Ok(self
             .connection()
             .query_row(
@@ -100,9 +264,9 @@ impl Store {
             )
             .optional()?
             .map(|(done, next)| {
-                let mut s = format!("done: {}", excerpt(&done, JUDGE_HANDOFF_CHARS));
+                let mut s = format!("done: {}", cut(&done, JUDGE_HANDOFF_CHARS));
                 if let Some(next) = next {
-                    s.push_str(&format!("\nnext: {}", excerpt(&next, JUDGE_HANDOFF_CHARS)));
+                    s.push_str(&format!("\nnext: {}", cut(&next, JUDGE_HANDOFF_CHARS)));
                 }
                 s
             }))

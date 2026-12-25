@@ -92,7 +92,6 @@
 //! one line below them, while one of these is pending
 //! (`Store::handoffs_crowded_out`, #489).
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::SystemTime;
 
@@ -101,8 +100,9 @@ use rusqlite::params;
 use super::budget::{HookLimit, START_CHARS, TokenCounter};
 use super::builder::{Builder, Target};
 use super::guide::GUIDE;
-use super::signal::{ALWAYS_RULE, Signal};
-use super::titles::{START_TITLES_MAX, TitleLine, titles_cut_note};
+use super::rules::push_rule;
+use super::signal::{ALWAYS_RULE, HANDOFF, Score, Signal};
+use super::titles::{START_TITLES_MAX, TitleLine, TitleSection, titles_cut_note};
 use super::{Context, Piece};
 use crate::draft::epoch_ms;
 use crate::model::Item;
@@ -124,8 +124,6 @@ pub const LEFT_OUT_IDS: usize = 8;
 
 /// The start warns of what is due within this many days, or overdue (#122).
 const DUE_WINDOW_DAYS: i64 = 3;
-
-const START_PREAMBLE: &str = GUIDE;
 
 const RESUME_PREAMBLE: &str = "nomd: new in the project database since this conversation's start:";
 
@@ -350,7 +348,7 @@ impl Store {
         &mut self,
         full: bool,
         budget: usize,
-        chars: usize,
+        len_max: usize,
         limit: HookLimit,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
@@ -358,16 +356,10 @@ impl Store {
         // edfadf8): nothing stranded is read.
         self.check_atomic()?;
         let mark = self.event_mark()?;
-        let preamble = if full {
-            START_PREAMBLE
-        } else {
-            RESUME_PREAMBLE
-        };
+        let preamble = if full { GUIDE } else { RESUME_PREAMBLE };
         let mut b = Builder::new(self, counter, "start", budget, mark, preamble)?;
         b.measured_for(limit);
 
-        // The title lines come last, with the room the budget has left and
-        // at least `START_TITLES_MAX` percent of it (#98).
         let titles = if full {
             self.start_titles()?
         } else {
@@ -382,126 +374,135 @@ impl Store {
         // harness's limit holds it (#244, #649): a piece past it is left
         // out whole, never cut, and not recorded, so nothing counts it as
         // given; the closing lines name it (the first `LEFT_OUT_IDS` of a
-        // kind, then how many more) and where it is. The title lines come
-        // after it all: they give way first.
+        // kind, then how many more) and where it is.
         b.budget = usize::MAX;
-        b.chars_max =
-            chars.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));
+        b.len_max =
+            len_max.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));
         let mut left = LeftOut {
             limit,
             ..LeftOut::default()
         };
-
-        // The time, first: the handoffs and items below are dated in UTC.
         if full {
-            if !b.push_text(&self.now_line()?, Piece::Now) {
-                left.lines.push("the current time");
-            }
-            // Then what is overdue or due soon (#122), one line.
-            let due = render::due_line(&self.due_soon(DUE_WINDOW_DAYS)?);
-            if !due.is_empty() && !b.push_text(&due, Piece::Due) {
-                left.lines.push("what is due soon");
-            }
-            // Markdown files archived for conversion still waiting (#133).
-            if let Some(md) = self.md_pending_line()?
-                && !b.push_text(&md, Piece::Md)
-            {
-                left.lines.push("the markdown files to convert");
-            }
+            self.start_opening(&mut b, &mut left)?;
         }
-
-        // Not recorded: it is the same every session (like the guide). The
-        // objective comes below the brief, in the same piece (#668).
-        if full && let Some(project) = self.project_text()? {
-            b.section("project");
-            left.brief = !b.push_text(&project, Piece::Project);
-        }
-
-        b.section("rules");
-        for r in self.list_rules(false)?.into_iter().filter(|r| r.always) {
-            let t = Target::Rule(r.id);
-            if !b.already(t, &r.updated_at)?
-                && !b.push(
-                    &render::rule_line(&r),
-                    t,
-                    ALWAYS_RULE,
-                    &BTreeSet::from([Signal::AlwaysRule]),
-                )
-            {
-                left.rules.push(r.id);
-            }
-        }
-
-        // Every handoff not taken over yet, newest first: with sessions in
-        // parallel, the latest one does not carry the others' next steps.
-        // One this conversation got is left out only as it is now: one
-        // rewritten since comes again on a resume (#309), as in `todo`.
-        b.section("pending handoffs");
-        for s in self.pending_handoffs()? {
-            let t = Target::Session(s.id);
-            if self.handoff_given(s.id)? {
-                continue;
-            }
-            if !b.push(
-                &render::handoff_aged(&s, Some(&self.age(&s.started_at)?)),
-                t,
-                ALWAYS_RULE,
-                &BTreeSet::from([Signal::Handoff]),
-            ) {
-                left.handoffs.push(s.id);
-            }
-        }
-        // The automatic ones recorded closed, with no room beside those
-        // still pending: one line names them, as nothing else tells the
-        // agent of them (#489, the owner's answer).
+        self.start_rules(&mut b, &mut left)?;
+        self.start_handoffs(&mut b, &mut left)?;
         if full {
-            let crowded = self.handoffs_crowded_out()?;
-            if !crowded.is_empty() && !b.push_text(&crowded_out_line(&crowded), Piece::Note) {
-                left.lines.push("the automatic handoffs with no room");
-            }
+            self.start_beside(&mut b, &mut left)?;
         }
 
-        // Sessions running in parallel (or dead before SessionEnd): one
-        // line each, not recorded; their work is not handed over yet.
-        if full {
-            b.section("other open sessions");
-            for s in self.open_sessions()? {
-                let d = self.draft(s.id)?;
-                if !b.push_text(&render::open_session(&s, &d), Piece::OpenSession) {
-                    left.sessions += 1;
-                }
-            }
-        }
-
-        // Work in progress, waiting and to do: one title line each (#92).
-        // The agent calls show for an item it needs; a message about one
-        // still brings its body. Recorded as `title_only`. Their room
-        // is what the budget has left, and at least `START_TITLES_MAX`
-        // percent of it, under the harness's limit less the room the
-        // closing lines take. What did not fit is counted per section, as
-        // entries of its own kind, with where it is listed (#310).
-        let mut cut = Vec::new();
-        if full {
-            b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
-            b.chars_max = chars.saturating_sub(left.room(&all_cut));
-            for section in &titles {
-                b.section(section.heading.clone());
-                cut.extend(section.place(|line| match line {
-                    TitleLine::Entry(t, text) => b.push_title(text, *t),
-                    TitleLine::Summary(text, _) => b.push_text(text, Piece::Waiting),
-                }));
-            }
-        }
+        // The title lines come after it all: they give way first. Their
+        // room is what the budget has left, and at least `START_TITLES_MAX`
+        // percent of it (#98), under the harness's limit less the room the
+        // closing lines take.
+        b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
+        b.len_max = len_max.saturating_sub(left.room(&all_cut));
+        let cut = give_titles(&mut b, &titles);
 
         // Always said, past the budget, in the room kept for them:
         // otherwise nothing tells the agent what is missing.
         if let Some(note) = left.note(&cut) {
             b.section("left out");
             b.budget = usize::MAX;
-            b.chars_max = chars;
+            b.len_max = len_max;
             b.push_text(&note, Piece::Note);
         }
-
         b.finish(full)
     }
+
+    /// What a start opens with: the time, what is due, the markdown files
+    /// and the project. A resumed one has them.
+    fn start_opening(&self, b: &mut Builder<'_>, left: &mut LeftOut) -> Result<()> {
+        // The time, first: the handoffs and items below are dated in UTC.
+        if !b.push_text(&self.now_line()?, Piece::Now) {
+            left.lines.push("the current time");
+        }
+        // Then what is overdue or due soon (#122), one line.
+        let due = render::due_line(&self.due_soon(DUE_WINDOW_DAYS)?);
+        if !due.is_empty() && !b.push_text(&due, Piece::Due) {
+            left.lines.push("what is due soon");
+        }
+        // Markdown files archived for conversion still waiting (#133).
+        if let Some(md) = self.md_pending_line()?
+            && !b.push_text(&md, Piece::Md)
+        {
+            left.lines.push("the markdown files to convert");
+        }
+        // The objective comes below the brief, in the same piece (#668).
+        if let Some(project) = self.project_text()? {
+            b.section("project");
+            left.brief = !b.push_text(&project, Piece::Project);
+        }
+        Ok(())
+    }
+
+    /// The `always` rules.
+    fn start_rules(&self, b: &mut Builder<'_>, left: &mut LeftOut) -> Result<()> {
+        b.section("rules");
+        let score = Score::of(ALWAYS_RULE, Signal::AlwaysRule);
+        for r in self.list_rules(false)?.iter().filter(|r| r.always) {
+            if !push_rule(b, r, &score)? {
+                left.rules.push(r.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every handoff not taken over yet, newest first: with sessions in
+    /// parallel, the latest one does not carry the others' next steps. One
+    /// this conversation got is left out only as it is now: one rewritten
+    /// since comes again on a resume (#309), as in `todo`.
+    fn start_handoffs(&self, b: &mut Builder<'_>, left: &mut LeftOut) -> Result<()> {
+        b.section("pending handoffs");
+        let score = Score::of(HANDOFF, Signal::Handoff);
+        for s in self.pending_handoffs()? {
+            if self.handoff_given(s.id)? {
+                continue;
+            }
+            let text = render::handoff_aged(&s, Some(&self.age(&s.started_at)?));
+            if !b.push(&text, Target::Session(s.id), &score) {
+                left.handoffs.push(s.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// What is beside the pending handoffs: the automatic ones with no room,
+    /// and the other open sessions.
+    fn start_beside(&self, b: &mut Builder<'_>, left: &mut LeftOut) -> Result<()> {
+        // The automatic ones recorded closed, with no room beside those
+        // still pending: one line names them, as nothing else tells the
+        // agent of them (#489, the owner's answer).
+        let crowded = self.handoffs_crowded_out()?;
+        if !crowded.is_empty() && !b.push_text(&crowded_out_line(&crowded), Piece::Note) {
+            left.lines.push("the automatic handoffs with no room");
+        }
+        // Sessions running in parallel (or dead before SessionEnd): one
+        // line each; their work is not handed over yet.
+        b.section("other open sessions");
+        for s in self.open_sessions()? {
+            let d = self.draft(s.id)?;
+            if !b.push_text(&render::open_session(&s, &d), Piece::OpenSession) {
+                left.sessions += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Work in progress, waiting and to do: one title line each (#92). The
+/// agent calls show for an item it needs; a message about one still brings
+/// its body. Recorded as `title_only`. Returns the closing lines on what did
+/// not fit, counted per section, as entries of its own kind, with where it
+/// is listed (#310).
+fn give_titles(b: &mut Builder<'_>, titles: &[TitleSection]) -> Vec<String> {
+    let mut cut = Vec::new();
+    for section in titles {
+        b.section(section.heading.clone());
+        cut.extend(section.place(|line| match line {
+            TitleLine::Entry(t, text) => b.push_title(text, *t),
+            TitleLine::Summary(text, _) => b.push_text(text, Piece::Waiting),
+        }));
+    }
+    cut
 }

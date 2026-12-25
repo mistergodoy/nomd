@@ -39,13 +39,12 @@
 //! with `title_only`: it does not count as given, so it neither blocks a
 //! later full injection nor counts as hit or noise (`metrics.rs`).
 
-use std::collections::BTreeSet;
-
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::budget::{HookLimit, TokenCounter, utf16_len};
+use super::given::Conversation;
 use super::guide::GUIDE;
-use super::signal::Signal;
+use super::signal::{Score, Signal};
 use super::{Context, Piece};
 use crate::{Result, Store};
 
@@ -73,7 +72,6 @@ impl Target {
 
 /// Accumulates sections within the budget and remembers what to record.
 pub(super) struct Builder<'a> {
-    conn: &'a Connection,
     counter: &'a dyn TokenCounter,
     origin: &'static str,
     /// What brings this context ([`Store::set_context_via`]).
@@ -81,14 +79,9 @@ pub(super) struct Builder<'a> {
     /// The start of the message, for a prompt: its secrets masked
     /// ([`message_start`]).
     pub(super) message: Option<String>,
-    session: Option<(i64, i64)>,
-    /// The conversation of the session: a subagent's id, `None` for the
-    /// main one (#146).
-    agent: Option<String>,
-    /// When the session's context epoch last advanced, and the last event
-    /// before it (`None` for a reset recorded before that column).
-    reset_at: Option<String>,
-    reset_event: Option<i64>,
+    /// Whom it is for; without a session nothing is recorded, nor known as
+    /// given.
+    pub(super) conversation: Option<Conversation<'a>>,
     /// The last event when this context started reading
     /// ([`Store::event_mark`]): a later one is not in its text.
     seen_event: i64,
@@ -96,14 +89,14 @@ pub(super) struct Builder<'a> {
     /// gave up, nothing is recorded.
     interrupt: Option<crate::Interrupt>,
     /// Built in a [`Store::atomically`] of the caller's: recorded in its
-    /// transaction ([`Builder::finish`]).
+    /// transaction ([`Builder::record`]).
     in_atomically: bool,
     pub(super) budget: usize,
     pub(super) used: usize,
-    /// The text's length cap, in `limit`'s measure (the start's, #244; no
-    /// cap elsewhere), and its length so far, the preamble included.
-    pub(super) chars_max: usize,
-    chars: usize,
+    /// How long the text may be, in `limit`'s measure (the start's, #244;
+    /// no cap elsewhere), and how long it is so far, the preamble included.
+    pub(super) len_max: usize,
+    len: usize,
     /// The harness's measure of the text ([`Builder::measured_for`]).
     limit: HookLimit,
     /// Opens the text ([`Builder::finish`]); counted from the start (#154).
@@ -112,23 +105,26 @@ pub(super) struct Builder<'a> {
     section: Option<String>,
     records: Vec<Record>,
     /// Title lines of what did not fit, with what each is about.
-    index: Vec<(String, Option<Target>)>,
+    index: Vec<(String, Target)>,
     overflow: usize,
 }
 
 /// One row of `injections` to write: exactly the text that went in. The
 /// records of one context, in order, add up to its text (#103).
 struct Record {
-    /// What the entry is about; `None` for a piece of text of its own
-    /// (`injections.target_type = 'text'`), named by `piece`.
-    target: Option<Target>,
-    piece: Option<Piece>,
-    score: Option<f64>,
+    what: What,
     tokens: usize,
-    signals: String,
     text: String,
-    /// Only the title line went in (`injections.title_only`).
-    title_only: bool,
+}
+
+/// What a record is.
+enum What {
+    /// An entry, whole: its points and its signals, as stored.
+    Entry(Target, f64, String),
+    /// Only an entry's title line (`injections.title_only`).
+    Title(Target),
+    /// A piece of text about no entry (`injections.target_type = 'text'`).
+    Text(Piece),
 }
 
 impl<'a> Builder<'a> {
@@ -143,32 +139,12 @@ impl<'a> Builder<'a> {
         seen_event: i64,
         preamble: &'static str,
     ) -> Result<Self> {
-        let session = match store.actor().session_id {
-            Some(id) => Some((id, store.context_epoch()?)),
-            None => None,
-        };
-        let (reset_at, reset_event) = match session {
-            Some((id, _)) => store
-                .connection()
-                .query_row(
-                    "SELECT context_reset_at, context_reset_event FROM sessions WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .unwrap_or((None, None)),
-            None => (None, None),
-        };
         Ok(Self {
-            conn: store.connection(),
             counter,
             origin,
             via: store.context_via().map(str::to_owned),
             message: None,
-            session,
-            agent: store.actor().agent.clone(),
-            reset_at,
-            reset_event,
+            conversation: store.conversation()?,
             seen_event,
             interrupt: store.interrupt().cloned(),
             in_atomically: store.in_atomically(),
@@ -178,8 +154,8 @@ impl<'a> Builder<'a> {
             } else {
                 counter.tokens(&format!("{preamble}\n"))
             },
-            chars_max: usize::MAX,
-            chars: if preamble.is_empty() {
+            len_max: usize::MAX,
+            len: if preamble.is_empty() {
                 0
             } else {
                 utf16_len(preamble) + 1
@@ -194,113 +170,24 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// The text measured as `limit`'s harness measures it from here on,
-    /// the preamble included (#649). Before anything goes in.
+    /// The text measured as `limit`'s harness measures it, the preamble
+    /// included (#649). Before anything goes in.
     pub(super) fn measured_for(&mut self, limit: HookLimit) {
         self.limit = limit;
-        self.chars = if self.preamble.is_empty() {
+        self.len = if self.preamble.is_empty() {
             0
         } else {
             limit.len(self.preamble) + 1
-        } + limit.len(&self.out);
+        };
     }
 
-    /// Whether this session already got `target` in the current epoch and
-    /// it has not changed since (`changed_at`, its last change), or wrote
-    /// it itself ([`Builder::written_here`]). A change made by this session
-    /// alone does not count: the agent made it, so the conversation has it
-    /// (an update, a claim, a tag). A handoff goes by
-    /// [`Store::handoff_given`] instead: its text alone counts (#309).
+    /// Whether the conversation has `target` as it is now
+    /// ([`Conversation::has`]).
     pub(super) fn already(&self, target: Target, changed_at: &str) -> Result<bool> {
-        let Some((session, epoch)) = self.session else {
-            return Ok(false);
-        };
-        let (kind, id) = target.parts();
-        // Events that change the target: its own (not its creation, which
-        // came before any injection), and for an item its tags and refs
-        // (`id:…`), which do not move its `updated_at` and are looked for
-        // here alone (#430): an entry recorded before `seen_event` was kept
-        // goes by `changed_at` first, which says nothing of them.
-        let given: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM injections i
-                             WHERE i.session_id = ?1 AND i.epoch = ?2 AND i.agent IS ?7
-                               AND i.target_type = ?3 AND i.target_id = ?4
-                               AND i.title_only = 0
-                               AND ((i.seen_event IS NULL AND i.at >= ?5)
-                                    OR NOT EXISTS (
-                                    SELECT 1 FROM events e
-                                     WHERE (CASE WHEN i.seen_event IS NULL THEN e.at > i.at
-                                                 ELSE e.id > i.seen_event END)
-                                       AND NOT (e.session_id IS ?1 AND e.agent IS ?7)
-                                       AND ((e.target_type = ?3 AND e.target_id = ?6 AND e.action <> 'create')
-                                         OR (?3 = 'item'
-                                             AND e.target_type IN ('tag', 'ref')
-                                             AND e.target_id LIKE ?6 || ':%')))))",
-            params![
-                session,
-                epoch,
-                kind,
-                id,
-                changed_at,
-                id.to_string(),
-                self.agent
-            ],
-            |r| r.get(0),
-        )?;
-        Ok(given || self.written_here(session, target)?)
-    }
-
-    /// An item this session created in its current epoch, or a rule it
-    /// created or switched on or off there (a rule changes no other way),
-    /// changed since only by this session (an item's tags and references
-    /// count, as in [`Builder::already`], #430): the agent wrote it, so it is in
-    /// the conversation already (#87). A compaction after the write puts
-    /// it back in play: a write after the reset's last event, or, for a
-    /// reset recorded before that column, strictly after its time
-    /// (timestamps have 1 s resolution).
-    fn written_here(&self, session: i64, target: Target) -> Result<bool> {
-        let (kind, id) = target.parts();
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM events c
-                  WHERE c.target_type = ?3 AND c.target_id = ?2
-                    AND (c.action = 'create' OR ?3 = 'rule') AND c.session_id = ?1
-                    AND c.agent IS ?6
-                    AND (CASE WHEN ?5 IS NOT NULL THEN c.id > ?5
-                              ELSE ?4 IS NULL OR c.at > ?4 END)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM events o
-                         WHERE ((o.target_type = ?3 AND o.target_id = ?2)
-                             OR (?3 = 'item' AND o.target_type IN ('tag', 'ref')
-                                 AND o.target_id LIKE ?2 || ':%'))
-                           AND o.id > c.id
-                           AND NOT (o.session_id IS ?1 AND o.agent IS ?6)))",
-            params![
-                session,
-                id.to_string(),
-                kind,
-                self.reset_at,
-                self.reset_event,
-                self.agent
-            ],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Whether this session got `target`'s title line in the current epoch:
-    /// the conversation has it, so a claim does not list it again.
-    pub(super) fn listed(&self, target: Target) -> Result<bool> {
-        let Some((session, epoch)) = self.session else {
-            return Ok(false);
-        };
-        let (kind, id) = target.parts();
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM injections
-                             WHERE session_id = ?1 AND epoch = ?2 AND target_type = ?3
-                               AND target_id = ?4 AND title_only = 1 AND agent IS ?5)",
-            params![session, epoch, kind, id, self.agent],
-            |r| r.get(0),
-        )?)
+        match &self.conversation {
+            Some(c) => c.has(target, changed_at),
+            None => Ok(false),
+        }
     }
 
     /// Starts a section; its header is written with its first entry.
@@ -309,37 +196,24 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds an entry if it fits. Returns whether it was added.
-    pub(super) fn push(
-        &mut self,
-        text: &str,
-        target: Target,
-        score: f64,
-        signals: &BTreeSet<Signal>,
-    ) -> bool {
-        self.add(text, Some(target), None, Some(score), signals, false)
+    pub(super) fn push(&mut self, text: &str, target: Target, score: &Score) -> bool {
+        let signals = Signal::join(&score.signals);
+        self.add(text, What::Entry(target, score.points, signals))
     }
 
     /// Adds a piece of text about no entry (the brief, an open session, a
     /// note) if it fits, recorded as `piece`.
     pub(super) fn push_text(&mut self, text: &str, piece: Piece) -> bool {
-        self.add(text, None, Some(piece), None, &BTreeSet::new(), false)
+        self.add(text, What::Text(piece))
     }
 
     /// Adds an entry's title line if it fits: recorded as `title_only`,
     /// so the history shows it but the entry counts as not given.
     pub(super) fn push_title(&mut self, line: &str, target: Target) -> bool {
-        self.add(line, Some(target), None, None, &BTreeSet::new(), true)
+        self.add(line, What::Title(target))
     }
 
-    fn add(
-        &mut self,
-        text: &str,
-        target: Option<Target>,
-        piece: Option<Piece>,
-        score: Option<f64>,
-        signals: &BTreeSet<Signal>,
-        title_only: bool,
-    ) -> bool {
+    fn add(&mut self, text: &str, what: What) -> bool {
         let header = self
             .section
             .as_ref()
@@ -354,59 +228,33 @@ impl<'a> Builder<'a> {
             text.push('\n');
         }
         let cost = self.counter.tokens(&header) + self.counter.tokens(&text);
-        let chars = self.limit.len(&header) + self.limit.len(&text);
-        if self.used + cost > self.budget || self.chars + chars > self.chars_max {
+        let len = self.limit.len(&header) + self.limit.len(&text);
+        if self.used + cost > self.budget || self.len + len > self.len_max {
             return false;
         }
         if self.section.take().is_some() {
-            self.emit(
-                header,
-                None,
-                Some(Piece::Heading),
-                None,
-                String::new(),
-                false,
-            );
+            self.emit(header, What::Text(Piece::Heading));
         }
-        self.emit(
-            text,
-            target,
-            piece,
-            score,
-            Signal::join(signals),
-            title_only,
-        );
+        self.emit(text, what);
         self.used += cost;
         true
     }
 
     /// The one way into the context's text: every piece goes out with its
     /// record, so what is recorded is exactly what was said (#103).
-    fn emit(
-        &mut self,
-        text: String,
-        target: Option<Target>,
-        piece: Option<Piece>,
-        score: Option<f64>,
-        signals: String,
-        title_only: bool,
-    ) {
+    fn emit(&mut self, text: String, what: What) {
         self.out.push_str(&text);
-        self.chars += self.limit.len(&text);
+        self.len += self.limit.len(&text);
         self.records.push(Record {
-            target,
-            piece,
-            score: score.filter(|_| !title_only),
+            what,
             tokens: self.counter.tokens(&text),
-            signals,
             text,
-            title_only,
         });
     }
 
     /// Title line for what did not fit (`target`: what it is about, recorded
     /// as `title_only` when the line goes out).
-    pub(super) fn index(&mut self, line: String, target: Option<Target>) {
+    pub(super) fn index(&mut self, line: String, target: Target) {
         if self.index.len() < INDEX_MAX {
             self.index.push((line, target));
         } else {
@@ -414,20 +262,47 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `always`: the preamble goes out even with nothing under it (the
-    /// start of a session: the guide matters most in an empty project).
+    /// The text, recorded. `always`: the preamble goes out even with nothing
+    /// under it (the start of a session: the guide matters most in an empty
+    /// project).
     pub(super) fn finish(mut self, always: bool) -> Result<Context> {
-        let preamble = self.preamble;
-        let indexed = self.index.len() + self.overflow;
-        // The index lines that still fit the budget, with their heading;
-        // the rest is counted in "… and N more", which is said even past
-        // the budget: otherwise nothing tells the agent there was more.
-        // `show` takes an item's number, not a rule's (#251).
-        let heading = if self
-            .index
+        let injected = self
+            .records
             .iter()
-            .any(|(_, t)| matches!(t, Some(Target::Rule(_))))
-        {
+            .filter(|r| matches!(r.what, What::Entry(..)))
+            .count();
+        let indexed = self.index.len() + self.overflow;
+        self.write_index();
+        if self.out.is_empty() && !always {
+            return Ok(Context::default());
+        }
+        self.open();
+        debug_assert_eq!(
+            self.out,
+            self.records
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>(),
+            "every piece of the context is recorded (#103)"
+        );
+        self.record()?;
+        Ok(Context {
+            tokens: self.counter.tokens(&self.out),
+            text: self.out,
+            injected,
+            indexed,
+            ..Context::default()
+        })
+    }
+
+    /// Writes the index: the title lines of what did not fit, those that
+    /// still fit the budget, under their heading. The rest is counted in
+    /// "... and N more", which is said even past the budget: otherwise
+    /// nothing tells the agent there was more.
+    fn write_index(&mut self) {
+        let mut index = std::mem::take(&mut self.index);
+        // `show` takes an item's number, not a rule's (#251).
+        let heading = if index.iter().any(|(_, t)| matches!(t, Target::Rule(_))) {
             "## also relevant (titles only; call show for an item's details, list_rules for a \
              rule's text)\n"
         } else {
@@ -437,7 +312,7 @@ impl<'a> Builder<'a> {
             .budget
             .saturating_sub(self.used + self.counter.tokens(heading));
         let mut fit = 0;
-        for (line, _) in &self.index {
+        for (line, _) in &index {
             let cost = self.counter.tokens(&format!("{line}\n"));
             if cost > room {
                 break;
@@ -445,113 +320,78 @@ impl<'a> Builder<'a> {
             room -= cost;
             fit += 1;
         }
-        self.overflow += self.index.len() - fit;
-        self.index.truncate(fit);
-        let full = self
-            .records
-            .iter()
-            .filter(|r| r.target.is_some() && !r.title_only)
-            .count();
-        if !self.index.is_empty() || self.overflow > 0 {
-            self.emit(
-                heading.into(),
-                None,
-                Some(Piece::Heading),
-                None,
-                String::new(),
-                false,
-            );
-            for (line, target) in std::mem::take(&mut self.index) {
-                let piece = target.is_none().then_some(Piece::Index);
-                self.emit(
-                    format!("{line}\n"),
-                    target,
-                    piece,
-                    None,
-                    String::new(),
-                    true,
-                );
-            }
-            if self.overflow > 0 {
-                let more = format!("... and {} more\n", self.overflow);
-                self.emit(more, None, Some(Piece::Index), None, String::new(), false);
-            }
+        let more = self.overflow + index.len() - fit;
+        index.truncate(fit);
+        if index.is_empty() && more == 0 {
+            return;
         }
-        if self.out.is_empty() && !always {
-            return Ok(Context::default());
+        self.emit(heading.into(), What::Text(Piece::Heading));
+        for (line, target) in index {
+            self.emit(format!("{line}\n"), What::Title(target));
         }
-        if !preamble.is_empty() {
-            let piece = if preamble == GUIDE {
-                Piece::Guide
-            } else {
-                Piece::Preamble
-            };
-            let text = format!("{preamble}\n");
-            self.records.insert(
-                0,
-                Record {
-                    target: None,
-                    piece: Some(piece),
-                    score: None,
-                    tokens: self.counter.tokens(&text),
-                    signals: String::new(),
-                    text: text.clone(),
-                    title_only: false,
-                },
-            );
-            self.out.insert_str(0, &text);
+        if more > 0 {
+            self.emit(format!("... and {more} more\n"), What::Text(Piece::Index));
         }
-        let text = std::mem::take(&mut self.out);
-        debug_assert_eq!(
-            text,
-            self.records
-                .iter()
-                .map(|r| r.text.as_str())
-                .collect::<String>(),
-            "every piece of the context is recorded (#103)"
+    }
+
+    /// Opens the text with the preamble.
+    fn open(&mut self) {
+        if self.preamble.is_empty() {
+            return;
+        }
+        let piece = if self.preamble == GUIDE {
+            Piece::Guide
+        } else {
+            Piece::Preamble
+        };
+        let text = format!("{}\n", self.preamble);
+        self.out.insert_str(0, &text);
+        self.records.insert(
+            0,
+            Record {
+                what: What::Text(piece),
+                tokens: self.counter.tokens(&text),
+                text,
+            },
         );
-        let tokens = self.counter.tokens(&text);
-        if let Some((session, epoch)) = self.session {
-            // Nothing is given once the caller gave up (#314).
-            crate::store::check_interrupt(self.interrupt.as_ref())?;
-            // A write around the Store's: each context asked
-            // `Store::check_atomic` before it read anything (review of
-            // edfadf8), so nothing it chose was read in a transaction left
-            // stranded, which this one's `BEGIN` would only have refused.
-            // In a transaction of the caller's (`Store::atomically`: the
-            // start records its context with its notes, #700), part of it,
-            // which keeps or undoes it all: this context's error fails it.
-            let tx = if self.in_atomically {
-                None
-            } else {
-                Some(self.conn.unchecked_transaction()?)
-            };
-            // One time for the whole delivery (#799): each entry taking its
-            // own, one that crossed a second had two, and the metrics count
-            // a message with no call in the log by its second.
-            let at = now(self.conn)?;
-            for r in &self.records {
-                insert(
-                    self.conn,
-                    (session, epoch, self.agent.as_deref()),
-                    self.origin,
-                    self.via.as_deref(),
-                    self.message.as_deref(),
-                    r,
-                    (self.seen_event, &at),
-                )?;
-            }
-            if let Some(tx) = tx {
-                tx.commit()?;
-            }
+    }
+
+    /// Records in `injections` what the conversation was given.
+    fn record(&self) -> Result<()> {
+        let Some(c) = &self.conversation else {
+            return Ok(());
+        };
+        // Nothing is given once the caller gave up (#314).
+        crate::store::check_interrupt(self.interrupt.as_ref())?;
+        // A write around the Store's: each context asked
+        // `Store::check_atomic` before it read anything (review of
+        // edfadf8), so nothing it chose was read in a transaction left
+        // stranded, which this one's `BEGIN` would only have refused.
+        // In a transaction of the caller's (`Store::atomically`: the
+        // start records its context with its notes, #700), part of it,
+        // which keeps or undoes it all: this context's error fails it.
+        let tx = if self.in_atomically {
+            None
+        } else {
+            Some(c.conn.unchecked_transaction()?)
+        };
+        let delivery = Delivery {
+            session: c.session,
+            epoch: c.epoch,
+            agent: c.agent,
+            origin: self.origin,
+            via: self.via.as_deref(),
+            message: self.message.as_deref(),
+            seen_event: self.seen_event,
+            at: now(c.conn)?,
+        };
+        for r in &self.records {
+            delivery.insert(c.conn, r)?;
         }
-        Ok(Context {
-            text,
-            tokens,
-            injected: full,
-            indexed,
-            ..Context::default()
-        })
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(())
     }
 }
 
@@ -568,47 +408,66 @@ fn now(conn: &Connection) -> Result<String> {
     Ok(conn.query_row(&format!("SELECT {}", crate::store::NOW), [], |r| r.get(0))?)
 }
 
-/// Writes one record to `injections` for the conversation `conv` (the
-/// session's id, its epoch and the subagent, `None` for the main one),
-/// read when `seen_event` was the last event and recorded at `at`
-/// ([`now`]), the same for every record of a delivery. `message` comes masked
-/// ([`message_start`]): masking it here, already cut, missed a key across
-/// the cut (#311).
-fn insert(
-    conn: &Connection,
-    conv: (i64, i64, Option<&str>),
-    origin: &str,
-    via: Option<&str>,
-    message: Option<&str>,
-    r: &Record,
-    (seen_event, at): (i64, &str),
-) -> Result<()> {
-    let (kind, id) = r.target.map_or(("text", 0), Target::parts);
-    conn.execute(
-        "INSERT INTO injections(session_id, origin, target_type, target_id, score, tokens,
-                                epoch, signals, via, message, text, title_only, piece,
-                                seen_event, agent, at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        params![
-            conv.0,
-            origin,
-            kind,
-            id,
-            r.score,
-            r.tokens as i64,
-            conv.1,
-            (!r.signals.is_empty()).then_some(&r.signals),
-            via,
-            message,
-            crate::secrets::mask(&r.text),
-            r.title_only,
-            r.piece,
-            seen_event,
-            conv.2,
-            at
-        ],
-    )?;
-    Ok(())
+/// What the records of one delivery have in common.
+struct Delivery<'a> {
+    session: i64,
+    epoch: i64,
+    /// The subagent it went to; `None` for the main conversation.
+    agent: Option<&'a str>,
+    origin: &'a str,
+    via: Option<&'a str>,
+    /// Masked already ([`message_start`]): masked here, already cut, a key
+    /// across the cut was missed (#311).
+    message: Option<&'a str>,
+    /// The last event when what it says was read.
+    seen_event: i64,
+    /// One time for the whole delivery (#799): each entry taking its own,
+    /// one that crossed a second had two, and the metrics count a message
+    /// with no call in the log by its second.
+    at: String,
+}
+
+impl Delivery<'_> {
+    /// Writes record `r` to `injections`.
+    fn insert(&self, conn: &Connection, r: &Record) -> Result<()> {
+        let (target, title_only, piece) = match r.what {
+            What::Entry(target, ..) => (Some(target), false, None),
+            What::Title(target) => (Some(target), true, None),
+            What::Text(piece) => (None, false, Some(piece)),
+        };
+        let (score, signals) = match &r.what {
+            What::Entry(_, points, signals) => {
+                (Some(*points), (!signals.is_empty()).then_some(signals))
+            }
+            _ => (None, None),
+        };
+        let (kind, id) = target.map_or(("text", 0), Target::parts);
+        conn.execute(
+            "INSERT INTO injections(session_id, origin, target_type, target_id, score, tokens,
+                                    epoch, signals, via, message, text, title_only, piece,
+                                    seen_event, agent, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                self.session,
+                self.origin,
+                kind,
+                id,
+                score,
+                r.tokens as i64,
+                self.epoch,
+                signals,
+                self.via,
+                self.message,
+                crate::secrets::mask(&r.text),
+                title_only,
+                piece,
+                self.seen_event,
+                self.agent,
+                self.at
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 impl Store {
@@ -648,29 +507,28 @@ impl Store {
         text: &str,
         counter: &dyn TokenCounter,
     ) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(session) = self.actor().session_id else {
             return Ok(());
         };
         self.check_interrupt()?;
         self.check_atomic()?;
-        let record = Record {
-            target: None,
-            piece: Some(piece),
-            score: None,
-            tokens: counter.tokens(text),
-            signals: String::new(),
-            text: text.to_owned(),
-            title_only: false,
-        };
-        let via = via.or(self.context_via());
-        insert(
-            self.connection(),
-            (id, self.context_epoch()?, self.actor().agent.as_deref()),
+        let delivery = Delivery {
+            session,
+            epoch: self.context_epoch()?,
+            agent: self.actor().agent.as_deref(),
             origin,
-            via,
-            None,
-            &record,
-            (self.event_mark()?, &now(self.connection())?),
+            via: via.or(self.context_via()),
+            message: None,
+            seen_event: self.event_mark()?,
+            at: now(self.connection())?,
+        };
+        delivery.insert(
+            self.connection(),
+            &Record {
+                what: What::Text(piece),
+                tokens: counter.tokens(text),
+                text: text.to_owned(),
+            },
         )
     }
 }

@@ -35,13 +35,15 @@
 //! between `TEXT_MIN_RATIO` and that, it only adds to another signal (in a
 //! claim, to shared topics).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use crate::model::{Item, Status};
+use crate::model::{Item, Status, str_enum};
 
 // Scores (tuned in Phase 6 from the injection metrics).
 pub(super) const CITED: f64 = 100.0;
 pub(super) const ALWAYS_RULE: f64 = 50.0;
+/// A pending handoff, at the start of a session.
+pub(super) const HANDOFF: f64 = 50.0;
 pub(super) const PATH_IN_PROMPT: f64 = 8.0;
 pub(super) const PATH_CHANGED: f64 = 4.0;
 /// A rule's trigger matched (#202): the owner named what the rule is for,
@@ -58,14 +60,6 @@ const PRIORITY_STEP: f64 = 0.3;
 const IN_PROGRESS: f64 = 0.5;
 pub(super) const THRESHOLD: f64 = 2.0;
 
-/// Brought only by signals a judge may overrule: a text match or a file
-/// changed in the worktree (not a `#N` or a path the user wrote).
-pub(super) fn weak(signals: &BTreeSet<Signal>) -> bool {
-    signals
-        .iter()
-        .all(|s| matches!(s, Signal::Text | Signal::PathChanged))
-}
-
 /// Priority and in-progress bonuses: they order what reached `THRESHOLD`
 /// on its signals, never decide whether it does (#250).
 pub(super) fn item_bonus(i: &Item) -> f64 {
@@ -76,75 +70,44 @@ pub(super) fn item_bonus(i: &Item) -> f64 {
     b
 }
 
-/// Why an entry was injected, recorded with it (`injections.signals`) so
-/// the metrics can say which signal brings hits and which brings noise.
-/// Priority and in-progress bonuses only reorder; they are not signals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Signal {
-    /// `#N` in the prompt.
-    Cited,
-    /// File reference named in the prompt.
-    PathInPrompt,
-    /// File reference changed in the worktree.
-    PathChanged,
-    /// Full-text match.
-    Text,
-    /// Blocks a relevant item.
-    Blocker,
-    /// Parent of a relevant item.
-    Parent,
-    /// At start: `always` rule.
-    AlwaysRule,
-    /// At start: last handoff.
-    Handoff,
-    /// At start: item in progress.
-    InProgress,
-    /// A rule's trigger (#202): its words in the owner's message, or its
-    /// pattern in the command the agent is about to run.
-    Trigger,
-    /// The relevance judge kept it (with the weak signals that brought it).
-    Judged,
-    /// The relevance judge was to decide on it and failed: it went in on
-    /// its weak signals alone, unfiltered (#291). Entries with only weak
-    /// signals and neither this nor `judged` went in with no judge asked.
-    JudgeFailed,
-}
+str_enum!(
+    /// Why an entry was injected, recorded with it (`injections.signals`) so
+    /// the metrics can say which signal brings hits and which brings noise.
+    /// Priority and in-progress bonuses only reorder; they are not signals.
+    Signal {
+        /// `#N` in the prompt.
+        Cited => "cited",
+        /// File reference named in the prompt.
+        PathInPrompt => "path_in_prompt",
+        /// File reference changed in the worktree.
+        PathChanged => "path_changed",
+        /// Full-text match.
+        Text => "text",
+        /// Blocks a relevant item.
+        Blocker => "blocker",
+        /// Parent of a relevant item.
+        Parent => "parent",
+        /// At start: `always` rule.
+        AlwaysRule => "always_rule",
+        /// At start: last handoff.
+        Handoff => "handoff",
+        /// At start: item in progress.
+        InProgress => "in_progress",
+        /// A rule's trigger (#202): its words in the owner's message, or its
+        /// pattern in the command the agent is about to run.
+        Trigger => "trigger",
+        /// The relevance judge kept it (with the weak signals that brought it).
+        Judged => "judged",
+        /// The relevance judge was to decide on it and failed: it went in on
+        /// its weak signals alone, unfiltered (#291). Entries with only weak
+        /// signals and neither this nor `judged` went in with no judge asked.
+        JudgeFailed => "judge_failed",
+    }
+);
 
 impl Signal {
-    pub const ALL: [Signal; 12] = [
-        Signal::Cited,
-        Signal::PathInPrompt,
-        Signal::PathChanged,
-        Signal::Text,
-        Signal::Blocker,
-        Signal::Parent,
-        Signal::AlwaysRule,
-        Signal::Handoff,
-        Signal::InProgress,
-        Signal::Trigger,
-        Signal::Judged,
-        Signal::JudgeFailed,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Signal::Cited => "cited",
-            Signal::PathInPrompt => "path_in_prompt",
-            Signal::PathChanged => "path_changed",
-            Signal::Text => "text",
-            Signal::Blocker => "blocker",
-            Signal::Parent => "parent",
-            Signal::AlwaysRule => "always_rule",
-            Signal::Handoff => "handoff",
-            Signal::InProgress => "in_progress",
-            Signal::Trigger => "trigger",
-            Signal::Judged => "judged",
-            Signal::JudgeFailed => "judge_failed",
-        }
-    }
-
     pub fn parse(s: &str) -> Option<Signal> {
-        Signal::ALL.into_iter().find(|x| x.as_str() == s)
+        s.parse().ok()
     }
 
     /// Comma-separated, as stored.
@@ -154,5 +117,84 @@ impl Signal {
             .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(",")
+    }
+}
+
+/// What brings an entry, an item or a rule: its signals, and what their
+/// points add up to.
+#[derive(Debug, Default)]
+pub(super) struct Score {
+    pub(super) points: f64,
+    pub(super) signals: BTreeSet<Signal>,
+}
+
+impl Score {
+    /// The score of an entry that one signal brings.
+    pub(super) fn of(points: f64, signal: Signal) -> Self {
+        Self {
+            points,
+            signals: BTreeSet::from([signal]),
+        }
+    }
+
+    /// Brought only by signals a judge may overrule: a text match or a file
+    /// changed in the worktree (not a `#N` or a path the user wrote).
+    pub(super) fn weak(&self) -> bool {
+        self.signals
+            .iter()
+            .all(|s| matches!(s, Signal::Text | Signal::PathChanged))
+    }
+}
+
+/// The score of each entry, by its id: of the items, or of the rules.
+#[derive(Debug, Default)]
+pub(super) struct Scores(HashMap<i64, Score>);
+
+impl Scores {
+    /// `signal` brings entry `id`, with its points.
+    pub(super) fn add(&mut self, id: i64, points: f64, signal: Signal) {
+        let score = self.0.entry(id).or_default();
+        score.points += points;
+        score.signals.insert(signal);
+    }
+
+    /// Notes `signal` in entry `id`, with no points: what became of it at
+    /// the relevance judge.
+    pub(super) fn mark(&mut self, id: i64, signal: Signal) {
+        self.0.entry(id).or_default().signals.insert(signal);
+    }
+
+    /// Takes entry `id` out, its signals with it.
+    pub(super) fn remove(&mut self, id: i64) {
+        self.0.remove(&id);
+    }
+
+    /// Whether anything brings entry `id`.
+    pub(super) fn has(&self, id: i64) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    /// The entries, in no order.
+    pub(super) fn ids(&self) -> impl Iterator<Item = i64> {
+        self.0.keys().copied()
+    }
+
+    /// Keeps only the entries `keep` says.
+    pub(super) fn retain(&mut self, keep: impl Fn(i64) -> bool) {
+        self.0.retain(|&id, _| keep(id));
+    }
+
+    /// The entries that go in, strongest first, then by id. The points of
+    /// the signals decide which reach [`THRESHOLD`]; `bonus` only orders
+    /// them (#250).
+    pub(super) fn ranked(&self, bonus: impl Fn(i64) -> f64) -> Vec<(i64, &Score)> {
+        let mut out: Vec<(i64, &Score, f64)> = self
+            .0
+            .iter()
+            .filter(|(_, s)| s.points >= THRESHOLD)
+            .map(|(&id, s)| (id, s, s.points + bonus(id)))
+            .collect();
+        out.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        out.into_iter().map(|(id, s, _)| (id, s)).collect()
     }
 }

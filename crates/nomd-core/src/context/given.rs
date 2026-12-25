@@ -54,9 +54,10 @@
 
 use std::fmt::Write as _;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Piece;
+use super::builder::Target;
 use crate::model::Item;
 use crate::{Result, Store, render};
 
@@ -74,7 +75,139 @@ rebuild an item from the versions or the changes (\"changed since you got \
 it\") earlier in the conversation: they may be out of date. Current state:
 ";
 
+/// The conversation a context is for: a session's main one, or one of its
+/// subagents', in its current epoch.
+pub(super) struct Conversation<'a> {
+    pub(super) conn: &'a Connection,
+    pub(super) session: i64,
+    pub(super) epoch: i64,
+    /// The subagent's id; `None` for the main one (#146).
+    pub(super) agent: Option<&'a str>,
+    /// When the epoch last advanced, and the last event before it (`None`
+    /// for a reset recorded before that column).
+    reset_at: Option<String>,
+    reset_event: Option<i64>,
+}
+
+impl Conversation<'_> {
+    /// Whether it already got `target` in this epoch and the entry has not
+    /// changed since (`changed_at`, its last change), or wrote it itself
+    /// ([`Conversation::wrote`]). A change made by this conversation alone
+    /// does not count: the agent made it, so it has it (an update, a claim,
+    /// a tag). A handoff goes by [`Store::handoff_given`] instead: its text
+    /// alone counts (#309).
+    pub(super) fn has(&self, target: Target, changed_at: &str) -> Result<bool> {
+        let (kind, id) = target.parts();
+        // Events that change the target: its own (not its creation, which
+        // came before any injection), and for an item its tags and refs
+        // (`id:…`), which do not move its `updated_at` and are looked for
+        // here alone (#430): an entry recorded before `seen_event` was kept
+        // goes by `changed_at` first, which says nothing of them.
+        let given: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections i
+                             WHERE i.session_id = ?1 AND i.epoch = ?2 AND i.agent IS ?7
+                               AND i.target_type = ?3 AND i.target_id = ?4
+                               AND i.title_only = 0
+                               AND ((i.seen_event IS NULL AND i.at >= ?5)
+                                    OR NOT EXISTS (
+                                    SELECT 1 FROM events e
+                                     WHERE (CASE WHEN i.seen_event IS NULL THEN e.at > i.at
+                                                 ELSE e.id > i.seen_event END)
+                                       AND NOT (e.session_id IS ?1 AND e.agent IS ?7)
+                                       AND ((e.target_type = ?3 AND e.target_id = ?6 AND e.action <> 'create')
+                                         OR (?3 = 'item'
+                                             AND e.target_type IN ('tag', 'ref')
+                                             AND e.target_id LIKE ?6 || ':%')))))",
+            params![
+                self.session,
+                self.epoch,
+                kind,
+                id,
+                changed_at,
+                id.to_string(),
+                self.agent
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(given || self.wrote(target)?)
+    }
+
+    /// An item it created in this epoch, or a rule it created or switched on
+    /// or off there (a rule changes no other way), changed since only by it
+    /// (an item's tags and references count, as in [`Conversation::has`],
+    /// #430): the agent wrote it, so it is in the conversation already
+    /// (#87). A compaction after the write puts it back in play: a write
+    /// after the reset's last event, or, for a reset recorded before that
+    /// column, strictly after its time (timestamps have 1 s resolution).
+    fn wrote(&self, target: Target) -> Result<bool> {
+        let (kind, id) = target.parts();
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM events c
+                  WHERE c.target_type = ?3 AND c.target_id = ?2
+                    AND (c.action = 'create' OR ?3 = 'rule') AND c.session_id = ?1
+                    AND c.agent IS ?6
+                    AND (CASE WHEN ?5 IS NOT NULL THEN c.id > ?5
+                              ELSE ?4 IS NULL OR c.at > ?4 END)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM events o
+                         WHERE ((o.target_type = ?3 AND o.target_id = ?2)
+                             OR (?3 = 'item' AND o.target_type IN ('tag', 'ref')
+                                 AND o.target_id LIKE ?2 || ':%'))
+                           AND o.id > c.id
+                           AND NOT (o.session_id IS ?1 AND o.agent IS ?6)))",
+            params![
+                self.session,
+                id.to_string(),
+                kind,
+                self.reset_at,
+                self.reset_event,
+                self.agent
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether it got `target`'s title line in this epoch: it has it, so
+    /// what comes related to an item does not list it again.
+    pub(super) fn listed(&self, target: Target) -> Result<bool> {
+        let (kind, id) = target.parts();
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM injections
+                             WHERE session_id = ?1 AND epoch = ?2 AND target_type = ?3
+                               AND target_id = ?4 AND title_only = 1 AND agent IS ?5)",
+            params![self.session, self.epoch, kind, id, self.agent],
+            |r| r.get(0),
+        )?)
+    }
+}
+
 impl Store {
+    /// The actor's conversation; `None` without a session.
+    pub(super) fn conversation(&self) -> Result<Option<Conversation<'_>>> {
+        let Some(session) = self.actor().session_id else {
+            return Ok(None);
+        };
+        let (epoch, reset_at, reset_event) = self
+            .connection()
+            .query_row(
+                "SELECT context_epoch, context_reset_at, context_reset_event
+                   FROM sessions WHERE id = ?1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or((0, None, None));
+        Ok(Some(Conversation {
+            conn: self.connection(),
+            session,
+            epoch,
+            agent: self.actor().agent.as_deref(),
+            reset_at,
+            reset_event,
+        }))
+    }
+
     /// Whether this conversation got the project brief in its current
     /// epoch: the start context put it there, or `todo` brought it, each
     /// recorded as the `project` piece. Decided by what was delivered, not
@@ -142,7 +275,7 @@ impl Store {
     /// read after (`None` in a row recorded before that column). `None`
     /// without a session, and after a compaction or a `/clear`, which start
     /// a new epoch: the conversation lost it (#128).
-    pub fn item_given_at(&self, id: i64) -> Result<Option<(String, Option<i64>)>> {
+    pub(super) fn item_given_at(&self, id: i64) -> Result<Option<(String, Option<i64>)>> {
         let Some(session) = self.actor().session_id else {
             return Ok(None);
         };
