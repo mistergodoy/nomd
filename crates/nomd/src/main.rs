@@ -1897,7 +1897,12 @@ fn run(cli: Cli, name: &str) -> Result<()> {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         match store.take_shell_call(&args) {
-            Ok(Some(agent)) => store.set_agent(agent),
+            Ok(Some(call)) => {
+                store.set_agent(call.agent);
+                // It may be another's, waiting to run the same words
+                // (#720): items come whole.
+                store.set_whole_items(call.ambiguous);
+            }
             Ok(None) => {}
             Err(e) if codex::sandboxed(&e) => {}
             Err(e) => eprintln!("nomd: finding the conversation that runs this command: {e}"),

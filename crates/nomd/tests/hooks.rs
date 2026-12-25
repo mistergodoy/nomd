@@ -726,6 +726,61 @@ fn the_nomd_a_subagent_runs_in_the_shell_is_its_conversation() {
     assert_eq!(rows(), 0);
 }
 
+/// #720: two conversations wait to run the same line, one that has the
+/// item and one that never got it. Whichever nomd runs first, both give the
+/// item whole; the next line, of one alone, only what changed.
+#[test]
+fn two_conversations_with_the_same_line_get_the_item_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
+    );
+    let before = |agent: &str, command: &str| {
+        let input = json!({"session_id": "claude-1", "cwd": cwd, "tool_name": "Bash",
+                           "tool_input": {"command": command}, "tool_use_id": "toolu_1",
+                           "agent_id": agent, "agent_type": "general-purpose"});
+        assert_eq!(hook(d, &db, "pre-tool-use", input), Value::Null);
+    };
+    let run = |args: &[&str]| ok_as(d, &db, args, "claude-1");
+    let show = || run(&["show", "1"]);
+
+    before("agent-1", "nomd show 1");
+    let whole = show();
+    before("agent-1", "nomd show 1");
+    assert!(show().len() < whole.len(), "agent-1 has it");
+
+    // The row left for the second nomd is agent-1's, which has the item.
+    before("agent-1", "nomd show 1");
+    before("agent-2", "nomd show 1");
+    assert_eq!(show(), whole);
+    assert_eq!(show(), whole, "the second sees one row, marked");
+    // The first nomd takes the row of the one that has it.
+    before("agent-3", "nomd show 1");
+    before("agent-1", "nomd show 1");
+    assert_eq!(show(), whole);
+    assert_eq!(show(), whole);
+    // One alone again.
+    before("agent-1", "nomd show 1");
+    assert!(show().len() < whole.len());
+
+    // `start` too: the item whole, with its body.
+    ok(d, &db, &["add", "Lexer", "--body", "loses the last token"]);
+    before("agent-1", "nomd show 2");
+    run(&["show", "2"]);
+    before("agent-2", "nomd start 2");
+    before("agent-1", "nomd start 2");
+    let started = run(&["start", "2"]);
+    assert!(started.contains("loses the last token"), "{started}");
+}
+
 #[test]
 fn session_lifecycle() {
     let dir = tempfile::tempdir().unwrap();

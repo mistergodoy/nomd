@@ -34,12 +34,23 @@ fn record(s: &mut Store, agent: Option<&str>, command: &str, shell: Shell) -> us
     n
 }
 
+/// The conversation the nomd run with `args` takes.
+fn take(s: &mut Store, args: &[String]) -> Option<Option<String>> {
+    s.take_shell_call(args).unwrap().map(|c| c.agent)
+}
+
+/// The same, with whether it may be another's.
+fn take_sure(s: &mut Store, args: &[String]) -> (Option<String>, bool) {
+    let c = s.take_shell_call(args).unwrap().unwrap();
+    (c.agent, c.ambiguous)
+}
+
 #[test]
 fn the_nomd_a_command_runs_takes_the_conversation_that_recorded_it() {
     let mut s = store();
     // No session: nothing recorded, nothing found.
     assert_eq!(s.record_shell_call("nomd show 1", Shell::Bash).unwrap(), 0);
-    assert_eq!(s.take_shell_call(&args(&["show", "1"])).unwrap(), None);
+    assert_eq!(take(&mut s, &args(&["show", "1"])), None);
 
     s.start_session(Some("cc")).unwrap();
     // A command that runs no nomd records nothing.
@@ -71,27 +82,20 @@ fn the_nomd_a_command_runs_takes_the_conversation_that_recorded_it() {
     // The newest of the same words first: a row whose nomd never ran stays
     // older than the next one recorded.
     let show = args(&["show", "5"]);
-    assert_eq!(s.take_shell_call(&show).unwrap(), Some(None));
-    assert_eq!(s.take_shell_call(&show).unwrap(), Some(Some("a2".into())));
-    assert_eq!(s.take_shell_call(&show).unwrap(), Some(Some("a1".into())));
-    assert_eq!(
-        s.take_shell_call(&show).unwrap(),
-        None,
-        "each is taken once"
-    );
+    assert_eq!(take(&mut s, &show), Some(None));
+    assert_eq!(take(&mut s, &show), Some(Some("a2".into())));
+    assert_eq!(take(&mut s, &show), Some(Some("a1".into())));
+    assert_eq!(take(&mut s, &show), None, "each is taken once");
     assert_eq!(rows(&s), 0);
 
     // Other words do not take it; a line with two runs is taken twice.
     record(&mut s, Some("a1"), "nomd show 7; nomd show 7", Shell::Bash);
-    assert_eq!(s.take_shell_call(&args(&["show", "77"])).unwrap(), None);
-    assert_eq!(
-        s.take_shell_call(&args(&["show", "7", "--full"])).unwrap(),
-        None
-    );
+    assert_eq!(take(&mut s, &args(&["show", "77"])), None);
+    assert_eq!(take(&mut s, &args(&["show", "7", "--full"])), None);
     let seven = args(&["show", "7"]);
-    assert_eq!(s.take_shell_call(&seven).unwrap(), Some(Some("a1".into())));
-    assert_eq!(s.take_shell_call(&seven).unwrap(), Some(Some("a1".into())));
-    assert_eq!(s.take_shell_call(&seven).unwrap(), None);
+    assert_eq!(take(&mut s, &seven), Some(Some("a1".into())));
+    assert_eq!(take(&mut s, &seven), Some(Some("a1".into())));
+    assert_eq!(take(&mut s, &seven), None);
 
     // A value only the shell knows matches any word.
     record(
@@ -101,8 +105,7 @@ fn the_nomd_a_command_runs_takes_the_conversation_that_recorded_it() {
         Shell::Bash,
     );
     assert_eq!(
-        s.take_shell_call(&args(&["add", "a title", "--body", "line \"one\""]))
-            .unwrap(),
+        take(&mut s, &args(&["add", "a title", "--body", "line \"one\""])),
         Some(Some("a1".into()))
     );
 }
@@ -119,10 +122,7 @@ fn rows_go_with_their_subagent_their_session_or_their_time() {
     // The end of a subagent: its rows, whose nomd never ran.
     s.end_agent("a1").unwrap();
     assert_eq!(rows(&s), 2);
-    assert_eq!(
-        s.take_shell_call(&args(&["ls"])).unwrap(),
-        Some(Some("a2".into()))
-    );
+    assert_eq!(take(&mut s, &args(&["ls"])), Some(Some("a2".into())));
 
     // Past the window: no longer taken, and the next record deletes it.
     s.connection()
@@ -131,7 +131,7 @@ fn rows_go_with_their_subagent_their_session_or_their_time() {
             [],
         )
         .unwrap();
-    assert_eq!(s.take_shell_call(&args(&["todo"])).unwrap(), None);
+    assert_eq!(take(&mut s, &args(&["todo"])), None);
     assert_eq!(rows(&s), 1);
     record(&mut s, None, "nomd ls", Shell::Bash);
     assert_eq!(rows(&s), 1, "the old row went with the new record");
@@ -156,7 +156,7 @@ fn a_secret_of_the_command_is_not_kept() {
         .unwrap();
     assert!(!kept.contains("ghp_"), "{kept}");
     let run = args(&["add", "t", "--body", &format!("use {token}")]);
-    assert_eq!(s.take_shell_call(&run).unwrap(), Some(Some("a1".into())));
+    assert_eq!(take(&mut s, &run), Some(Some("a1".into())));
 }
 
 /// The review of f968f23: with the row not deleted (another connection
@@ -174,9 +174,55 @@ fn a_row_that_cannot_be_deleted_still_names_its_conversation() {
     let other = Store::open(&path, Actor::default()).unwrap();
     other.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
     let ls = args(&["ls"]);
-    assert_eq!(s.take_shell_call(&ls).unwrap(), Some(Some("a1".into())));
+    assert_eq!(take(&mut s, &ls), Some(Some("a1".into())));
     assert_eq!(rows(&s), 1);
     other.connection().execute_batch("ROLLBACK").unwrap();
-    assert_eq!(s.take_shell_call(&ls).unwrap(), Some(Some("a1".into())));
+    assert_eq!(take(&mut s, &ls), Some(Some("a1".into())));
+    assert_eq!(rows(&s), 0);
+}
+
+/// #720: with rows of two conversations for the same words, neither nomd
+/// knows which is its own; the second sees one row only, so the first marks
+/// it.
+#[test]
+fn rows_of_two_conversations_with_the_same_words_are_ambiguous() {
+    let mut s = store();
+    s.start_session(Some("cc")).unwrap();
+    let ls = args(&["ls"]);
+    let (one, two) = (Some("a1".to_owned()), Some("a2".to_owned()));
+
+    // The rows of one conversation, and those with other words: sure.
+    record(&mut s, Some("a1"), "nomd ls; nomd ls", Shell::Bash);
+    record(&mut s, Some("a2"), "nomd todo", Shell::Bash);
+    assert_eq!(take_sure(&mut s, &ls), (one.clone(), false));
+    assert_eq!(take_sure(&mut s, &ls), (one.clone(), false));
+    assert_eq!(take_sure(&mut s, &args(&["todo"])), (two.clone(), false));
+
+    // A subagent and the main conversation: both unsure, then sure again.
+    record(&mut s, None, "nomd ls", Shell::Bash);
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    assert_eq!(take_sure(&mut s, &ls), (one.clone(), true));
+    assert_eq!(take_sure(&mut s, &ls), (None, true));
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    assert_eq!(take_sure(&mut s, &ls), (one.clone(), false));
+
+    // A newer row of the marked one's conversation: the nomd the mark is
+    // for may be the one that takes it.
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    record(&mut s, Some("a2"), "nomd ls", Shell::Bash);
+    assert_eq!(take_sure(&mut s, &ls), (two.clone(), true));
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    assert_eq!(take_sure(&mut s, &ls), (one.clone(), true));
+    assert_eq!(take_sure(&mut s, &ls), (one, true));
+
+    // The first nomd was a1's, which ends: the row left is still found by
+    // the other's, as the main conversation's; an unmarked one goes.
+    record(&mut s, Some("a1"), "nomd ls", Shell::Bash);
+    record(&mut s, Some("a2"), "nomd ls", Shell::Bash);
+    record(&mut s, Some("a1"), "nomd todo", Shell::Bash);
+    assert_eq!(take_sure(&mut s, &ls), (two, true));
+    s.end_agent("a1").unwrap();
+    assert_eq!(rows(&s), 1);
+    assert_eq!(take_sure(&mut s, &ls), (None, true));
     assert_eq!(rows(&s), 0);
 }

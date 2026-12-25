@@ -81,6 +81,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0041_replaced_stays_closed.sql"),
     include_str!("../migrations/0042_md_reader.sql"),
     include_str!("../migrations/0043_calls_judge.sql"),
+    include_str!("../migrations/0044_shell_calls_ambiguous.sql"),
 ];
 
 /// The versions whose migration rebuilds a table other tables refer to by

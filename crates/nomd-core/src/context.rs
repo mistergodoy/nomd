@@ -321,8 +321,9 @@
 //! events after the last time it was given (`Store::item_given_at`). `show`
 //! does the same (`Store::show_text`): an item the conversation has comes
 //! as its changes, or one line saying nothing changed, unless the full
-//! item or its history is asked for. So does `start` (#493), whose changes
-//! then include its own claim. After a compaction or a `/clear` the
+//! item or its history is asked for, or the command may be another
+//! conversation's (#720, `shell_calls.rs`). So does `start` (#493), whose
+//! changes then include its own claim. After a compaction or a `/clear` the
 //! epoch is new, nothing counts as given, and the item comes whole.
 //!
 //! Every injection records the signals that brought it (`injections.signals`),
@@ -2403,12 +2404,13 @@ impl Store {
 
     /// What `show` answers (#128). The whole item ([`render::detail_with`])
     /// when the history or the full item is asked for, without a session,
-    /// or when this conversation has not got it since its last compaction
-    /// or `/clear`. Otherwise it still has it, so only what changed since
+    /// when this conversation has not got it since its last compaction or
+    /// `/clear`, or when it may be another conversation's
+    /// ([`Store::set_whole_items`], #720). Otherwise it still has it, so only what changed since
     /// ([`render::changes`]), or one line that nothing did.
     pub fn show_text(&self, id: i64, history: render::History, full: bool) -> Result<String> {
         let d = self.show(id)?;
-        if full || history != render::History::Hidden {
+        if full || self.whole_items || history != render::History::Hidden {
             return Ok(render::detail_with(&d, history));
         }
         let Some((since, seen)) = self.item_given_at(id)? else {

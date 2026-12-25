@@ -384,6 +384,8 @@ pub struct Store {
     /// What it writes comes from a form of `nomd web`
     /// ([`Store::set_on_web`]).
     on_web: bool,
+    /// Items are shown whole ([`Store::set_whole_items`]).
+    pub(crate) whole_items: bool,
 }
 
 /// The transaction [`Store::atomically`] holds (the outermost one, when
@@ -535,6 +537,7 @@ impl Store {
             interrupt: None,
             atomic: None,
             on_web: false,
+            whole_items: false,
         })
     }
 
@@ -953,6 +956,13 @@ impl Store {
         self.actor.agent = agent;
     }
 
+    /// Whether [`Store::show_text`] gives every item whole from now on, even
+    /// one the conversation already has: which conversation this is may be
+    /// wrong ([`crate::shell_calls::ShellCall::ambiguous`], #720).
+    pub fn set_whole_items(&mut self, whole: bool) {
+        self.whole_items = whole;
+    }
+
     /// Runs `f` with what it writes signed by no session nor subagent:
     /// nomd's upkeep, such as the repairs of `verify --fix` that the start
     /// of every session runs, is not the work of the conversation that runs
@@ -969,7 +979,9 @@ impl Store {
 
     /// A subagent of the actor's session finished: its claims go (#150),
     /// and the record of its tool calls (#336) and of its shell commands
-    /// that run nomd, whose nomd never ran (#525).
+    /// that run nomd, whose nomd never ran (#525). Of the last, one marked
+    /// ambiguous stays, as the main conversation's: the nomd of another
+    /// conversation may have yet to find it (#720).
     pub fn end_agent(&mut self, agent_id: &str) -> Result<()> {
         let Some(id) = self.actor.session_id else {
             return Ok(());
@@ -978,6 +990,11 @@ impl Store {
         self.write(|w| {
             w.conn.execute(
                 "DELETE FROM tool_calls WHERE session_id = ?1 AND agent_id = ?2",
+                params![id, agent_id],
+            )?;
+            w.conn.execute(
+                "UPDATE shell_calls SET agent_id = NULL
+                  WHERE session_id = ?1 AND agent_id = ?2 AND ambiguous = 1",
                 params![id, agent_id],
             )?;
             w.conn.execute(

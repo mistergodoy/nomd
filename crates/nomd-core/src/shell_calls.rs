@@ -28,9 +28,23 @@
 //! run) stays, and the same words run later by another conversation would
 //! take it instead of their own. Two conversations whose lines with the
 //! same words are both waiting to run nomd may swap them: nothing the nomd
-//! can read tells its command from the other's (#686). A row goes
-//! with the end of its subagent or of its session, or [`WINDOW`] after it
-//! was made.
+//! can read tells its command from the other's (#686). Then whose it is
+//! stays a guess ([`ShellCall::ambiguous`], #720): what it writes and
+//! claims may go to the other conversation, which is accepted, but `show`
+//! and `start` give the item whole ([`Store::set_whole_items`]), not only
+//! what changed since a conversation that may be the other one got it. The
+//! first of the two sees both rows; the second finds only the one left, so
+//! the first marks it (`shell_calls.ambiguous`).
+//!
+//! What it gives is still recorded as given to the conversation it took:
+//! when both run, both have the item. If the other's nomd never runs, that
+//! one counts as having an item it did not get, as after any swap.
+//!
+//! A row goes with the end of its subagent or of its session, or
+//! [`WINDOW`] after it was made. A marked one outlives its subagent, as the
+//! main conversation's ([`Store::end_agent`]): the nomd that took the other
+//! row may have been that subagent's, and this row the one the other nomd
+//! has yet to find.
 //!
 //! The words are read as the shell writes them ([`Shell`]), each command
 //! of the line on its own as the command triggers of rules read them
@@ -110,10 +124,10 @@ impl Store {
     /// this nomd, with the arguments `args` (its command line after the
     /// program), as the hook before the command recorded it
     /// ([`Store::record_shell_call`]): the newest row of the session, made
-    /// within [`WINDOW`], whose words are these. The row is deleted.
-    /// `Some(agent)`: found, `agent` the subagent, `None` for the main
-    /// conversation; `None`: no such row (no hook, or nomd not started by
-    /// a command it could read), or no session.
+    /// within [`WINDOW`], whose words are these. The row is deleted; when
+    /// it is ambiguous ([`ShellCall::ambiguous`]), the others with these
+    /// words are marked so. `None`: no such row (no hook, or nomd not
+    /// started by a command it could read), or no session.
     ///
     /// The row is found again and deleted under the write lock: another
     /// nomd may have taken it since it was read, and its id, then free,
@@ -122,49 +136,89 @@ impl Store {
     /// the conversation is still the one read: what the command goes on to
     /// write is not the main conversation's for that. The row stays, older
     /// than any recorded later, until its subagent, its session or
-    /// [`WINDOW`] ends.
-    pub fn take_shell_call(&mut self, args: &[String]) -> Result<Option<Option<String>>> {
+    /// [`WINDOW`] ends; the next nomd sees it beside the others, so no mark
+    /// is missing.
+    pub fn take_shell_call(&mut self, args: &[String]) -> Result<Option<ShellCall>> {
         let Some(session) = self.actor().session_id else {
             return Ok(None);
         };
         self.check_atomic()?;
         // Without the lock first: most commands have no row to delete.
-        let Some((_, read)) = newest(self.connection(), session, args)? else {
+        let Some(read) = call_of(&matching(self.connection(), session, args)?) else {
             return Ok(None);
         };
         let taken = self.write_with(false, |w| {
-            let Some((id, agent)) = newest(w.conn, session, args)? else {
+            let rows = matching(w.conn, session, args)?;
+            let Some(call) = call_of(&rows) else {
                 return Ok(None);
             };
-            w.conn
-                .execute("DELETE FROM shell_calls WHERE id = ?1", [id])?;
-            Ok(Some(agent))
+            for (i, row) in rows.iter().enumerate() {
+                if i == 0 {
+                    w.conn
+                        .execute("DELETE FROM shell_calls WHERE id = ?1", [row.id])?;
+                } else if call.ambiguous && !row.ambiguous {
+                    w.conn.execute(
+                        "UPDATE shell_calls SET ambiguous = 1 WHERE id = ?1",
+                        [row.id],
+                    )?;
+                }
+            }
+            Ok(Some(call))
         });
         Ok(taken.unwrap_or(Some(read)))
     }
 }
 
-/// The newest row of `session`, made within [`WINDOW`], whose words are
-/// nomd with the arguments `args`: its id and its conversation.
-fn newest(
-    conn: &Connection,
-    session: i64,
-    args: &[String],
-) -> Result<Option<(i64, Option<String>)>> {
-    let mut rows = conn.prepare(&format!(
-        "SELECT id, agent_id, shell, command FROM shell_calls
+/// Whose shell command runs a nomd ([`Store::take_shell_call`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellCall {
+    /// The subagent; `None` for the main conversation.
+    pub agent: Option<String>,
+    /// It may be another conversation's (#720): rows of more than one had
+    /// the words of this command, now or when a nomd took one of them.
+    pub ambiguous: bool,
+}
+
+/// A row of `shell_calls` whose words are a nomd's command line.
+struct Row {
+    id: i64,
+    agent: Option<String>,
+    ambiguous: bool,
+}
+
+/// What a nomd takes from the rows with its words, newest first: the
+/// conversation of the first. Ambiguous when another conversation has one
+/// too, or any is marked: the nomd that mark is for may be this one.
+fn call_of(rows: &[Row]) -> Option<ShellCall> {
+    let first = rows.first()?;
+    Some(ShellCall {
+        agent: first.agent.clone(),
+        ambiguous: rows.iter().any(|r| r.ambiguous || r.agent != first.agent),
+    })
+}
+
+/// The rows of `session`, made within [`WINDOW`], whose words are nomd with
+/// the arguments `args`, newest first.
+fn matching(conn: &Connection, session: i64, args: &[String]) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, agent_id, ambiguous, shell, command FROM shell_calls
           WHERE session_id = ?1 AND at >= {}
           ORDER BY id DESC",
         window_start()
     ))?;
-    let mut rows = rows.query([session])?;
+    let mut rows = stmt.query([session])?;
+    let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        let (shell, command): (String, String) = (r.get(2)?, r.get(3)?);
+        let (shell, command): (String, String) = (r.get(3)?, r.get(4)?);
         if parse_shell(&shell).is_some_and(|shell| runs_with(&command, shell, args)) {
-            return Ok(Some((r.get(0)?, r.get(1)?)));
+            out.push(Row {
+                id: r.get(0)?,
+                agent: r.get(1)?,
+                ambiguous: r.get(2)?,
+            });
         }
     }
-    Ok(None)
+    Ok(out)
 }
 
 /// The oldest time of a row still taken, in SQL.
