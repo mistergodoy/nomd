@@ -147,14 +147,7 @@ impl Store {
                 ),
                 [id],
             )?;
-            w.event(
-                "item",
-                &id.to_string(),
-                "update",
-                Some("claimed_by"),
-                Some(holder),
-                None,
-            )
+            w.changed("item", id, "claimed_by", Some(holder), None)
         })
     }
 }
@@ -300,23 +293,9 @@ impl Writer<'_> {
         )?;
         if n == 1 {
             if before.status == Status::Open {
-                self.event(
-                    "item",
-                    &id.to_string(),
-                    "update",
-                    Some("status"),
-                    Some("open"),
-                    Some("in_progress"),
-                )?;
+                self.changed("item", id, "status", Some("open"), Some("in_progress"))?;
             }
-            return self.event(
-                "item",
-                &id.to_string(),
-                "update",
-                Some("claimed_by"),
-                None,
-                Some(by),
-            );
+            return self.changed("item", id, "claimed_by", None, Some(by));
         }
         let cur = get_item(self.conn, id)?;
         match cur.claimed_by.as_deref() {
@@ -330,14 +309,7 @@ impl Writer<'_> {
                     &format!("UPDATE items SET claimed_by = ?1, updated_at = {NOW} WHERE id = ?2"),
                     params![by, id],
                 )?;
-                self.event(
-                    "item",
-                    &id.to_string(),
-                    "update",
-                    Some("claimed_by"),
-                    Some(holder),
-                    Some(by),
-                )
+                self.changed("item", id, "claimed_by", Some(holder), Some(by))
             }
             Some(holder) => Err(Error::invalid(format!(
                 "item {id} is claimed by {holder} (to know when it closes, leave `nomd watch \

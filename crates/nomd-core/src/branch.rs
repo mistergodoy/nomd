@@ -1000,21 +1000,13 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
     // The mark of the owner's wait is recorded as it was written: `put_back`
     // may take it off with the status.
     for c in changes.iter().filter(|c| c.field != "owner_wait") {
-        w.event(
-            "item",
-            &id.to_string(),
-            "update",
-            Some(&c.field),
-            c.from.as_deref(),
-            c.to.as_deref(),
-        )?;
+        w.changed("item", id, &c.field, c.from.as_deref(), c.to.as_deref())?;
     }
     if next.owner_wait != cur.owner_wait {
-        w.event(
+        w.changed(
             "item",
-            &id.to_string(),
-            "update",
-            Some("owner_wait"),
+            id,
+            "owner_wait",
             Some(flag(cur.owner_wait).as_str()),
             Some(flag(next.owner_wait).as_str()),
         )?;
@@ -1037,43 +1029,28 @@ fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
         ),
         [item.id],
     )?;
-    let sid = item.id.to_string();
-    w.event(
+    let id = item.id;
+    w.changed(
         "item",
-        &sid,
-        "update",
-        Some("status"),
+        id,
+        "status",
         Some(item.status.as_str()),
         Some("discarded"),
     )?;
     if let Some(r) = &item.blocked_reason {
-        w.event(
-            "item",
-            &sid,
-            "update",
-            Some("blocked_reason"),
-            Some(r),
-            None,
-        )?;
+        w.changed("item", id, "blocked_reason", Some(r), None)?;
     }
     if let Some(c) = Choice::stored(&item.choices) {
-        w.event("item", &sid, "update", Some("choices"), Some(&c), None)?;
+        w.changed("item", id, "choices", Some(&c), None)?;
     }
     if item.owner_wait {
-        w.event(
-            "item",
-            &sid,
-            "update",
-            Some("owner_wait"),
-            Some("1"),
-            Some("0"),
-        )?;
+        w.changed("item", id, "owner_wait", Some("1"), Some("0"))?;
     }
     if let Some(c) = &item.claimed_by {
-        w.event("item", &sid, "update", Some("claimed_by"), Some(c), None)?;
+        w.changed("item", id, "claimed_by", Some(c), None)?;
     }
     if let Some(n) = &item.review_note {
-        w.event("item", &sid, "update", Some("review_note"), Some(n), None)?;
+        w.changed("item", id, "review_note", Some(n), None)?;
     }
     Ok(())
 }
@@ -1190,14 +1167,7 @@ fn resolve(w: &Writer<'_>, name: &str, state: &str) -> Result<()> {
         &format!("UPDATE branches SET state = ?1, resolved_at = {NOW} WHERE name = ?2"),
         params![state, name],
     )?;
-    w.event(
-        "branch",
-        name,
-        "update",
-        Some("state"),
-        Some("active"),
-        Some(state),
-    )
+    w.changed("branch", name, "state", Some("active"), Some(state))
 }
 
 /// The events of branch `name` that count: those after it was last
@@ -1249,14 +1219,7 @@ pub(crate) fn resume_if_resolved(w: &Writer<'_>, branch: &str, mark: i64) -> Res
           WHERE name = ?1",
         params![branch, head, w.actor.worktree],
     )?;
-    w.event(
-        "branch",
-        branch,
-        "update",
-        Some("state"),
-        Some(&state),
-        Some("active"),
-    )
+    w.changed("branch", branch, "state", Some(&state), Some("active"))
 }
 
 fn mark_reverted(w: &Writer<'_>, ids: &[i64]) -> Result<()> {
@@ -1379,14 +1342,7 @@ impl Store {
                     "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
                     [id],
                 )?;
-                w.event(
-                    "session",
-                    &id.to_string(),
-                    "update",
-                    Some("taken_over"),
-                    None,
-                    Some("pending"),
-                )?;
+                w.changed("session", id, "taken_over", None, Some("pending"))?;
             }
             mark_reverted(w, &p.handoff_events)?;
 
@@ -1427,14 +1383,7 @@ impl Store {
             };
             w.conn
                 .execute("DELETE FROM branches WHERE name = ?1", [&name])?;
-            w.event(
-                "branch",
-                &name,
-                "update",
-                Some("state"),
-                Some(&state),
-                Some("base"),
-            )
+            w.changed("branch", &name, "state", Some(&state), Some("base"))
         })
     }
 

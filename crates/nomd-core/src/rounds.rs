@@ -524,7 +524,7 @@ impl Store {
                 params![item_id, title, by],
             )?;
             let id = w.conn.last_insert_rowid();
-            w.event("round", &id.to_string(), "create", None, None, Some(&title))?;
+            w.event("round", id, "create", None, None, Some(&title))?;
             Ok(id)
         })
     }
@@ -570,14 +570,7 @@ impl Store {
                 [id],
                 |r| r.get(0),
             )?;
-            w.event(
-                "round",
-                &id.to_string(),
-                "update",
-                Some("closed_at"),
-                None,
-                Some(&at),
-            )
+            w.changed("round", id, "closed_at", None, Some(&at))
         })
     }
 
@@ -705,14 +698,7 @@ impl Store {
                         "UPDATE round_candidates SET batch_id = ?1 WHERE id = ?2",
                         params![batch, id],
                     )?;
-                    w.event(
-                        "round_candidate",
-                        &id.to_string(),
-                        "update",
-                        Some("batch_id"),
-                        None,
-                        Some(&batch_id),
-                    )?;
+                    w.changed("round_candidate", id, "batch_id", None, Some(&batch_id))?;
                 }
                 made.push(batch);
             }
@@ -760,11 +746,10 @@ impl Store {
                     ),
                     params![holder, pick.id],
                 )?;
-                w.event(
+                w.changed(
                     "round_batch",
-                    &pick.id.to_string(),
-                    "update",
-                    Some("holder"),
+                    pick.id,
+                    "holder",
                     pick.holder.as_deref(),
                     Some(&holder),
                 )?;
@@ -870,12 +855,10 @@ impl Store {
             // The verdict always, even the same again (it is this check's,
             // and moves the candidate's revision on); the rest only where it
             // changed, its time included (the same verdict in another second).
-            let target = id.to_string();
-            w.event(
+            w.changed(
                 "round_candidate",
-                &target,
-                "update",
-                Some("verdict"),
+                id,
+                "verdict",
                 c.verdict.map(Verdict::as_str),
                 Some(v.verdict.as_str()),
             )?;
@@ -903,27 +886,13 @@ impl Store {
                 ("kind", Some(c.kind.to_string()), Some(kind.to_string())),
             ] {
                 if old != new {
-                    w.event(
-                        "round_candidate",
-                        &target,
-                        "update",
-                        Some(field),
-                        old.as_deref(),
-                        new.as_deref(),
-                    )?;
+                    w.changed("round_candidate", id, field, old.as_deref(), new.as_deref())?;
                 }
             }
             for item in &v.not_same_as {
                 let item = item.to_string();
                 if add_ref(w.conn, id, "not_same_as", &item)? {
-                    w.event(
-                        "round_candidate",
-                        &target,
-                        "update",
-                        Some("not_same_as"),
-                        None,
-                        Some(&item),
-                    )?;
+                    w.changed("round_candidate", id, "not_same_as", None, Some(&item))?;
                 }
             }
             Ok(())
@@ -1134,11 +1103,10 @@ impl Store {
                 "UPDATE round_candidates SET item_id = ?1 WHERE id = ?2",
                 params![made, id],
             )?;
-            w.event(
+            w.changed(
                 "round_candidate",
-                &id.to_string(),
-                "update",
-                Some("item_id"),
+                id,
+                "item_id",
                 None,
                 Some(&made.to_string()),
             )?;
@@ -1368,10 +1336,9 @@ fn insert_candidate(
         ],
     )?;
     let id = w.conn.last_insert_rowid();
-    let target = id.to_string();
     w.event(
         "round_candidate",
-        &target,
+        id,
         "create",
         None,
         None,
@@ -1394,14 +1361,7 @@ fn insert_candidate(
         );
     for (kind, value) in refs {
         if add_ref(w.conn, id, kind, &value)? {
-            w.event(
-                "round_candidate",
-                &target,
-                "update",
-                Some(kind),
-                None,
-                Some(&value),
-            )?;
+            w.changed("round_candidate", id, kind, None, Some(&value))?;
         }
     }
     Ok(id)
@@ -1480,7 +1440,7 @@ fn link_related(w: &Writer<'_>, src: i64, dst: i64) -> Result<bool> {
     )?;
     w.event(
         "link",
-        &link_id(src, LinkKind::Related, dst),
+        link_id(src, LinkKind::Related, dst),
         "create",
         None,
         None,

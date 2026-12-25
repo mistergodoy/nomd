@@ -499,14 +499,7 @@ impl Writer<'_> {
             )?;
             // Not "closed": no one closed it, and discarding the branch
             // does not make it pending again (`branch::plan`).
-            self.event(
-                "session",
-                &id.to_string(),
-                "update",
-                Some("taken_over"),
-                None,
-                Some(NO_ROOM),
-            )?;
+            self.changed("session", id, "taken_over", None, Some(NO_ROOM))?;
         }
         // A model's text covers what the draft it rewrites covered, up to
         // the same event, commit and files (#333): a session that got the

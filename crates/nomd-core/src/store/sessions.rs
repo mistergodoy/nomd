@@ -295,14 +295,7 @@ impl Writer<'_> {
                 "UPDATE sessions SET ended_at = NULL, ended_by = NULL WHERE id = ?1",
                 [id],
             )?;
-            self.event(
-                "session",
-                &id.to_string(),
-                "update",
-                Some("ended_at"),
-                Some(ended),
-                None,
-            )?;
+            self.changed("session", id, "ended_at", Some(ended), None)?;
         }
         // Bookkeeping of who ends it, as `turn_open`: no event.
         self.conn.execute(
@@ -332,14 +325,7 @@ impl Writer<'_> {
             ],
         )?;
         let id = self.conn.last_insert_rowid();
-        self.event(
-            "session",
-            &id.to_string(),
-            "create",
-            None,
-            None,
-            external_id,
-        )?;
+        self.event("session", id, "create", None, None, external_id)?;
         Ok(id)
     }
 
@@ -372,14 +358,7 @@ impl Writer<'_> {
         if n == 0 {
             return Ok(false);
         }
-        self.event(
-            "session",
-            &id.to_string(),
-            "update",
-            Some("ended_at"),
-            None,
-            commit,
-        )?;
+        self.changed("session", id, "ended_at", None, commit)?;
         // Before the claims go: the draft names what it still held.
         self.handoff_from_draft(id)?;
         // Its tool calls were read when they were made (#336); what is left

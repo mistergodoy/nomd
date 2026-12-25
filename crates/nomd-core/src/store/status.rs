@@ -665,10 +665,9 @@ impl Writer<'_> {
             db::set_meta(w.conn, "unreviewed", None)?;
         }
 
-        let sid = id.to_string();
         let field = |name: &str, old: Option<&str>, new: Option<&str>| -> Result<()> {
             if old != new {
-                w.event("item", &sid, "update", Some(name), old, new)?;
+                w.changed("item", id, name, old, new)?;
             }
             Ok(())
         };

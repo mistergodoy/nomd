@@ -123,11 +123,10 @@ impl Writer<'_> {
             return Ok(());
         }
         let by = by.map(|b| b.to_string());
-        self.event(
+        self.changed(
             "session",
-            &id.to_string(),
-            "update",
-            Some("taken_over"),
+            id,
+            "taken_over",
             None,
             Some(by.as_deref().unwrap_or("closed")),
         )
@@ -191,14 +190,7 @@ impl Writer<'_> {
                 [id],
             )?;
             let by = taken_by.map_or_else(|| "closed".to_owned(), |b| b.to_string());
-            self.event(
-                "session",
-                &id.to_string(),
-                "update",
-                Some("taken_over"),
-                Some(&by),
-                Some("pending"),
-            )?;
+            self.changed("session", id, "taken_over", Some(&by), Some("pending"))?;
         }
         self.handoff_changed(id, old, (summary, next_step))?;
         // The pending handoffs this session received are carried on by
@@ -245,14 +237,7 @@ impl Writer<'_> {
     ) -> Result<()> {
         for (field, old, new) in [("summary", old.0, new.0), ("next_step", old.1, new.1)] {
             if old != Some(new) {
-                self.event(
-                    "session",
-                    &id.to_string(),
-                    "update",
-                    Some(field),
-                    old,
-                    Some(new),
-                )?;
+                self.changed("session", id, field, old, Some(new))?;
             }
         }
         Ok(())

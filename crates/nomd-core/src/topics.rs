@@ -810,7 +810,7 @@ impl Writer<'_> {
             "INSERT INTO topic_aliases(alias, topic) VALUES (?1, ?2)",
             params![alias, topic],
         )?;
-        self.event("topic", topic, "update", Some("alias"), None, Some(alias))
+        self.changed("topic", topic, "alias", None, Some(alias))
     }
 }
 
@@ -930,14 +930,7 @@ impl Store {
             )?;
             w.event("topic", &name, "create", None, None, Some(&description))?;
             if let Some(d) = &distinctions {
-                w.event(
-                    "topic",
-                    &name,
-                    "update",
-                    Some("distinctions"),
-                    None,
-                    Some(d),
-                )?;
+                w.changed("topic", &name, "distinctions", None, Some(d))?;
             }
             for a in &aliases {
                 w.insert_alias(a, &name)?;
@@ -1047,11 +1040,10 @@ impl Store {
                       WHERE name = ?3",
                     params![d, distinctions, name],
                 )?;
-                w.event(
+                w.changed(
                     "topic",
                     &name,
-                    "update",
-                    Some("description"),
+                    "description",
                     Some(&cur.description),
                     Some(&d),
                 )?;
@@ -1072,7 +1064,7 @@ impl Store {
                 if n == 0 {
                     return Err(Error::invalid(format!("'{a}' is not an alias of '{name}'")));
                 }
-                w.event("topic", &name, "update", Some("alias"), Some(&a), None)?;
+                w.changed("topic", &name, "alias", Some(&a), None)?;
                 changed = true;
             }
             for a in new_aliases(&patch.add_aliases, &name, &all)? {
@@ -1138,7 +1130,7 @@ impl Store {
                 )?;
                 w.event(
                     "tag",
-                    &format!("{id}:{from}"),
+                    format!("{id}:{from}"),
                     "delete",
                     None,
                     Some(&from),
@@ -1151,7 +1143,7 @@ impl Store {
                 if n == 1 {
                     w.event(
                         "tag",
-                        &format!("{id}:{into}"),
+                        format!("{id}:{into}"),
                         "create",
                         None,
                         None,

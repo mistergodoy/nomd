@@ -27,7 +27,7 @@ impl Store {
                     "link {src} {kind} {dst} does not exist"
                 )));
             }
-            w.event("link", &link_id(src, kind, dst), "delete", None, None, None)
+            w.event("link", link_id(src, kind, dst), "delete", None, None, None)
         })
     }
 
@@ -283,7 +283,7 @@ impl Writer<'_> {
                 "link {src} {kind} {dst} already exists"
             )));
         }
-        w.event("link", &link_id(src, kind, dst), "create", None, None, None)
+        w.event("link", link_id(src, kind, dst), "create", None, None, None)
     }
 }
 

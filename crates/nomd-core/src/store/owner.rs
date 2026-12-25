@@ -399,7 +399,7 @@ impl Writer<'_> {
         )?;
         self.event(
             "link",
-            &link_id(task, LinkKind::Related, id),
+            link_id(task, LinkKind::Related, id),
             "create",
             None,
             None,

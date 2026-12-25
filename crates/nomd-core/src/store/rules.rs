@@ -188,16 +188,9 @@ impl Store {
                 ],
             )?;
             let id = w.conn.last_insert_rowid();
-            w.event("rule", &id.to_string(), "create", None, None, Some(text))?;
+            w.event("rule", id, "create", None, None, Some(text))?;
             if stored.is_some() {
-                w.event(
-                    "rule",
-                    &id.to_string(),
-                    "update",
-                    Some("triggers"),
-                    None,
-                    stored.as_deref(),
-                )?;
+                w.changed("rule", id, "triggers", None, stored.as_deref())?;
                 w.rule_fits_command(id, "the rule")?;
             }
             Ok(id)
@@ -219,14 +212,7 @@ impl Store {
                 &format!("UPDATE rules SET active = ?1, updated_at = {NOW} WHERE id = ?2"),
                 params![active, id],
             )?;
-            w.event(
-                "rule",
-                &id.to_string(),
-                "update",
-                Some("active"),
-                Some(flag(cur)),
-                Some(flag(active)),
-            )
+            w.changed("rule", id, "active", Some(flag(cur)), Some(flag(active)))
         })
     }
 
@@ -256,14 +242,7 @@ impl Store {
                 &format!("UPDATE rules SET triggers = ?1, updated_at = {NOW} WHERE id = ?2"),
                 params![new, id],
             )?;
-            w.event(
-                "rule",
-                &id.to_string(),
-                "update",
-                Some("triggers"),
-                cur.as_deref(),
-                new.as_deref(),
-            )?;
+            w.changed("rule", id, "triggers", cur.as_deref(), new.as_deref())?;
             w.rule_fits_command(id, &format!("R{id}"))
         })
     }
@@ -335,7 +314,7 @@ impl Store {
             )?;
             for (field, old, new) in changes {
                 if old != new {
-                    w.event("rule", &id.to_string(), "update", Some(field), old, new)?;
+                    w.changed("rule", id, field, old, new)?;
                 }
             }
             w.rule_fits_command(id, &format!("R{id}"))?;

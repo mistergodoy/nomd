@@ -22,6 +22,7 @@
 //! - `rules`: the project's rules;
 //! - `upkeep`: what nomd writes by itself, for no session.
 
+use std::fmt::Display;
 use std::path::Path;
 
 use rusqlite::{Connection, params};
@@ -257,10 +258,24 @@ impl Store {
 }
 
 impl Writer<'_> {
+    /// Records that `field` of the `target_type` with this id, or name, went
+    /// from `old` to `new`.
+    pub(crate) fn changed(
+        &self,
+        target_type: &str,
+        target_id: impl Display,
+        field: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<()> {
+        self.event(target_type, target_id, "update", Some(field), old, new)
+    }
+
+    /// Records what this write did, signed by the actor.
     pub(crate) fn event(
         &self,
         target_type: &str,
-        target_id: &str,
+        target_id: impl Display,
         action: &str,
         field: Option<&str>,
         old: Option<&str>,
@@ -272,7 +287,7 @@ impl Writer<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 target_type,
-                target_id,
+                target_id.to_string(),
                 action,
                 field,
                 // The history keeps no secret, even one stored before #169.

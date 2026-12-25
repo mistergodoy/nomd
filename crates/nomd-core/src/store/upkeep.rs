@@ -79,14 +79,7 @@ impl Writer<'_> {
             conn: self.conn,
             actor: &upkeep,
         }
-        .event(
-            "item",
-            &item.to_string(),
-            "update",
-            Some("claimed_by"),
-            Some(held_by),
-            None,
-        )?;
+        .changed("item", item, "claimed_by", Some(held_by), None)?;
         Ok(true)
     }
 
@@ -177,7 +170,7 @@ impl Writer<'_> {
         }
         .event(
             "link",
-            &link_id(src, LinkKind::Related, dst),
+            link_id(src, LinkKind::Related, dst),
             "delete",
             None,
             None,

@@ -533,7 +533,7 @@ impl Writer<'_> {
             ],
         )?;
         let id = self.conn.last_insert_rowid();
-        self.event("item", &id.to_string(), "create", None, None, Some(title))?;
+        self.event("item", id, "create", None, None, Some(title))?;
         for (kind, value) in &new.refs {
             self.add_ref(id, *kind, value)?;
         }
@@ -556,7 +556,7 @@ impl Writer<'_> {
             &format!("UPDATE items SET {field} = ?1 WHERE id = ?2"),
             params![value, id],
         )?;
-        self.event("item", &id.to_string(), "update", Some(field), old, new)
+        self.changed("item", id, field, old, new)
     }
 
     /// Moves the due date of `cur`, a recurring item just reviewed, by its
@@ -606,7 +606,7 @@ impl Writer<'_> {
         if n == 1 {
             self.event(
                 "ref",
-                &format!("{id}:{kind}:{value}"),
+                format!("{id}:{kind}:{value}"),
                 "create",
                 None,
                 None,
@@ -628,7 +628,7 @@ impl Writer<'_> {
         if n == 1 {
             self.event(
                 "ref",
-                &format!("{id}:{kind}:{}", secrets::mask(value)),
+                format!("{id}:{kind}:{}", secrets::mask(value)),
                 "delete",
                 None,
                 Some(value),
@@ -665,7 +665,7 @@ impl Writer<'_> {
         if n == 1 {
             self.event(
                 "tag",
-                &format!("{id}:{tag}"),
+                format!("{id}:{tag}"),
                 "create",
                 None,
                 None,
@@ -698,7 +698,7 @@ impl Writer<'_> {
         )?;
         self.event(
             "tag",
-            &format!("{id}:{name}"),
+            format!("{id}:{name}"),
             "delete",
             None,
             Some(&name),

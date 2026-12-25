@@ -116,23 +116,9 @@ impl Store {
             // The base is never pending.
             w.conn
                 .execute("DELETE FROM branches WHERE name = ?1", [name])?;
-            w.event(
-                "branch",
-                name,
-                "update",
-                Some("base"),
-                old.as_deref(),
-                Some(name),
-            )?;
+            w.changed("branch", name, "base", old.as_deref(), Some(name))?;
             match old {
-                Some(old) => w.event(
-                    "branch",
-                    &old,
-                    "update",
-                    Some("state"),
-                    Some("base"),
-                    Some("merged"),
-                ),
+                Some(old) => w.changed("branch", &old, "state", Some("base"), Some("merged")),
                 None => Ok(()),
             }
         })?;

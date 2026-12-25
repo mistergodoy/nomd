@@ -477,14 +477,7 @@ impl Writer<'_> {
             params![by, id],
         )?;
         if n == 1 {
-            return self.event(
-                "item",
-                &id.to_string(),
-                "update",
-                Some("claimed_by"),
-                None,
-                Some(by),
-            );
+            return self.changed("item", id, "claimed_by", None, Some(by));
         }
         match get_item(self.conn, id)?.claimed_by.as_deref() {
             Some(h) if h == by => Ok(()),
