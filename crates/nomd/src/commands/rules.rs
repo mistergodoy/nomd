@@ -7,8 +7,8 @@ use nomd_core::{RulePatch, RuleTrigger, Store, render};
 
 use crate::changes::triggers_line;
 use crate::cli::RuleCommand;
-use crate::hook;
 use crate::output::{out, outln};
+use crate::shell_hook;
 use crate::similar::{self, Via};
 
 /// `nomd rule`, on the database `db`; `root` is the root of the project, asked
@@ -97,9 +97,9 @@ fn unused_words_note(store: &Store, id: i64) -> Result<()> {
 }
 
 /// A command trigger needs the hook on shell commands: added where nomd's
-/// hooks are, and the note about it ([`hook::ensure_shell_hook`]).
+/// hooks are, and the note about it ([`shell_hook::ensure`]).
 fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[RuleTrigger]) {
-    if let Some(note) = hook::ensure_shell_hook(root, db, triggers) {
+    if let Some(note) = shell_hook::ensure(root, db, triggers) {
         outln!("{note}");
     }
 }

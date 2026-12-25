@@ -514,7 +514,7 @@ fn call_row(call: &Call) -> String {
     if call.via == CallVia::Hook && call.name == "UserPromptSubmit" {
         let text = call.args.as_deref().unwrap_or_default();
         let _ = write!(what, "{}: <q>{}</q>", t("Message"), esc(text));
-        if crate::hook::automatic(text) {
+        if crate::claude::automatic(text) {
             let _ = write!(
                 what,
                 " <span class=\"badge\">{}</span>",

@@ -13,7 +13,7 @@
 //!   (#202): before that, it would put a shell of Codex's and a nomd
 //!   before each command of the agent's for nothing (`cmd /C` on Windows,
 //!   a login shell elsewhere, which reads the user's profile), and a
-//!   new command trigger adds it (`hook::ensure_shell_hook`).
+//!   new command trigger adds it (`shell_hook.rs`).
 //!   SessionEnd asks for the most Codex gives it, [`SESSION_END_TIMEOUT`]
 //!   seconds (its default is 1); the others for `hook::TIMEOUT`. A hook that brings context asks for no
 //!   `additionalContextLimit` (0): Codex would otherwise put what passes

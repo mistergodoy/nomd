@@ -1,12 +1,12 @@
 //! `nomd init`: the database, and what each harness needs to use it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use nomd_core::{Actor, Store, git, location};
 
+use super::hook;
 use super::output::outln;
-use super::{config_file, hook, skill};
 
 /// `nomd init` never makes a second database beside the one every command
 /// run in `cwd` finds ([`location::find`]): it would split the memory in
@@ -100,116 +100,6 @@ pub(super) fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     outln!("{verb}: {}", path.display());
     if let Some(base) = store.base_branch() {
         outln!("base branch: {base}");
-    }
-    Ok(())
-}
-
-/// The worktree's `.claude/settings.local.json` (personal, not committed),
-/// where `init --hooks` installs the hooks, read before anything is made
-/// (#375).
-pub(super) struct LocalSettings {
-    /// The worktree's root, where an earlier nomd wrote the handoff skill too.
-    pub(super) root: PathBuf,
-    path: PathBuf,
-    /// What is in it; an empty object when there is no file, or nothing
-    /// in it ([`config_file::parse`]).
-    pub(super) value: serde_json::Value,
-    /// The file began with a byte order mark: written back with it, as
-    /// Claude Code writes it back (#576).
-    bom: bool,
-}
-
-impl LocalSettings {
-    /// Refused, with nothing made or changed, when the hooks cannot go
-    /// into it: a file that cannot be read, is not JSON, or is JSON of
-    /// another shape (what [`hook::install`] refuses, tried on a copy).
-    pub(super) fn read(cwd: &Path) -> Result<Self> {
-        let root = location::root(cwd, None);
-        let path = root.join(".claude").join("settings.local.json");
-        let (value, bom) =
-            Self::parse(&path).context("the hooks were not installed, and nothing was changed")?;
-        Ok(Self {
-            root,
-            path,
-            value,
-            bom,
-        })
-    }
-
-    fn parse(path: &Path) -> Result<(serde_json::Value, bool)> {
-        let raw = config_file::read_or_empty(path)?;
-        let value = config_file::parse(&raw)
-            .with_context(|| format!("{} is not valid JSON", path.display()))?;
-        hook::install(&mut value.clone()).with_context(|| path.display().to_string())?;
-        Ok((value, raw.starts_with('\u{feff}')))
-    }
-}
-
-/// Adds the nomd hooks to the worktree's `.claude/settings.local.json`
-/// ([`LocalSettings`]), keeping whatever else is there, and takes out the
-/// handoff skill's file of an earlier nomd.
-pub(super) fn install_hooks(settings: LocalSettings, no_auto_memory: bool) -> Result<()> {
-    let LocalSettings {
-        root,
-        path,
-        value: mut settings,
-        bom,
-    } = settings;
-    retire_handoff_skill(&root)?;
-    let hook::Installed { added, converted } =
-        hook::install(&mut settings).with_context(|| format!("updating {}", path.display()))?;
-    // Claude Code's auto memory would be a second memory beside the
-    // database. An explicit value already in the file is respected.
-    let memory_off = no_auto_memory
-        && settings.get("autoMemoryEnabled").is_none()
-        && settings
-            .as_object_mut()
-            .map(|o| o.insert("autoMemoryEnabled".into(), false.into()))
-            .is_some();
-    if added == 0 && converted == 0 && !memory_off {
-        outln!("hooks already installed: {}", path.display());
-        return Ok(());
-    }
-    let bom = if bom { "\u{feff}" } else { "" };
-    let text = format!("{bom}{}\n", serde_json::to_string_pretty(&settings)?);
-    config_file::write_text(&path, &text)?;
-    if added > 0 {
-        outln!("hooks installed: {}", path.display());
-    }
-    if converted > 0 {
-        outln!(
-            "{converted} nomd hook(s) moved to exec form (\"command\": \"nomd\" with \"args\"), \
-             which Claude Code starts without a shell: {}",
-            path.display()
-        );
-    }
-    if memory_off {
-        outln!("Claude Code auto memory turned off for this project (autoMemoryEnabled: false)");
-    }
-    outln!("MCP server, if not registered yet: claude mcp add --scope local nomd -- nomd mcp");
-    outln!(
-        "Claude Code reads MCP servers when a session starts: open a new session to get the \
-         nomd tools (the hooks apply right away)"
-    );
-    Ok(())
-}
-
-/// Takes out the handoff skill's file an earlier `init --hooks` wrote: the
-/// MCP server serves the skill now ([`skill`], #521). One that is not as
-/// nomd wrote it stays, and is named.
-fn retire_handoff_skill(root: &Path) -> Result<()> {
-    match skill::retire_file(root)? {
-        Some(skill::Retired::Removed(path)) => outln!(
-            "skill file removed: {} (the MCP server serves it now, as /nomd:handoff: Claude Code \
-             2.1.331 or newer)",
-            path.display()
-        ),
-        Some(skill::Retired::Kept(path)) => outln!(
-            "skill file kept, not as nomd wrote it: {} (the MCP server serves nomd's as \
-             /nomd:handoff, Claude Code 2.1.331 or newer; delete the file if you do not want both)",
-            path.display()
-        ),
-        None => {}
     }
     Ok(())
 }

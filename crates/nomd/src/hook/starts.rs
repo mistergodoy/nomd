@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use nomd_core::{Store, location};
 
-use super::settings::TIMEOUT;
+use super::TIMEOUT;
 use crate::harness::Harness;
 
 /// What the message hook says when the start never reached the

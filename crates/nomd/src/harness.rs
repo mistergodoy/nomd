@@ -55,10 +55,10 @@
 //!   wait of the hook, to its end, gives up before Codex kills it;
 //! - whether nomd's start hook is installed for it, which decides between
 //!   the whole guide and a pointer to it in the MCP server's instructions
-//!   ([`Harness::start_hook_installed`]): Claude Code's in its settings,
-//!   Codex's in its `hooks.json` (`codex.rs`), ZCode's in its
-//!   `config.json` (`zcode.rs`), Kimi Code's in its plugins (`kimi.rs`),
-//!   OpenCode's in the plugin nomd writes (`opencode.rs`);
+//!   ([`Harness::start_hook_installed`]): Claude Code's in its settings
+//!   (`claude.rs`), Codex's in its `hooks.json` (`codex.rs`), ZCode's in
+//!   its `config.json` (`zcode.rs`), Kimi Code's in its plugins
+//!   (`kimi.rs`), OpenCode's in the plugin nomd writes (`opencode.rs`);
 //!   `nomd mcp --harness <h>` gives the whole guide to every other one;
 //! - where the start comes from after a compaction: SessionStart, or in
 //!   Kimi Code, which marks it with PostCompact, the next message
@@ -442,9 +442,9 @@ impl Harness {
 
     /// Whether `prompt` is a message the harness wrote itself, not the
     /// user (#147): it gets no context and is not the session's last
-    /// request. Only Claude Code's are known (`hook::automatic`).
+    /// request. Only Claude Code's are known (`claude::automatic`).
     pub fn automatic(self, prompt: &str) -> bool {
-        self == Harness::ClaudeCode && crate::hook::automatic(prompt)
+        self == Harness::ClaudeCode && crate::claude::automatic(prompt)
     }
 
     /// Whether the harness's transcript (`transcript_path`) is in Claude
@@ -489,14 +489,14 @@ impl Harness {
     /// Whether nomd's SessionStart hook runs in this harness for the
     /// worktree at `root`: then the MCP server's instructions only point to
     /// the guide, which the start brings (#82). Claude Code's in its
-    /// settings (`hook::start_hook_installed`), Codex's in its `hooks.json`
+    /// settings (`claude::start_hook_installed`), Codex's in its `hooks.json`
     /// (`codex::start_hook_installed`), ZCode's in its `config.json`
     /// (`zcode::start_hook_installed`), Kimi Code's in the user's plugins
     /// (`kimi::start_hook_installed`), OpenCode's in nomd's plugin
     /// (`opencode::start_hook_installed`): this nomd installs no other's.
     pub fn start_hook_installed(self, root: &Path) -> bool {
         match self {
-            Harness::ClaudeCode => crate::hook::start_hook_installed(root),
+            Harness::ClaudeCode => crate::claude::start_hook_installed(root),
             Harness::Codex => crate::codex::start_hook_installed(root),
             Harness::Kimi => crate::kimi::start_hook_installed(),
             Harness::ZCode => crate::zcode::start_hook_installed(root),

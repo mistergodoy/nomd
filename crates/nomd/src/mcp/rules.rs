@@ -10,18 +10,16 @@ use serde::Deserialize;
 use super::related::with_line;
 use super::{Nomd, ToolResult, flex};
 use crate::changes::triggers_line;
+use crate::shell_hook;
 use crate::similar::Via;
 
 impl Nomd {
     /// `text` with the note the CLI prints when a command trigger needs
     /// the hook on shell commands and it was not installed in `root`, the
     /// worktree the call comes from ([`Self::root_for`]): added now, or how
-    /// to (#256, #708, [`crate::hook::ensure_shell_hook`]).
+    /// to (#256, #708, [`shell_hook::ensure`]).
     fn with_hook_note(&self, text: String, root: &Path, triggers: &[RuleTrigger]) -> String {
-        with_line(
-            text,
-            crate::hook::ensure_shell_hook(root, &self.db, triggers),
-        )
+        with_line(text, shell_hook::ensure(root, &self.db, triggers))
     }
 }
 

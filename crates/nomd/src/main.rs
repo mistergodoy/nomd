@@ -14,6 +14,7 @@ mod admin;
 mod background;
 mod calibrate;
 mod changes;
+mod claude;
 mod cli;
 mod codex;
 mod commands;
@@ -34,6 +35,7 @@ mod priority_judge;
 mod relevance;
 mod round;
 mod session_dbs;
+mod shell_hook;
 mod similar;
 mod skill;
 mod summary;
@@ -54,9 +56,9 @@ use output::outln;
 
 pub(crate) use commands::text_file;
 
-use cli::{Cli, Command, DB_ENV, parse, refused};
+use cli::{Cli, Command, parse, refused};
 use commands::{command_line, dispatch};
-use init::{LocalSettings, init, install_hooks, refuse_second_database};
+use init::{init, refuse_second_database};
 
 /// Stack for the command's thread. The main thread of Windows has 1 MiB, which
 /// the frames of a debug build, with every command and its arguments in them,
@@ -230,7 +232,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // Read before anything is made: settings the hooks cannot go into
         // stop `init --hooks` with no database made (#375);
         // Codex's files too (#649).
-        let settings = claude.then(|| LocalSettings::read(&cwd)).transpose()?;
+        let claude = claude.then(|| claude::Setup::read(&cwd)).transpose()?;
         let codex = set
             .contains(&Harness::Codex)
             .then(|| codex::Setup::read(&cwd))
@@ -252,18 +254,8 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         // (#202), but for Claude Code's, always installed (#688).
         let shell =
             || -> Result<bool> { Ok(Store::open_read_only(&path)?.has_command_triggers()?) };
-        if let Some(settings) = settings {
-            let root = settings.root.clone();
-            // An explicit true in the file is respected: still loaded.
-            let memory_off =
-                !keep_auto_memory && settings.value.get("autoMemoryEnabled") != Some(&true.into());
-            install_hooks(settings, !keep_auto_memory)?;
-            // A note only: the hooks are in, whatever it finds.
-            if memory_off
-                && let Ok(Some(note)) = admin::memory_note(&Store::open_read_only(&path)?, &root)
-            {
-                outln!("{note}");
-            }
+        if let Some(claude) = claude {
+            claude.install(keep_auto_memory, &path)?;
         }
         if let Some(codex) = codex {
             codex.install(shell()?)?;

@@ -99,7 +99,7 @@ fn is_nomds(hook: &Value, event: Event) -> bool {
 
 /// Whether ZCode runs a group of `matcher` for `name`: all with none, blank
 /// or `*`; exact names split by `|`; a regular expression otherwise (one the
-/// regex crate cannot read takes in none, as in `hook::covers`).
+/// regex crate cannot read takes in none, as in `claude::covers`).
 fn covers(matcher: Option<&str>, name: &str) -> bool {
     match matcher {
         None | Some("" | "*") => true,

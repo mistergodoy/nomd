@@ -43,7 +43,7 @@ use super::outcome::NoDatabase;
 /// (`Store::open_until`): what it does between them, git or the relevance
 /// judge, takes nothing from it. Before, each of those statements waited
 /// up to 5 s. Past it the hook fails with "database is locked", saying
-/// why, instead of being killed at [`TIMEOUT`](super::settings::TIMEOUT) with nothing said; the
+/// why, instead of being killed at [`TIMEOUT`](super::TIMEOUT) with nothing said; the
 /// message's relevance judge has what the rest leaves (`relevance.rs`).
 pub const DB_WAIT: Duration = Duration::from_secs(5);
 

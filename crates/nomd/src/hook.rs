@@ -46,10 +46,9 @@
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A
 //!   broken database blocks the message (exit 2) instead of letting the
 //!   agent work without its memory; input the hook cannot read does not
-//!   (#334). A message Claude Code writes itself
-//!   (a subagent's report, a background task's notification: see
-//!   [`automatic`]) gets nothing and does not become the session's last
-//!   request (#147); another harness's are not known
+//!   (#334). A message Claude Code writes itself (a subagent's report, a
+//!   background task's notification) gets nothing and does not become the
+//!   session's last request (#147); another harness's are not known
 //!   ([`Harness::automatic`]). Codex also runs it in a subagent's thread,
 //!   on what the agent that started it wrote, with the subagent's
 //!   `agent_id`: the context goes to that subagent's conversation, and the
@@ -168,8 +167,8 @@
 //! does in `events` (before a tool call, in `tool_calls`), what it says besides
 //! the context in `notes` and how it ends in `outcome`; the compactions it
 //! takes are in `compactions`, the wait for a start still running in `starts`,
-//! a command line clap refused in `command_line`, and the settings that install
-//! the hooks in `settings`.
+//! and a command line clap refused in `command_line`. What installs the hooks is
+//! in each harness's module (`claude.rs`, `codex.rs`).
 //!
 //! [`candidates`]: place::candidates
 //! [`wait_for_start`]: starts::wait_for_start
@@ -197,7 +196,6 @@ mod input;
 mod notes;
 mod outcome;
 mod place;
-mod settings;
 mod starts;
 mod tool_calls;
 
@@ -208,8 +206,6 @@ pub(crate) use notes::{attention, maintenance};
 pub(crate) use outcome::NoDatabase;
 pub use place::DB_WAIT;
 pub(crate) use place::{Place, locate, real_path, same_file};
-pub use settings::{Installed, TIMEOUT, ensure_shell_hook, install, start_hook_installed};
-pub(crate) use settings::{NOMD_TOOLS, PROGRAM};
 pub(crate) use starts::{START_TAIL, START_WAIT, gate};
 
 use compactions::{mark_compaction, mark_compactions};
@@ -219,6 +215,18 @@ use outcome::{Pending, context_output, finished, respond};
 use place::{Opened, open};
 use starts::{gate_open, gates};
 use tool_calls::{command_rules, record_call};
+
+/// The program a nomd hook runs.
+pub(crate) const PROGRAM: &str = "nomd";
+
+/// The PreToolUse matcher: the tools of the MCP server registered as
+/// `nomd` (what `init` registers), for Claude Code and Codex.
+pub(crate) const NOMD_TOOLS: &str = "mcp__nomd__.*";
+
+/// The time limit `init` gives each hook. A harness kills a hook that passes it
+/// and takes nothing from it: what a hook waits for (the relevance judge,
+/// `relevance.rs`) stays well under it (#265).
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Event {
@@ -264,24 +272,6 @@ impl Event {
             Event::SubagentStop => "subagent-stop",
             Event::SessionEnd => "session-end",
             Event::PostCompact => "post-compact",
-        }
-    }
-
-    /// The tools Claude Code runs the hook for, one settings group each
-    /// (the `matcher`); `[None]`: the event has no matcher. PreToolUse
-    /// also runs before every shell command, whatever the rules (#688: the
-    /// nomd a subagent runs there is told apart only by it, #525), one
-    /// group per tool that runs one ([`Harness::shell_tools`]): an install
-    /// from before #264, with only `Bash`, gets the others. Codex's are
-    /// what its hooks run for, read as it reads a matcher
-    /// (`codex::install_hooks`).
-    pub(crate) fn matchers(self) -> Vec<Option<&'static str>> {
-        match self {
-            Event::PreToolUse => std::iter::once(NOMD_TOOLS)
-                .chain(Harness::ClaudeCode.shell_tools().iter().copied())
-                .map(Some)
-                .collect(),
-            _ => vec![None],
         }
     }
 
@@ -454,24 +444,4 @@ fn handle(
         pending.missed_start = Some(run.store);
     }
     Ok(out)
-}
-
-/// How the messages Claude Code writes into the conversation by itself
-/// begin: a subagent's report, a background task's or another session's
-/// notification, a monitored pull request's event. They reach the
-/// UserPromptSubmit hook like a message from the user, but nobody wrote
-/// them: their text picks no context (it brought 2,600 tokens of noise
-/// with one subagent's report), and they are not the user's last request.
-const AUTOMATIC: [&str; 5] = [
-    "<agent-message",
-    "<task-notification>",
-    "[SYSTEM NOTIFICATION",
-    "<side-sessions-event>",
-    "<ci-monitor-event>",
-];
-
-/// Whether `prompt` is a message Claude Code wrote itself ([`AUTOMATIC`]).
-pub(crate) fn automatic(prompt: &str) -> bool {
-    let p = prompt.trim_start();
-    AUTOMATIC.iter().any(|a| p.starts_with(a))
 }

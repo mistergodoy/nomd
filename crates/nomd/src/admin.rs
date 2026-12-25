@@ -1,5 +1,4 @@
-//! Maintenance commands: `verify`, `branch`, `backup`, `export`, `md scan`
-//! (with the note on Claude Code's auto memory `init --hooks` ends with),
+//! Maintenance commands: `verify`, `branch`, `backup`, `export`, `md scan`,
 //! `import-md` and `stats`, and how the CLI and the web page show time.
 
 use std::path::{Path, PathBuf};
@@ -283,45 +282,6 @@ fn md_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
-fn claude_config_dir() -> Option<PathBuf> {
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
-    var("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
-        var("USERPROFILE")
-            .or_else(|| var("HOME"))
-            .map(|h| PathBuf::from(h).join(".claude"))
-    })
-}
-
-/// For the end of `nomd init --hooks`, which turns Claude Code's auto
-/// memory off: what it already wrote for the project at `root` and is not
-/// in the archive yet, and how to convert it (#702). `None` with nothing.
-pub fn memory_note(store: &Store, root: &Path) -> Result<Option<String>> {
-    use nomd_core::mdarchive::{self, Action};
-    let Some(config) = claude_config_dir() else {
-        return Ok(None);
-    };
-    let mut found = Vec::new();
-    mdarchive::scan_memory(store, &config, root, &[], &mut found)?;
-    let left: Vec<_> = found
-        .iter()
-        .filter(|f| !matches!(f.action, Action::Keep(_) | Action::Empty))
-        .collect();
-    let Some(dir) = left
-        .first()
-        .and_then(|f| f.path.rfind("/memory/").map(|at| &f.path[..at + 7]))
-    else {
-        return Ok(None);
-    };
-    Ok(Some(format!(
-        "Claude Code's auto memory of this project has {} markdown file(s) that sessions no longer \
-         load ({dir}): `nomd md scan` lists them with the project's own, and `nomd md scan \
-         --apply` archives them all for the agent to convert (the memory is copied, its files \
-         stay where they are)",
-        left.len()
-    )))
-}
-
 /// `nomd md scan`: the inventory of the worktree's markdown files and of
 /// Claude Code's auto memory of the project (#702), and with `apply` the
 /// archive of those to convert (#133).
@@ -335,7 +295,7 @@ pub fn md_scan(
     use nomd_core::mdarchive::{self, Action};
     use nomd_core::mdrefs;
     let mut found = mdarchive::scan(store, root, exclude)?;
-    if let Some(config) = claude_config_dir() {
+    if let Some(config) = crate::claude::config_dir() {
         mdarchive::scan_memory(store, &config, root, exclude, &mut found)?;
     }
     if found.is_empty() {
