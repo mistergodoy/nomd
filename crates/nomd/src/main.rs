@@ -49,16 +49,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
-use harness::Harness;
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{Actor, Store, git, location, render};
-use output::outln;
 
 pub(crate) use commands::text_file;
 
 use cli::{Cli, Command, parse, refused};
 use commands::{command_line, dispatch};
-use init::{init, refuse_second_database};
 
 /// Stack for the command's thread. The main thread of Windows has 1 MiB, which
 /// the frames of a debug build, with every command and its arguments in them,
@@ -201,80 +198,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         keep_auto_memory,
     } = cli.command
     {
-        // `--hooks` is Claude Code's; each harness once, in the order given.
-        let mut set: Vec<Harness> = Vec::new();
-        for h in hooks
-            .then_some(Harness::ClaudeCode)
-            .into_iter()
-            .chain(harnesses)
-        {
-            if !set.contains(&h) {
-                set.push(h);
-            }
-        }
-        let claude = set.contains(&Harness::ClaudeCode);
-        if keep_auto_memory && !claude {
-            bail!(
-                "--keep-auto-memory is about Claude Code's auto memory: it goes with --hooks or \
-                 --harness claude"
-            );
-        }
-        let explicit = cli.db.is_some();
-        let path = match cli.db {
-            Some(db) => db,
-            None => location::default_path(&cwd)?,
-        };
-        if !explicit {
-            refuse_second_database(&cwd, &path)?;
-        }
-        guard_migration(&path, explicit, None)?;
-        let actor = actor_in(&cwd)?;
-        // Read before anything is made: settings the hooks cannot go into
-        // stop `init --hooks` with no database made (#375);
-        // Codex's files too (#649).
-        let claude = claude.then(|| claude::Setup::read(&cwd)).transpose()?;
-        let codex = set
-            .contains(&Harness::Codex)
-            .then(|| codex::Setup::read(&cwd))
-            .transpose()?;
-        let opencode = set
-            .contains(&Harness::OpenCode)
-            .then(|| opencode::Setup::read(&cwd))
-            .transpose()?;
-        let kimi = set
-            .contains(&Harness::Kimi)
-            .then(|| kimi::Setup::read(&cwd))
-            .transpose()?;
-        let zcode = set
-            .contains(&Harness::ZCode)
-            .then(|| zcode::Setup::read(&cwd))
-            .transpose()?;
-        init(&path, &cwd, actor)?;
-        // The hook before every shell command only when a rule needs it
-        // (#202), but for Claude Code's, always installed (#688).
-        let shell =
-            || -> Result<bool> { Ok(Store::open_read_only(&path)?.has_command_triggers()?) };
-        if let Some(claude) = claude {
-            claude.install(keep_auto_memory, &path)?;
-        }
-        if let Some(codex) = codex {
-            codex.install(shell()?)?;
-        }
-        if let Some(opencode) = opencode {
-            opencode.install(shell()?)?;
-        }
-        if let Some(kimi) = kimi {
-            kimi.install()?;
-        }
-        if let Some(zcode) = zcode {
-            zcode.install(shell()?)?;
-        }
-        // The harnesses whose hooks this nomd does not install yet: what
-        // is left to the user (#648).
-        for left in set.into_iter().filter_map(Harness::left_to_do) {
-            outln!("{left}");
-        }
-        return Ok(());
+        return init::run(&cwd, cli.db, hooks, harnesses, keep_auto_memory);
     }
 
     // Its own database, built in memory: none of the project's.

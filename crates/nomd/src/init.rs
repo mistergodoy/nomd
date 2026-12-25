@@ -1,12 +1,115 @@
 //! `nomd init`: the database, and what each harness needs to use it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nomd_core::{Actor, Store, git, location};
 
-use super::hook;
-use super::output::outln;
+use crate::harness::Harness;
+use crate::output::outln;
+use crate::{actor_in, claude, codex, guard_migration, hook, kimi, opencode, zcode};
+
+/// `nomd init`, run in `cwd`: the database, at `db` or where the project's goes
+/// ([`location::default_path`]), and nomd's setup for each of `harnesses`, with
+/// `hooks` for Claude Code too. What stops it stops it before anything is made.
+pub(super) fn run(
+    cwd: &Path,
+    db: Option<PathBuf>,
+    hooks: bool,
+    harnesses: Vec<Harness>,
+    keep_auto_memory: bool,
+) -> Result<()> {
+    // `--hooks` is Claude Code's; each harness once, in the order given.
+    let mut asked: Vec<Harness> = Vec::new();
+    for h in hooks
+        .then_some(Harness::ClaudeCode)
+        .into_iter()
+        .chain(harnesses)
+    {
+        if !asked.contains(&h) {
+            asked.push(h);
+        }
+    }
+    if keep_auto_memory && !asked.contains(&Harness::ClaudeCode) {
+        bail!(
+            "--keep-auto-memory is about Claude Code's auto memory: it goes with --hooks or \
+             --harness claude"
+        );
+    }
+    let explicit = db.is_some();
+    let path = match db {
+        Some(db) => db,
+        None => location::default_path(cwd)?,
+    };
+    if !explicit {
+        refuse_second_database(cwd, &path)?;
+    }
+    guard_migration(&path, explicit, None)?;
+    let actor = actor_in(cwd)?;
+    let setups = Setups::read(&asked, cwd)?;
+    create_database(&path, cwd, actor)?;
+    setups.install(&path, keep_auto_memory)?;
+    // The harnesses whose hooks this nomd does not install yet: what is left to
+    // the user (#648).
+    for left in asked.into_iter().filter_map(Harness::left_to_do) {
+        outln!("{left}");
+    }
+    Ok(())
+}
+
+/// The setup of each harness asked for: its files, read before anything is made.
+/// One the hooks cannot go into stops `init` with no database made (#375, #649).
+struct Setups {
+    claude: Option<claude::Setup>,
+    codex: Option<codex::Setup>,
+    opencode: Option<opencode::Setup>,
+    kimi: Option<kimi::Setup>,
+    zcode: Option<zcode::Setup>,
+}
+
+impl Setups {
+    fn read(asked: &[Harness], cwd: &Path) -> Result<Setups> {
+        let if_asked = |h| asked.contains(&h).then_some(cwd);
+        Ok(Setups {
+            claude: if_asked(Harness::ClaudeCode)
+                .map(claude::Setup::read)
+                .transpose()?,
+            codex: if_asked(Harness::Codex)
+                .map(codex::Setup::read)
+                .transpose()?,
+            opencode: if_asked(Harness::OpenCode)
+                .map(opencode::Setup::read)
+                .transpose()?,
+            kimi: if_asked(Harness::Kimi).map(kimi::Setup::read).transpose()?,
+            zcode: if_asked(Harness::ZCode)
+                .map(zcode::Setup::read)
+                .transpose()?,
+        })
+    }
+
+    /// Writes them, for the database at `db`; each says what it did.
+    fn install(self, db: &Path, keep_auto_memory: bool) -> Result<()> {
+        // The hook before every shell command only when a rule needs it (#202),
+        // but for Claude Code's, always installed (#688).
+        let shell = || -> Result<bool> { Ok(Store::open_read_only(db)?.has_command_triggers()?) };
+        if let Some(claude) = self.claude {
+            claude.install(keep_auto_memory, db)?;
+        }
+        if let Some(codex) = self.codex {
+            codex.install(shell()?)?;
+        }
+        if let Some(opencode) = self.opencode {
+            opencode.install(shell()?)?;
+        }
+        if let Some(kimi) = self.kimi {
+            kimi.install()?;
+        }
+        if let Some(zcode) = self.zcode {
+            zcode.install(shell()?)?;
+        }
+        Ok(())
+    }
+}
 
 /// `nomd init` never makes a second database beside the one every command
 /// run in `cwd` finds ([`location::find`]): it would split the memory in
@@ -20,7 +123,7 @@ use super::output::outln;
 /// database of its own) fails them, naming it, and fails `init` the same,
 /// even with a database at `path`, which `init` would open and call
 /// initialized.
-pub(super) fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
+fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
     // A place on the way that cannot be read is its own error: nothing
     // tells whether the database is there (#455).
     let found = location::find(cwd)?;
@@ -80,7 +183,9 @@ pub(super) fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
     );
 }
 
-pub(super) fn init(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
+/// Makes the database at `path`, or opens the one there, and gives it the base
+/// branch of the repository `cwd` is in, if it has none.
+fn create_database(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     let existed = path.is_file();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
