@@ -1199,7 +1199,7 @@ fn a_failing_judge_leaves_the_mechanical_selection() {
         )
         .unwrap();
     assert!(quiet.asked.borrow().is_empty());
-    assert!(ctx.judged.is_empty());
+    assert!(ctx.asked.is_empty());
 }
 
 /// A judge that has too little time left when it would be asked (the
@@ -1245,7 +1245,7 @@ fn a_judge_that_declines_leaves_the_selection_as_without_one() {
     assert_eq!(judge.0.get(), 1);
     assert_eq!(ctx.judge_declined.as_deref(), Some("1.2 s left"));
     assert_eq!(ctx.judge_error, None);
-    assert!(ctx.judged.is_empty() && ctx.dropped.is_empty());
+    assert!(ctx.asked.is_empty() && ctx.dropped.is_empty());
     assert!(ctx.text.contains("Sessões compartilhadas"), "{}", ctx.text);
     let signals: String = s
         .connection()
@@ -1400,7 +1400,7 @@ fn a_weak_entry_the_conversation_has_brings_no_blocker_or_parent() {
         .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&quiet))
         .unwrap();
     assert!(quiet.asked.borrow().is_empty());
-    assert!(ctx.judged.is_empty());
+    assert!(ctx.asked.is_empty());
     for (id, title) in [
         (parent, "Migrar o painel"),
         (blocker, "Escolher o servidor"),

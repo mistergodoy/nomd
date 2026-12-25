@@ -42,7 +42,7 @@
 //! one counts as having an item it did not get, as after any swap.
 //!
 //! A row goes with the end of its subagent or of its session, or
-//! [`WINDOW`] after it was made. A marked one outlives its subagent, as the
+//! `WINDOW` after it was made. A marked one outlives its subagent, as the
 //! main conversation's ([`Store::end_agent`]): the nomd that took the other
 //! row may have been that subagent's, and this row the one the other nomd
 //! has yet to find.
@@ -67,7 +67,7 @@ use crate::{Result, Store, secrets};
 /// older one is no longer taken, and the next record deletes it. The hook
 /// runs before Claude Code asks the user to allow the command, and what
 /// the line runs before nomd (a build) can take minutes.
-pub const WINDOW: Duration = Duration::from_secs(600);
+const WINDOW: Duration = Duration::from_secs(600);
 
 /// A word of a command as the shell gives it to the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +94,7 @@ impl Store {
     /// Records each command of the line `command`, as the shell `shell`
     /// writes it, whose program is nomd, for the actor's conversation (the
     /// hook before a shell command, #525): the nomd it runs finds its row
-    /// ([`Store::take_shell_call`]). Rows past [`WINDOW`] go first. How
+    /// ([`Store::take_shell_call`]). Rows past `WINDOW` go first. How
     /// many it recorded; none without a session.
     pub fn record_shell_call(&mut self, command: &str, shell: Shell) -> Result<usize> {
         let Some(session) = self.actor().session_id else {
@@ -125,7 +125,7 @@ impl Store {
     /// this nomd, with the arguments `args` (its command line after the
     /// program), as the hook before the command recorded it
     /// ([`Store::record_shell_call`]): the newest row of the session, made
-    /// within [`WINDOW`], whose words are these. The row is deleted; when
+    /// within `WINDOW`, whose words are these. The row is deleted; when
     /// it is ambiguous ([`ShellCall::ambiguous`]), the others with these
     /// words are marked so. `None`: no such row (no hook, or nomd not
     /// started by a command it could read), or no session.
@@ -137,7 +137,7 @@ impl Store {
     /// the conversation is still the one read: what the command goes on to
     /// write is not the main conversation's for that. The row stays, older
     /// than any recorded later, until its subagent, its session or
-    /// [`WINDOW`] ends; the next nomd sees it beside the others, so no mark
+    /// `WINDOW` ends; the next nomd sees it beside the others, so no mark
     /// is missing.
     pub fn take_shell_call(&mut self, args: &[String]) -> Result<Option<ShellCall>> {
         let Some(session) = self.actor().session_id else {

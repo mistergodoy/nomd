@@ -241,7 +241,7 @@ impl Nomd {
             .session_id
             .map(|id| (id, store.actor().agent.clone()));
         if conv.is_some() && conv != *told {
-            if !store.has_text(Piece::Instructions).map_err(err)? {
+            if !store.text_ever_given(Piece::Instructions).map_err(err)? {
                 store
                     .record_text(
                         "start",

@@ -229,7 +229,7 @@ impl JudgeAnswer {
                     }
                     Err(e) => ctx.judge_error = Some(e),
                 }
-                ctx.judged = keys;
+                ctx.asked = keys;
                 ctx.judge_took = Some(took);
             }
         }

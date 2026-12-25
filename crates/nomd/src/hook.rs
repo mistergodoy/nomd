@@ -20,11 +20,11 @@
 //!   or the nomd the agent runs if this one fails before (#449,
 //!   [`mark_compaction`], [`take_compactions`]). A resume of a session
 //!   whose conversation still has its start (the guide in its current
-//!   epoch) gets only what is new (`Store::context_resume`). While it runs,
-//!   the session's folder of nomd's own holds its mark
-//!   (`session_dbs::start_begins`, #700), for the first message to wait
-//!   for, until its output is written ([`finished`]). Before it builds its
-//!   context it decides, against that message, whether it gives it
+//!   epoch) gets only what is new (`Store::context_start_within` with
+//!   `resume`). While it runs, the session's folder of nomd's own holds its
+//!   mark (`session_dbs::start_begins`, #700), for the first message to
+//!   wait for, until its output is written ([`finished`]). Before it builds
+//!   its context it decides, against that message, whether it gives it
 //!   (`session_dbs::StartMark::decide`): one the message waited for no
 //!   more builds and gives nothing, its notes included ([`LATE_START`]),
 //!   which Claude Code would hold back to the next turn, and `todo` brings

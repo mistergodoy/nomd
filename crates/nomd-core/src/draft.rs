@@ -87,7 +87,7 @@ use crate::verify::SEEN;
 use crate::{Result, Store, db, session_holder};
 
 /// How much of the user's last message is kept.
-pub const PROMPT_CHARS: usize = 300;
+const PROMPT_CHARS: usize = 300;
 /// How many changed files the draft names.
 const SHOWN_FILES: usize = 12;
 

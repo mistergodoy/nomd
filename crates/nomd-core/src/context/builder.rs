@@ -473,9 +473,10 @@ impl Delivery<'_> {
 }
 
 impl Store {
-    /// Whether this session has a recorded piece of text named `piece`
-    /// (`false` without a session).
-    pub fn has_text(&self, piece: Piece) -> Result<bool> {
+    /// Whether this conversation ever got the piece of text `piece`, before
+    /// a compaction too ([`Store::text_given`] is of its current epoch);
+    /// `false` without a session.
+    pub fn text_ever_given(&self, piece: Piece) -> Result<bool> {
         let Some(id) = self.actor().session_id else {
             return Ok(false);
         };

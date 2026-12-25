@@ -159,8 +159,8 @@ pub fn waiting_line(waiting: &[Waiting]) -> String {
     format!("waiting on another item: {}\n", list.join(", "))
 }
 
-/// The heading of a section of work in one status, as `todo` and the
-/// start show it (#591).
+/// The heading of a section of work in one status, as `todo` shows it
+/// (#591).
 pub fn section_heading(status: crate::model::Status) -> &'static str {
     use crate::model::Status;
     match status {

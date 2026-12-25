@@ -57,8 +57,8 @@ pub struct Context {
     /// Entries that did not fit: those of the title index, and those only
     /// counted in its "... and N more".
     pub indexed: usize,
-    /// Entries sent to the relevance judge (`#12`, `R3`).
-    pub judged: Vec<String>,
+    /// Entries the relevance judge was asked about (`#12`, `R3`).
+    pub asked: Vec<String>,
     /// Those the judge kept: its answer.
     pub kept: Vec<String>,
     /// The weak entries the judge left out that stay out, those past the

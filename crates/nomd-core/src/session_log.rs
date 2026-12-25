@@ -55,7 +55,7 @@ use crate::text::cut;
 use crate::{Event, Result, Store, db, secrets, session_holder};
 
 /// How much of a call's arguments is kept.
-pub const ARGS_CHARS: usize = 600;
+const ARGS_CHARS: usize = 600;
 /// How much of what a call failed with is kept.
 pub const ERROR_CHARS: usize = 600;
 /// How many commits a hook keeps of a move of HEAD.
@@ -125,7 +125,7 @@ impl JudgeRun {
         };
         Self {
             outcome,
-            asked: ctx.judged.len() as i64,
+            asked: ctx.asked.len() as i64,
             kept: ctx.kept.len() as i64,
             dropped: ctx.dropped.len() as i64,
             ms: ctx
@@ -143,7 +143,7 @@ pub struct NewCall<'a> {
     /// The tool, the command (`rule add`) or the hook with its source
     /// (`SessionStart startup`).
     pub name: &'a str,
-    /// Its arguments: masked and cut ([`ARGS_CHARS`]) when kept.
+    /// Its arguments: masked and cut (`ARGS_CHARS`) when kept.
     pub args: Option<&'a str>,
     /// What it failed with; `None` when it answered.
     pub error: Option<&'a str>,
@@ -358,7 +358,7 @@ impl Store {
 
     /// What session `id` wrote, and the claims nomd released for it when
     /// it or one of its subagents ended, oldest first.
-    pub fn session_changes(&self, id: i64) -> Result<Vec<Change>> {
+    fn session_changes(&self, id: i64) -> Result<Vec<Change>> {
         let rows = db::rows(
             self.connection(),
             &format!(

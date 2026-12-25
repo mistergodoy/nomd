@@ -498,14 +498,7 @@ pub(super) fn dispatch(
             if let Some(id) = claim {
                 let judge = pick(judge.as_deref())?;
                 let ctx = store.context_claim(id, &DEFAULT_COUNTER, judge.as_deref())?;
-                if let Some(e) = &ctx.judge_error {
-                    eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
-                } else if !ctx.dropped.is_empty() {
-                    eprintln!(
-                        "nomd: left out by the relevance judge: {}",
-                        ctx.dropped.join(" ")
-                    );
-                }
+                say_left_out(&ctx);
                 if ctx.text.is_empty() {
                     outln!("(no related decision or note)");
                 } else {
@@ -526,14 +519,7 @@ pub(super) fn dispatch(
                         &DEFAULT_COUNTER,
                         judge.as_deref(),
                     )?;
-                    if let Some(e) = &ctx.judge_error {
-                        eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
-                    } else if !ctx.dropped.is_empty() {
-                        eprintln!(
-                            "nomd: left out by the relevance judge: {}",
-                            ctx.dropped.join(" ")
-                        );
-                    }
+                    say_left_out(&ctx);
                     ctx
                 }
                 None => store.context_start(budget.unwrap_or(START_BUDGET), &DEFAULT_COUNTER)?,
@@ -1422,8 +1408,9 @@ pub(super) fn dispatch(
                 }
                 out!("{}", render::handoff(s));
             }
-            // Those that ended after the oldest pending one, with no room
-            // left at the start by them (#489): the start only names them.
+            // Those whose session opened after the oldest pending one's,
+            // with no room left at the start by them (#489): the start only
+            // names them.
             let left: Vec<String> = store
                 .handoffs_crowded_out()?
                 .iter()
@@ -1597,6 +1584,19 @@ fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[nomd_core::RuleTrigger]
     }
 }
 
+/// Says on stderr what the relevance judge left out of `ctx`, or that it
+/// failed.
+fn say_left_out(ctx: &nomd_core::context::Context) {
+    if let Some(e) = &ctx.judge_error {
+        eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
+    } else if !ctx.dropped.is_empty() {
+        eprintln!(
+            "nomd: left out by the relevance judge: {}",
+            ctx.dropped.join(" ")
+        );
+    }
+}
+
 /// `nomd context --prompt ... --judge compare`: the mechanical selection,
 /// then what each judge keeps of the entries sent to it, and its time.
 fn compare_judges(store: &mut Store, prompt: &str, cwd: &Path, budget: usize) -> Result<()> {
@@ -1634,14 +1634,14 @@ fn compare_judges(store: &mut Store, prompt: &str, cwd: &Path, budget: usize) ->
             Some(judge.as_ref()),
         )?;
         let secs = start.elapsed().as_secs_f64();
-        if ctx.judged.is_empty() {
+        if ctx.asked.is_empty() {
             outln!("judged: (nothing: no entry came only from weak signals)");
             return Ok(());
         }
         // Both judges get the same entries: listed once, before the first
         // that ran (Haiku's when Jev is unavailable).
         if !judged_shown {
-            outln!("judged: {}", ctx.judged.join(" "));
+            outln!("judged: {}", ctx.asked.join(" "));
             judged_shown = true;
         }
         match &ctx.judge_error {

@@ -303,7 +303,7 @@ impl Store {
 
     /// The current time, local and UTC, for the start of a session (#119):
     /// the agent's host gives the date at most, and stored times are UTC.
-    pub fn now_line(&self) -> Result<String> {
+    fn now_line(&self) -> Result<String> {
         let (local, utc): (String, String) = self.connection().query_row(
             "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'),
                     strftime('%Y-%m-%dT%H:%MZ', 'now')",
