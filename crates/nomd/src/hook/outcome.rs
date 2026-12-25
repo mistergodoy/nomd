@@ -47,7 +47,7 @@ pub(super) struct Pending {
     pub(super) start: Option<crate::session_dbs::StartMark>,
     /// The store of a message hook that says the start did not come
     /// ([`missed_start`](super::starts::missed_start)), to record that it was written (#707).
-    pub(super) told: Option<Store>,
+    pub(super) missed_start: Option<Store>,
 }
 
 /// The end of a hook, its output written ([`respond`], which panics if it
@@ -59,12 +59,15 @@ pub(super) struct Pending {
 /// that cannot record it, at worst told twice.
 pub(super) fn finished(pending: Pending) {
     use std::io::Write as _;
-    let Pending { start, told } = pending;
-    if start.is_none() && told.is_none() {
+    let Pending {
+        start,
+        missed_start,
+    } = pending;
+    if start.is_none() && missed_start.is_none() {
         return;
     }
     let flushed = std::io::stdout().flush();
-    if let Some(mut store) = told
+    if let Some(mut store) = missed_start
         && flushed.is_ok()
         && let Err(e) = store.missed_start_written()
     {

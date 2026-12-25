@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use nomd_core::Store;
 
-use super::place::real_path;
+use super::place::{candidates, real_path};
 
 /// Where compactions wait to open their context window (#449): next to
 /// the database, as `files/` and `backups/`, in a folder of each database
@@ -58,7 +58,7 @@ fn session_of_hex(hex: &str) -> Option<String> {
 
 /// A token no other compaction has: 32 hex digits, the process and the
 /// time hashed with keys drawn at random.
-pub(super) fn compaction_token() -> String {
+fn compaction_token() -> String {
     use std::hash::{BuildHasher, RandomState};
     let seed = (std::process::id(), std::time::SystemTime::now());
     let a = RandomState::new().hash_one(seed);
@@ -69,7 +69,7 @@ pub(super) fn compaction_token() -> String {
 /// Marks the compaction `token` of Claude Code session `session` (#449)
 /// next to the database at `db`, which holds the context epoch: the
 /// SessionStart hook after a compaction makes the mark before it opens
-/// any database ([`candidates`](super::place::candidates)), so that if it fails there (a database
+/// any database ([`candidates`]), so that if it fails there (a database
 /// busy past its timeout, an error opening it, the hook stopped at its
 /// time limit), the next hook of the session that opens the database takes
 /// the compaction ([`take_compactions`]). A file made new, under a name no
@@ -98,6 +98,33 @@ pub(super) fn mark_compaction(db: &Path, session: &str, token: &str) {
             mark.display()
         );
     }
+}
+
+/// Marks a compaction of session `session`, whose hook runs in `cwd`, before
+/// anything can fail or wait on a database, finding the session's one included
+/// ([`locate`](super::place::locate) opens each database it asks about the
+/// session): next to every one the hook may work in, found without SQLite or
+/// git ([`candidates`], `db` the one given), and every one the session worked
+/// in, wherever it is now (`session_dbs`: that of a nested repository it left,
+/// where its MCP server stays). If the hook goes no further, the next process of
+/// the session that opens the database opens the context window this one did not
+/// (#449). The compaction's token, and the databases it is marked at.
+pub(super) fn mark_compactions(
+    cwd: &Path,
+    db: Option<&Path>,
+    session: &str,
+) -> (String, Vec<PathBuf>) {
+    let token = compaction_token();
+    let mut marked = candidates(cwd, db);
+    for worked in crate::session_dbs::of(session) {
+        if !marked.contains(&worked) {
+            marked.push(worked);
+        }
+    }
+    for db in &marked {
+        mark_compaction(db, session, &token);
+    }
+    (token, marked)
 }
 
 /// The compactions waiting next to the database at `db` ([`Mark`]): those

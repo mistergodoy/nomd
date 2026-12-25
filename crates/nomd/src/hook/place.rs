@@ -256,60 +256,65 @@ pub(super) fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
     all
 }
 
-/// The store of a hook of session `session` at `place` ([`locate`]), its
-/// compactions taken ([`take_compactions`]), and the folder its git
-/// readings come from. No wait for another connection's lock while it
-/// opens goes past `until` ([`DB_WAIT`]), and its statements' waits add up
-/// to what is left then (`Store::open_until`); with `whole`, none of them
-/// goes past `until` either, to the hook's end (`Store::open_within`:
-/// Codex's SessionEnd, [`Harness::db_wait`](crate::harness::Harness::db_wait)).
+/// A hook's database, open at its [`Place`].
+pub(super) struct Opened {
+    pub(super) store: Store,
+    /// The database's path.
+    pub(super) db: PathBuf,
+    /// The folder git is read in.
+    pub(super) dir: PathBuf,
+}
+
+/// The database of a hook of session `session` at `place` ([`locate`]), its
+/// compactions taken ([`take_compactions`]). `git`: the actor has the
+/// branch and the worktree of the place. No wait for another connection's
+/// lock while it opens goes past `until` ([`DB_WAIT`]), and its statements'
+/// waits add up to what is left then (`Store::open_until`); with `whole`,
+/// none of them goes past `until` either, to the hook's end
+/// (`Store::open_within`: Codex's SessionEnd,
+/// [`Harness::db_wait`](crate::harness::Harness::db_wait)).
 pub(super) fn open(
     place: Place,
     session: &str,
+    git: bool,
     until: Instant,
     whole: bool,
-) -> Result<(PathBuf, Store, PathBuf)> {
-    crate::guard_migration(&place.db, place.explicit, Some(until))?;
-    let (branch, worktree) = crate::location_of(&place.dir)?;
-    let actor = Actor {
-        session_id: None,
-        agent: None,
-        branch,
-        worktree,
-    };
-    let opened = if whole {
-        Store::open_within(&place.db, actor, until)
+) -> Result<Opened> {
+    let Place { db, dir, explicit } = place;
+    crate::guard_migration(&db, explicit, Some(until))?;
+    let actor = if git {
+        crate::actor_in(&dir)?
     } else {
-        Store::open_until(&place.db, actor, until)
+        Actor::default()
     };
-    let mut store = opened.with_context(|| format!("opening {}", place.db.display()))?;
-    take_compactions(&place.db, &mut store, Some(session))?;
-    Ok((place.db, store, place.dir))
+    let store = if whole {
+        Store::open_within(&db, actor, until)
+    } else {
+        Store::open_until(&db, actor, until)
+    };
+    let mut store = store.with_context(|| format!("opening {}", db.display()))?;
+    take_compactions(&db, &mut store, Some(session))?;
+    Ok(Opened { store, db, dir })
 }
 
 /// The database for a hook of session `session` that runs before every
 /// tool call it matches (#202, #254): found from the `.git` entries,
 /// without starting git unless they lead to none or git's environment
-/// sets the repository where they do not say ([`locate`]); the actor has no branch, so it
-/// writes no events. Its compactions taken ([`take_compactions`]): the
+/// sets the repository where they do not say ([`locate`]); the actor has no
+/// branch, so it writes no events. Its compactions taken ([`open`]), the
 /// rest of a turn compacted in the middle goes by the new window. Its
 /// failure does not block the call (exit 1); the MCP server and the nomd
-/// the agent runs take them themselves. With the folder git would be
-/// read in. No wait for another connection's lock, finding the database
-/// or opening it, goes past `until` ([`DB_WAIT`]), and its statements'
-/// waits add up to what is left then (`Store::open_until`).
+/// the agent runs take them themselves. No wait for another connection's
+/// lock, finding the database or opening it, goes past `until`
+/// ([`DB_WAIT`]).
 pub(super) fn open_without_git(
     cwd: &Path,
     db: Option<PathBuf>,
     session: &str,
     until: Instant,
-) -> Result<(Store, PathBuf)> {
+) -> Result<Opened> {
     let place = locate(cwd, db, &[session], false, Some(until))?;
-    crate::guard_migration(&place.db, place.explicit, Some(until))?;
-    let mut store = Store::open_until(&place.db, Actor::default(), until)
-        .with_context(|| format!("opening {}", place.db.display()))?;
-    take_compactions(&place.db, &mut store, Some(session))?;
-    Ok((store, place.dir))
+    open(place, session, false, until, false)
 }
 
 #[cfg(test)]
@@ -394,7 +399,7 @@ mod tests {
             explicit: true,
         };
         let started = Instant::now();
-        let Err(err) = open(place, "s", soon(), false) else {
+        let Err(err) = open(place, "s", true, soon(), false) else {
             panic!("opened");
         };
         quick("the hooks' open", started, err);
@@ -477,7 +482,7 @@ mod tests {
             assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
         };
         let started = Instant::now();
-        let Err(err) = open(found(), "s", soon(), false) else {
+        let Err(err) = open(found(), "s", true, soon(), false) else {
             panic!("opened");
         };
         quick("the hooks' open", started, err);
@@ -487,7 +492,7 @@ mod tests {
         };
         quick("the open before a tool call", started, err);
         drop(whole);
-        let Err(err) = open(found(), "s", Instant::now() + DB_WAIT, false) else {
+        let Err(err) = open(found(), "s", true, Instant::now() + DB_WAIT, false) else {
             panic!("opened");
         };
         assert!(format!("{err:#}").contains("development build"), "{err:#}");
@@ -530,7 +535,7 @@ mod tests {
             explicit: true,
         };
         let started = Instant::now();
-        let (_, mut store, _) = open(place, "new", soon(), false).unwrap();
+        let mut store = open(place, "new", true, soon(), false).unwrap().store;
         let err = store.open_session(Some("new"), opener).unwrap_err();
         quick("the session's creation", started, err.into());
         assert!(store.attach_session("s").unwrap().is_some());

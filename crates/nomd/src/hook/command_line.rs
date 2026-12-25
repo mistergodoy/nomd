@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 
 use super::input::read_input;
-use super::outcome::{Pending, failure, finished, respond};
-use super::{Event, handle};
+use super::outcome::failure;
+use super::{Event, answer};
 use crate::harness::Harness;
 
 /// Whether a command line is `nomd hook ...`, and its event as written
@@ -112,7 +112,7 @@ pub fn misplaced_harness() -> ExitCode {
 /// nomd did not write, nor can read for sure, which must not bar the
 /// message either. A line clap takes is no refused line, with a harness
 /// or not: `nomd hook --harness codex prompt --db <missing>` runs the
-/// hook, which fails as Claude Code's does ([`respond`], review of
+/// hook, which fails as Claude Code's does ([`respond`](super::outcome::respond), review of
 /// 83e0bb5): a `--db` (or `NOMD_DB`) that does not exist is an error
 /// someone fixes on the spot, and the message's hook blocks on it, as on
 /// a broken database (decision #200).
@@ -179,13 +179,7 @@ pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
         }
         return Some(failure(None));
     };
-    let mut pending = Pending::default();
-    let code = respond(
-        event,
-        input.and_then(|i| handle(event, Harness::ClaudeCode, db, i, &mut pending)),
-    );
-    finished(pending);
-    Some(code)
+    Some(answer(event, Harness::ClaudeCode, db, input))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use nomd_core::context::{COMMAND_BUDGET, DEFAULT_COUNTER};
 use super::Event;
 use super::input::Input;
 use super::outcome::context_output;
-use super::place::open_without_git;
+use super::place::{Opened, open_without_git};
 use crate::harness::Harness;
 
 /// PreToolUse on shell commands (#202, [`Harness::shell_tools`]): the rules whose
@@ -49,7 +49,7 @@ pub(super) fn command_rules(
     else {
         return Ok(None);
     };
-    let (mut store, _) = open_without_git(cwd, db, session, until)?;
+    let mut store = open_without_git(cwd, db, session, until)?.store;
     if store.attach_session(session)?.is_none() && !harness.child_session(session) {
         return Ok(None);
     }
@@ -90,7 +90,7 @@ pub(super) fn record_call(
     let Some(call) = call.filter(|c| !c.trim().is_empty()) else {
         return Ok(None);
     };
-    let (mut store, dir) = open_without_git(cwd, db, session, until)?;
+    let Opened { mut store, dir, .. } = open_without_git(cwd, db, session, until)?;
     if store.attach_session(session)?.is_some() {
         store.record_call(
             call,

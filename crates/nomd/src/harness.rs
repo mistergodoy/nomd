@@ -65,8 +65,13 @@
 //!   ([`Harness::message_brings_start`]);
 //! - how the Stop hook keeps the turn going ([`Harness::keep_turn_open`]);
 //! - whether its hooks run in every project of the user's
-//!   ([`Harness::hooks_every_project`]), and whether a subagent is a
-//!   session of its own to them ([`Harness::child_session`]).
+//!   ([`Harness::hooks_every_project`]);
+//! - what it does of a subagent: which of the session's hooks it runs for
+//!   one too ([`Harness::runs_for_subagents`]), whether its message brings
+//!   the guide SubagentStart does not ([`Harness::message_brings_guide`]),
+//!   and whether it is a session of its own, to its tool calls and its
+//!   shell ([`Harness::subagent_is_session`]) or to the hooks
+//!   ([`Harness::child_session`]).
 //!
 //! Codex's hooks and MCP server are what `nomd init --harness codex`
 //! writes, in the project's `.codex/` (`codex.rs`, #649): its CLI, its IDE
@@ -386,6 +391,33 @@ impl Harness {
     /// of.
     pub fn hooks_every_project(self) -> bool {
         self == Harness::Kimi
+    }
+
+    /// Whether the harness runs the hook of `event`, one of the session's,
+    /// for a subagent too, with its `agent_id`: Codex and Kimi Code run the
+    /// message's in a subagent's conversation, on what the agent that
+    /// started it wrote (#649, #650); Kimi Code also runs Stop and
+    /// PostCompact, whose turn and context window are the subagent's then,
+    /// not the session's (#650).
+    pub fn runs_for_subagents(self, event: Event) -> bool {
+        match event {
+            Event::Prompt => matches!(self, Harness::Codex | Harness::Kimi),
+            Event::Stop | Event::PostCompact => self == Harness::Kimi,
+            _ => false,
+        }
+    }
+
+    /// Whether the first message of a subagent's conversation brings it the
+    /// guide: Kimi Code drops what SubagentStart says (`kimi.rs`).
+    pub fn message_brings_guide(self) -> bool {
+        self == Harness::Kimi
+    }
+
+    /// Whether a subagent is a session of its own whose id is all its MCP
+    /// calls and its shell have, the hooks naming its parent's (OpenCode,
+    /// #651).
+    pub fn subagent_is_session(self) -> bool {
+        self == Harness::OpenCode
     }
 
     /// Whether the hooks' session `session` is a subagent's, which is a

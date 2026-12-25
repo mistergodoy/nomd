@@ -117,7 +117,7 @@
 //!   shell commands does.
 //! - `subagent-start` (SubagentStart): a subagent's conversation starts
 //!   without the session's context; it gets a short guide to nomd as a
-//!   subagent ([`SUBAGENT_GUIDE`](notes::SUBAGENT_GUIDE), #150), recorded in its conversation.
+//!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
 //! - `subagent-stop` (SubagentStop): releases the claims the subagent
 //!   still holds (`session-N/<agent_id>`, #150) and deletes the record of
 //!   its tool calls and of its shell commands that run nomd, as the end of
@@ -146,10 +146,6 @@
 //! it (so do the start and the end of the session's process): HEAD and
 //! files that moved with no turn open are someone else's, whichever hook
 //! sees them first (`draft.rs`, #222, #262, #263).
-//! Where a hook works is in `place`, what it reads in `input`, how it ends in
-//! `outcome`, the compactions it takes in `compactions`, the wait for a start
-//! still running in `starts`, and the settings that install the hooks in
-//! `settings`.
 //!
 //! Everything a hook sends the agent is recorded in `injections` first,
 //! so the session page shows exactly what reached it (#103): the context
@@ -167,6 +163,22 @@
 //! `subagent-start` and `subagent-stop`, and the commits HEAD moved by
 //! since the session's previous hook (`git::head_moves`), with the time
 //! and the last event of when it started.
+//!
+//! Where a hook works is in `place`, what it reads in `input`, what each event
+//! does in `events` (before a tool call, in `tool_calls`), what it says besides
+//! the context in `notes` and how it ends in `outcome`; the compactions it
+//! takes are in `compactions`, the wait for a start still running in `starts`,
+//! a command line clap refused in `command_line`, and the settings that install
+//! the hooks in `settings`.
+//!
+//! [`candidates`]: place::candidates
+//! [`wait_for_start`]: starts::wait_for_start
+//! [`missed_start`]: starts::missed_start
+//! [`LATE_START`]: starts::LATE_START
+//! [`TOLD_START`]: starts::TOLD_START
+//! [`judge_failed`]: notes::judge_failed
+//! [`owner_notice`]: notes::owner_notice
+//! [`SUBAGENT_GUIDE`]: notes::SUBAGENT_GUIDE
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -174,17 +186,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::ValueEnum;
-use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, Piece, START_BUDGET, START_CHARS};
-use nomd_core::draft::Activity;
-use nomd_core::session_log::{COMMITS_MAX, CallVia, JudgeRun, NewCall};
-use nomd_core::{Store, git};
-use serde_json::json;
+use nomd_core::git;
 
 use crate::harness::Harness;
-use crate::session_dbs::{Decided, StartMark};
 
 mod command_line;
 mod compactions;
+mod events;
 mod input;
 mod notes;
 mod outcome;
@@ -206,14 +214,12 @@ pub use settings::{
 pub(crate) use settings::{NOMD_TOOLS, PROGRAM};
 pub(crate) use starts::{START_TAIL, START_WAIT, gate};
 
-use compactions::{compaction_token, mark_compaction};
+use compactions::{mark_compaction, mark_compactions};
+use events::{Entry, Run};
 use input::{BadInput, Input, read_input};
-use notes::{STOP_REASON, judge_failed, owner_notice};
-use outcome::{GIT_CUT_SHORT, Pending, context_output, finished, respond};
-use place::{candidates, open};
-use starts::{
-    LATE_START, TOLD_START, UNDECIDED_START, gate_open, gates, missed_start, wait_for_start,
-};
+use outcome::{Pending, context_output, finished, respond};
+use place::{Opened, open};
+use starts::{gate_open, gates};
 use tool_calls::{command_rules, record_call};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -295,8 +301,14 @@ impl Event {
 }
 
 pub fn run(event: Event, harness: Harness, db: Option<PathBuf>) -> ExitCode {
+    answer(event, harness, db, read_input())
+}
+
+/// Runs the hook of `event` on its `input`, writes what it says and ends it
+/// ([`finished`]): its exit code.
+fn answer(event: Event, harness: Harness, db: Option<PathBuf>, input: Result<Input>) -> ExitCode {
     let mut pending = Pending::default();
-    let mut result = read_input().and_then(|input| handle(event, harness, db, input, &mut pending));
+    let mut result = input.and_then(|input| handle(event, harness, db, &input, &mut pending));
     // Hooks of the user's, not of a project's (Kimi Code, #650): a project
     // with no database is one without nomd, which they have nothing to say
     // of.
@@ -312,13 +324,14 @@ pub fn run(event: Event, harness: Harness, db: Option<PathBuf>) -> ExitCode {
     code
 }
 
-/// The hook of `event`. What waits for its output to be written goes in
-/// `pending`, for the caller to end with ([`finished`]).
+/// What the hook of `event` says, for the agent or the user. What waits for its
+/// output to be written goes in `pending`, for the caller to end with
+/// ([`finished`]).
 fn handle(
     event: Event,
     harness: Harness,
     db: Option<PathBuf>,
-    input: Input,
+    input: &Input,
     pending: &mut Pending,
 ) -> Result<Option<String>> {
     // No wait for the database goes past it: DB_WAIT, or less where the
@@ -360,51 +373,29 @@ fn handle(
             .as_deref()
             .is_some_and(|t| harness.shell_tools().contains(&t));
         return if shell {
-            command_rules(&cwd, db, session, &input, harness, until)
+            command_rules(&cwd, db, session, input, harness, until)
         } else {
-            record_call(&cwd, db, session, input.call_id(harness), &input, until)
+            record_call(&cwd, db, session, input.call_id(harness), input, until)
         };
     }
-    if matches!(event, Event::SubagentStart | Event::SubagentStop) && input.agent_id.is_none() {
-        return Ok(None);
-    }
-    // Kimi Code runs these for a subagent too, with its id (#650): its turn
-    // is not the session's, nor is its context window.
-    if matches!(event, Event::Stop | Event::PostCompact)
-        && harness == Harness::Kimi
-        && input.agent_id.is_some()
-    {
-        return Ok(None);
-    }
-    // A compaction is marked before anything can fail or wait on a
-    // database, finding the session's one included (`locate` opens each
-    // database it asks about the session): next to every one this hook
-    // may work in, found without SQLite or git ([`candidates`]), and every
-    // one the session worked in, wherever it is now (`session_dbs`: that
-    // of a nested repository it left, where its MCP server stays). If this
-    // hook goes no further, the next process of the session that opens
-    // the database opens the context window this one did not (#449).
-    let compact = event == Event::PostCompact
-        || event == Event::SessionStart && input.source.as_deref() == Some("compact");
-    let compaction = compact.then(|| {
-        let token = compaction_token();
-        let mut marked = candidates(&cwd, db.as_deref());
-        for worked in crate::session_dbs::of(session) {
-            if !marked.contains(&worked) {
-                marked.push(worked);
-            }
+    match (event, &input.agent_id) {
+        (Event::SubagentStart | Event::SubagentStop, None) => return Ok(None),
+        // A subagent's turn is not the session's, nor is its context
+        // window.
+        (Event::Stop | Event::PostCompact, Some(_)) if harness.runs_for_subagents(event) => {
+            return Ok(None);
         }
-        for db in &marked {
-            mark_compaction(db, session, &token);
-        }
-        (token, marked)
-    });
+        _ => {}
+    }
+    let source = input.source.as_deref();
+    let compact =
+        event == Event::PostCompact || event == Event::SessionStart && source == Some("compact");
+    let compaction = compact.then(|| mark_compactions(&cwd, db.as_deref(), session));
     // A session that has just started (`startup`, or the one a /clear
     // opens) is new: no database knows it, so the nearest is its own, and
     // asking the others would only wait on, or fail by, one that is not
     // (#455).
-    let new = event == Event::SessionStart
-        && matches!(input.source.as_deref(), Some("startup" | "clear"));
+    let new = event == Event::SessionStart && matches!(source, Some("startup" | "clear"));
     let asked: &[&str] = if new { &[] } else { &[session] };
     let place = locate(&cwd, db, asked, true, Some(until))?;
     // Found only with git, none of the candidates.
@@ -413,11 +404,10 @@ fn handle(
     {
         mark_compaction(&place.db, session, token);
     }
-    let compaction = compaction.map(|(token, _)| token);
-    // From here on, `cwd` is where git is read: the event's folder, or the
-    // worktree whose database knows the session (#261).
     let explicit = place.explicit;
-    let (path, mut store, cwd) = open(place, session, until, wait.whole)?;
+    // From here on, `dir` is where git is read: the event's folder, or the
+    // worktree whose database knows the session (#261).
+    let Opened { store, db, dir } = open(place, session, true, until, wait.whole)?;
     // A subagent that is a session of its own (ZCode, #652): its guide, and
     // nothing else here (the rules before its shell commands came above,
     // `command_rules`). No session of nomd's: its tool calls work in its
@@ -430,500 +420,42 @@ fn handle(
     }
     // When the hook started, for the session's log (#499).
     let mark = store.call_mark()?;
-    // Only one the summarizer can read (`summary.rs`): another harness's
-    // session that ends without a handoff keeps its draft as one.
-    let transcript = input
-        .transcript_path
-        .as_deref()
-        .filter(|_| harness.claude_transcript());
-    // What the hook sees goes into the session's draft. `between`: the
-    // hook can run between the session's turns, so what moved since its
-    // last hook with no turn open is left out (#222, #262); the Stop hook
-    // ends a turn, and what moved before it is the session's. It answers
-    // the commits HEAD moved by since the session's previous hook, for its
-    // log (#499), and the files changed it read: the message's context
-    // takes them from here instead of a second `git status` (#420).
-    type Seen = (Option<String>, Vec<String>);
-    let note = |store: &mut Store, prompt: Option<&str>, between: bool| -> Result<Seen> {
-        // Three git processes, side by side (#706): most of the Stop hook.
-        // The branch too: HEAD counts for the session's branch only while
-        // it is on it (#266).
-        let (files, head, amended) = std::thread::scope(|s| {
-            let files = s.spawn(|| git::changed_files(&cwd));
-            let amended = s.spawn(|| git::amended_from(&cwd));
-            let head = git::head_and_branch(&cwd);
-            let done = "reading git does not panic";
-            (files.join().expect(done), head, amended.join().expect(done))
-        });
-        if git::cut_short() {
-            eprintln!("nomd: {GIT_CUT_SHORT}");
-            store.note_without_git(prompt, transcript)?;
-            return Ok((None, Vec::new()));
-        }
-        let before = match store.actor().session_id {
-            Some(id) => store.get_session(id)?.and_then(|s| s.commit_hash),
-            None => None,
-        };
-        let moved = match (&before, &head) {
-            (Some(b), Some((h, _))) if b != h => {
-                Some(git::head_moves(&cwd, b, h, COMMITS_MAX).join("\n"))
-            }
-            _ => None,
-        };
-        let seen = Activity {
-            prompt,
-            files: &files,
-            head: head.as_ref().map(|(c, _)| c.as_str()),
-            branch: head.as_ref().and_then(|(_, b)| b.as_deref()),
-            transcript,
-        };
-        if between {
-            store.note_idle(&seen)?;
-        }
-        store.note_activity(&seen)?;
-        if let Some((h, _)) = &head {
-            store.note_amend(h, &amended)?;
-        }
-        Ok((moved, files))
+    let mut run = Run {
+        event,
+        harness,
+        session,
+        input,
+        store,
+        db,
+        explicit,
+        dir,
+        compaction: compaction.map(|(token, _)| token),
+        began,
+        began_at,
+        entry: Entry::of(event),
+        missed_start: false,
     };
-
-    // The hook's entry in the session's log (#499): its name, what it was
-    // given, the commits it saw.
-    let mut name = event.name().to_owned();
-    let mut args: Option<String> = None;
-    let mut commits: Option<String> = None;
-    let mut judged: Option<JudgeRun> = None;
-    // Whether it says the session's start did not come (#707).
-    let mut told = false;
-    let out = 'hook: {
-        match event {
-            Event::SessionStart => {
-                store.open_session(Some(session), harness.hook_opener())?;
-                if let Some(s) = input.source.as_deref() {
-                    name = format!("SessionStart {s}");
-                }
-                store.set_context_via(&name);
-                // This compaction's window: opened on opening the database,
-                // by its mark, or before by another hook that took it; here
-                // when the mark could not be made, or the session did not
-                // exist yet. Once whichever (`Store::take_compaction`).
-                if let Some(token) = &compaction {
-                    store.take_compaction(session, token)?;
-                }
-                // A session or a window that is new had no message before
-                // this start's process.
-                let new_session =
-                    matches!(input.source.as_deref(), Some("startup" | "clear" | "fork"));
-                commits = note(&mut store, None, true)?.0;
-                // First: it closes dead sessions, whose drafts become handoffs
-                // this start then shows. What it writes is signed by no session:
-                // not this one's work (#285).
-                let mut notes = maintenance(&mut store, &path, &cwd);
-                if git::cut_short() {
-                    notes.push(GIT_CUT_SHORT.to_owned());
-                }
-                // The notes go after the context, in the same text, which
-                // must stay under the harness's limit, in its measure
-                // (#244, #649): the context gets what they leave.
-                let attention = attention(&notes);
-                let limit = harness.hook_limit();
-                let chars = START_CHARS.saturating_sub(limit.len(&attention) + "nomd:\n".len());
-                // Sessions that ended without a handoff and were never
-                // summarized (dead ones, or the summary did not start).
-                // Before the context: once it is recorded, only its output
-                // is left to the hook (and its log).
-                if let Ok(due) = store.sessions_to_summarize() {
-                    crate::summary::spawn(&path, &due);
-                }
-                // A new process: the turn an earlier one left open ended.
-                // Not one opened since this start began: its message came
-                // while it ran, and its turn is that message's and the
-                // Stop hook's to open and end, whatever this start decides
-                // below (#700, #716). In a new session any turn is of such
-                // a message, even one that ran before this hook did. A
-                // compaction can come in the middle of a turn.
-                if !new_session && !compact {
-                    store.close_turn_before(began_at)?;
-                }
-                // Whether it gives its context, decided against the
-                // session's message hook waiting for it (#700): the first to
-                // make the start's decision decides. Late, the message hook
-                // waits no more, and Claude Code would hold this start back
-                // to the next turn, when what it says is old: nothing is
-                // built, recorded as given or given, its notes included,
-                // and `todo` brings the start as it is then.
-                gate("start-decides", true);
-                let decided = pending
-                    .start
-                    .as_ref()
-                    .map_or(Decided::Give, StartMark::decide);
-                // Recorded as given in one transaction (#700): the context
-                // and the notes after it, or nothing, if any of it fails;
-                // and nothing goes out then either. A start that recorded
-                // its guide and never wrote it would keep the next message
-                // from saying it did not come.
-                let text = if decided == Decided::Give {
-                    store.atomically(|store| {
-                        // The message hook found no start running (this one
-                        // had no mark, or had not made it yet) and told the
-                        // conversation it did not come, sending it to `todo`
-                        // (#707): late as one it waited for no more. In the
-                        // same transaction as what it records, and the
-                        // message hook tells it in one too: either this
-                        // start records its guide first, and the message
-                        // does not tell, or the message tells first, and
-                        // this start records nothing as given, which `todo`
-                        // then brings as it is. In a new session (startup,
-                        // clear, Codex's fork) or a compaction's new window
-                        // any notice was told while this start ran, however
-                        // long it took to get here. A resumed one (or one
-                        // that does not say what it is) may have been told
-                        // by a message of an earlier run: only a notice
-                        // since this start began is about it.
-                        let told = if new_session || compact {
-                            store.text_given(Piece::MissedStart)?
-                        } else {
-                            store.missed_start_since(began_at)?
-                        };
-                        if told {
-                            return Ok(None);
-                        }
-                        // The session started before and its conversation
-                        // still has that start (a resume): its guide in the
-                        // current epoch. Not after a compaction, this one or
-                        // one whose start failed, which the marks taken on
-                        // opening already counted (#449). Read in the
-                        // transaction that records this start: another of
-                        // the session's that ran beside it may have given
-                        // its own since this one opened the session (#740).
-                        let again = !compact && store.guide_given()?;
-                        let mut text = store
-                            .context_start_within(
-                                again,
-                                START_BUDGET,
-                                chars,
-                                limit,
-                                &DEFAULT_COUNTER,
-                            )?
-                            .text;
-                        if !attention.is_empty() {
-                            let mut more = String::new();
-                            if text.is_empty() {
-                                more.push_str("nomd:\n");
-                            }
-                            more.push_str(&attention);
-                            store.record_text(
-                                "start",
-                                Piece::Verify,
-                                None,
-                                &more,
-                                &DEFAULT_COUNTER,
-                            )?;
-                            text.push_str(&more);
-                        }
-                        Ok(Some(text))
-                    })?
-                } else {
-                    None
-                };
-                let Some(text) = text else {
-                    if !attention.is_empty() {
-                        eprintln!(
-                            "nomd: this start gave nothing, so not this either:\n{attention}"
-                        );
-                    }
-                    args = Some(
-                        match decided {
-                            Decided::Late => LATE_START,
-                            Decided::Failed => UNDECIDED_START,
-                            Decided::Give => TOLD_START,
-                        }
-                        .to_owned(),
-                    );
-                    break 'hook Ok(None);
-                };
-                Ok(context_output(event, &text))
-            }
-            Event::Prompt => {
-                store.open_session(Some(session), harness.hook_opener())?;
-                store.set_context_via("UserPromptSubmit");
-                // A key the user pasted goes nowhere from here: not into the
-                // database, not to the relevance judge (#169; the context
-                // masks again for callers that give it raw, #389).
-                let prompt =
-                    nomd_core::secrets::mask(&input.prompt.unwrap_or_default()).into_owned();
-                // Codex runs this hook in a subagent's thread too, on what
-                // the agent that started it wrote, with the subagent's id
-                // (#649): its context goes to the subagent's conversation,
-                // which SubagentStart opened, and it is not the session's
-                // last request. Kimi Code does too (#650), its SubagentStart
-                // bringing nothing.
-                let subagent = input
-                    .agent_id
-                    .clone()
-                    .filter(|_| matches!(harness, Harness::Codex | Harness::Kimi));
-                if subagent.is_some() {
-                    store.set_agent(subagent.clone());
-                }
-                let auto = harness.automatic(&prompt);
-                let request = !auto && subagent.is_none();
-                // When the relevance judge must have answered, by the clock
-                // from the hook's start, whatever came before it (#700).
-                let judge_by = crate::relevance::deadline(began);
-                // The session's starts still running are waited for (#700).
-                // The wait leaves the judge its least. A subagent's
-                // conversation starts with
-                // SubagentStart's guide, not the session's start.
-                let giving = request
-                    && wait_for_start(
-                        session,
-                        judge_by
-                            .checked_sub(crate::relevance::JUDGE_MIN)
-                            .unwrap_or(began),
-                    );
-                // A turn starts, or goes on if the last one never reached the
-                // Stop hook (#263): what moved before it, with none open, is
-                // not the session's (#222).
-                let (moved, changed) = note(&mut store, request.then_some(prompt.as_str()), true)?;
-                commits = moved;
-                args = Some(prompt.clone());
-                store.set_turn_open(true)?;
-                if auto {
-                    break 'hook Ok(None);
-                }
-                // Recorded before the message's context, as it goes before
-                // it.
-                let mut start = String::new();
-                let missed = match subagent {
-                    Some(_) => {
-                        if harness == Harness::Kimi && !store.guide_given()? {
-                            start = subagent_guide(&store)?;
-                            store.record_text(
-                                "start",
-                                Piece::Guide,
-                                Some("UserPromptSubmit"),
-                                &start,
-                                &DEFAULT_COUNTER,
-                            )?;
-                        }
-                        None
-                    }
-                    // A start that decided to give its context still builds
-                    // it: it records it as given, and Claude Code gives it a
-                    // turn late. Told now that it did not come, the
-                    // conversation would find in `todo` what it records as
-                    // given (#707).
-                    None if giving => {
-                        eprintln!(
-                            "nomd: this session's start was still giving its context when the \
-                             message stopped waiting for it: it comes a turn late"
-                        );
-                        None
-                    }
-                    // No start runs after a compaction (Kimi Code, #650):
-                    // the message brings it, whole. Read
-                    // and recorded in one transaction, as below: a start
-                    // that comes after finds its guide given.
-                    None if harness.message_brings_start() => {
-                        start = store.atomically(|store| {
-                            if store.guide_given()? {
-                                return Ok(String::new());
-                            }
-                            let ctx = store.context_start_within(
-                                false,
-                                START_BUDGET,
-                                START_CHARS,
-                                harness.hook_limit(),
-                                &DEFAULT_COUNTER,
-                            )?;
-                            Ok(ctx.text)
-                        })?;
-                        None
-                    }
-                    // Read and recorded in one transaction (#707): a start
-                    // that records its guide between the two would count as
-                    // given what the notice says did not come. A start that
-                    // gets to record its context after the notice finds it
-                    // there and records nothing.
-                    None => store.atomically(|store| {
-                        let missed = {
-                            let found = (!explicit).then_some(path.as_path());
-                            missed_start(store, &cwd, found, harness)?
-                        };
-                        if let Some(line) = missed {
-                            store.tell_missed_start(line, &DEFAULT_COUNTER)?;
-                        }
-                        Ok(missed)
-                    })?,
-                };
-                told = missed.is_some();
-                let judge = crate::relevance::from_env_by(judge_by);
-                let ctx = store.context_prompt_with(
-                    &prompt,
-                    &changed,
-                    PROMPT_BUDGET,
-                    &DEFAULT_COUNTER,
-                    judge.as_deref(),
-                )?;
-                if !start.is_empty() && !start.ends_with('\n') {
-                    start.push('\n');
-                }
-                let mut text = format!("{start}{}{}", missed.unwrap_or_default(), ctx.text);
-                judged = Some(JudgeRun::of(&ctx, judge.is_some()));
-                if let Some(why) = &ctx.judge_declined {
-                    eprintln!("nomd: {why}, so it went without it and nothing was left out");
-                }
-                // The judge failed: the conversation is told once, and the
-                // failure is recorded (#291).
-                if let Some(e) = &ctx.judge_error {
-                    eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
-                    if !store.text_given(Piece::JudgeFailed)? {
-                        let line = judge_failed(e);
-                        store.record_text(
-                            "prompt",
-                            Piece::JudgeFailed,
-                            None,
-                            &line,
-                            &DEFAULT_COUNTER,
-                        )?;
-                        text.push_str(&line);
-                    }
-                }
-                Ok(context_output(event, &text))
-            }
-            Event::Stop => {
-                if store.attach_session(session)?.is_none() {
-                    return Ok(None);
-                }
-                commits = note(&mut store, None, false)?.0;
-                // What the turn left waiting on the owner (#554): shown to
-                // them, without holding the turn.
-                let asked = owner_notice(&store.asked_since_stop()?);
-                if input.stop_hook_active || !store.needs_handoff()? {
-                    // The turn ends. Asking for the handoff keeps it open: the
-                    // agent goes on, and the Stop hook runs again.
-                    store.set_turn_open(false)?;
-                    break 'hook Ok(asked.map(|m| json!({ "systemMessage": m }).to_string()));
-                }
-                store.record_text(
-                    "stop",
-                    Piece::Stop,
-                    Some("Stop"),
-                    STOP_REASON,
-                    &DEFAULT_COUNTER,
-                )?;
-                let mut out = harness.keep_turn_open(STOP_REASON);
-                if let Some(m) = asked {
-                    out["systemMessage"] = json!(m);
-                }
-                Ok(Some(out.to_string()))
-            }
-            Event::PreCompact => {
-                if store.attach_session(session)?.is_none() {
-                    return Ok(None);
-                }
-                // Manual between turns, automatic in the middle of one.
-                commits = note(&mut store, None, true)?.0;
-                let Some(text) = store.compact_instructions()? else {
-                    break 'hook Ok(None);
-                };
-                // Plain stdout: Claude Code adds it to the summary's
-                // instructions.
-                store.record_text(
-                    "compact",
-                    Piece::Compact,
-                    Some("PreCompact"),
-                    &text,
-                    &DEFAULT_COUNTER,
-                )?;
-                Ok(Some(text.trim_end().to_owned()))
-            }
-            Event::PreToolUse => unreachable!("handled before the database is opened"),
-            Event::SubagentStart => {
-                if store.attach_session(session)?.is_none() {
-                    return Ok(None);
-                }
-                store.set_agent(input.agent_id.clone());
-                args.clone_from(&input.agent_type);
-                // An OpenCode subagent is a session of its own there, whose
-                // id is all its MCP calls and its shell have: recorded as
-                // the origin of its calls, in the folder it works in (#651).
-                if let Some(agent) = input
-                    .agent_id
-                    .as_deref()
-                    .filter(|_| harness == Harness::OpenCode)
-                {
-                    store.record_call(
-                        agent,
-                        Some(agent),
-                        input.agent_type.as_deref(),
-                        Some(&cwd.to_string_lossy()),
-                    )?;
-                }
-                let guide = subagent_guide(&store)?;
-                store.record_text(
-                    "start",
-                    Piece::Guide,
-                    Some("SubagentStart"),
-                    &guide,
-                    &DEFAULT_COUNTER,
-                )?;
-                Ok(context_output(event, &guide))
-            }
-            Event::SubagentStop => {
-                if store.attach_session(session)?.is_none() {
-                    return Ok(None);
-                }
-                if let Some(agent) = &input.agent_id {
-                    store.end_agent(agent)?;
-                }
-                store.set_agent(input.agent_id.clone());
-                args.clone_from(&input.agent_type);
-                Ok(None)
-            }
-            Event::SessionEnd => {
-                if let Some(id) = store.attach_session(session)? {
-                    commits = note(&mut store, None, true)?.0;
-                    store.set_turn_open(false)?;
-                    // Kept as the hooks' end: an MCP server that found the
-                    // session open an instant before does not reopen it
-                    // (review of 650dd97, #644).
-                    store.end_session_by_hook(git::head_commit(&cwd).as_deref())?;
-                    if store.sessions_to_summarize()?.contains(&id) {
-                        crate::summary::spawn(&path, &[id]);
-                    }
-                }
-                Ok(None)
-            }
-            // Taken on opening the database, by its mark, or here when the
-            // mark could not be made.
-            Event::PostCompact => {
-                if store.attach_session(session)?.is_none() {
-                    return Ok(None);
-                }
-                if let Some(token) = &compaction {
-                    store.take_compaction(session, token)?;
-                }
-                Ok(None)
-            }
-        }
+    let out = match event {
+        Event::SessionStart => run.session_start(pending.start.as_ref())?,
+        Event::Prompt => run.message()?,
+        Event::Stop => run.stop()?,
+        Event::PreCompact => run.pre_compact()?,
+        Event::PreToolUse => unreachable!("handled before the database is opened"),
+        Event::SubagentStart => run.subagent_start()?,
+        Event::SubagentStop => run.subagent_stop()?,
+        Event::SessionEnd => run.session_end()?,
+        Event::PostCompact => run.post_compact()?,
     };
-    let mut call = NewCall::new(CallVia::Hook, &name);
-    call.args = args.as_deref();
-    call.commits = commits.as_deref();
-    call.judge = judged.as_ref();
-    if let Err(e) = store.log_call(&mark, &call) {
-        eprintln!("nomd: recording the hook in the session's log: {e}");
-    }
+    run.log(&mark);
     // Last (#706): they would take the processor, and the database's lock,
     // from the rest of this start.
-    if matches!(event, Event::SessionStart) {
-        crate::upkeep::spawn(&mut store, &path, &cwd);
+    if event == Event::SessionStart {
+        crate::upkeep::spawn(&mut run.store, &run.db, &run.dir);
     }
-    if told && out.is_ok() {
-        pending.told = Some(store);
+    if run.missed_start {
+        pending.missed_start = Some(run.store);
     }
-    out
+    Ok(out)
 }
 
 /// How the messages Claude Code writes into the conversation by itself
