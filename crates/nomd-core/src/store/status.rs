@@ -7,11 +7,10 @@ use super::claims::{refuse_ended_holder, refuse_held_elsewhere};
 use super::items::{check_priority, clean_opt, get_item};
 use super::links::{links_between, refuse_reopening_replaced, replacing_links};
 use super::review::{
-    CHANGED_WHILE_READ, ReturnPriority, priority_kept_why, return_without_reason, returned_to,
-    review_kinds, submission, submitter,
+    CHANGED_WHILE_READ, ReturnPriority, priority_kept_why, return_without_reason, review_kinds,
 };
 use super::{NOW, Store, Writer, flag};
-use crate::model::{Choice, Kind, LinkKind, PriorityBy, ReturnedPriority, Status};
+use crate::model::{Choice, Item, Kind, LinkKind, PriorityBy, ReturnedPriority, Status};
 use crate::search::search_body;
 use crate::{Error, Result, db, secrets, text};
 
@@ -344,120 +343,10 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// [`Store::change_status`] in the write's transaction: the item is
-    /// read under its lock, as the write finds it.
-    pub(crate) fn change_status(
-        &self,
-        id: i64,
-        status: Status,
-        ch: StatusChange<'_>,
-    ) -> Result<(Status, ReturnedPriority)> {
-        let w = self;
-        let reason = clean_opt(ch.reason);
-        secrets::refuse_opt("the reason", reason)?;
-        let cur = get_item(w.conn, id)?;
-        // Out of review, back to the work: the reason is what the
-        // review found missing (#553), kept apart from a wait's.
-        let returning =
-            cur.status == Status::Review && matches!(status, Status::InProgress | Status::Open);
-        // The priority of what is left goes with a return (#659), read
-        // here, under the write lock: the item may have left review.
-        match &ch.priority {
-            Some(ReturnPriority::Given(_)) if !returning => {
-                return Err(Error::invalid(format!(
-                    "#{id} is {}, not in review: a priority goes with a status change only \
-                     returning work from review (in_progress or open, with what is missing in \
-                     reason); to change it otherwise, update_item with priority (nomd update \
-                     {id} --priority N)",
-                    cur.status
-                )));
-            }
-            // Checked in review, it left review meanwhile (#691): while
-            // Jev read it, or before the write.
-            Some(p) if !returning => {
-                let when = match p {
-                    ReturnPriority::Judged(_) => {
-                        "while the judge read it for the priority of what is left"
-                    }
-                    _ => "before the return was written",
-                };
-                return Err(Error::invalid(format!(
-                    "#{id} is {} now, not in review: it left review {when}; nothing changed",
-                    cur.status
-                )));
-            }
-            _ => {}
-        }
-        // In review again, but not in the submission the return was
-        // checked on (#691): returned by someone else and submitted again
-        // while the judge read it.
-        if let Some(checked) = ch.submission
-            && returning
-            && submission(w.conn, id)? != checked
-        {
-            return Err(Error::invalid(format!(
-                "#{id} left review and was submitted again after this return was checked (while \
-                 the judge read it for the priority of what is left): what this review found \
-                 missing is of the submission before; nothing changed. Review the new one, and \
-                 return it if something is still missing"
-            )));
-        }
-        // Checked as no return, it is one now (#691): submitted after the
-        // check, it would go back without the judge.
-        if ch.not_returning && returning {
-            return Err(Error::invalid(format!(
-                "#{id} was submitted for review after this change was checked: it would return \
-                 it from review without the judge's pick for the priority of what is left; \
-                 nothing changed. Try again: returning it from review takes what the review \
-                 found missing in reason"
-            )));
-        }
-        let wait = match (status.has_reason(), reason) {
-            (true, Some(r)) => Some(r),
-            (true, None) if status == Status::Blocked => {
-                return Err(Error::invalid(
-                    "status blocked requires a reason (what it is waiting on); \
-                     blocking by another item is a `blocks` link",
-                ));
-            }
-            (true, None) => {
-                return Err(Error::invalid(
-                    "status awaiting_owner requires a reason: the question for the owner, \
-                     in one line (the alternatives go in choices)",
-                ));
-            }
-            (false, None) => None,
-            (false, Some(_)) if returning || status == Status::Discarded => None,
-            (false, Some(_)) => {
-                return Err(Error::invalid(
-                    "a reason is only accepted with status blocked, awaiting_owner or \
-                     discarded, or to return work from review to in_progress or open",
-                ));
-            }
-        };
-        // A reason out of place is told as such, line break or not.
-        if let Some(r) = reason {
-            check_reason(r)?;
-        }
-        if returning && reason.is_none() {
-            return Err(return_without_reason(id));
-        }
-        let choices = if status == Status::AwaitingOwner {
-            ch.choices.clone()
-        } else {
-            None
-        };
-        let stored_choices = Choice::stored(&cur.choices);
-        if cur.status == status
-            && cur.blocked_reason.as_deref() == wait
-            && stored_choices == choices
-            && ch.body.is_none()
-            && (status != Status::Discarded
-                || reason.is_none()
-                || cur.review_note.as_deref() == reason)
-        {
-            return Err(Error::invalid(format!("item {id} is already {status}")));
-        }
+    /// Refuses to move `cur` to `status` when what it is, or the status it
+    /// is in, does not allow it.
+    fn check_move(&self, cur: &Item, status: Status) -> Result<()> {
+        let id = cur.id;
         // Knowledge holds or not (audit of 10/12/2026): never worked on.
         if !cur.kind.is_work() && !matches!(status, Status::Open | Status::Discarded) {
             return Err(Error::invalid(format!(
@@ -467,7 +356,7 @@ impl Writer<'_> {
             )));
         }
         if cur.status.is_closed() && !status.is_closed() {
-            refuse_reopening_replaced(id, &replacing_links(w.conn, id)?)?;
+            refuse_reopening_replaced(id, &replacing_links(self.conn, id)?)?;
         }
         // Out of review: approved, returned, put to the owner or
         // discarded (#553).
@@ -487,25 +376,51 @@ impl Writer<'_> {
                  the owner (awaiting_owner) or discard it"
             )));
         }
-        // Returned with in_progress, work goes back to the main
-        // conversation that submitted it while that one is open;
-        // otherwise (a subagent's work, #625), when it waits on another
-        // item, and whenever it is returned with open, to open.
-        let mut status = status;
-        let mut claim = ch.claim.clone();
-        if returning {
-            let back = submitter(w.conn, id)?
-                .and_then(|s| returned_to(w.conn, &s).transpose())
-                .transpose()?;
-            match back {
-                Some(holder)
-                    if status == Status::InProgress && waiting_reason(w.conn, id)?.is_none() =>
-                {
-                    claim = ClaimTo::To(holder);
-                }
-                _ => status = Status::Open,
-            }
+        Ok(())
+    }
+
+    /// [`Store::change_status`] in the write's transaction: the item is
+    /// read under its lock, as the write finds it. Of several refusals, the
+    /// first in the order here is the one told.
+    pub(crate) fn change_status(
+        &self,
+        id: i64,
+        status: Status,
+        ch: StatusChange<'_>,
+    ) -> Result<(Status, ReturnedPriority)> {
+        let w = self;
+        let reason = clean_opt(ch.reason);
+        secrets::refuse_opt("the reason", reason)?;
+        let cur = get_item(w.conn, id)?;
+        // Out of review, back to the work: the reason is what the
+        // review found missing (#553), kept apart from a wait's.
+        let returning =
+            cur.status == Status::Review && matches!(status, Status::InProgress | Status::Open);
+        self.check_return(&cur, &ch, returning)?;
+        let wait = wait_of(id, status, reason, returning)?;
+        let choices = if status == Status::AwaitingOwner {
+            ch.choices
+        } else {
+            None
+        };
+        let stored_choices = Choice::stored(&cur.choices);
+        if cur.status == status
+            && cur.blocked_reason.as_deref() == wait
+            && stored_choices == choices
+            && ch.body.is_none()
+            && (status != Status::Discarded
+                || reason.is_none()
+                || cur.review_note.as_deref() == reason)
+        {
+            return Err(Error::invalid(format!("item {id} is already {status}")));
         }
+        self.check_move(&cur, status)?;
+        // From here on, the status the item is left in.
+        let (status, claim) = if returning {
+            self.lands(id, status, ch.claim)?
+        } else {
+            (status, ch.claim)
+        };
         if status == Status::InProgress && cur.status != Status::InProgress {
             refuse_waiting(w.conn, id)?;
         }
@@ -708,6 +623,43 @@ impl Writer<'_> {
             },
         ))
     }
+}
+
+/// What goes in `blocked_reason` with `status`: what the item waits on, or
+/// the question for the owner. Refuses a reason that is missing, out of
+/// place or of more than one line.
+fn wait_of(id: i64, status: Status, reason: Option<&str>, returning: bool) -> Result<Option<&str>> {
+    let wait = match (status.has_reason(), reason) {
+        (true, Some(r)) => Some(r),
+        (true, None) if status == Status::Blocked => {
+            return Err(Error::invalid(
+                "status blocked requires a reason (what it is waiting on); \
+                 blocking by another item is a `blocks` link",
+            ));
+        }
+        (true, None) => {
+            return Err(Error::invalid(
+                "status awaiting_owner requires a reason: the question for the owner, \
+                 in one line (the alternatives go in choices)",
+            ));
+        }
+        (false, None) => None,
+        (false, Some(_)) if returning || status == Status::Discarded => None,
+        (false, Some(_)) => {
+            return Err(Error::invalid(
+                "a reason is only accepted with status blocked, awaiting_owner or \
+                 discarded, or to return work from review to in_progress or open",
+            ));
+        }
+    };
+    // A reason out of place is told as such, line break or not.
+    if let Some(r) = reason {
+        check_reason(r)?;
+    }
+    if returning && reason.is_none() {
+        return Err(return_without_reason(id));
+    }
+    Ok(wait)
 }
 
 /// What goes with a change of status, written with it

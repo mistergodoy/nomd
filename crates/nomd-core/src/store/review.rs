@@ -9,7 +9,9 @@ use super::claims::{
 use super::items::{ITEM_COLUMNS, check_priority, clean_opt, get_item, item_from_row};
 use super::lists::{ORDER, in_topics, with_topics};
 use super::sessions::session_open;
-use super::status::{ClaimTo, Kept, StatusChange, check_reason, checked_notes, kept_resolution};
+use super::status::{
+    ClaimTo, Kept, StatusChange, check_reason, checked_notes, kept_resolution, waiting_reason,
+};
 use super::{NOW, Store, Writer};
 use crate::model::{Event, Item, Kind, PriorityBy, ReturnedPriority, Status};
 use crate::text::ids;
@@ -487,6 +489,93 @@ impl Writer<'_> {
     }
 }
 
+impl Writer<'_> {
+    /// Refuses a change of status whose `ch` says of a return from review
+    /// what is not so of `cur`, read under the write lock: the item may have
+    /// left review, or been submitted (again), since the change was checked.
+    pub(super) fn check_return(
+        &self,
+        cur: &Item,
+        ch: &StatusChange<'_>,
+        returning: bool,
+    ) -> Result<()> {
+        let id = cur.id;
+        if !returning {
+            // The priority of what is left goes with a return (#659).
+            let when = match &ch.priority {
+                None => return Ok(()),
+                Some(ReturnPriority::Given(_)) => {
+                    return Err(Error::invalid(format!(
+                        "#{id} is {}, not in review: a priority goes with a status change only \
+                         returning work from review (in_progress or open, with what is missing \
+                         in reason); to change it otherwise, update_item with priority (nomd \
+                         update {id} --priority N)",
+                        cur.status
+                    )));
+                }
+                // Checked in review, it left review meanwhile (#691): while
+                // Jev read it, or before the write.
+                Some(ReturnPriority::Judged(_)) => {
+                    "while the judge read it for the priority of what is left"
+                }
+                Some(ReturnPriority::Kept(_)) => "before the return was written",
+            };
+            return Err(Error::invalid(format!(
+                "#{id} is {} now, not in review: it left review {when}; nothing changed",
+                cur.status
+            )));
+        }
+        // In review again, but not in the submission the return was checked
+        // on (#691): returned by someone else and submitted again while the
+        // judge read it.
+        if let Some(checked) = ch.submission
+            && submission(self.conn, id)? != checked
+        {
+            return Err(Error::invalid(format!(
+                "#{id} left review and was submitted again after this return was checked (while \
+                 the judge read it for the priority of what is left): what this review found \
+                 missing is of the submission before; nothing changed. Review the new one, and \
+                 return it if something is still missing"
+            )));
+        }
+        // Checked as no return, it is one now (#691): submitted after the
+        // check, it would go back without the judge.
+        if ch.not_returning {
+            return Err(Error::invalid(format!(
+                "#{id} was submitted for review after this change was checked: it would return \
+                 it from review without the judge's pick for the priority of what is left; \
+                 nothing changed. Try again: returning it from review takes what the review \
+                 found missing in reason"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The status item `id`, returned from review with `status`, is left
+    /// in, and where its claim goes. Returned with in_progress, work goes
+    /// back to the main conversation that submitted it while that one is
+    /// open; otherwise (a subagent's work, #625), when it waits on another
+    /// item, and whenever it is returned with open, to open.
+    pub(super) fn lands(
+        &self,
+        id: i64,
+        status: Status,
+        claim: ClaimTo,
+    ) -> Result<(Status, ClaimTo)> {
+        let back = submitter(self.conn, id)?
+            .and_then(|s| returned_to(self.conn, &s).transpose())
+            .transpose()?;
+        match back {
+            Some(holder)
+                if status == Status::InProgress && waiting_reason(self.conn, id)?.is_none() =>
+            {
+                Ok((status, ClaimTo::To(holder)))
+            }
+            _ => Ok((Status::Open, claim)),
+        }
+    }
+}
+
 /// The message refusing a return from review without what is missing.
 pub(super) fn return_without_reason(id: i64) -> Error {
     Error::invalid(format!(
@@ -583,7 +672,7 @@ pub const CHANGED_WHILE_READ: &str =
 /// its last change of status, the one that put it in review while it is
 /// there; 0 with none. Any status change makes another: returned and
 /// submitted again, the same text and priority are another submission.
-pub(super) fn submission(conn: &Connection, id: i64) -> Result<i64> {
+fn submission(conn: &Connection, id: i64) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT COALESCE(MAX(id), 0) FROM events
           WHERE target_type = 'item' AND target_id = ?1 AND field = 'status'",
@@ -608,7 +697,7 @@ pub(super) fn priority_kept_why(why: &str) -> Option<String> {
 /// Who put item `id` in review the last time (#553): the conversation's
 /// claim holder, `None` for a person (no session) or work never
 /// submitted. A change a branch discard reverted does not count.
-pub(super) fn submitter(conn: &Connection, id: i64) -> Result<Option<String>> {
+fn submitter(conn: &Connection, id: i64) -> Result<Option<String>> {
     let found: Option<(Option<i64>, Option<String>)> = conn
         .query_row(
             "SELECT session_id, agent FROM events
@@ -634,7 +723,7 @@ fn submitted_by(conn: &Connection, id: i64, by: &str) -> Result<bool> {
 /// the to-do list instead (#625, the owner's choice): its subagent is over,
 /// and the main conversation that ran it takes work from the list (start
 /// without an id), never what it holds in progress.
-pub(super) fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<String>> {
+fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<String>> {
     if submitter.contains('/') {
         return Ok(None);
     }
