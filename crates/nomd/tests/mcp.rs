@@ -2194,6 +2194,142 @@ fn create_item_points_out_what_a_decision_contradicts() {
     );
 }
 
+/// #515: what an edited decision, a new note and a new rule contradict is
+/// asked and told as a new decision's is; an update that leaves a
+/// decision's text as it was, or changes another kind, asks nothing, and a
+/// rule with a secret does not leave the machine.
+#[test]
+fn an_edited_decision_a_note_and_a_rule_are_asked_what_they_contradict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    {
+        let mut s = Store::open(&db, Actor::default()).unwrap();
+        for (kind, title) in [
+            (
+                nomd_core::Kind::Decision,
+                "Uploads retry 503 errors three times",
+            ),
+            (
+                nomd_core::Kind::Decision,
+                "Uploads log 503 errors to the console",
+            ),
+            (nomd_core::Kind::Task, "Measure the 503 errors of uploads"),
+        ] {
+            s.create_item(nomd_core::NewItem::new(kind, title)).unwrap();
+        }
+        s.create_rule("project", "Uploads that get 503 errors are retried", true)
+            .unwrap();
+    }
+    let (url, got) = serve_recorded(
+        r##"{"answers": {"same": {"type": "choice", "choice": "none", "probabilities": {"none": 1.0}},
+            "related_1": {"noul": 0.1}, "related_2": {"noul": 0.1}, "related_3": {"noul": 0.1},
+            "conflict_1": {"noul": 0.97}, "conflict_2": {"noul": 0.2},
+            "conflict_r1": {"noul": 0.93}}}"##,
+    );
+    let mut c = Client::spawn_with(
+        &db,
+        None,
+        &[
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", &url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ],
+    );
+    c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "nomd-test", "version": "0"}
+        }),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let asked = || std::mem::take(&mut *got.lock().unwrap());
+
+    // The decision edited, itself left out, and nothing else asked.
+    let out = c.ok(
+        "update_item",
+        json!({"id": 2, "body": "Uploads that get 503 errors are never retried."}),
+    );
+    assert!(
+        out.starts_with(
+            "updated #2\nnote: Jev reads decision #2 as diverging from or contradicting #1 (0.97) \
+             decision: Uploads retry 503 errors three times."
+        ),
+        "{out}"
+    );
+    assert!(out.contains("contradicting rule R1 (0.93)"), "{out}");
+    let reqs = asked();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    let req: Value = serde_json::from_str(&reqs[0]).unwrap();
+    let mut keys: Vec<&String> = req["questions"].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["conflict_1", "conflict_r1"]);
+    assert_eq!(
+        req["state"]["new_item"]["body"],
+        "Uploads that get 503 errors are never retried."
+    );
+
+    // The same text, another field, another kind: nothing asked.
+    c.ok(
+        "update_item",
+        json!({"id": 2, "body": "Uploads that get 503 errors are never retried.\n", "priority": 1}),
+    );
+    c.ok("update_item", json!({"id": 2, "priority": 3}));
+    c.ok(
+        "update_item",
+        json!({"id": 3, "body": "Uploads that get 503 errors are never retried."}),
+    );
+    assert!(asked().is_empty());
+
+    // A note, in the request of its creation.
+    let out = c.ok(
+        "create_item",
+        json!({"kind": "note", "title": "Uploads that got 503 errors were not retried"}),
+    );
+    assert!(
+        out.contains("note: Jev reads note #4 as diverging from or contradicting #1 (0.97)"),
+        "{out}"
+    );
+    assert!(out.contains("if #1 no longer holds, correct it"), "{out}");
+    assert!(
+        asked()
+            .iter()
+            .any(|r| r.contains("Does the new note diverge from or contradict #1?"))
+    );
+
+    // A rule: against decisions and rules.
+    let err = c.refused(
+        "create_rule",
+        json!({"text": "Uploads with 503 errors: password=hunter22"}),
+    );
+    assert!(!err.contains("hunter22"), "{err}");
+    assert!(asked().is_empty());
+    let out = c.ok(
+        "create_rule",
+        json!({"text": "Uploads never retry 503 errors"}),
+    );
+    assert!(
+        out.starts_with(
+            "created rule R2\nnote: Jev reads rule R2 as diverging from or contradicting #1 (0.97)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("if R2 replaces R1, deactivate R1 (set_rule_active)"),
+        "{out}"
+    );
+    let reqs = asked();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    let req: Value = serde_json::from_str(&reqs[0]).unwrap();
+    assert_eq!(req["state"]["new_rule"], "Uploads never retry 503 errors");
+    assert!(
+        req["questions"].get("conflict_4").is_none(),
+        "a note: {req}"
+    );
+    c.close();
+}
+
 /// #668: the objective is set with set_objective and comes below the
 /// brief in todo; a decision Jev reads as diverging from it is created
 /// with a question to the owner (a task awaiting_owner, linked to it), and

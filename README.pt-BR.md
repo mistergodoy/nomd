@@ -514,11 +514,16 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
     `NOMD_RELEVANCE=off` desliga.
   - Num item novo: o título e o corpo inteiro dele, os nomes e as descrições
     dos assuntos do projeto, e o título e os primeiros 1.500 caracteres de até
-    11 itens próximos. Numa decisão, também até 6 decisões e notas, do mesmo
-    jeito, os primeiros 1.500 caracteres de até 3 regras e o objetivo inteiro
-    (um item que vira decisão vai só com o objetivo). `NOMD_KIND_JUDGE=off`
-    desliga tudo isso: a segunda opinião, a checagem de itens repetidos, as
-    ligações sugeridas, as contradições e a leitura do Jev contra o objetivo.
+    11 itens próximos. Numa decisão ou nota, também até 6 decisões e notas,
+    do mesmo jeito, e os primeiros 1.500 caracteres de até 3 regras; numa
+    decisão, também o objetivo inteiro (um item que vira decisão vai só com
+    o objetivo). `NOMD_KIND_JUDGE=off` desliga tudo isso: a segunda opinião,
+    a checagem de itens repetidos, as ligações sugeridas, as contradições e a
+    leitura do Jev contra o objetivo.
+  - Numa decisão que muda de título ou corpo: o título e o corpo inteiro
+    dela, com essas decisões, notas e regras. Numa regra nova: o texto dela,
+    com até 6 decisões e 6 regras, cortadas do mesmo jeito. O mesmo
+    `NOMD_KIND_JUDGE=off`.
   - Num trabalho devolvido da revisão: o título e o corpo inteiro do item, o
     que foi enviado e o que a revisão achou faltando. O mesmo
     `NOMD_KIND_JUDGE=off`.
@@ -600,7 +605,15 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   (uma decisão, uma nota ou uma regra) a nomearam a partir de 0,81 em duas
   execuções; 15 escritas para concordar com uma nunca passaram de 0,61; as 82
   decisões vivas, cada uma contra as suas candidatas, deram duas notas, uma
-  delas uma divergência real entre duas decisões.
+  delas uma divergência real entre duas decisões. De uma nota nova se
+  pergunta o mesmo, na requisição da criação; de um título ou corpo editado
+  de uma decisão (`nomd update`, `update_item`) e de uma regra nova (`nomd
+  rule add`, `create_rule`, contra decisões e até 6 regras), numa requisição
+  própria. São gravados assim mesmo, também quando o Jev falha, o que a
+  resposta diz. De 12 notas e 12 regras escritas para contradizer algo já
+  gravado, 11 de cada o nomearam; 24 escritas para concordar nunca passaram
+  de 0,27. De 10 edições que contradizem outro item, 9 o nomearam com o corpo
+  reescrito, e 6 ou 7 com a mudança só posta em cima do corpo antigo.
 - **O objetivo**: quando o projeto tem um (`nomd objective --set`, aonde quer
   chegar, nas suas palavras), a mesma requisição o manda inteiro também com
   uma decisão nova e pergunta se a decisão diverge dele. Aqui quem decide é

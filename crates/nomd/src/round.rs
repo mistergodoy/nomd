@@ -901,6 +901,9 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                 );
                 let asked = similar::Created { id: p.item, asked };
                 out!("{}", asked.objective_note(Via::Cli));
+                // What a decision or a note contradicts, asked in the same
+                // request (#494, #515): the links leave it out.
+                out!("{}", found.conflicts(p.item, Via::Cli));
                 out!("{}", found.links(p.item, Via::Cli));
                 siblings.push(p.item);
                 made += 1;

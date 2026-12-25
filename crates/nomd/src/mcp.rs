@@ -997,12 +997,15 @@ pub fn before_text(i: &nomd_core::Item) -> String {
 /// body cites with no link (#239). An item made a decision is checked
 /// against the project objective as a new one is (#668, review of
 /// aff91a9): `check` is what [`crate::similar::retype_check`] made of it,
-/// `own` the agent's reading ([`crate::similar::retype`]).
+/// `own` the agent's reading ([`crate::similar::retype`]). `edit` is what
+/// the judge read of a decision whose title or body the patch changes
+/// (#515, [`crate::similar::edited`]): what it contradicts comes in a note.
 pub fn update(
     s: &mut Store,
     id: i64,
     patch: ItemPatch,
     check: Option<&crate::similar::Retype>,
+    edit: Option<&crate::similar::Contradicted>,
     own: Option<&crate::similar::AgentReading>,
     via: Via,
 ) -> nomd_core::Result<String> {
@@ -1026,11 +1029,17 @@ pub fn update(
     // A text that now cites #N with no link (#239).
     let note = if text_changed {
         let after = format!("{}\n{}", new.title, new.body.as_deref().unwrap_or_default());
-        crate::similar::citation_note(id, &s.unlinked_citations(id, &after, &before)?, &[], via)
+        let named = edit
+            .map(crate::similar::Contradicted::named)
+            .unwrap_or_default();
+        crate::similar::citation_note(id, &s.unlinked_citations(id, &after, &before)?, &named, via)
     } else {
         String::new()
     };
-    Ok(format!("{head}\n{unchecked}{asked}{note}")
+    let conflicts = edit
+        .map(|e| e.notes(id, (&new.title, new.body.as_deref()), via))
+        .unwrap_or_default();
+    Ok(format!("{head}\n{unchecked}{asked}{conflicts}{note}")
         .trim_end()
         .to_owned())
 }
@@ -1928,7 +1937,7 @@ pub struct SetRuleActive {
 #[tool_router]
 impl Nomd {
     #[tool(
-        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer shows that one, with the start of its body (not_same_as overrides, after comparing the two). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges), with objective_version: the version of the objective you read.",
+        description = "Create an item: task, debt (tech debt), decision, note or bug. Search first: an item of the same kind already about the subject is complemented (update_item), not recorded twice. A judge checks it: when it reads the item as the same thing as one already recorded, it is not created and the answer shows that one, with the start of its body (not_same_as overrides, after comparing the two). After creating, it may read it otherwise and say so in a note: another kind, another item inside it (a decision in a task, a bug in a note) to record apart, its main topic missing from tags, or items it bears on or cites as #N with no link, with the link to make; a decision or a note also gets the decisions, notes and rules it diverges from or contradicts, with what to do. The agent decides; but a decision read as diverging from the project objective goes to the owner, as a task awaiting_owner. With no judge, a decision while the project has an objective takes your own reading of it in objective (agrees or diverges), with objective_version: the version of the objective you read.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2090,7 +2099,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version and item_version (the version of the item's title and body you read, which the refusal shows).",
+        description = "Change fields of an item (due date and period included), add or remove file references, add or remove tags; or mark a recurring item reviewed, which moves its due date on (the other fields given, such as the body with what the review found, go in the same write). A title or body that now cites #N with no link gets the link suggested, and a decision whose title or body changes gets the decisions, notes and rules it now diverges from or contradicts, as a new one does. An item made a decision is checked against the project objective as a new decision is: read as diverging, it goes to the owner as a task awaiting_owner; with no judge, it takes your own reading in objective (agrees or diverges), with objective_version and item_version (the version of the item's title and body you read, which the refusal shows).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2138,15 +2147,29 @@ impl Nomd {
         // An item made a decision is checked against the objective as a
         // new one is (#668, review of aff91a9): what the check reads under
         // the lock, the judge outside it.
-        let retyped = self.with(false, |s| {
+        // And an edited decision is asked what it contradicts (#515).
+        let (retyped, edited) = self.with(false, |s| {
             s.place_files(p.id, &mut patch, &self.root_for(s), None)?;
-            crate::similar::retyped(s, p.id, &patch)
+            Ok((
+                crate::similar::retyped(s, p.id, &patch)?,
+                crate::similar::edited(s, p.id, &patch)?,
+            ))
         })?;
+        let judge = crate::similar::from_env();
         let check = retyped
-            .map(|r| crate::similar::retype_check(crate::similar::from_env().as_deref(), r))
+            .map(|r| crate::similar::retype_check(judge.as_deref(), r))
             .transpose()?;
+        let edit = edited.map(|e| e.read(judge.as_deref()));
         self.with(true, |s| {
-            update(s, p.id, patch, check.as_ref(), own.as_ref(), Via::Mcp)
+            update(
+                s,
+                p.id,
+                patch,
+                check.as_ref(),
+                edit.as_ref(),
+                own.as_ref(),
+                Via::Mcp,
+            )
         })
     }
 
@@ -2906,7 +2929,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Create a rule: a standing instruction for future sessions. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers, also for the hook when_command installs).",
+        description = "Create a rule: a standing instruction for future sessions. A judge names the decisions and rules it diverges from or contradicts, with what to do; you decide. when / when_command: the words of the owner's message or the shell commands that bring it at the right moment (see set_rule_triggers, also for the hook when_command installs).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2916,9 +2939,21 @@ impl Nomd {
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
         let triggers = rule_triggers(&p.when, &p.when_command);
+        // Asked what it contradicts before it is written (#515), its text
+        // checked first: a secret is refused before it leaves the machine.
+        let asked = self.with(false, |s| {
+            s.check_new_rule(&scope, &p.text, &triggers)?;
+            crate::similar::new_rule(s, &p.text)
+        })?;
+        let read = asked.read(crate::similar::from_env().as_deref());
         let (text, root) = self.with(true, |s| {
             let id = s.create_rule_with(&scope, &p.text, p.always, &triggers)?;
-            let text = with_words_note(s, id, format!("created rule R{id}"))?;
+            let notes = read.notes(id, (&p.text, None), Via::Mcp);
+            let text = with_words_note(
+                s,
+                id,
+                format!("created rule R{id}\n{notes}").trim_end().to_owned(),
+            )?;
             Ok((text, self.root_for(s)))
         })?;
         Ok(self.with_hook_note(text, &root, &triggers))

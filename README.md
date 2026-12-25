@@ -494,12 +494,16 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
     place of the message. `NOMD_RELEVANCE=off` turns it off.
   - On a new item: its title and whole body, the names and descriptions of
     the project's topics, and the title and first 1,500 characters of up to
-    11 items close to it. For a decision, also up to 6 decisions and notes,
-    the same way, the first 1,500 characters of up to 3 rules, and the whole
-    objective (an item made a decision goes with the objective alone).
-    `NOMD_KIND_JUDGE=off` turns all of it off: the second opinion, the check
-    for repeated items, the suggested links, the contradictions and Jev's
-    reading against the objective.
+    11 items close to it. For a decision or a note, also up to 6 decisions
+    and notes, the same way, and the first 1,500 characters of up to 3
+    rules; for a decision, the whole objective too (an item made a decision
+    goes with the objective alone). `NOMD_KIND_JUDGE=off` turns all of it
+    off: the second opinion, the check for repeated items, the suggested
+    links, the contradictions and Jev's reading against the objective.
+  - On a decision whose title or body changes: its title and whole body,
+    with those decisions, notes and rules. On a new rule: its text, with up
+    to 6 decisions and 6 rules, cut the same way. The same
+    `NOMD_KIND_JUDGE=off`.
   - On work returned from review: the item's title and whole body, what was
     submitted and what the review found missing. The same
     `NOMD_KIND_JUDGE=off`.
@@ -582,7 +586,15 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   contradict one already recorded (a decision, a note or a rule) named it
   from 0.81 in two runs; 15 written to agree with one never passed 0.61;
   the 82 live decisions, each against its candidates, got two notes, one
-  of them a real divergence between two decisions.
+  of them a real divergence between two decisions. A new note is asked the
+  same in the request of its creation; an edited title or body of a
+  decision (`nomd update`, `update_item`) and a new rule (`nomd rule add`,
+  `create_rule`, against decisions and up to 6 rules) in a request of their
+  own. They are written all the same, and so they are when Jev fails, which
+  the answer says. Of 12 notes and 12 rules written to contradict something
+  recorded, 11 of each named it; 24 written to agree never passed 0.27. Of
+  10 edits that contradict another item, 9 named it when the body was
+  rewritten, and 6 or 7 when the change only went on top of the old body.
 - **The objective**: when the project has one (`nomd objective --set`,
   where it wants to go, in your words), the same request also sends it
   whole with a new decision and asks whether the decision diverges from

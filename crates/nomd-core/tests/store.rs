@@ -1848,7 +1848,13 @@ fn conflict_candidates_are_live_decisions_notes_and_rules() {
         .unwrap();
     s.set_status(dropped, Status::Discarded, None).unwrap();
     let mut found: Vec<i64> = s
-        .conflict_items("Uploads retry 503 errors once", None, None, 6)
+        .conflict_items(
+            &[Kind::Decision, Kind::Note],
+            "Uploads retry 503 errors once",
+            None,
+            None,
+            6,
+        )
         .unwrap()
         .into_iter()
         .map(|h| h.item.id)
@@ -1857,11 +1863,17 @@ fn conflict_candidates_are_live_decisions_notes_and_rules() {
     assert_eq!(found, [decision, note]);
     let _ = task;
     assert_eq!(
-        s.conflict_items("Uploads retry 503 errors once", None, Some(note), 6)
-            .unwrap()
-            .into_iter()
-            .map(|h| h.item.id)
-            .collect::<Vec<_>>(),
+        s.conflict_items(
+            &[Kind::Decision, Kind::Note],
+            "Uploads retry 503 errors once",
+            None,
+            Some(note),
+            6
+        )
+        .unwrap()
+        .into_iter()
+        .map(|h| h.item.id)
+        .collect::<Vec<_>>(),
         [decision]
     );
 

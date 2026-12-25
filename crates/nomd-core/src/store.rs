@@ -3293,30 +3293,25 @@ impl Store {
         self.alike(&[], true, title, body, exclude, max)
     }
 
-    /// Live decisions and notes whose text is close to `title` and `body`:
-    /// what a new decision may diverge from or contradict (#494). Close in
+    /// Live items of `kinds` whose text is close to `title` and `body`:
+    /// what a new decision or note (decisions and notes) or a new rule
+    /// (decisions) may diverge from or contradict (#494, #515). Close in
     /// words as [`Store::similar_items`]; a judge decides whether one
     /// contradicts it.
     pub fn conflict_items(
         &self,
+        kinds: &[Kind],
         title: &str,
         body: Option<&str>,
         exclude: Option<i64>,
         max: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.alike(
-            &[Kind::Decision, Kind::Note],
-            false,
-            title,
-            body,
-            exclude,
-            max,
-        )
+        self.alike(kinds, false, title, body, exclude, max)
     }
 
     /// Active rules whose text is close to `title` and `body`, most alike
-    /// first, at most `max`: the rules a new decision may contradict
-    /// (#494). A rule shares at least three of the new text's terms, as an
+    /// first, at most `max`: the rules a new decision, note or rule may
+    /// contradict (#494, #515). A rule shares at least three of the new text's terms, as an
     /// item does in [`Store::similar_items`].
     pub fn conflict_rules(&self, title: &str, body: Option<&str>, max: usize) -> Result<Vec<Rule>> {
         let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
@@ -6789,6 +6784,24 @@ impl Store {
         self.create_rule_with(scope, text, always, &[])
     }
 
+    /// What [`Store::create_rule_with`] refuses, checked without writing: an
+    /// empty scope or text, a secret in either, a scope that is not a valid
+    /// glob, a trigger not taken. Run it before the text goes to a judge
+    /// (#515), as [`Store::check_new_item`] is: a secret is refused before
+    /// it leaves the machine. A rule too long for its command trigger is
+    /// refused by the write only.
+    pub fn check_new_rule(&self, scope: &str, text: &str, triggers: &[RuleTrigger]) -> Result<()> {
+        let scope = scope.trim();
+        let text = text.trim();
+        if scope.is_empty() || text.is_empty() {
+            return Err(Error::invalid("rule scope and text are both required"));
+        }
+        secrets::refuse("the rule", text)?;
+        secrets::refuse("the rule's scope", scope)?;
+        check_scope(scope)?;
+        triggers_text(triggers).map(|_| ())
+    }
+
     /// [`Store::create_rule`] with what brings the rule at the right
     /// moment (#202, [`Store::set_rule_triggers`]). A command trigger is
     /// refused on a rule too long to come whole before the command (#251),
@@ -6801,14 +6814,9 @@ impl Store {
         always: bool,
         triggers: &[RuleTrigger],
     ) -> Result<i64> {
+        self.check_new_rule(scope, text, triggers)?;
         let scope = scope.trim();
         let text = text.trim();
-        if scope.is_empty() || text.is_empty() {
-            return Err(Error::invalid("rule scope and text are both required"));
-        }
-        secrets::refuse("the rule", text)?;
-        secrets::refuse("the rule's scope", scope)?;
-        check_scope(scope)?;
         let stored = triggers_text(triggers)?;
         self.write(|w| {
             w.conn.execute(

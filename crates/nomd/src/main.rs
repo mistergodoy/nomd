@@ -169,20 +169,25 @@ enum Command {
     /// The live items of the same kind closest to an item, or to a text,
     /// with how sure Jev is that each is about the same thing (#237), the
     /// items of any kind with how sure it is that each bears on it (#238)
-    /// and, for a decision, the decisions, notes and rules with how sure it
-    /// is that the decision diverges from or contradicts each (#494), and
-    /// how sure it is that it diverges from the project objective (#668):
-    /// what the creation checks. `nomd similar 12`, or `nomd similar --kind
-    /// bug --title "..."`.
+    /// and, for a decision or a note, the decisions, notes and rules with
+    /// how sure it is that it diverges from or contradicts each (#494,
+    /// #515), and, for a decision, how sure it is that it diverges from the
+    /// project objective (#668): what the creation checks. `nomd similar
+    /// 12`, or `nomd similar --kind bug --title "..."`. With `--rule`, the
+    /// decisions and rules a new rule diverges from or contradicts; with an
+    /// id and `--title` or `--body`, what a decision edited so does.
     Similar {
         /// An item already recorded (it is left out of the candidates).
         id: Option<i64>,
         #[arg(short, long, conflicts_with = "id", default_value = "task")]
         kind: Kind,
-        #[arg(short, long, conflicts_with = "id", required_unless_present = "id")]
+        #[arg(short, long, required_unless_present_any = ["id", "rule"])]
         title: Option<String>,
-        #[arg(short, long, conflicts_with = "id")]
+        #[arg(short, long)]
         body: Option<String>,
+        /// The text of a rule not yet recorded.
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["id", "kind", "title", "body"])]
+        rule: Option<String>,
     },
     /// List items (default: not closed, not archived).
     Ls {
@@ -1491,15 +1496,76 @@ fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<(
         version: a.objective_version,
         item: a.item_version,
     });
+    let judge = similar::from_env();
     let check = similar::retyped(store, a.id, &patch)?
-        .map(|r| similar::retype_check(similar::from_env().as_deref(), r))
+        .map(|r| similar::retype_check(judge.as_deref(), r))
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    // An edited decision is asked what it contradicts (#515).
+    let edit = similar::edited(store, a.id, &patch)?.map(|e| e.read(judge.as_deref()));
     outln!(
         "{}",
-        mcp::update(store, a.id, patch, check.as_ref(), own.as_ref(), Via::Cli)?
+        mcp::update(
+            store,
+            a.id,
+            patch,
+            check.as_ref(),
+            edit.as_ref(),
+            own.as_ref(),
+            Via::Cli
+        )?
     );
     Ok(())
+}
+
+/// `nomd similar` of a new rule or an edited decision: what it diverges
+/// from or contradicts, as `rule add` and `update` ask (#515).
+fn similar_contradicted(check: similar::Contradictions) -> Result<()> {
+    let judge = similar::from_env();
+    match check.read(judge.as_deref()).found {
+        Ok(found) => {
+            if found.conflict.is_empty() && found.rule_conflict.is_empty() {
+                outln!("(nothing alike)");
+            }
+            contradicted(&found);
+            if !found.unanswered.is_empty() {
+                outln!("not answered: {}", found.unanswered.join(", "));
+            }
+            Ok(())
+        }
+        Err(why) => bail!(
+            "the check did not run: {}",
+            why.unwrap_or_else(|| "no judge".to_owned())
+        ),
+    }
+}
+
+/// The lines of what was read as contradicted, for `nomd similar`.
+fn contradicted(found: &similar::Found) {
+    let mark = |p: f64| {
+        if p >= similar::CONFLICT_MIN {
+            "  contradicts"
+        } else {
+            ""
+        }
+    };
+    for (i, p) in &found.conflict {
+        outln!(
+            "#{} {p:.2} {}: {}{}",
+            i.id,
+            i.kind,
+            render::one_line(&i.title),
+            mark(*p)
+        );
+    }
+    for (r, p) in &found.rule_conflict {
+        outln!(
+            "R{} {p:.2} rule: {}{}",
+            r.id,
+            similar::rule_start(&r.text),
+            mark(*p)
+        );
+    }
 }
 
 /// The text of a file given for a body (`--body-file`): UTF-8, or UTF-16
@@ -2196,7 +2262,26 @@ fn dispatch(
             kind,
             title,
             body,
+            rule,
         } => {
+            if let Some(text) = rule {
+                store.check_new_rule("project", &text, &[])?;
+                return similar_contradicted(similar::new_rule(store, &text)?);
+            }
+            if let (Some(id), true) = (id, title.is_some() || body.is_some()) {
+                let patch = ItemPatch {
+                    title,
+                    body: body.map(Some),
+                    ..Default::default()
+                };
+                let Some(check) = similar::edited(store, id, &patch)? else {
+                    bail!(
+                        "an id takes --title or --body only for a live decision, with a text \
+                         other than the one it has"
+                    );
+                };
+                return similar_contradicted(check);
+            }
             let (kind, title, body) = match id {
                 Some(id) => {
                     let i = store.get_item(id)?;
@@ -2246,32 +2331,11 @@ fn dispatch(
                         );
                     }
                     if !found.conflict.is_empty() || !found.rule_conflict.is_empty() {
-                        outln!("diverging from it (a decision), decisions, notes and rules:");
-                    }
-                    let mark = |p: f64| {
-                        if p >= similar::CONFLICT_MIN {
-                            "  contradicts"
-                        } else {
-                            ""
-                        }
-                    };
-                    for (i, p) in &found.conflict {
                         outln!(
-                            "#{} {p:.2} {}: {}{}",
-                            i.id,
-                            i.kind,
-                            render::one_line(&i.title),
-                            mark(*p)
+                            "diverging from it (a decision or a note), decisions, notes and rules:"
                         );
                     }
-                    for (r, p) in &found.rule_conflict {
-                        outln!(
-                            "R{} {p:.2} rule: {}{}",
-                            r.id,
-                            similar::rule_start(&r.text),
-                            mark(*p)
-                        );
-                    }
+                    contradicted(&found);
                     if let Some((_, p)) = &found.objective {
                         let mark = if *p >= similar::OBJECTIVE_MIN {
                             "  diverges: a question to the owner"
@@ -2304,7 +2368,9 @@ fn dispatch(
                         outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
                     }
                     if !c.conflict.is_empty() || !c.rules.is_empty() {
-                        outln!("diverging from it (a decision), decisions, notes and rules:");
+                        outln!(
+                            "diverging from it (a decision or a note), decisions, notes and rules:"
+                        );
                     }
                     for i in &c.conflict {
                         outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
@@ -2667,8 +2733,13 @@ fn dispatch(
                 when_cmd,
             } => {
                 let triggers = rule_triggers(&when, &when_cmd);
+                // Asked what it contradicts before it is written (#515), its
+                // text checked first (#245).
+                store.check_new_rule(&scope, &text, &triggers)?;
+                let read = similar::new_rule(store, &text)?.read(similar::from_env().as_deref());
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
+                out!("{}", read.notes(id, (&text, None), Via::Cli));
                 unused_words_note(store, id)?;
                 ensure_shell_hook(&root(), path, &triggers);
             }

@@ -114,7 +114,7 @@ pub const CLI: &[Entry] = &[
     },
     Entry {
         name: "similar",
-        pt: "Os itens vivos do mesmo tipo mais parecidos com um item ou um texto, com a chance de cada um ser a mesma coisa, e os de qualquer tipo com a chance de cada um ter a ver com ele: o que a criação confere",
+        pt: "Os itens vivos do mesmo tipo mais parecidos com um item ou um texto, com a chance de cada um ser a mesma coisa, e os de qualquer tipo com a chance de cada um ter a ver com ele: o que a criação confere. Com --rule, o que uma regra nova contradiz; com um id e --title ou --body, o que uma decisão editada assim contradiz",
         examples: &[
             ex(
                 "nomd similar 12",
@@ -125,6 +125,11 @@ pub const CLI: &[Entry] = &[
                 r#"nomd similar -k bug -t "Upload fails on 503""#,
                 "Before recording: is it already there?",
                 "Antes de registrar: já existe?",
+            ),
+            ex(
+                r#"nomd similar --rule "Never retry an upload""#,
+                "Before adding a rule: the decisions and rules it goes against.",
+                "Antes de criar uma regra: as decisões e regras que ela contraria.",
             ),
         ],
     },

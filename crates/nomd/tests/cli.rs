@@ -1188,6 +1188,77 @@ fn serve_recorded(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
     (url, got)
 }
 
+/// #515: `update` of a decision and `rule add` name what the new text
+/// contradicts, with the CLI's calls; a judge that fails stops neither.
+#[test]
+fn an_edited_decision_and_a_rule_name_what_they_contradict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    ok(d, &db, &["init"]);
+    for title in [
+        "Uploads retry 503 errors three times",
+        "Uploads log 503 errors to the console",
+    ] {
+        ok(d, &db, &["add", title, "--kind", "decision"]);
+    }
+    let run = |url: &str, args: &[&str]| {
+        let out = common::command(env!("CARGO_BIN_EXE_nomd"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_DB", &db)
+            .env("NOMD_RELEVANCE", "off")
+            .current_dir(d)
+            .env("NOMD_KIND_JUDGE", "jev")
+            .env("NOMD_KIND_JUDGE_URL", url)
+            .env("TYPESAFE_API_KEY", "test-key")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let url = serve_always(
+        r#"{"answers": {"conflict_1": {"noul": 0.95}, "conflict_2": {"noul": 0.1}}}"#.into(),
+    );
+    let text = "Uploads never retry 503 errors";
+    let edit = ["update", "2", "--body", text];
+    let similar = run(&url, &["similar", "2", "--body", text]);
+    assert!(
+        similar.contains("#1 0.95 decision: Uploads retry 503 errors three times  contradicts"),
+        "{similar}"
+    );
+    let out = run(&url, &edit);
+    assert!(
+        out.contains("note: Jev reads decision #2 as diverging from or contradicting #1 (0.95)")
+            && out.contains("nomd status 1 discarded"),
+        "{out}"
+    );
+    assert!(run(&url, &["similar", "--rule", text]).contains("#1 0.95"));
+    let out = run(&url, &["rule", "add", text]);
+    assert!(
+        out.contains("created rule R1\nnote: Jev reads rule R1 as diverging")
+            && out.contains("nomd rule edit 1"),
+        "{out}"
+    );
+    // No answer to read: written, and said not to be checked.
+    let broken = serve_always("{}".into());
+    for (args, what) in [
+        (
+            &["update", "2", "--title", "Uploads hide 503 errors"][..],
+            "decision",
+        ),
+        (&["rule", "add", "Uploads hide 503 errors"][..], "rule"),
+    ] {
+        let out = run(&broken, args);
+        assert!(
+            out.contains(&format!(
+                "note: the check for what the {what} diverges from or contradicts did not run: "
+            )),
+            "{out}"
+        );
+    }
+}
+
 /// What is already recorded is complemented, not created again (#237).
 #[test]
 fn add_refuses_what_is_already_recorded() {
