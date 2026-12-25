@@ -16,12 +16,14 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use nomd_core::Store;
 use nomd_core::text::cut;
 use serde_json::Value;
+
+use crate::background;
 
 const DEFAULT_MODEL: &str = "haiku";
 /// How much of the conversation the model reads (about 8k tokens).
@@ -44,10 +46,7 @@ fn program() -> Option<PathBuf> {
 
 /// Starts the summary of these sessions in the background, if there is a
 /// model to ask. Never fails the caller: a session left unsummarized keeps
-/// its draft handoff. On Windows the child would also get the hook's
-/// stdout and stderr, which Claude Code reads to the end, and hold them
-/// until the model answers: `main` makes them not inheritable first
-/// (`nomd_win::std_handles_not_inherited`, #335).
+/// its draft handoff.
 pub fn spawn(db: &Path, sessions: &[i64]) {
     if sessions.is_empty() || program().is_none() {
         return;
@@ -56,54 +55,16 @@ pub fn spawn(db: &Path, sessions: &[i64]) {
         return;
     };
     for &id in sessions {
-        let _ = detach(&mut summary_command(&exe, db, id));
+        let _ = background::detach(&mut command(&exe, db, id));
     }
 }
 
-/// `nomd summarize-session <id>` on the database `db`, run by `exe`, with no
-/// stdio, in the database's folder, and in no session of the one that
-/// starts it (`harness::without_session`): it would join that session.
-fn summary_command(exe: &Path, db: &Path, id: i64) -> Command {
-    // Whole: one from `--db` may be relative to the folder of the hook.
-    let db = crate::upkeep::whole(db);
-    let mut cmd = nomd_core::process::command(exe);
-    cmd.arg("--db")
-        .arg(&db)
-        .args(["summarize-session", &id.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::harness::without_session(&mut cmd);
-    if let Some(dir) = db.parent() {
-        cmd.current_dir(dir);
-    }
+/// `nomd summarize-session <id>` on the database `db`, run by `exe`
+/// ([`background::nomd`]).
+fn command(exe: &Path, db: &Path, id: i64) -> Command {
+    let mut cmd = background::nomd(exe, db);
+    cmd.args(["summarize-session", &id.to_string()]);
     cmd
-}
-
-/// Starts `cmd` so that it outlives the hook (and Claude Code, if it is
-/// exiting).
-#[cfg(windows)]
-pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    // Out of the hook's job object when allowed, so closing it does not
-    // kill the summary; otherwise inside it. These flags replace the
-    // `CREATE_NO_WINDOW` `process::command` may have set (#657): with
-    // `DETACHED_PROCESS` the summary has no console, so no window, and the
-    // `claude -p` it starts gets that flag from its own `process::command`.
-    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-    if cmd.spawn().is_err() {
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        cmd.spawn()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
-    cmd.spawn().map(|_| ())
 }
 
 /// `nomd summarize-session <id>`: asks the model and replaces the draft
@@ -319,7 +280,7 @@ mod tests {
     /// it, whichever harness's variable gives it.
     #[test]
     fn the_summary_runs_in_no_session() {
-        let cmd = summary_command(Path::new("nomd"), Path::new("x/state.db"), 7);
+        let cmd = command(Path::new("nomd"), Path::new("x/state.db"), 7);
         crate::harness::tests::assert_removed(&cmd);
         let args: Vec<_> = cmd.get_args().collect();
         let db = std::path::absolute("x/state.db").unwrap();

@@ -14,11 +14,13 @@
 //! `NOMD_UPKEEP=wait`: the start runs them itself and gives what they find
 //! at once, as before; the tests do, so that no process outlives them.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 
 use anyhow::Result;
 use nomd_core::{Store, git};
+
+use crate::background;
 
 /// Whether the start waits for them (`NOMD_UPKEEP=wait`).
 pub fn waited() -> bool {
@@ -38,7 +40,7 @@ pub fn spawn(store: &mut Store, db: &Path, cwd: &Path) {
         .map_err(anyhow::Error::from)
         .and_then(|due| {
             if due {
-                crate::summary::detach(&mut command(&std::env::current_exe()?, db, cwd))?;
+                background::detach(&mut command(&std::env::current_exe()?, db, cwd))?;
             }
             Ok(())
         });
@@ -47,32 +49,12 @@ pub fn spawn(store: &mut Store, db: &Path, cwd: &Path) {
     }
 }
 
-/// `nomd upkeep` on the database `db`, run by `exe`, with no stdio, in the
-/// database's folder (not in the worktree `repo`, which could not be
-/// removed meanwhile on Windows), and in no session of the one that starts
-/// it (`harness::without_session`). The paths are given whole: one from
-/// `--db` or `NOMD_DB` may be relative to the folder of the hook.
+/// `nomd upkeep` on the database `db`, with git read in `repo`, run by `exe`
+/// ([`background::nomd`]).
 fn command(exe: &Path, db: &Path, repo: &Path) -> Command {
-    let (db, repo) = (whole(db), whole(repo));
-    let mut cmd = nomd_core::process::command(exe);
-    cmd.arg("--db")
-        .arg(&db)
-        .arg("upkeep")
-        .arg("--repo")
-        .arg(repo)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::harness::without_session(&mut cmd);
-    if let Some(dir) = db.parent() {
-        cmd.current_dir(dir);
-    }
+    let mut cmd = background::nomd(exe, db);
+    cmd.arg("upkeep").arg("--repo").arg(background::whole(repo));
     cmd
-}
-
-/// `path` from the root, for a process in another folder.
-pub(crate) fn whole(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Runs them, with git read in `repo`, unless another process does; `asked`
@@ -101,7 +83,8 @@ mod tests {
         let args: Vec<_> = cmd.get_args().collect();
         // Run in the database's folder, where a relative path would name
         // another file.
-        let (db, repo) = (whole(Path::new("x/state.db")), whole(Path::new("w")));
+        let whole = |path: &str| background::whole(Path::new(path));
+        let (db, repo) = (whole("x/state.db"), whole("w"));
         assert!(db.is_absolute() && repo.is_absolute());
         assert_eq!(cmd.get_current_dir(), db.parent());
         let flags = ["--db", "upkeep", "--repo"].map(std::ffi::OsStr::new);

@@ -11,6 +11,7 @@
 #![warn(clippy::print_stdout)]
 
 mod admin;
+mod background;
 mod calibrate;
 mod changes;
 mod cli;

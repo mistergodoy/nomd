@@ -3,8 +3,8 @@
 //!
 //! On Windows a console program started by a process that has no console
 //! gets a new console, and with it a window. The Claude desktop app has
-//! none, nor has the summary nomd starts detached (`summary.rs` in the
-//! binary), whose `claude -p` opened one each time; a `git`, `nomd`,
+//! none, nor has the nomd that runs in the background (`background.rs` in
+//! the binary), whose `claude -p` opened one each time; a `git`, `nomd`,
 //! `icacls` or `cmd` started from such a process did the same, and the
 //! owner saw windows come and go while the hooks and the tests ran.
 //! `CREATE_NO_WINDOW` gives the child its console without the window.
@@ -28,8 +28,8 @@
 //! Every process of the workspace, its tests' included, comes from here:
 //! `tests/process.rs` reads the sources and refuses a `Command` made
 //! anywhere else. A caller that sets its own creation flags replaces this
-//! one (`creation_flags` sets them all): the summary's `DETACHED_PROCESS`
-//! gives it no console at all, so no window either.
+//! one (`creation_flags` sets them all): the `DETACHED_PROCESS` of the nomd in
+//! the background gives it no console at all, so no window either.
 
 use std::ffi::OsStr;
 use std::process::Command;
