@@ -3467,7 +3467,14 @@ pub fn serve(
     let served = runtime.block_on({
         let nomd = nomd.clone();
         async move {
-            let service = nomd.serve(rmcp::transport::stdio()).await?;
+            let service = match nomd.serve(rmcp::transport::stdio()).await {
+                // The client went before it settled on a protocol, as the MCP
+                // SDK's probe does: it asks `server/discover` of a process of
+                // its own and closes it, on every start of DeepSeek Harness
+                // (#793). Not a failure to exit with and print there.
+                Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+                service => service?,
+            };
             service.waiting().await?;
             anyhow::Ok(())
         }

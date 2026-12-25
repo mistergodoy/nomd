@@ -1391,6 +1391,55 @@ fn deepseek_harness_has_the_server_alone() {
     assert!(out.starts_with("session 2 recorded"), "{out}");
 }
 
+/// #793: the server as the MCP client of DeepSeek Harness 0.4.0-alpha.1
+/// starts it, by its source: in the folder dsh runs in, one process asked
+/// only `server/discover` and closed, then another that gets its first
+/// request with no `initialize`. The first brings the guide, within what dsh
+/// takes, and opens no session; the second finds the project's database, and
+/// its calls, which name no conversation, share one session.
+#[test]
+fn deepseek_harness_probes_the_server_then_calls_it_without_initialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // What git takes for a repository, with no git run here.
+    for folder in ["objects", "refs"] {
+        std::fs::create_dir_all(d.join(".git").join(folder)).unwrap();
+    }
+    std::fs::write(d.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let db = d.join(".git").join("nomd").join("state.db");
+    ok(d, &db, &["init", "--harness", "dsh"], &[]);
+
+    let spawn = || {
+        let mut cmd = nomd_cmd(d, &db);
+        cmd.env_remove("NOMD_DB").args(["mcp", "--harness", "dsh"]);
+        Server::spawn(cmd)
+    };
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "dsh-mcp-client", "version": "0.0.1"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+
+    let mut probe = spawn();
+    let found = probe.request("server/discover", json!({"_meta": meta}));
+    let guide = found["result"]["instructions"].as_str().unwrap();
+    assert!(guide.contains("record_session"), "{guide}");
+    // dsh refuses the whole connection over 32,768 bytes, its heading in.
+    let given = format!("### MCP server: nomd\n\n{}", guide.trim_end());
+    assert!(given.len() <= 32_768, "{} bytes", given.len());
+    probe.close();
+    assert_eq!(session_rows(&db).len(), 0);
+
+    let mut server = spawn();
+    let listed = server.request("tools/list", json!({"_meta": meta}));
+    assert!(listed["result"]["tools"].is_array(), "{listed}");
+    for title in ["from one conversation", "from another"] {
+        server.call("create_item", json!({"title": title}), meta.clone());
+    }
+    assert_eq!(session_rows(&db).len(), 1);
+    server.close();
+}
+
 /// An MCP client talking to `nomd mcp` over stdio.
 struct Server {
     child: Child,
@@ -1403,23 +1452,9 @@ impl Server {
     /// `nomd mcp <args>` in `dir`, with `env`, past the handshake; with the
     /// `initialize` result.
     fn start(dir: &Path, db: &Path, args: &[&str], env: &[(&str, &str)]) -> (Self, Value) {
-        let mut child = nomd_cmd(dir, db)
-            .arg("mcp")
-            .args(args)
-            .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut server = Self {
-            child,
-            stdin,
-            stdout,
-            next: 1,
-        };
+        let mut cmd = nomd_cmd(dir, db);
+        cmd.arg("mcp").args(args).envs(env.iter().copied());
+        let mut server = Self::spawn(cmd);
         let init = server.request(
             "initialize",
             json!({
@@ -1430,6 +1465,24 @@ impl Server {
         );
         server.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         (server, init["result"].clone())
+    }
+
+    /// The server `cmd` runs, with nothing sent to it yet.
+    fn spawn(mut cmd: Command) -> Self {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            next: 1,
+        }
     }
 
     fn send(&mut self, msg: &Value) {
