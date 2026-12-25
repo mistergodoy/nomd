@@ -636,7 +636,7 @@ impl Tally {
     /// `None` when nothing counted came.
     fn precision(&self) -> Option<f64> {
         let counted = self.hits + self.noise;
-        (counted > 0).then(|| self.hits as f64 / counted as f64)
+        (counted > 0).then_some(self.hits as f64 / counted as f64)
     }
 
     fn mean_tokens(&self) -> f64 {
