@@ -25,7 +25,12 @@ pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 /// The columns [`item_from_row`] reads. The one before the last lists
 /// the active branches that wrote to the item (`Item::pending_on`, #148):
 /// never the base branch, and none while the base is unknown (`nullif`
-/// makes the comparison NULL for both). The last one is `Item::unapproved`
+/// makes the comparison NULL for both). It goes from the item's own events
+/// to their branches, never from every active branch to its events (#816:
+/// with 85 active, `nomd ls` ran for over a minute): `CROSS JOIN` keeps
+/// SQLite to that order, and the tags and references (`id:...`) come by
+/// range (`;` follows `:`), since a `LIKE` on an expression uses no index.
+/// The last one is `Item::unapproved`
 /// (#619): the status of the write that gave the item the resolution it
 /// has. A branch discard may put back the resolution and keep the status,
 /// changed elsewhere, or the reverse, so the status events alone do not
@@ -39,16 +44,20 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
     i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, i.resolution, \
     i.review_note, i.choices, i.owner_wait, \
-    (SELECT group_concat(b.name, ',') FROM branches b \
-      WHERE b.state = 'active' \
-        AND b.name = (SELECT nullif(b.name, value) FROM meta WHERE key = 'base_branch') \
-        AND EXISTS (SELECT 1 FROM events e \
-        WHERE e.branch = b.name AND e.reverted_at IS NULL \
-          AND e.id > coalesce((SELECT max(x.id) FROM events x \
-                                WHERE x.target_type = 'branch' AND x.target_id = b.name \
-                                  AND x.field = 'state' AND x.new_value <> 'active'), 0) \
-          AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
-            OR (e.target_type IN ('tag', 'ref') AND e.target_id LIKE i.id || ':%')))), \
+    (SELECT group_concat(p.name, ',') FROM \
+      (SELECT b.name FROM \
+        (SELECT DISTINCT e.branch AS name FROM events e \
+          WHERE e.reverted_at IS NULL \
+            AND ((e.target_type = 'item' AND e.target_id = CAST(i.id AS TEXT)) \
+              OR (e.target_type IN ('tag', 'ref') \
+                AND e.target_id > i.id || ':' AND e.target_id < i.id || ';')) \
+            AND e.id > coalesce((SELECT max(x.id) FROM events x \
+                                  WHERE x.target_type = 'branch' AND x.target_id = e.branch \
+                                    AND x.field = 'state' AND x.new_value <> 'active'), 0)) w \
+        CROSS JOIN branches b ON b.name = w.name \
+        WHERE b.state = 'active' \
+          AND b.name = (SELECT nullif(b.name, value) FROM meta WHERE key = 'base_branch') \
+        ORDER BY b.name) p), \
     (i.resolution IS NOT NULL AND i.status NOT IN ('done', 'review') \
       AND coalesce((SELECT s.new_value = 'review' \
         FROM (SELECT e.id, e.new_value, e.reverted_at, \
@@ -7799,5 +7808,67 @@ mod tests {
         s.reindex().unwrap();
         assert!(s.connection().is_autocommit(), "undone first");
         takes_the_write_lock(&other).unwrap();
+    }
+
+    /// #816: what a listing costs goes with the items' own events, not with
+    /// how many branches are active. Counted in SQLite's steps, not in time,
+    /// so a loaded machine changes nothing.
+    #[test]
+    fn many_active_branches_do_not_slow_a_listing() {
+        const ITEMS: usize = 120;
+        const BRANCHES: usize = 100;
+        let mut s = Store::open_in_memory(Actor {
+            session_id: None,
+            agent: None,
+            branch: Some("main".into()),
+            worktree: Some("/repo".into()),
+        })
+        .unwrap();
+        s.set_base_branch("main").unwrap();
+        let ids: Vec<i64> = (0..ITEMS)
+            .map(|n| {
+                s.create_item(NewItem::new(Kind::Task, format!("Piece {n}")))
+                    .unwrap()
+            })
+            .collect();
+        // One item each: by a reference (`id:...`) or by a field.
+        for (n, &id) in ids.iter().enumerate().take(BRANCHES) {
+            let branch = format!("work-{n:03}");
+            s.set_location(Some(branch.clone()), Some(format!("/wt/{branch}")));
+            if n % 2 == 0 {
+                s.add_ref(id, RefKind::File, "src/parser.rs").unwrap();
+            } else {
+                s.set_status(id, Status::Blocked, Some("the vendor"))
+                    .unwrap();
+            }
+        }
+        s.set_location(Some("main".into()), Some("/repo".into()));
+
+        // An id that begins another (1 and 10) does not take its marks.
+        let marks: Vec<Vec<String>> = ids
+            .iter()
+            .map(|&id| s.get_item(id).unwrap().pending_on)
+            .collect();
+        for (n, on) in marks.iter().enumerate() {
+            let expected: Vec<String> = (n < BRANCHES)
+                .then(|| format!("work-{n:03}"))
+                .into_iter()
+                .collect();
+            assert_eq!(*on, expected, "item {}", ids[n]);
+        }
+
+        let steps = |s: &Store| {
+            let mut stmt = s
+                .conn
+                .prepare(&format!("SELECT {ITEM_COLUMNS} FROM items i"))
+                .unwrap();
+            let listed = stmt.query_map([], item_from_row).unwrap().count();
+            assert_eq!(listed, ITEMS);
+            stmt.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let many = steps(&s);
+        s.conn.execute("DELETE FROM branches", []).unwrap();
+        let none = steps(&s);
+        assert!(many < none * 2, "{many} steps, {none} without branches");
     }
 }
