@@ -430,7 +430,8 @@ impl Store {
     /// One transaction (a savepoint of the one [`Store::atomically`]
     /// holds, inside it). With `register_branch`, a non-base branch the
     /// actor writes on is recorded in `branches` (its writes are pending).
-    /// None once the caller gave up ([`Store::set_interrupt`]).
+    /// Refused with [`Error::Cancelled`], nothing written, once the caller
+    /// gave up ([`Store::set_interrupt`]).
     ///
     /// Its transaction is an `atomically`'s (review of cdc5fd9): undone
     /// the same way, its own or a savepoint of the one under way, a

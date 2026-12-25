@@ -1,7 +1,12 @@
-//! The single write path. Each public write is one `BEGIN IMMEDIATE`
-//! transaction that validates, writes and records events;
+//! The single write path of what the project records. Each public write is one
+//! `BEGIN IMMEDIATE` transaction that validates, writes and records events;
 //! [`Store::atomically`] runs several, and the reads that decide them, in
 //! one (each write a savepoint of it).
+//!
+//! What nomd only counts or notes (the tool calls, what a conversation was
+//! given, its compactions, what the hooks note of a session, the search index)
+//! is written around it, with no event, each such write asking
+//! `Store::check_atomic` first.
 //!
 //! The store itself (opening it, and who writes) is here, and each subject of
 //! it in a part:
@@ -180,7 +185,11 @@ impl Store {
         db::check_version(&self.conn)
     }
 
-    /// Read-only inspection (tests, diagnostics). Writes must go through `Store`.
+    /// The connection, for the reads of the other modules and of the tests,
+    /// and for what is only counted or noted, written around the write path
+    /// with no event: such a write asks `Store::check_atomic` first, before
+    /// the reads that decide it. A write that changes what the project
+    /// recorded goes through `Store::write`.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }

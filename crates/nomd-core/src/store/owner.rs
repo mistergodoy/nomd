@@ -9,8 +9,9 @@ use crate::model::{
 };
 use crate::{Error, Result, db, secrets};
 
-/// A question put to the owner about an item being created, in the same
-/// write ([`Store::create_item_asking_owner`], #668).
+/// A question put to the owner about an item being created, or made a
+/// decision, in the same write ([`Store::create_decision_with`],
+/// [`Store::update_decision_with`], #668).
 #[derive(Debug, Clone)]
 pub struct OwnerQuestion {
     /// The title of the task that carries it, one line.
@@ -24,7 +25,7 @@ pub struct OwnerQuestion {
 }
 
 /// What makes the [`OwnerQuestion`] about an item once it exists, given its
-/// id ([`Store::create_checked_decision`]).
+/// id: what the `decide` of [`Store::create_decision_with`] answers.
 pub type AskOwner<'a> = Box<dyn FnOnce(i64) -> OwnerQuestion + 'a>;
 
 impl Store {

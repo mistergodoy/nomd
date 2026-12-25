@@ -11,13 +11,14 @@ use crate::db;
 use crate::model::{Kind, Rule, SearchHit};
 use crate::search::{ITEMS_RANK, any_of, fts_query, terms};
 
-/// Terms of a new item [`Store::similar_items`] and [`Store::related_items`]
-/// look for, at most.
+/// Terms of a new item or rule that the searches for what is close to it
+/// ([`Store::similar_items`], [`Store::related_items`],
+/// [`Store::conflict_items`], [`Store::conflict_rules`]) look for, at most.
 const SIMILAR_TERMS: usize = 48;
-/// Hits [`Store::similar_items`] reads before keeping those that share
-/// enough terms.
+/// Hits those searches read before keeping the ones that share enough
+/// terms.
 const SIMILAR_CANDIDATES: usize = 30;
-/// Terms an item shares with the new one to be a candidate.
+/// Terms an item or a rule shares with the new one to be a candidate.
 const SIMILAR_MIN_TERMS: usize = 3;
 
 /// Whether `text`, as the search columns keep it, has enough of `terms` to be

@@ -316,8 +316,9 @@ pub(super) fn refuse_waiting(conn: &Connection, id: i64) -> Result<()> {
     }
 }
 
-/// The reason of a wait is refused with a line break inside (#363), as a
-/// title is: it is shown after the title, on the item's line.
+/// A reason (of a wait, a discard or a return from review) is refused with
+/// a line break inside (#363), as a title is: a wait's is shown after the
+/// title, on the item's line, and the others are one line in the history.
 pub(super) fn check_reason(reason: &str) -> Result<()> {
     if reason.contains(crate::render::is_line_break) {
         return Err(Error::invalid(
@@ -675,8 +676,8 @@ fn wait_of(id: i64, status: Status, reason: Option<&str>, returning: bool) -> Re
 #[derive(Debug, Default)]
 pub(crate) struct StatusChange<'a> {
     /// The reason: of a wait (`blocked`), the question for the owner
-    /// (`awaiting_owner`), or what a review found missing (returning work
-    /// from `review`).
+    /// (`awaiting_owner`), why it is discarded (`discarded`, #711), or what
+    /// a review found missing (returning work from `review`).
     pub(crate) reason: Option<&'a str>,
     /// The new resolution; the item's stays without one.
     pub(crate) resolution: Option<&'a str>,

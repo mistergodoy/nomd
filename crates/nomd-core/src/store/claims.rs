@@ -329,7 +329,8 @@ pub(super) fn refuse_held_elsewhere(actor: &Actor, cur: &Item) -> Result<()> {
     Ok(())
 }
 
-/// Claim holder name of a session (what the MCP server claims items as).
+/// Claim holder name of a session's main conversation
+/// ([`conversation_holder`] gives a subagent's too).
 pub fn session_holder(session_id: i64) -> String {
     format!("session-{session_id}")
 }

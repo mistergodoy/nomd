@@ -30,7 +30,7 @@ pub struct CallOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opener<'a> {
     /// The harness, as `nomd hook --harness` and `nomd mcp --harness` name
-    /// it: `claude`, `codex`, `kimi`, `opencode`, `zcode`.
+    /// it: `claude`, `codex` (the binary has the list, `Harness::name`).
     pub harness: &'a str,
     pub by: SessionBy,
 }

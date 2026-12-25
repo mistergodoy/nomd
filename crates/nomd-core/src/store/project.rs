@@ -152,7 +152,7 @@ impl Store {
     /// ([`Store::project_text`]); a new decision read as diverging from it
     /// (by the judge of a creation, in the binary, or by the agent with no
     /// judge) goes to the owner as a question
-    /// ([`Store::create_item_asking_owner`]).
+    /// ([`Store::create_decision_with`], [`Store::update_decision_with`]).
     pub fn objective(&self) -> Result<Option<String>> {
         db::meta(&self.conn, OBJECTIVE)
     }
