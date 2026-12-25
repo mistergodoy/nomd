@@ -58,6 +58,13 @@ pub(crate) struct Place {
     pub(crate) explicit: bool,
 }
 
+impl Place {
+    /// The root of the project worked in ([`location::root`]); it runs git.
+    pub(crate) fn root(&self) -> PathBuf {
+        location::root(&self.dir, (!self.explicit).then_some(self.db.as_path()))
+    }
+}
+
 /// Where a hook of Claude Code session `session`, run in `cwd`, works: the
 /// database found from `cwd` (which follows the session's `cd`) if it
 /// knows the session. A session that went into a repository nested in

@@ -9,9 +9,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use nomd_core::render::History;
-use nomd_core::{Store, location, mdarchive};
+use nomd_core::{Store, mdarchive};
 
 use crate::cli::{BranchCommand, Command};
+use crate::hook::Place;
 use crate::output::outln;
 use crate::{admin, codex, round, summary, upkeep, watch};
 
@@ -67,20 +68,18 @@ fn recorded<T>(result: nomd_core::Result<T>) -> Result<()> {
 }
 
 /// Runs a command other than init, hook, web, mcp, eval and calibrate, on the
-/// database at `path`. Git and the project's files are read in `dir`, the
-/// worktree the database was found from ([`hook::locate`](crate::hook::locate),
-/// #455), or given with `--db` (`explicit`); the paths the command line gives are
-/// from `cwd`, and recorded from the project's root ([`location::root`]).
+/// database of `place`, where git and the project's files are read (#455). The
+/// paths the command line gives are from `cwd`, and recorded from the project's
+/// root ([`Place::root`]).
 pub(super) fn dispatch(
     command: Command,
     store: &mut Store,
-    path: &Path,
-    explicit: bool,
-    dir: &Path,
+    place: &Place,
     cwd: &Path,
 ) -> Result<()> {
-    // Asked only by the commands that need it: it runs git.
-    let root = || location::root(dir, (!explicit).then_some(path));
+    let Place { db, dir, .. } = place;
+    // Asked only by the commands that need it.
+    let root = || place.root();
     match command {
         Command::Init { .. }
         | Command::Hook { .. }
@@ -90,10 +89,10 @@ pub(super) fn dispatch(
         | Command::Calibrate { .. } => {
             unreachable!()
         }
-        Command::SummarizeSession { id } => outln!("{}", summary::run(store, path, id)?),
+        Command::SummarizeSession { id } => outln!("{}", summary::run(store, db, id)?),
         Command::Upkeep { repo } => {
             upkeep::run(store, &repo, true)?;
-            summary::spawn(path, &store.sessions_to_summarize()?);
+            summary::spawn(db, &store.sessions_to_summarize()?);
         }
         Command::Context {
             prompt,
@@ -187,7 +186,7 @@ pub(super) fn dispatch(
             body,
             rule,
         } => similar::run(store, id, kind, title, body, rule)?,
-        Command::Rule { command } => rules::run(store, command, path, root)?,
+        Command::Rule { command } => rules::run(store, command, db, root)?,
         Command::Topic { command } => topics::run(store, command)?,
         Command::Focus { topics, clear } => topics::focus(store, &topics, clear)?,
         Command::Brief { set, file, clear } => project::brief(store, set, file, clear)?,

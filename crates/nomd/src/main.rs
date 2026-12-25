@@ -50,7 +50,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use nomd_core::session_log::{CallVia, NewCall};
-use nomd_core::{Actor, Store, git, location, render};
+use nomd_core::{Actor, Store, git, render};
 
 pub(crate) use commands::text_file;
 
@@ -228,25 +228,24 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         _ => harness::sessions_from_env(),
     };
     let named: Vec<&str> = sessions.iter().map(String::as_str).collect();
-    let hook::Place {
-        db: path,
-        dir,
-        explicit,
-    } = hook::locate(&cwd, cli.db, &named, true, None).map_err(|e| {
+    let place = hook::locate(&cwd, cli.db, &named, true, None).map_err(|e| {
         if e.is::<hook::NoDatabase>() {
             anyhow!("no nomd database found here; run `nomd init`")
         } else {
             e
         }
     })?;
-    let actor = actor_in(&dir)?;
+    let actor = actor_in(&place.dir)?;
     // Read-only: no migration, no session, nothing recorded.
     if let Command::Web { port } = cli.command {
-        let store = Store::open_read_only(&path)
-            .with_context(|| format!("opening {} read-only", path.display()))?;
+        let store = open_read_only(&place.db)?;
         // The owner's answers are its one write (#591): through the
         // store, as this terminal, with no session.
-        return web::serve(store, port, web::Writes { db: path, actor });
+        let writes = web::Writes {
+            db: place.db,
+            actor,
+        };
+        return web::serve(store, port, writes);
     }
     if let Command::Calibrate {
         send,
@@ -255,89 +254,108 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         files,
     } = cli.command
     {
-        let store = Store::open_read_only(&path)
-            .with_context(|| format!("opening {} read-only", path.display()))?;
+        let store = open_read_only(&place.db)?;
         return calibrate::run(&store, &model, samples, &files, send);
     }
-    guard_migration(&path, explicit, None)?;
+    guard_migration(&place.db, place.explicit, None)?;
     let mut store =
-        Store::open(&path, actor).with_context(|| format!("opening {}", path.display()))?;
-    // Run by the agent of a Claude Code session: what it writes and reads
-    // belongs to that session (handoff check, metrics). `context` only
-    // previews and records nothing; the MCP server joins per call.
-    if !matches!(
+        Store::open(&place.db, actor).with_context(|| format!("opening {}", place.db.display()))?;
+    // `context` only previews and records nothing; the MCP server joins per
+    // call.
+    let joins = !matches!(
         cli.command,
         Command::Mcp { .. }
             | Command::Context { .. }
             | Command::SummarizeSession { .. }
             | Command::Upkeep { .. }
-    ) && !sessions.is_empty()
-    {
-        // Of several, the one opened last is the inner harness's (#655);
-        // with none open, the first named, as with one.
-        if sessions.len() > 1
-            && let Some(ext) = store.newest_open_among(&sessions)?
-        {
-            harness::work_in(ext);
-        }
-        let ext = harness::session_from_env().unwrap_or_default();
-        // An OpenCode subagent's is its own id, not the session's: its start
-        // recorded it as the origin of its calls (#651).
-        if store.join_open_session(&ext)?.is_none()
-            && let Some(origin) = store.call_origin(&ext)?
-        {
-            store.set_session(Some(origin.session));
-            store.set_agent(origin.agent);
-        }
-        // Its conversation's compactions first (#449): what it reads and
-        // gives goes by the conversation's current context window, even
-        // when no hook of the session took them.
-        hook::take_compactions(&path, &mut store, Some(&ext))?;
-        // Its conversation (#525): a subagent's shell has the session's id,
-        // not the subagent's. The hook before the shell command recorded
-        // whose command runs this nomd; without that record (no hook on
-        // shell commands, nomd started by a script), the main
-        // conversation's, as before. A record it cannot delete (a lock, or
-        // Codex's sandbox, where the database is read-only, #663) still
-        // says whose it is; a failure to read it leaves the command to the
-        // main conversation, not without its work.
-        let args: Vec<String> = std::env::args_os()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        match store.take_shell_call(&args) {
-            Ok(Some(call)) => {
-                store.set_agent(call.agent);
-                // It may be another's, waiting to run the same words
-                // (#720): items come whole.
-                store.set_whole_items(call.ambiguous);
-            }
-            Ok(None) => {}
-            Err(e) if codex::sandboxed(&e) => {}
-            Err(e) => eprintln!("nomd: finding the conversation that runs this command: {e}"),
-        }
+    );
+    if joins && !sessions.is_empty() {
+        join_session(&mut store, &place.db, &sessions)?;
     }
-
     if let Command::Mcp { harness } = cli.command {
-        let root = location::root(&dir, (!explicit).then_some(path.as_path()));
-        return mcp::serve(store, path, dir, root, harness);
+        let root = place.root();
+        return mcp::serve(store, place.db, place.dir, root, harness);
     }
-    // In a session, the command goes into its log (#499), with what it
-    // failed with; the time and the last event before it, so it comes
-    // before what it did.
+    logged(&mut store, name, |store| {
+        dispatch(cli.command, store, &place, &cwd)
+    })
+}
+
+/// The database at `db`, with no migration and nothing recorded.
+fn open_read_only(db: &Path) -> Result<Store> {
+    Store::open_read_only(db).with_context(|| format!("opening {} read-only", db.display()))
+}
+
+/// Joins the session whose agent runs this command: what the command writes and
+/// reads belongs to it (handoff check, metrics). `sessions` are those the
+/// environment names ([`harness::sessions_from_env`]), one or more.
+fn join_session(store: &mut Store, db: &Path, sessions: &[String]) -> Result<()> {
+    // Of several, the one opened last is the inner harness's (#655); with none
+    // open, the first named, as with one.
+    if sessions.len() > 1
+        && let Some(ext) = store.newest_open_among(sessions)?
+    {
+        harness::work_in(ext);
+    }
+    let ext = harness::session_from_env().unwrap_or_default();
+    // An OpenCode subagent's is its own id, not the session's: its start
+    // recorded it as the origin of its calls (#651).
+    if store.join_open_session(&ext)?.is_none()
+        && let Some(origin) = store.call_origin(&ext)?
+    {
+        store.set_session(Some(origin.session));
+        store.set_agent(origin.agent);
+    }
+    // Its conversation's compactions first (#449): what it reads and gives goes
+    // by the conversation's current context window, even when no hook of the
+    // session took them.
+    hook::take_compactions(db, store, Some(&ext))?;
+    // Its conversation (#525): a subagent's shell has the session's id, not the
+    // subagent's. The hook before the shell command recorded whose command runs
+    // this nomd; without that record (no hook on shell commands, nomd started
+    // by a script), the main conversation's, as before. A record it cannot
+    // delete (a lock, or Codex's sandbox, where the database is read-only,
+    // #663) still says whose it is; a failure to read it leaves the command to
+    // the main conversation, not without its work.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    match store.take_shell_call(&args) {
+        Ok(Some(call)) => {
+            store.set_agent(call.agent);
+            // It may be another's, waiting to run the same words (#720): items
+            // come whole.
+            store.set_whole_items(call.ambiguous);
+        }
+        Ok(None) => {}
+        Err(e) if codex::sandboxed(&e) => {}
+        Err(e) => eprintln!("nomd: finding the conversation that runs this command: {e}"),
+    }
+    Ok(())
+}
+
+/// Does the `work` of the command `name`. In a session, the command goes into
+/// its log (#499), with what it failed with; the time and the last event are of
+/// before it, so it comes before what it did.
+fn logged(
+    store: &mut Store,
+    name: &str,
+    work: impl FnOnce(&mut Store) -> Result<()>,
+) -> Result<()> {
     let mark = match store.actor().session_id {
         Some(_) => Some(store.call_mark()?),
         None => None,
     };
-    let result = dispatch(cli.command, &mut store, &path, explicit, &dir, &cwd);
+    let result = work(store);
     if let Some(mark) = mark {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let args = command_line();
         let mut call = NewCall::new(CallVia::Cli, name);
         call.args = Some(&args);
         call.error = error.as_deref();
-        // Not in Codex's sandbox, where the database is read-only (#663):
-        // a read goes on without its log, and a write's error says why.
+        // Not in Codex's sandbox, where the database is read-only (#663): a
+        // read goes on without its log, and a write's error says why.
         if let Err(e) = store.log_call(&mark, &call)
             && !codex::sandboxed(&e)
         {
