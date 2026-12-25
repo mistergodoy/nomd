@@ -11,16 +11,17 @@
 
 use std::path::Path;
 
-use super::finding::Repair;
-use crate::Store;
+use super::checks::Run;
+use super::finding::{Repair, Severity};
+use crate::store::ago;
+use crate::text::ids;
+use crate::{Result, Store, db};
 
-pub(super) const OPEN_SESSION_DAYS: i64 = 1;
+const OPEN_SESSION_DAYS: i64 = 1;
 
-pub(super) const GONE_TRANSCRIPT_MINUTES: i64 = 1;
-
-pub(super) fn minutes_ago(minutes: i64) -> String {
-    format!("strftime('%Y-%m-%dT%H:%M:%SZ','now','-{minutes} minutes')")
-}
+/// How long a session is quiet before what is gone (its transcript, its
+/// worktree) says that it is over.
+pub(super) const GONE_MINUTES: i64 = 1;
 
 /// When the session of a `sessions` row was last seen, in SQL: its last
 /// hook (`activity_at`, or its start before any) or its last call
@@ -34,16 +35,73 @@ pub(crate) const SEEN: &str = "max(coalesce(activity_at, started_at),
 /// The transcript was there and is not: an absolute path (one written on
 /// another system, such as a Windows path read from WSL, is not judged)
 /// whose folder still exists and the file does not.
-pub(super) fn transcript_deleted(path: &Path) -> bool {
+fn transcript_deleted(path: &Path) -> bool {
     path.is_absolute() && path.parent().is_some_and(Path::is_dir) && !path.exists()
 }
 
 impl Store {
-    /// Ends the sessions `open`, with `fix`: the repair of each finding of
-    /// sessions never ended.
-    pub(super) fn end_sessions(&mut self, fix: bool, open: &[i64]) -> Repair {
-        Repair::each(fix, open, i64::to_string, |&id| {
+    pub(super) fn check_open_sessions(&mut self, run: &mut Run) -> Result<()> {
+        let open: Vec<i64> = db::rows(
+            self.connection(),
+            &format!(
+                "SELECT id FROM sessions
+                  WHERE ended_at IS NULL AND {SEEN} < {}
+                    AND id IS NOT ?1 ORDER BY id",
+                ago(OPEN_SESSION_DAYS, "days")
+            ),
+            [run.current],
+            |r| r.get(0),
+        )?;
+        self.end_sessions(run, &open, |n| {
+            format!("{n} session(s) quiet for a day and never ended (no SessionEnd)")
+        });
+        // Open, quiet for a moment, and its transcript is gone: the session
+        // was deleted (the desktop app removes the file) after it stopped
+        // without SessionEnd (the app quit). Only once it had a prompt, so
+        // the file had time to be written.
+        let candidates: Vec<(i64, String)> = db::rows(
+            self.connection(),
+            &format!(
+                "SELECT id, transcript FROM sessions
+                  WHERE ended_at IS NULL AND transcript IS NOT NULL AND last_prompt IS NOT NULL
+                    AND {SEEN} < {} AND {SEEN} >= {}
+                    AND id IS NOT ?1 ORDER BY id",
+                ago(GONE_MINUTES, "minutes"),
+                ago(OPEN_SESSION_DAYS, "days")
+            ),
+            [run.current],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let gone: Vec<i64> = candidates
+            .into_iter()
+            .filter(|(_, t)| transcript_deleted(Path::new(t)))
+            .map(|(id, _)| id)
+            .collect();
+        self.end_sessions(run, &gone, |n| {
+            format!("{n} session(s) never ended whose transcript was deleted")
+        });
+        Ok(())
+    }
+
+    /// Reports the sessions `open`, `what` they are given how many, and ends
+    /// them, with `fix`.
+    pub(super) fn end_sessions(
+        &mut self,
+        run: &mut Run,
+        open: &[i64],
+        what: impl FnOnce(usize) -> String,
+    ) {
+        if open.is_empty() {
+            return;
+        }
+        let repair = Repair::each(run.fix, open, i64::to_string, |&id| {
             self.close_session(id, None)
-        })
+        });
+        run.push(
+            Severity::Info,
+            "sessions",
+            format!("{}: {}", what(open.len()), ids("", open)),
+            repair,
+        );
     }
 }

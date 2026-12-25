@@ -224,10 +224,7 @@ fn matching(conn: &Connection, session: i64, args: &[String]) -> Result<Vec<Row>
 
 /// The oldest time of a row still taken, in SQL.
 fn window_start() -> String {
-    format!(
-        "strftime('%Y-%m-%dT%H:%M:%SZ','now','-{} seconds')",
-        WINDOW.as_secs()
-    )
+    crate::store::ago(WINDOW.as_secs() as i64, "seconds")
 }
 
 /// The commands of the line `command` whose program is nomd, each from its

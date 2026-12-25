@@ -74,9 +74,11 @@ use std::path::Path;
 use crate::{Result, Store};
 
 mod checks;
+mod files;
 mod finding;
 mod integrity;
 mod open_sessions;
+mod records;
 mod repository;
 mod stored_secrets;
 #[cfg(test)]
@@ -107,6 +109,5 @@ impl Store {
     pub fn verify(&mut self, repo: Option<&Path>, opts: VerifyOptions) -> Result<Vec<Finding>> {
         let current = self.actor().session_id;
         self.upkeep(|s| s.checks(repo, opts, current, Part::All))
-            .map(|(found, _)| found)
     }
 }

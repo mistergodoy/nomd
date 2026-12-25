@@ -1,9 +1,34 @@
 //! The database itself: what SQLite's own checks and the search index say.
 
+use super::checks::Run;
+use super::finding::{Repair, Severity};
 use crate::search::{StaleRows, search_body, search_text};
 use crate::{Result, Store, db};
 
 impl Store {
+    pub(super) fn check_integrity(&self, run: &mut Run) -> Result<()> {
+        let pragma = if run.full {
+            "integrity_check"
+        } else {
+            "quick_check"
+        };
+        if let Some(message) = self.integrity_message(pragma)? {
+            run.push(Severity::Error, "integrity", message, Repair::None);
+        }
+        if let Some(message) = self.foreign_keys_message()? {
+            run.push(Severity::Error, "foreign keys", message, Repair::None);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_search_index(&mut self, run: &mut Run) -> Result<()> {
+        if let Some(problem) = self.search_problem()? {
+            let repair = Repair::run(run.fix, || self.repair_search(&problem));
+            run.push(Severity::Warning, "search index", problem.message(), repair);
+        }
+        Ok(())
+    }
+
     /// What SQLite's own check `pragma` found, if anything.
     pub(super) fn integrity_message(&self, pragma: &str) -> Result<Option<String>> {
         let problems: Vec<String> =

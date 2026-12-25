@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::VerifyOptions;
 use super::checks::Part;
-use super::finding::{Finding, REPAIR_FAILED, Severity, note};
+use super::finding::{Finding, REPAIR_FAILED, Repair, Severity, note};
 use super::stored_secrets::{FIX_MASKS, REWRITE, UNWRITABLE, WRITTEN};
 use crate::{Result, Store, git};
 
@@ -155,21 +155,18 @@ impl Store {
         let light = |s: &mut Self, fix| {
             let opts = VerifyOptions { full: false, fix };
             s.upkeep(|s| s.checks(repo.as_deref(), opts, current, Part::Light))
-                .map(|(found, _)| found)
         };
         let mut failed = None;
         if crate::db::daily_backup_due(self.connection())?
             && light(self, false)?.iter().any(|f| f.fixable)
             && let Err(e) = crate::db::daily_backup(self.connection())
         {
-            failed = Some(Finding {
-                severity: Severity::Warning,
-                check: "backup",
-                message: format!("daily backup failed: {e}"),
-                fixable: false,
-                fixed: false,
-                repair_error: None,
-            });
+            failed = Some(Finding::new(
+                Severity::Warning,
+                "backup",
+                format!("daily backup failed: {e}"),
+                Repair::None,
+            ));
         }
         let mut found = light(self, true)?;
         found.extend(failed);
@@ -235,14 +232,11 @@ impl Store {
         let kept = meta(self.connection(), UPKEEP_NOTES)?.unwrap_or_default();
         notes.extend(kept.lines().filter_map(UpkeepNote::read).filter(unseen));
         match checked {
-            Ok((found, branches)) => {
+            Ok(found) => {
                 notes.extend(found.into_iter().filter(Finding::needs_attention).map(|f| {
                     UpkeepNote {
                         text: f.note(),
-                        branch: branches
-                            .iter()
-                            .find(|(message, _)| *message == f.message)
-                            .map(|(_, name)| name.clone()),
+                        branch: f.branch,
                         check: f.check.to_owned(),
                     }
                 }))

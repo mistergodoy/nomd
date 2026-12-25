@@ -72,6 +72,12 @@ use project::base_branch_of;
 /// SQL expression for "now" in the stored format.
 pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
+/// SQL expression for `n` of `unit` (`days`, `minutes`, `seconds`) before
+/// now, in the stored format.
+pub(crate) fn ago(n: i64, unit: &str) -> String {
+    format!("strftime('%Y-%m-%dT%H:%M:%SZ','now','-{n} {unit}')")
+}
+
 /// Who is writing: recorded on every event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Actor {

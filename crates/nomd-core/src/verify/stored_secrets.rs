@@ -1,6 +1,8 @@
 //! Keys, tokens and passwords stored before nomd refused or masked them
 //! ([`crate::secrets`]): where each text is kept, and what is done about it.
 
+use super::checks::Run;
+use super::finding::{Repair, Severity};
 use crate::search::search_body;
 use crate::{Result, Store, db};
 
@@ -96,6 +98,61 @@ const HISTORY: &[(&str, &[&str])] = &[
 pub(super) const REWRITE: &str = "rewrite it without the value";
 
 impl Store {
+    /// The secrets in what was written on purpose, from before #169 (or
+    /// written outside the core).
+    pub(super) fn check_written_secrets(&self, run: &mut Run) -> Result<()> {
+        if let Some(message) = self.secrets_message(WRITTEN, REWRITE)? {
+            run.push(Severity::Warning, "secrets", message, Repair::None);
+        }
+        // The quick run only says what the full one masks.
+        let fix = run.fix && run.full;
+        let what = if fix { "masked" } else { FIX_MASKS };
+        if let Some(message) = self.secrets_message(UNWRITABLE, what)? {
+            let repair = Repair::run(fix, || self.mask_unwritable());
+            run.push(Severity::Warning, "secrets", message, repair);
+        }
+        Ok(())
+    }
+
+    /// The secrets in the captured text and in the history, larger: in the
+    /// full run only.
+    pub(super) fn check_kept_secrets(&self, run: &mut Run) -> Result<()> {
+        let captured = self.secrets_captured(run.fix)?;
+        if captured > 0 {
+            run.push(
+                Severity::Warning,
+                "secrets",
+                format!(
+                    "{captured} captured message(s), injected text(s), logged call(s) or \
+                     review round text(s) hold a possible secret{}",
+                    if run.fix {
+                        ": masked"
+                    } else {
+                        "; nomd verify --fix masks them"
+                    }
+                ),
+                Repair::done(run.fix),
+            );
+        }
+        let history = self.secrets_in_history(run.fix)?;
+        if history > 0 {
+            run.push(
+                Severity::Warning,
+                "secrets",
+                format!(
+                    "{history} value(s) of the history hold a possible secret{}",
+                    if run.fix {
+                        ": masked (older backups still hold them)"
+                    } else {
+                        "; nomd verify --fix masks them"
+                    }
+                ),
+                Repair::done(run.fix),
+            );
+        }
+        Ok(())
+    }
+
     /// What is said of the secrets in what was written on purpose, in
     /// `columns` ([`Store::secrets_written`]), if any, and `what` to do or done
     /// about them.
@@ -116,7 +173,7 @@ impl Store {
     /// Masks the secrets in [`UNWRITABLE`]. What an item is searched by holds
     /// its summary (#288), and is written with it. A text changed since it
     /// was read is left for the next run.
-    pub(super) fn mask_unwritable(&self) -> Result<()> {
+    fn mask_unwritable(&self) -> Result<()> {
         use std::borrow::Cow;
 
         let conn = self.connection();
@@ -185,7 +242,7 @@ impl Store {
     /// recorded, but by the detector of that version, #677); masked with
     /// `fix`. Returns how many. The arguments of an MCP call are JSON,
     /// masked string by string ([`crate::secrets::mask_json`]).
-    pub(super) fn secrets_captured(&self, fix: bool) -> Result<usize> {
+    fn secrets_captured(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
         for (table, column) in CAPTURED {
@@ -245,7 +302,7 @@ impl Store {
     /// and creates it again from its own SQL, in one transaction that
     /// changes nothing else, so no migration is needed and the rule holds
     /// for every other write.
-    pub(super) fn secrets_in_history(&self, fix: bool) -> Result<usize> {
+    fn secrets_in_history(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
         for (table, columns) in HISTORY {

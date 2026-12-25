@@ -36,6 +36,9 @@ pub struct Finding {
     /// Why this run (`fix`) did not repair it (#585): the repair was tried
     /// and failed, for all or some of what the finding names.
     pub repair_error: Option<String>,
+    /// The branch it is about, one the owner decides on: once that is
+    /// settled, the finding no longer holds.
+    pub(super) branch: Option<String>,
 }
 
 /// What a run did about a finding.
@@ -104,6 +107,25 @@ impl Repair {
 }
 
 impl Finding {
+    pub(super) fn new(
+        severity: Severity,
+        check: &'static str,
+        message: String,
+        repair: Repair,
+    ) -> Finding {
+        Finding {
+            severity,
+            check,
+            message,
+            fixable: !matches!(repair, Repair::None),
+            fixed: repair.made(),
+            repair_error: match repair {
+                Repair::Failed(why) => Some(why),
+                _ => None,
+            },
+            branch: None,
+        }
+    }
     /// Left for a person: not repaired, and more than information or its
     /// repair failed (#585).
     pub fn needs_attention(&self) -> bool {
@@ -126,6 +148,3 @@ pub(super) const REPAIR_FAILED: &str = " (repair failed: ";
 pub(super) fn note(severity: Severity, check: &str, message: &str) -> String {
     format!("{severity} [{check}]: {message}")
 }
-
-/// Messages of findings about one branch, each with the branch.
-pub(super) type About = Vec<(String, String)>;
