@@ -222,58 +222,11 @@ impl Store {
     ) -> Result<Answered> {
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
-            let releasing = matches!(answer, OwnerAnswer::Release(_));
-            if releasing && cur.status == Status::AwaitingOwner {
-                return Err(Error::invalid(format!(
-                    "item {id} waits on the owner's answer to a question, not for a go-ahead: \
-                     pick an alternative, or say what the owner wants instead"
-                )));
-            }
-            if releasing && !cur.waits_for_owner_release() {
-                return Err(Error::invalid(format!(
-                    "item {id} is {}: only an item the owner told to wait (blocked by an \
-                     alternative that keeps it waiting) is released",
-                    cur.status
-                )));
-            }
-            if !releasing && cur.waits_for_owner_release() {
-                return Err(Error::invalid(format!(
-                    "item {id} waits because the owner told it to: it has no alternatives left; \
-                     the owner's go-ahead releases it (nomd answer {id} --release, Release on \
-                     nomd web, or set_status open with answer alone)"
-                )));
-            }
-            if !releasing && cur.status != Status::AwaitingOwner {
-                return Err(Error::invalid(format!(
-                    "item {id} is {}: it is not waiting on the owner",
-                    cur.status
-                )));
-            }
-            let question = cur.blocked_reason.clone().unwrap_or_default();
+            check_answer(&cur, answer)?;
             let today: String = w
                 .conn
                 .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
-            // The wait an alternative that defers the item leaves (#595):
-            // what was picked, and what the owner added when it fits on the
-            // line.
-            let mut wait = None;
-            let section = match answer {
-                // The go-ahead on what waited (#664): what it waited on,
-                // which the release clears, stays in the body with it.
-                OwnerAnswer::Release(more) => {
-                    let more = clean_opt(more.as_deref());
-                    secrets::refuse_opt("the answer", more)?;
-                    let mut s = format!("Released by the owner ({today}, {via}) from: {question}");
-                    if let Some(more) = more {
-                        s.push_str(&format!("\n{more}"));
-                    }
-                    s
-                }
-                _ => format!(
-                    "Owner's answer ({today}, {via}) to: {question}\n{}",
-                    owner_said(&cur, answer, &today, &mut wait)?
-                ),
-            };
+            let (section, wait) = owner_said(&cur, answer, &today, via)?;
             let body = match cur.body.as_deref().map(str::trim_end) {
                 Some(b) if !b.is_empty() => format!("{b}\n\n{section}"),
                 _ => section,
@@ -432,53 +385,87 @@ fn choice_said(c: &Choice) -> String {
     said
 }
 
-/// What the owner said to the question of `cur`, as its body keeps it
-/// ([`Store::answer_owner`]): the alternative picked and what they added,
-/// or what they want instead. One that defers the item leaves in `wait`
-/// the reason it waits with (#595). A release (#664) answers no question.
+/// Refuses an answer `cur` does not wait for: the owner's go-ahead
+/// ([`OwnerAnswer::Release`]) is only for an item they told to wait (#664),
+/// and any other answer only for a question.
+fn check_answer(cur: &Item, answer: &OwnerAnswer) -> Result<()> {
+    let id = cur.id;
+    let releasing = matches!(answer, OwnerAnswer::Release(_));
+    Err(Error::invalid(
+        if releasing && cur.status == Status::AwaitingOwner {
+            format!(
+                "item {id} waits on the owner's answer to a question, not for a go-ahead: \
+                 pick an alternative, or say what the owner wants instead"
+            )
+        } else if releasing && !cur.waits_for_owner_release() {
+            format!(
+                "item {id} is {}: only an item the owner told to wait (blocked by an \
+                 alternative that keeps it waiting) is released",
+                cur.status
+            )
+        } else if !releasing && cur.waits_for_owner_release() {
+            format!(
+                "item {id} waits because the owner told it to: it has no alternatives left; \
+                 the owner's go-ahead releases it (nomd answer {id} --release, Release on \
+                 nomd web, or set_status open with answer alone)"
+            )
+        } else if !releasing && cur.status != Status::AwaitingOwner {
+            format!(
+                "item {id} is {}: it is not waiting on the owner",
+                cur.status
+            )
+        } else {
+            return Ok(());
+        },
+    ))
+}
+
+/// What the owner's answer adds to the body of `cur`
+/// ([`Store::answer_owner`]): the alternative picked and what they added, or
+/// what they want instead, under the question; or their go-ahead, under
+/// what the item waited on (#664), which the release clears. Its first
+/// words are read back from the history
+/// ([`Event::at_terminal`](crate::model::Event::at_terminal)).
+///
+/// With it, the wait an alternative that defers the item leaves (#595).
 fn owner_said(
     cur: &Item,
     answer: &OwnerAnswer,
     today: &str,
-    wait: &mut Option<String>,
-) -> Result<String> {
-    let id = cur.id;
-    let options = |cs: &[Choice]| -> String {
-        cs.iter()
-            .enumerate()
+    via: &str,
+) -> Result<(String, Option<String>)> {
+    let question = cur.blocked_reason.as_deref().unwrap_or_default();
+    let answered = format!("Owner's answer ({today}, {via}) to: {question}");
+    let options = || -> String {
+        let lines = cur.choices.iter().enumerate();
+        lines
             .map(|(i, c)| choice_line(i, c))
             .collect::<Vec<_>>()
             .join("; ")
     };
-    Ok(match answer {
+    let mut wait = None;
+    let (said, more) = match answer {
+        OwnerAnswer::Release(more) => {
+            let more = clean_opt(more.as_deref());
+            secrets::refuse_opt("the answer", more)?;
+            let said = format!("Released by the owner ({today}, {via}) from: {question}");
+            (said, more)
+        }
         OwnerAnswer::Choice(i, comment) => {
             let Some(c) = cur.choices.get(*i) else {
                 return Err(Error::invalid(format!(
-                    "#{id} has no alternative {}: it offers {}",
+                    "#{} has no alternative {}: it offers {}",
+                    cur.id,
                     Choice::letter((*i).min(25)),
-                    options(&cur.choices)
+                    options()
                 )));
             };
-            let comment = clean_opt(comment.as_deref());
-            secrets::refuse_opt("the answer", comment)?;
+            let more = clean_opt(comment.as_deref());
+            secrets::refuse_opt("the answer", more)?;
             if c.wait {
-                let picked = Choice {
-                    wait: false,
-                    ..c.clone()
-                };
-                let mut why = format!("{}{today}): {}", Item::OWNER_WAIT, choice_said(&picked));
-                if let Some(more) = comment.filter(|m| !m.contains(crate::render::is_line_break)) {
-                    why.push_str(&format!("; {more}"));
-                }
-                // An alternative asked before #614 may read as a secret
-                // with its label joined to its text: masked, so that the
-                // owner's answer is never refused for it.
-                *wait = Some(secrets::mask(&why).into_owned());
+                wait = Some(wait_picked(c, more, today));
             }
-            match comment {
-                Some(more) => format!("{}\n{more}", choice_line(*i, c)),
-                None => choice_line(*i, c),
-            }
+            (format!("{answered}\n{}", choice_line(*i, c)), more)
         }
         OwnerAnswer::Other(text) => {
             let Some(text) = clean_opt(Some(text)) else {
@@ -488,17 +475,35 @@ fn owner_said(
                 ));
             };
             secrets::refuse("the answer", text)?;
-            format!(
-                "None of the alternatives offered ({}). Instead: {text}",
-                options(&cur.choices)
-            )
+            let said = format!(
+                "{answered}\nNone of the alternatives offered ({}). Instead: {text}",
+                options()
+            );
+            (said, None)
         }
-        OwnerAnswer::Release(_) => {
-            return Err(Error::invalid(format!(
-                "#{id} waits on the owner's answer to a question, not for a go-ahead"
-            )));
-        }
-    })
+    };
+    let said = match more {
+        Some(more) => format!("{said}\n{more}"),
+        None => said,
+    };
+    Ok((said, wait))
+}
+
+/// The wait that alternative `c`, which defers the item, leaves (#595): what
+/// was picked, and `more`, what the owner added, when it fits on the line.
+fn wait_picked(c: &Choice, more: Option<&str>, today: &str) -> String {
+    let picked = Choice {
+        wait: false,
+        ..c.clone()
+    };
+    let mut why = format!("{}{today}): {}", Item::OWNER_WAIT, choice_said(&picked));
+    if let Some(more) = more.filter(|m| !m.contains(crate::render::is_line_break)) {
+        why.push_str(&format!("; {more}"));
+    }
+    // An alternative asked before #614 may read as a secret with its label
+    // joined to its text: masked, so that the owner's answer is never
+    // refused for it.
+    secrets::mask(&why).into_owned()
 }
 
 /// Refuses alternatives for the owner that cannot be shown or picked

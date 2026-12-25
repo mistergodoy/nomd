@@ -194,18 +194,27 @@ impl Writer<'_> {
         }
         self.handoff_changed(id, old, (summary, next_step))?;
         // The pending handoffs this session received are carried on by
-        // the one it just recorded. On a branch other than the base,
-        // only those of the same branch (#149): a session on a side
-        // branch does not carry on the base's work, and the next
-        // session there must still get its handoff. Received means
-        // given since its text last changed (#211): a session that got
-        // an older version did not see what was added after, even in
-        // the same second (#252); a model's rewrite of a draft is no
-        // change (#333). And given to the conversation that records
-        // (#258), as `handoff_given` counts it: one only a subagent read
-        // never was in the main conversation, which cannot carry it on.
+        // the one it just recorded.
+        for other in self.received_handoffs(id)? {
+            self.take_over(other, Some(id))?;
+        }
+        self.handoff_covers(id, head)
+    }
+
+    /// The pending handoffs session `id` received and may carry on. On a
+    /// branch other than the base, only those of the same branch (#149): a
+    /// session on a side branch does not carry on the base's work, and the
+    /// next session there must still get its handoff.
+    ///
+    /// Received means given since its text last changed (#211): a session
+    /// that got an older version did not see what was added after, even in
+    /// the same second (#252); a model's rewrite of a draft is no change
+    /// (#333). And given to the conversation that records (#258), as
+    /// `handoff_given` counts it: one only a subagent read never was in the
+    /// main conversation, which cannot carry it on.
+    fn received_handoffs(&self, id: i64) -> Result<Vec<i64>> {
         let base = base_branch_of(self.conn)?;
-        let received: Vec<i64> = db::rows(
+        db::rows(
             self.conn,
             &format!(
                 "SELECT s.id FROM sessions s
@@ -220,11 +229,7 @@ impl Writer<'_> {
             ),
             params![id, self.actor.branch, base, self.actor.agent],
             |r| r.get(0),
-        )?;
-        for other in received {
-            self.take_over(other, Some(id))?;
-        }
-        self.handoff_covers(id, head)
+        )
     }
 
     /// Records which of the two parts of session `id`'s handoff, its

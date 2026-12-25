@@ -191,45 +191,7 @@ impl Store {
         };
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
-            let mut changed = false;
-
-            // A due date cleared takes its period with it.
-            let due = new_due.clone().unwrap_or_else(|| cur.due.clone());
-            let every = match patch.every {
-                Some(e) => e,
-                None if due.is_none() => None,
-                None => cur.every,
-            };
-            // A period stored before the limit (#328) and left as it is does
-            // not refuse the change of another field.
-            let checked = if every == cur.every {
-                every.map(|n| n.min(MAX_EVERY))
-            } else {
-                every
-            };
-            check_every(due.as_deref(), checked)?;
-            // A period never stands without a date, not even between the
-            // two writes (the database checks each): it goes first when the
-            // date is cleared and after when the date is set.
-            let put_every = |w: &Writer<'_>| -> Result<()> {
-                let (old, new) = (
-                    cur.every.map(|n| n.to_string()),
-                    every.map(|n| n.to_string()),
-                );
-                w.set_field(id, "every", &every, old.as_deref(), new.as_deref())
-            };
-            let every_first = due.is_none();
-            if every_first && every != cur.every {
-                put_every(w)?;
-            }
-            if due != cur.due {
-                w.set_field(id, "due", &due, cur.due.as_deref(), due.as_deref())?;
-                changed = true;
-            }
-            if !every_first && every != cur.every {
-                put_every(w)?;
-            }
-            changed |= every != cur.every;
+            let mut changed = w.set_due(&cur, new_due, patch.every)?;
             // Reviewed with the other fields (#316): the date moves in this
             // write, and a refusal anywhere leaves it where it was.
             if patch.reviewed {
@@ -551,6 +513,54 @@ impl Writer<'_> {
             params![value, id],
         )?;
         self.changed("item", id, field, old, new)
+    }
+
+    /// Sets the due date of `cur` and its period, each `None` when it stays
+    /// as it is. Says whether either changed.
+    fn set_due(
+        &self,
+        cur: &Item,
+        due: Option<Option<String>>,
+        every: Option<Option<i64>>,
+    ) -> Result<bool> {
+        // A due date cleared takes its period with it.
+        let due = due.unwrap_or_else(|| cur.due.clone());
+        let every = match every {
+            Some(e) => e,
+            None if due.is_none() => None,
+            None => cur.every,
+        };
+        // A period stored before the limit (#328) and left as it is does
+        // not refuse the change of another field.
+        let checked = if every == cur.every {
+            every.map(|n| n.min(MAX_EVERY))
+        } else {
+            every
+        };
+        check_every(due.as_deref(), checked)?;
+        let put_every = || -> Result<()> {
+            if every == cur.every {
+                return Ok(());
+            }
+            let (old, new) = (
+                cur.every.map(|n| n.to_string()),
+                every.map(|n| n.to_string()),
+            );
+            self.set_field(cur.id, "every", &every, old.as_deref(), new.as_deref())
+        };
+        // A period never stands without a date, not even between the two
+        // writes (the database checks each): it goes first when the date is
+        // cleared and after when the date is set.
+        if due.is_none() {
+            put_every()?;
+        }
+        if due != cur.due {
+            self.set_field(cur.id, "due", &due, cur.due.as_deref(), due.as_deref())?;
+        }
+        if due.is_some() {
+            put_every()?;
+        }
+        Ok(due != cur.due || every != cur.every)
     }
 
     /// Moves the due date of `cur`, a recurring item just reviewed, by its
