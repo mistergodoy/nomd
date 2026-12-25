@@ -754,7 +754,11 @@ que você os revisa: abra o Codex no projeto, confie nele e rode `/hooks`
 para confiar nos do nomd (um hook que muda pergunta de novo). Depois abra uma
 sessão nova. O Codex roda as ferramentas do nomd sem pedir aprovação, pelo
 que cada uma diz que faz (as anotações MCP dela), menos a `merge_topic`, que
-não se desfaz: antes dela o Codex pergunta, e o `codex exec` a recusa.
+não se desfaz: antes dela o Codex pergunta, e o `codex exec` a recusa. Essas
+anotações tratam só do que a ferramenta escreve no projeto: não dizem que
+algumas mandam texto a um juiz externo, que tem os seus interruptores ("O que
+sai da máquina", em
+[O juiz de relevância](#o-juiz-de-relevância-jev)).
 
 Com os hooks, o Codex recebe o que o Claude Code recebe: o início, o
 contexto de cada mensagem, as regras antes dos comandos de shell, o pedido

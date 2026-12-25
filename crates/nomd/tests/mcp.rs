@@ -6781,7 +6781,8 @@ fn list_items_is_cut_and_says_so() {
 /// #661: every tool says what it may do. Codex asks for approval before
 /// each call of one that neither only reads nor says it destroys nothing
 /// and stays in the project; only a merge of topics, which nothing undoes,
-/// is left for it to ask.
+/// is left for it to ask. The tools that ask an external judge say so too:
+/// the hint is about the project, by the owner's decision (#805).
 #[test]
 fn every_tool_is_annotated() {
     let dir = tempfile::tempdir().unwrap();

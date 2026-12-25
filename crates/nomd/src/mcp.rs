@@ -147,6 +147,16 @@
 //! `create_item` writes after its judges: what is left is the few
 //! milliseconds of the write and the reads after it.
 //!
+//! The tools' annotations (#661) speak only of what a call writes in the
+//! project, by the owner's decision (#805). `open_world_hint` is false in
+//! every tool, those that ask an external judge included (`create_item`,
+//! `start` or the first `show` of an item, for example): what goes to a
+//! judge is listed in the README ("What leaves the machine"), and each
+//! judge has its own switch. And `todo` and `show` are `read_only_hint`
+//! though they record what the conversation was given: no item changes.
+//! With `open_world_hint` true on a tool that writes, Codex would ask for
+//! approval before each call of it, and `codex exec` would refuse it (#798).
+//!
 //! Besides the tools, it serves the handoff skill (`skill.rs`, #521).
 
 use std::collections::BTreeMap;

@@ -739,7 +739,11 @@ have reviewed them: open Codex in the project, trust it, and run `/hooks` to
 trust nomd's (a hook that changes asks again). Then start a new session.
 Codex runs nomd's tools without asking for approval, by what each says it
 does (its MCP annotations), except `merge_topic`, which cannot be undone:
-Codex asks before it, and `codex exec` refuses it.
+Codex asks before it, and `codex exec` refuses it. Those annotations speak
+only of what a tool writes in the project: they do not say that some tools
+send text to an external judge, which has its own switches ("What leaves the
+machine", under
+[The relevance judge](#the-relevance-judge-jev)).
 
 With the hooks, Codex gets what Claude Code gets: the start, the context of
 each message, the rules before shell commands, the handoff asked for at the
