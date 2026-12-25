@@ -71,6 +71,7 @@ use nomd_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::output::{out, outln};
 use crate::relevance;
 
 const CORPUS: &str = include_str!("../eval/corpus.json");
@@ -229,7 +230,7 @@ struct Recorded {
 
 /// Which judge a run uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Judge {
+enum Judge {
     /// None: the mechanical selection.
     Off,
     /// Jev's answers recorded in `eval/jev.json`.
@@ -459,7 +460,7 @@ fn check(corpus: &Corpus, cases: &Cases) -> Result<()> {
 }
 
 /// The synthetic project, in a database at `path` (which must not exist).
-pub fn write_database(path: &Path) -> Result<()> {
+fn write_database(path: &Path) -> Result<()> {
     ensure!(
         !path.exists(),
         "{} already exists: give a new file",
@@ -729,7 +730,7 @@ fn score<'a>(
 }
 
 /// One run's measures, as the command prints them, and its verdict.
-pub struct Report {
+struct Report {
     pub text: String,
     /// What did not pass; empty: healthy.
     pub failures: Vec<String>,
@@ -902,7 +903,7 @@ fn measure(
 
 /// `nomd eval`: the runs `judges` asks for, one report each, after a line
 /// on the project. `record` writes the live judge's answers there.
-pub fn evaluate(judges: &[Judge], record: Option<&Path>, all: bool) -> Result<Vec<Report>> {
+fn evaluate(judges: &[Judge], record: Option<&Path>, all: bool) -> Result<Vec<Report>> {
     let corpus = corpus()?;
     let cases = cases()?;
     check(&corpus, &cases)?;
@@ -953,7 +954,7 @@ pub fn evaluate(judges: &[Judge], record: Option<&Path>, all: bool) -> Result<Ve
 }
 
 /// The line the command opens with.
-pub fn heading() -> Result<String> {
+fn heading() -> Result<String> {
     let corpus = corpus()?;
     let cases = cases()?;
     Ok(format!(
@@ -962,6 +963,49 @@ pub fn heading() -> Result<String> {
         corpus.rules.len(),
         cases.cases.len()
     ))
+}
+
+/// `nomd eval`: the reports, then the verdict as the exit status. `out` only
+/// writes the synthetic project's database there.
+pub fn run(
+    judge: Option<&str>,
+    record: Option<&Path>,
+    all: bool,
+    out: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = out {
+        write_database(path)?;
+        outln!(
+            "wrote the synthetic project to {}: nomd --db {} ...",
+            path.display(),
+            path.display()
+        );
+        return Ok(());
+    }
+    let judges = match judge {
+        None => vec![Judge::Off, Judge::Recorded],
+        Some("off") => vec![Judge::Off],
+        Some("recorded") => vec![Judge::Recorded],
+        Some("jev") => vec![Judge::Live(relevance::Which::Jev)],
+        Some("claude") => vec![Judge::Live(relevance::Which::Claude)],
+        Some(other) => bail!("--judge {other}: off, recorded, jev or claude"),
+    };
+    if record.is_some() && !matches!(judges[..], [Judge::Live(_)]) {
+        bail!("--record writes a live judge's answers: give --judge jev or claude");
+    }
+    outln!("{}", heading()?);
+    let reports = evaluate(&judges, record, all)?;
+    for r in &reports {
+        outln!();
+        out!("{}", r.text);
+    }
+    if let Some(path) = record {
+        outln!("\nrecorded the judge's answers in {}", path.display());
+    }
+    if reports.iter().any(|r| !r.failures.is_empty()) {
+        bail!("the context selection regressed (see the verdicts above)");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

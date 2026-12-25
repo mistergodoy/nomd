@@ -59,60 +59,7 @@ pub(super) enum Command {
         keep_auto_memory: bool,
     },
     /// Create an item.
-    Add {
-        /// One line: the details go in --body.
-        title: String,
-        /// task, debt, decision, note or bug.
-        #[arg(short, long, default_value = "task")]
-        kind: Kind,
-        /// 0 (highest) to 4.
-        #[arg(short, long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=4))]
-        priority: u8,
-        #[arg(short, long)]
-        body: Option<String>,
-        /// Read the body from this file, UTF-8 or UTF-16 with its byte
-        /// order mark: a text with quotes, which Windows PowerShell 5.1
-        /// splits when it is an argument.
-        #[arg(long, value_name = "PATH", conflicts_with = "body")]
-        body_file: Option<PathBuf>,
-        #[arg(long)]
-        parent: Option<i64>,
-        /// File the item is about (repeatable): its path from the root of
-        /// the repository, or from the current folder if it is there.
-        #[arg(long = "file")]
-        files: Vec<String>,
-        /// Tag (repeatable).
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// Keep the item even if its branch is discarded.
-        #[arg(long)]
-        permanent: bool,
-        /// Due date, YYYY-MM-DD: the start of a session warns when it is
-        /// near or past.
-        #[arg(long)]
-        due: Option<String>,
-        /// Recurring: the due date moves this many days when reviewed
-        /// (`nomd due ID --reviewed`), up to 3650. Needs --due.
-        #[arg(long, requires = "due")]
-        every: Option<i64>,
-        /// An item the judge read as the same thing that, looked at, is
-        /// not (repeatable): create it anyway.
-        #[arg(long = "not-same-as")]
-        not_same_as: Vec<i64>,
-        /// A decision: your own reading of it against the project
-        /// objective, with --objective-version. Required when no judge
-        /// runs and the project has an objective (the refusal says so,
-        /// with the objective); diverges creates it with a question to the
-        /// owner, with a judge too.
-        #[arg(long, value_enum, value_name = "READING")]
-        objective: Option<similar::OwnReading>,
-        /// With --objective: the version of the objective you read it
-        /// against, as `nomd objective`, the start of the session or the
-        /// refusal shows it. A reading of another version (the objective
-        /// changed since) is refused, with the objective as it is now.
-        #[arg(long, requires = "objective", value_name = "VERSION")]
-        objective_version: Option<String>,
-    },
+    Add(AddArgs),
     /// The live items whose text (title, body, resolution) cites `#N` with
     /// no link, each with what it cites (#240): to review what was written
     /// before the creation pointed it out. Lists only; link the ones that
@@ -315,56 +262,7 @@ pub(super) enum Command {
         reviewed: bool,
     },
     /// Change an item's status.
-    Status {
-        id: i64,
-        status: Status,
-        /// One line. Required for `blocked`: what the item is waiting on.
-        /// For `awaiting_owner`: the question for the owner. Returning work
-        /// from review (`in_progress` or `open`): what the review found
-        /// missing. Optional for `discarded`: why.
-        #[arg(long)]
-        reason: Option<String>,
-        /// Returning work from review (`in_progress` or `open`, with
-        /// --reason), 0 (highest) to 4: the priority of what is left,
-        /// yours. Without it Jev picks it from what is missing in --reason,
-        /// and with no judge the current one stays. The urgent part is
-        /// often fixed and what is missing worth less (or more). Recorded
-        /// in the history with the return, and who decided it. Or, what is
-        /// left being a piece apart: approve the item (`done`) and record
-        /// the rest as a debt with its own priority (`nomd add --kind
-        /// debt`, linked).
-        #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=4))]
-        priority: Option<u8>,
-        /// With `done` or `review`: what was done, fixed or implemented
-        /// (commits, files), kept as the item's resolution. Required on a
-        /// task, bug or debt, which is done only from in_progress (`nomd
-        /// start`), or from review. Approving work in review: what the
-        /// review checked.
-        #[arg(long)]
-        summary: Option<String>,
-        /// With `done` or `review` on a task, bug or debt, this or
-        /// --no-notes is required: a note recorded from this work (`nomd
-        /// add --kind note`, or one already on the subject complemented
-        /// with `nomd update ID --append`), something worth keeping once it
-        /// closes (a measurement, how something behaved, the cause of a
-        /// defect). Repeatable; linked to it as related.
-        #[arg(long = "note")]
-        notes: Vec<i64>,
-        /// With `done` or `review`, instead of --note: why nothing in this
-        /// work is worth keeping once it closes.
-        #[arg(long)]
-        no_notes: Option<String>,
-        /// With `awaiting_owner`, repeated for each alternative the owner
-        /// picks from (two to eight, shown as a, b, ...): `label: what it
-        /// means`, or only the label.
-        #[arg(long = "choice")]
-        choices: Vec<String>,
-        /// With `awaiting_owner`, the letter of an alternative that only
-        /// defers the item (wait, not now), repeated for each: picked, the
-        /// item is blocked with it as the reason, out of the to-do list.
-        #[arg(long = "wait", value_name = "LETTER")]
-        waits: Vec<String>,
-    },
+    Status(StatusArgs),
     /// Start work: the item given, or the first of the to-do list. Claims
     /// it and moves it to in_progress, then shows it.
     ///
@@ -773,6 +671,63 @@ pub(super) enum Command {
     },
 }
 
+/// `nomd add`: the fields of the MCP tool create_item.
+#[derive(clap::Args)]
+pub(super) struct AddArgs {
+    /// One line: the details go in --body.
+    pub(super) title: String,
+    /// task, debt, decision, note or bug.
+    #[arg(short, long, default_value = "task")]
+    pub(super) kind: Kind,
+    /// 0 (highest) to 4.
+    #[arg(short, long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=4))]
+    pub(super) priority: u8,
+    #[arg(short, long)]
+    pub(super) body: Option<String>,
+    /// Read the body from this file, UTF-8 or UTF-16 with its byte
+    /// order mark: a text with quotes, which Windows PowerShell 5.1
+    /// splits when it is an argument.
+    #[arg(long, value_name = "PATH", conflicts_with = "body")]
+    pub(super) body_file: Option<PathBuf>,
+    #[arg(long)]
+    pub(super) parent: Option<i64>,
+    /// File the item is about (repeatable): its path from the root of
+    /// the repository, or from the current folder if it is there.
+    #[arg(long = "file")]
+    pub(super) files: Vec<String>,
+    /// Tag (repeatable).
+    #[arg(long = "tag")]
+    pub(super) tags: Vec<String>,
+    /// Keep the item even if its branch is discarded.
+    #[arg(long)]
+    pub(super) permanent: bool,
+    /// Due date, YYYY-MM-DD: the start of a session warns when it is
+    /// near or past.
+    #[arg(long)]
+    pub(super) due: Option<String>,
+    /// Recurring: the due date moves this many days when reviewed
+    /// (`nomd due ID --reviewed`), up to 3650. Needs --due.
+    #[arg(long, requires = "due")]
+    pub(super) every: Option<i64>,
+    /// An item the judge read as the same thing that, looked at, is
+    /// not (repeatable): create it anyway.
+    #[arg(long = "not-same-as")]
+    pub(super) not_same_as: Vec<i64>,
+    /// A decision: your own reading of it against the project
+    /// objective, with --objective-version. Required when no judge
+    /// runs and the project has an objective (the refusal says so,
+    /// with the objective); diverges creates it with a question to the
+    /// owner, with a judge too.
+    #[arg(long, value_enum, value_name = "READING")]
+    pub(super) objective: Option<similar::OwnReading>,
+    /// With --objective: the version of the objective you read it
+    /// against, as `nomd objective`, the start of the session or the
+    /// refusal shows it. A reading of another version (the objective
+    /// changed since) is refused, with the objective as it is now.
+    #[arg(long, requires = "objective", value_name = "VERSION")]
+    pub(super) objective_version: Option<String>,
+}
+
 /// `nomd update` (#378): the fields of the MCP tool update_item.
 #[derive(clap::Args)]
 pub(super) struct UpdateArgs {
@@ -854,6 +809,59 @@ pub(super) struct UpdateArgs {
     /// the text as it is now.
     #[arg(long, requires = "objective", value_name = "VERSION")]
     pub(super) item_version: Option<String>,
+}
+
+/// `nomd status`: the options of the MCP tool set_status.
+#[derive(clap::Args)]
+pub(super) struct StatusArgs {
+    pub(super) id: i64,
+    pub(super) status: Status,
+    /// One line. Required for `blocked`: what the item is waiting on.
+    /// For `awaiting_owner`: the question for the owner. Returning work
+    /// from review (`in_progress` or `open`): what the review found
+    /// missing. Optional for `discarded`: why.
+    #[arg(long)]
+    pub(super) reason: Option<String>,
+    /// Returning work from review (`in_progress` or `open`, with
+    /// --reason), 0 (highest) to 4: the priority of what is left,
+    /// yours. Without it Jev picks it from what is missing in --reason,
+    /// and with no judge the current one stays. The urgent part is
+    /// often fixed and what is missing worth less (or more). Recorded
+    /// in the history with the return, and who decided it. Or, what is
+    /// left being a piece apart: approve the item (`done`) and record
+    /// the rest as a debt with its own priority (`nomd add --kind
+    /// debt`, linked).
+    #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=4))]
+    pub(super) priority: Option<u8>,
+    /// With `done` or `review`: what was done, fixed or implemented
+    /// (commits, files), kept as the item's resolution. Required on a
+    /// task, bug or debt, which is done only from in_progress (`nomd
+    /// start`), or from review. Approving work in review: what the
+    /// review checked.
+    #[arg(long)]
+    pub(super) summary: Option<String>,
+    /// With `done` or `review` on a task, bug or debt, this or
+    /// --no-notes is required: a note recorded from this work (`nomd
+    /// add --kind note`, or one already on the subject complemented
+    /// with `nomd update ID --append`), something worth keeping once it
+    /// closes (a measurement, how something behaved, the cause of a
+    /// defect). Repeatable; linked to it as related.
+    #[arg(long = "note")]
+    pub(super) notes: Vec<i64>,
+    /// With `done` or `review`, instead of --note: why nothing in this
+    /// work is worth keeping once it closes.
+    #[arg(long)]
+    pub(super) no_notes: Option<String>,
+    /// With `awaiting_owner`, repeated for each alternative the owner
+    /// picks from (two to eight, shown as a, b, ...): `label: what it
+    /// means`, or only the label.
+    #[arg(long = "choice")]
+    pub(super) choices: Vec<String>,
+    /// With `awaiting_owner`, the letter of an alternative that only
+    /// defers the item (wait, not now), repeated for each: picked, the
+    /// item is blocked with it as the reason, out of the to-do list.
+    #[arg(long = "wait", value_name = "LETTER")]
+    pub(super) waits: Vec<String>,
 }
 
 #[derive(Subcommand)]

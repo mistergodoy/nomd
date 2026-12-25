@@ -53,12 +53,12 @@ use output::outln;
 pub(crate) use commands::text_file;
 
 use cli::{Cli, Command, DB_ENV, parse, refused};
-use commands::{command_line, dispatch, run_eval};
+use commands::{command_line, dispatch};
 use init::{LocalSettings, init, install_hooks, refuse_second_database};
 
-/// Stack for the command's thread. `run` is one match over every command,
-/// and a debug build gives it a frame near the 1 MiB main thread of
-/// Windows: adding a command overflowed it (#215).
+/// Stack for the command's thread. The main thread of Windows has 1 MiB, which
+/// the frames of a debug build, with every command and its arguments in them,
+/// came to overflow (#215).
 const STACK: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -291,7 +291,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         out,
     } = cli.command
     {
-        return run_eval(judge.as_deref(), record.as_deref(), all, out.as_deref());
+        return eval::run(judge.as_deref(), record.as_deref(), all, out.as_deref());
     }
 
     // The agent of a Claude Code session (#61) works in the database that

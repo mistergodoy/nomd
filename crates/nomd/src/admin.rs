@@ -1,6 +1,6 @@
-//! Maintenance commands: `verify`, `branch`, `backup`, `md scan` (with the
-//! note on Claude Code's auto memory `init --hooks` ends with), `import-md`
-//! and `stats`, and how the CLI and the web page show time.
+//! Maintenance commands: `verify`, `branch`, `backup`, `export`, `md scan`
+//! (with the note on Claude Code's auto memory `init --hooks` ends with),
+//! `import-md` and `stats`, and how the CLI and the web page show time.
 
 use std::path::{Path, PathBuf};
 
@@ -207,6 +207,19 @@ pub fn discard(store: &mut Store, name: &str, yes: bool) -> Result<()> {
     let done = store.discard_branch(name)?;
     print_plan(&done);
     outln!("\n{name}: discarded");
+    Ok(())
+}
+
+/// `nomd export`: the whole database as text, into file `out`.
+pub fn export(store: &Store, out: Option<&Path>) -> Result<()> {
+    let text = nomd_core::export::export(store)?;
+    match out {
+        Some(path) => {
+            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+            outln!("exported to {}", path.display());
+        }
+        None => out!("{text}"),
+    }
     Ok(())
 }
 

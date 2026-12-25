@@ -1,322 +1,29 @@
-//! What each command does on the database.
+//! What each command does on the database: [`dispatch`] gives it to its function,
+//! in a file per subject, the ones of the MCP server's tools (`items`, `work`,
+//! `reading`, `rules`, `topics`, `project`, `archive`), or in `similar` and
+//! `context`, for `nomd similar` and `nomd context`. What a change to an item does
+//! and says as the server's is in `changes.rs`, and the maintenance of the
+//! database in `admin.rs`.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use nomd_core::import::file_ref;
-use nomd_core::{
-    ItemFilter, ItemPatch, Kind, NewItem, RefKind, RuleTrigger, Status, Store, git, location,
-    mdarchive, mdrefs, render,
-};
+use nomd_core::render::History;
+use nomd_core::{Store, location, mdarchive};
 
-use super::changes::{self, file_refs, given};
-use super::cli::{
-    BranchCommand, Command, MdCommand, ReviewCommand, RuleCommand, TopicCommand, UpdateArgs,
-};
-use super::output::{out, outln};
-use super::similar::{self, Via};
-use super::{admin, codex, eval, harness, hook, judge, relevance, round, summary, upkeep, watch};
+use crate::cli::{BranchCommand, Command};
+use crate::output::outln;
+use crate::{admin, codex, round, summary, upkeep, watch};
 
-/// The alternatives of `nomd status awaiting_owner`, those whose letters
-/// `--wait` gives marked as deferring the item (#595).
-fn with_waits(
-    choices: impl Iterator<Item = nomd_core::Choice>,
-    waits: &[String],
-) -> Result<Vec<nomd_core::Choice>> {
-    let mut choices: Vec<nomd_core::Choice> = choices.collect();
-    let last = nomd_core::Choice::letter(choices.len().clamp(1, 26) - 1);
-    for w in waits {
-        let c = nomd_core::Choice::index(w)
-            .and_then(|i| choices.get_mut(i))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--wait takes the letter of one of the alternatives given with --choice \
-                     (a to {last}), not {w:?}"
-                )
-            })?;
-        c.wait = true;
-    }
-    Ok(choices)
-}
-
-/// `nomd answer`: the owner's answer to an item waiting on them (#554),
-/// or their go-ahead on one they told to wait (#664); without one, what
-/// waits on them. Out of `run`, whose frame is already large.
-fn answer_owner(
-    store: &mut Store,
-    id: Option<i64>,
-    choice: Option<String>,
-    text: Option<String>,
-    release: bool,
-    start: bool,
-) -> Result<()> {
-    let (choice, text) = (given(choice), given(text));
-    let Some(id) = id else {
-        let waiting = store.awaiting_owner()?;
-        let told = store.owner_waits()?;
-        if waiting.is_empty() && told.is_empty() {
-            outln!("nothing waits on the owner");
-        }
-        for i in waiting.iter().chain(&told) {
-            out!("{}", owner_question(i));
-        }
-        return Ok(());
-    };
-    if !release && choice.is_none() && text.is_none() {
-        out!("{}", owner_question(&store.get_item(id)?));
-        return Ok(());
-    }
-    let given = if release {
-        nomd_core::OwnerAnswer::Release(text)
-    } else {
-        changes::owner_answer(choice.as_deref(), text)?
-    };
-    outln!("{}", changes::answer(store, id, &given, start)?);
-    Ok(())
-}
-
-/// An item waiting on the owner: its line, the question, the
-/// alternatives and how to answer; one they told to wait (#664), what it
-/// waits on and how to release it.
-fn owner_question(i: &nomd_core::Item) -> String {
-    let mut out = format!(
-        "#{} {}\n  {}\n",
-        i.id,
-        i.title,
-        i.blocked_reason.as_deref().unwrap_or("")
-    );
-    if i.waits_for_owner_release() {
-        out.push_str(&format!(
-            "  release: nomd answer {} --release [--text \"...\"]\n",
-            i.id
-        ));
-        return out;
-    }
-    for (n, c) in i.choices.iter().enumerate() {
-        out.push_str(&format!("    {}\n", nomd_core::choice_line(n, c)));
-    }
-    out.push_str(&format!(
-        "  answer: nomd answer {} LETTER [--text \"...\"], or nomd answer {} --text \"...\"\n",
-        i.id, i.id
-    ));
-    out
-}
-
-/// `nomd review`: shows or sets the kinds that need review (#553).
-pub(super) fn review(store: &mut Store, action: Option<ReviewCommand>) -> Result<()> {
-    let kinds = match action {
-        None => store.review_kinds()?,
-        Some(ReviewCommand::Off) => store.set_review_kinds(&[])?,
-        Some(ReviewCommand::On { kinds }) if kinds.is_empty() => {
-            store.set_review_kinds(&[Kind::Task, Kind::Bug, Kind::Debt])?
-        }
-        Some(ReviewCommand::On { kinds }) => store.set_review_kinds(&kinds)?,
-    };
-    if kinds.is_empty() {
-        outln!("review: off (work is done from in progress)");
-    } else {
-        let names: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
-        outln!(
-            "review: required for {} (done only out of review, approved by another \
-             conversation or the owner)",
-            names.join(", ")
-        );
-    }
-    let waiting = store.list_items(&ItemFilter {
-        statuses: vec![Status::Review],
-        ..ItemFilter::default()
-    })?;
-    if !waiting.is_empty() {
-        outln!("in review:");
-        out!("{}", render::item_list(&waiting));
-    }
-    Ok(())
-}
-
-/// `nomd start` (#215): claims the item and moves it to in_progress, then
-/// shows it as `nomd show` does: in an agent's session, an item its
-/// conversation already got comes as what changed since (#493). Without
-/// an id, `tags`, `all_tags` and `all_topics` pick from the list as `todo`
-/// reads them (#635); clap refuses them with an id. Out of `run`, whose
-/// frame is already large.
-pub(super) fn start(
-    store: &mut Store,
-    id: Option<i64>,
-    review: bool,
-    tags: &[String],
-    all_tags: bool,
-    all_topics: bool,
-) -> Result<()> {
-    let holder = store.actor().holder();
-    let id = if review {
-        let id = match id {
-            Some(id) => store.start_review(id, &holder)?,
-            None => store.start_next_review(&holder, tags, all_tags)?,
-        };
-        outln!("{}\n", changes::review_taken_line(store, id)?);
-        id
-    } else {
-        let id = match id {
-            Some(id) => store.start_item(id, &holder)?,
-            None => store.start_next(&holder, tags, all_tags, all_topics)?,
-        };
-        outln!("{}", changes::started_line(store, id, Via::Cli)?);
-        id
-    };
-    let mark = store.event_mark()?;
-    let text = store.show_text(id, render::History::from_flags(false, false), false)?;
-    out!("{text}");
-    store.record_pull(id, "nomd start", &text, mark)?;
-    Ok(())
-}
-
-/// `nomd update` (#378): the patch the MCP tool update_item would make of
-/// the same fields, applied and answered as that tool does
-/// ([`changes::update_item`]). Out of `run`, whose frame is already large.
-fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<()> {
-    let text = match (a.body, a.body_file) {
-        // An empty --body would clear the body by mistake (an empty
-        // variable); and Windows PowerShell 5.1 drops an empty argument.
-        (Some(t), _) if t.trim().is_empty() => {
-            bail!("--body is empty: to remove the body, use --clear-body")
-        }
-        (Some(t), _) => Some(t),
-        (None, Some(path)) => Some(text_file(&path)?),
-        (None, None) => None,
-    };
-    let body = match text {
-        // The body read, then written whole, as an agent of the MCP tool
-        // does: a body changed in between is replaced (its history keeps
-        // it).
-        Some(t) if a.append => {
-            let cur = store.get_item(a.id)?.body.unwrap_or_default();
-            let cur = cur.trim_end();
-            let t = t.trim();
-            Some(Some(if cur.is_empty() {
-                t.to_owned()
-            } else {
-                format!("{cur}\n\n{t}")
-            }))
-        }
-        Some(t) => Some(Some(t)),
-        None if a.clear_body => Some(None),
-        None => None,
-    };
-    let mut patch = ItemPatch {
-        kind: a.kind,
-        title: a.title,
-        body,
-        priority: a.priority,
-        parent_id: if a.clear_parent {
-            Some(None)
-        } else {
-            a.parent.map(Some)
-        },
-        permanent: a.permanent,
-        due: if a.clear_due {
-            Some(None)
-        } else {
-            a.due.map(Some)
-        },
-        every: a.every.map(|n| Some(n).filter(|n| *n != 0)),
-        reviewed: a.reviewed,
-        remove_refs: file_refs(a.remove_files),
-        add_refs: file_refs(a.add_files),
-        remove_tags: a.remove_tags,
-        add_tags: a.add_tags,
-    };
-    if patch.is_empty() {
-        bail!("give what changes: `nomd update --help` lists the options");
-    }
-    let own = a.objective.map(|reading| similar::AgentReading {
-        reading,
-        version: a.objective_version,
-        item: a.item_version,
-    });
-    let placed = |s: &Store| {
-        s.place_files(a.id, &mut patch, root, Some(cwd))?;
-        Ok(patch)
-    };
-    let done = changes::update_item(store, a.id, placed, own.as_ref(), Via::Cli)?;
-    outln!("{done}");
-    Ok(())
-}
-
-/// `nomd similar` of a new rule or an edited decision: what it diverges
-/// from or contradicts, as `rule add` and `update` ask (#515); with no
-/// judge, what is close to it in words, as for an item (#809).
-fn similar_contradicted(
-    check: similar::Contradictions,
-    judge: Option<&dyn similar::SimilarJudge>,
-) -> Result<()> {
-    if judge.is_none() {
-        let (c, note) = check
-            .close()
-            .map_err(|e| anyhow::anyhow!("the search did not run: {e}"))?;
-        if c.conflict.is_empty() && c.rules.is_empty() {
-            outln!("(nothing alike)");
-        }
-        close_in_words(&c);
-        out!("{note}");
-        outln!("(no judge: close in words only)");
-        return Ok(());
-    }
-    match check.read(judge).found {
-        Ok(found) => {
-            if found.conflict.is_empty() && found.rule_conflict.is_empty() {
-                outln!("(nothing alike)");
-            }
-            contradicted(&found);
-            if !found.unanswered.is_empty() {
-                outln!("not answered: {}", found.unanswered.join(", "));
-            }
-            Ok(())
-        }
-        Err(why) => bail!(
-            "the check did not run: {}",
-            why.unwrap_or_else(|| "no judge".to_owned())
-        ),
-    }
-}
-
-/// The lines of what may be contradicted, with no judge to say, for `nomd
-/// similar`.
-fn close_in_words(c: &similar::Candidates) {
-    for i in &c.conflict {
-        outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
-    }
-    for r in &c.rules {
-        outln!("R{} rule: {}", r.id, similar::rule_start(&r.text));
-    }
-}
-
-/// The lines of what was read as contradicted, for `nomd similar`.
-fn contradicted(found: &similar::Found) {
-    let mark = |p: f64| {
-        if p >= similar::CONFLICT_MIN {
-            "  contradicts"
-        } else {
-            ""
-        }
-    };
-    for (i, p) in &found.conflict {
-        outln!(
-            "#{} {p:.2} {}: {}{}",
-            i.id,
-            i.kind,
-            render::one_line(&i.title),
-            mark(*p)
-        );
-    }
-    for (r, p) in &found.rule_conflict {
-        outln!(
-            "R{} {p:.2} rule: {}{}",
-            r.id,
-            similar::rule_start(&r.text),
-            mark(*p)
-        );
-    }
-}
+mod archive;
+mod context;
+mod items;
+mod project;
+mod reading;
+mod rules;
+mod similar;
+mod topics;
+mod work;
 
 /// The text of a file given for a body (`--body-file`): UTF-8, or UTF-16
 /// with its byte order mark, which the `>` of Windows PowerShell 5.1
@@ -335,49 +42,6 @@ pub(crate) fn text_file(path: &Path) -> Result<String> {
     Ok(text.replace("\r\n", "\n"))
 }
 
-/// `nomd eval` (#220, `eval.rs`): the reports, then the verdict as the
-/// exit status.
-pub(super) fn run_eval(
-    judge: Option<&str>,
-    record: Option<&Path>,
-    all: bool,
-    out: Option<&Path>,
-) -> Result<()> {
-    if let Some(path) = out {
-        eval::write_database(path)?;
-        outln!(
-            "wrote the synthetic project to {}: nomd --db {} ...",
-            path.display(),
-            path.display()
-        );
-        return Ok(());
-    }
-    let judges = match judge {
-        None => vec![eval::Judge::Off, eval::Judge::Recorded],
-        Some("off") => vec![eval::Judge::Off],
-        Some("recorded") => vec![eval::Judge::Recorded],
-        Some("jev") => vec![eval::Judge::Live(relevance::Which::Jev)],
-        Some("claude") => vec![eval::Judge::Live(relevance::Which::Claude)],
-        Some(other) => bail!("--judge {other}: off, recorded, jev or claude"),
-    };
-    if record.is_some() && !matches!(judges[..], [eval::Judge::Live(_)]) {
-        bail!("--record writes a live judge's answers: give --judge jev or claude");
-    }
-    outln!("{}", eval::heading()?);
-    let reports = eval::evaluate(&judges, record, all)?;
-    for r in &reports {
-        outln!();
-        out!("{}", r.text);
-    }
-    if let Some(path) = record {
-        outln!("\nrecorded the judge's answers in {}", path.display());
-    }
-    if reports.iter().any(|r| !r.failures.is_empty()) {
-        bail!("the context selection regressed (see the verdicts above)");
-    }
-    Ok(())
-}
-
 /// The command line after `nomd`, as the session's log keeps it.
 pub(super) fn command_line() -> String {
     std::env::args()
@@ -393,11 +57,20 @@ pub(super) fn command_line() -> String {
         .join(" ")
 }
 
+/// What a command that only reads records of itself in the session: not in Codex's
+/// sandbox, where the database is read-only (#663), and what was shown stays shown.
+fn recorded<T>(result: nomd_core::Result<T>) -> Result<()> {
+    match result {
+        Err(e) if !codex::sandboxed(&e) => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Runs a command other than init, hook, web, mcp, eval and calibrate, on the
 /// database at `path`. Git and the project's files are read in `dir`, the
-/// worktree the database was found from ([`hook::locate`], #455), or given
-/// with `--db` (`explicit`); the paths the command line gives are from
-/// `cwd`, and recorded from the project's root ([`location::root`]).
+/// worktree the database was found from ([`hook::locate`](crate::hook::locate),
+/// #455), or given with `--db` (`explicit`); the paths the command line gives are
+/// from `cwd`, and recorded from the project's root ([`location::root`]).
 pub(super) fn dispatch(
     command: Command,
     store: &mut Store,
@@ -427,515 +100,22 @@ pub(super) fn dispatch(
             claim,
             budget,
             judge,
-        } => {
-            use nomd_core::context::{DEFAULT_COUNTER, PROMPT_BUDGET, START_BUDGET};
-            // Clap only sees that --judge has --prompt or --claim: a
-            // requirement on a value is waived when the argument it asks
-            // for conflicts with one given, as --prompt with --claim.
-            if claim.is_some() && judge.as_deref() == Some("compare") {
-                bail!(
-                    "--judge compare works with --prompt only; with --claim, use jev, claude or off"
-                );
-            }
-            // A judge asked for by name runs or the command fails: the
-            // mechanical selection in its place would read as the judge
-            // keeping everything (#377).
-            let pick = |judge: Option<&str>| -> Result<_> {
-                let Some(name) = judge else {
-                    return Ok(relevance::from_env());
-                };
-                let which = match name {
-                    "jev" => relevance::Which::Jev,
-                    "claude" => relevance::Which::Claude,
-                    _ => return Ok(None),
-                };
-                match relevance::named(which) {
-                    Ok(judge) => Ok(Some(judge)),
-                    Err(e) => bail!("--judge {name}: {e}"),
-                }
-            };
-            if let Some(id) = claim {
-                let judge = pick(judge.as_deref())?;
-                let ctx =
-                    store.context_related(id, "MCP claim", &DEFAULT_COUNTER, judge.as_deref())?;
-                say_left_out(&ctx);
-                if ctx.text.is_empty() {
-                    outln!("(no related decision or note)");
-                } else {
-                    out!("{}", ctx.text);
-                }
-                return Ok(());
-            }
-            let ctx = match prompt {
-                Some(p) if judge.as_deref() == Some("compare") => {
-                    return compare_judges(store, &p, dir, budget.unwrap_or(PROMPT_BUDGET));
-                }
-                Some(p) => {
-                    let judge = pick(judge.as_deref())?;
-                    let ctx = store.context_prompt_with(
-                        &p,
-                        &git::changed_files(dir),
-                        budget.unwrap_or(PROMPT_BUDGET),
-                        &DEFAULT_COUNTER,
-                        judge.as_deref(),
-                    )?;
-                    say_left_out(&ctx);
-                    ctx
-                }
-                None => store.context_start(budget.unwrap_or(START_BUDGET), &DEFAULT_COUNTER)?,
-            };
-            if ctx.text.is_empty() {
-                outln!("(nothing to inject)");
-            } else {
-                out!("{}", ctx.text);
-                outln!(
-                    "-- ~{} tokens, {} in full, {} as titles",
-                    ctx.tokens,
-                    ctx.injected,
-                    ctx.indexed
-                );
-            }
-        }
-        Command::Add {
-            title,
-            kind,
-            priority,
-            body,
-            body_file,
-            parent,
-            files,
-            tags,
-            permanent,
-            due,
-            every,
-            not_same_as,
-            objective,
-            objective_version,
-        } => {
-            // The agent's reading against the objective (#668), with the
-            // version of the objective it is of (review of fab0c21).
-            let own = objective.map(|reading| similar::AgentReading {
-                reading,
-                version: objective_version,
-                item: None,
-            });
-            let mut new = NewItem::new(kind, title);
-            new.due = due;
-            new.every = every;
-            new.priority = priority;
-            new.body = match body_file {
-                Some(path) => Some(text_file(&path)?),
-                None => body,
-            };
-            new.parent_id = parent;
-            new.permanent = permanent;
-            let root = root();
-            new.refs = files
-                .iter()
-                .map(|f| (RefKind::File, file_ref(&root, Some(cwd), f)))
-                .collect();
-            new.tags = tags;
-            let text = new.text();
-            let created = changes::create_item(
-                &mut *store,
-                |_| new,
-                own.as_ref(),
-                &not_same_as,
-                Via::Cli,
-                |_, _| Ok(()),
-            )?;
-            let id = created.id();
-            outln!("created #{id}");
-            let cited = store.unlinked_citations(id, &text, "")?;
-            let tags = store.show(id)?.tags;
-            out!("{}", created.notes(&tags, &cited, Via::Cli));
-        }
-        Command::Citations { id, limit } => {
-            let found = store.citations_without_links(id)?;
-            if found.is_empty() {
-                outln!("(every citation has a link)");
-            }
-            let total: usize = found.iter().map(|(_, c)| c.len()).sum();
-            // 0 is the whole list, as in `todo` (#380), not none of it.
-            let shown = limit
-                .filter(|&n| n > 0)
-                .unwrap_or(found.len())
-                .min(found.len());
-            for (item, cited) in &found[..shown] {
-                outln!(
-                    "#{} {}/{}: {}",
-                    item.id,
-                    item.kind,
-                    item.status,
-                    render::one_line(&item.title)
-                );
-                for c in cited {
-                    outln!(
-                        "  cites #{} {}/{}: {}",
-                        c.id,
-                        c.kind,
-                        c.status,
-                        render::one_line(&c.title)
-                    );
-                }
-            }
-            if shown < found.len() {
-                outln!("... and {} more item(s)", found.len() - shown);
-            }
-            if let Some((item, cited)) = found.first() {
-                outln!(
-                    "{total} citation(s) with no link in {} item(s). A suggestion: link the ones \
-                     that bear on each other (nomd link {} related {}); a passing mention needs \
-                     nothing.",
-                    found.len(),
-                    item.id,
-                    cited[0].id
-                );
-            }
-        }
-        Command::Similar {
-            id,
-            kind,
-            title,
-            body,
-            rule,
-        } => {
-            if let Some(text) = rule {
-                store.check_new_rule("project", &text, false, &[])?;
-                let judge = similar::from_env();
-                return similar_contradicted(
-                    similar::new_rule(store, &text, true),
-                    judge.as_deref(),
-                );
-            }
-            if let (Some(id), true) = (id, title.is_some() || body.is_some()) {
-                let patch = ItemPatch {
-                    title,
-                    body: body.map(Some),
-                    ..Default::default()
-                };
-                let Some(check) = similar::edited(store, id, &patch, true)? else {
-                    bail!(
-                        "an id takes --title or --body only for a live decision, with a text \
-                         other than the one it has"
-                    );
-                };
-                let judge = similar::from_env();
-                if judge.is_some() {
-                    store.check_update(id, &patch)?;
-                }
-                return similar_contradicted(check, judge.as_deref());
-            }
-            let (kind, title, body) = match id {
-                Some(id) => {
-                    let i = store.get_item(id)?;
-                    (i.kind, i.title, i.body)
-                }
-                None => (kind, title.unwrap_or_default(), body),
-            };
-            let new = similar::New {
-                kind,
-                title: &title,
-                body: body.as_deref(),
-            };
-            match similar::from_env() {
-                Some(judge) => {
-                    let found = similar::check(store, judge.as_ref(), &new, id)
-                        .map_err(|e| anyhow::anyhow!("the check did not run: {e}"))?;
-                    if found.judged.is_empty()
-                        && found.related.is_empty()
-                        && found.conflict.is_empty()
-                        && found.rule_conflict.is_empty()
-                        && found.objective.is_none()
-                    {
-                        outln!("(nothing alike)");
-                    }
-                    for (i, p) in &found.judged {
-                        let mark = if *p >= similar::SAME_MIN {
-                            "  same"
-                        } else {
-                            ""
-                        };
-                        outln!("#{} {p:.2} {}{mark}", i.id, render::one_line(&i.title));
-                    }
-                    if !found.related.is_empty() {
-                        outln!("bearing on it, any kind:");
-                    }
-                    for (i, p) in &found.related {
-                        let mark = if *p >= similar::RELATED_MIN {
-                            "  related"
-                        } else {
-                            ""
-                        };
-                        outln!(
-                            "#{} {p:.2} {}: {}{mark}",
-                            i.id,
-                            i.kind,
-                            render::one_line(&i.title)
-                        );
-                    }
-                    if !found.conflict.is_empty() || !found.rule_conflict.is_empty() {
-                        outln!(
-                            "diverging from it (a decision or a note), decisions, notes and rules:"
-                        );
-                    }
-                    contradicted(&found);
-                    if let Some((_, p)) = &found.objective {
-                        let mark = if *p >= similar::OBJECTIVE_MIN {
-                            "  diverges: a question to the owner"
-                        } else {
-                            ""
-                        };
-                        outln!("the project objective {p:.2}{mark}");
-                    }
-                    if !found.unanswered.is_empty() {
-                        outln!("not answered: {}", found.unanswered.join(", "));
-                    }
-                }
-                None => {
-                    let c = similar::candidates(store, &new, id)?;
-                    if c.same.is_empty()
-                        && c.related.is_empty()
-                        && c.conflict.is_empty()
-                        && c.rules.is_empty()
-                        && c.objective.is_none()
-                    {
-                        outln!("(nothing alike)");
-                    }
-                    for i in &c.same {
-                        outln!("#{} {}", i.id, render::one_line(&i.title));
-                    }
-                    if !c.related.is_empty() {
-                        outln!("bearing on it, any kind:");
-                    }
-                    for i in &c.related {
-                        outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
-                    }
-                    if !c.conflict.is_empty() || !c.rules.is_empty() {
-                        outln!(
-                            "diverging from it (a decision or a note), decisions, notes and rules:"
-                        );
-                    }
-                    close_in_words(&c);
-                    if c.objective.is_some() {
-                        outln!("the project objective");
-                    }
-                    out!("{}", similar::unknown_judge(kind));
-                    outln!("(no judge: close in words only)");
-                }
-            }
-        }
+        } => match claim {
+            Some(id) => context::of_claim(store, id, judge.as_deref())?,
+            None => context::of_message(store, prompt.as_deref(), budget, judge.as_deref(), dir)?,
+        },
+        Command::Add(args) => items::add(store, args, &root(), cwd)?,
+        Command::Update(args) => items::update(store, args, &root(), cwd)?,
+        Command::Tag { id, add, remove } => items::tag(store, id, add, remove)?,
+        Command::File { id, add, remove } => items::file(store, id, add, remove, &root(), cwd)?,
         Command::Due {
             id,
             date,
             every,
             clear,
             reviewed,
-        } => {
-            if reviewed {
-                let next = store.recurring_reviewed(id)?;
-                outln!("#{id}: reviewed, next due {next}");
-            } else {
-                if !clear && date.is_none() && every.is_none() {
-                    anyhow::bail!("give a date, --every, --clear or --reviewed");
-                }
-                let patch = ItemPatch {
-                    due: if clear { Some(None) } else { date.map(Some) },
-                    every: every.map(|n| Some(n).filter(|n| *n != 0)),
-                    ..Default::default()
-                };
-                if store.update_item(id, patch)? {
-                    let i = store.get_item(id)?;
-                    match &i.due {
-                        Some(d) => outln!(
-                            "#{id}: due {d}{}",
-                            i.every
-                                .map_or(String::new(), |n| format!(", every {n} days"))
-                        ),
-                        None => outln!("#{id}: no due date"),
-                    }
-                } else {
-                    outln!("#{id}: nothing changed");
-                }
-            }
-        }
-        Command::Ls {
-            status,
-            kind,
-            tags,
-            all_tags,
-            all,
-        } => {
-            let filter = ItemFilter {
-                statuses: if all { Status::ALL.to_vec() } else { status },
-                kinds: kind,
-                tags,
-                all_tags,
-                include_archived: all,
-            };
-            out!("{}", render::item_list(&store.list_items(&filter)?));
-        }
-        Command::Todo {
-            count,
-            limit,
-            tags,
-            all_tags,
-            all_topics,
-        } => {
-            // What is started or waits comes first (#591); the to-do list
-            // has a heading when something came before it.
-            let sections = render::work_sections(&store.work_sections(&tags, all_tags)?);
-            let heading = if sections.is_empty() { "" } else { "todo:\n" };
-            out!(
-                "{sections}{heading}{}{}",
-                render::todo_view(
-                    &store.todo_view(&tags, all_tags, all_topics)?,
-                    count.or(limit)
-                ),
-                render::waiting_line(&store.waiting_on_items()?)
-            )
-        }
-        Command::Focus { topics, clear } => {
-            let focus = if clear || !topics.is_empty() {
-                store.set_focus(&topics)?
-            } else {
-                store.focus()?
-            };
-            if focus.is_empty() {
-                outln!("no focus: todo lists every topic");
-            } else {
-                outln!("focus: {}", focus.join(", "));
-            }
-        }
-        Command::Watch {
-            item,
-            topics,
-            since,
-        } => match item {
-            Some(id) => watch::item(store, id)?,
-            None => watch::topics(store, &topics, since)?,
-        },
-        Command::Show {
-            id,
-            history,
-            full_history,
-            full,
-        } => {
-            let mark = store.event_mark()?;
-            let text =
-                store.show_text(id, render::History::from_flags(history, full_history), full)?;
-            out!("{text}");
-            // Counts as a pull for the metrics, inside a session; not in
-            // Codex's sandbox, where the database is read-only (#663): what
-            // was shown stays shown.
-            if let Err(e) = store.record_pull(id, "nomd show", &text, mark)
-                && !codex::sandboxed(&e)
-            {
-                return Err(e.into());
-            }
-        }
-        Command::Update(args) => update(store, args, &root(), cwd)?,
-        Command::Tag { id, add, remove } => {
-            // One write (#253): a tag refused keeps the ones --remove named.
-            let patch = ItemPatch {
-                remove_tags: remove,
-                add_tags: add,
-                ..Default::default()
-            };
-            if store.update_item(id, patch)? {
-                outln!("updated #{id}");
-            } else {
-                outln!("#{id}: nothing changed");
-            }
-        }
-        Command::File { id, add, remove } => {
-            let mut patch = ItemPatch {
-                remove_refs: file_refs(remove),
-                add_refs: file_refs(add),
-                ..Default::default()
-            };
-            store.place_files(id, &mut patch, &root(), Some(cwd))?;
-            if store.update_item(id, patch)? {
-                outln!("updated #{id}");
-            } else {
-                outln!("#{id}: nothing changed");
-            }
-        }
-        Command::Status {
-            id,
-            status,
-            reason,
-            priority,
-            summary,
-            notes,
-            no_notes,
-            choices,
-            waits,
-        } => {
-            // An option left empty is not given, and one given with a
-            // status it does not go with is refused by name (#315).
-            let (reason, summary) = (given(reason), given(summary));
-            let no_notes = given(no_notes);
-            let closing = matches!(status, Status::Done | Status::Review);
-            if reason.is_some() && closing {
-                anyhow::bail!(
-                    "--reason is only accepted with blocked, awaiting_owner or discarded (or \
-                     in_progress or open, returning work from review), not {status}"
-                );
-            }
-            if !choices.is_empty() && status != Status::AwaitingOwner {
-                anyhow::bail!("--choice is only accepted with awaiting_owner, not {status}");
-            }
-            if !waits.is_empty() && status != Status::AwaitingOwner {
-                anyhow::bail!("--wait is only accepted with awaiting_owner, not {status}");
-            }
-            if priority.is_some() && !matches!(status, Status::InProgress | Status::Open) {
-                anyhow::bail!(
-                    "--priority is only accepted returning work from review (in_progress or open, \
-                     with --reason), not {status}; to change it otherwise, nomd update {id} \
-                     --priority N"
-                );
-            }
-            let before = store.get_item(id)?;
-            let (reason, summary) = (reason.as_deref(), summary.as_deref());
-            if closing {
-                let kept = changes::kept(notes, no_notes)?;
-                let (done, note) =
-                    changes::close(store, &before, status, summary, kept.as_ref(), Via::Cli)?;
-                outln!("{done}");
-                out!("{note}");
-            } else if summary.is_some() || !notes.is_empty() || no_notes.is_some() {
-                anyhow::bail!(
-                    "--summary, --note and --no-notes are only accepted with done or review"
-                );
-            } else if status == Status::AwaitingOwner {
-                let choices = choices.iter().map(|c| changes::choice_from_line(c));
-                let choices = with_waits(choices, &waits)?;
-                store.ask_owner(id, reason.unwrap_or(""), &choices)?;
-                outln!("#{id} -> {status}");
-            } else {
-                let back = changes::return_of(&mut *store, id, status, priority, reason)?;
-                let back = back.as_ref();
-                let done = changes::moved(store, &before, status, reason, back, Via::Cli)?;
-                outln!("{done}");
-            }
-        }
-        Command::Start {
-            id,
-            review,
-            tags,
-            all_tags,
-            all_topics,
-        } => start(store, id, review, &tags, all_tags, all_topics)?,
-        Command::Answer {
-            id,
-            choice,
-            text,
-            release,
-            start,
-        } => answer_owner(store, id, choice, text, release, start)?,
-        Command::Review { action } => review(store, action)?,
-        Command::Round { command } => round::run(store, command, root)?,
+        } => items::due(store, id, date, every, clear, reviewed)?,
+        Command::Status(args) => items::status(store, args)?,
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             outln!("#{src} {kind} #{dst}");
@@ -944,209 +124,84 @@ pub(super) fn dispatch(
             store.unlink(src, kind, dst)?;
             outln!("removed #{src} {kind} #{dst}");
         }
-        Command::Reindex => {
-            store.reindex()?;
-            outln!("search index rebuilt");
+        Command::Attach { id, file } => items::attach(store, id, &file)?,
+        Command::Start {
+            id,
+            review,
+            tags,
+            all_tags,
+            all_topics,
+        } => work::start(store, id, review, &tags, all_tags, all_topics)?,
+        Command::Release { id } => {
+            store.release(id, None)?;
+            outln!("#{id} released");
         }
+        Command::Answer {
+            id,
+            choice,
+            text,
+            release,
+            start,
+        } => work::answer(store, id, choice, text, release, start)?,
+        Command::Review { action } => work::review(store, action)?,
+        Command::Round { command } => round::run(store, command, root)?,
+        Command::Watch {
+            item,
+            topics,
+            since,
+        } => match item {
+            Some(id) => watch::item(store, id)?,
+            None => watch::topics(store, &topics, since)?,
+        },
+        Command::Ls {
+            status,
+            kind,
+            tags,
+            all_tags,
+            all,
+        } => reading::list(store, status, kind, tags, all_tags, all)?,
+        Command::Todo {
+            count,
+            limit,
+            tags,
+            all_tags,
+            all_topics,
+        } => reading::todo(store, count.or(limit), &tags, all_tags, all_topics)?,
+        Command::Show {
+            id,
+            history,
+            full_history,
+            full,
+        } => reading::show(store, id, History::from_flags(history, full_history), full)?,
         Command::Search {
             query,
             limit,
             tags,
             all_tags,
-        } => {
-            let (query, phrases) = search_query(&query);
-            let hits = store.search_tagged(&query, &tags, all_tags, limit)?;
-            if hits.is_empty() {
-                outln!("(no matches)");
-                if let Some(hint) = phrase_hint(&phrases) {
-                    outln!("{hint}");
-                }
-            }
-            for item in &hits {
-                outln!("{}", render::item_line(item));
-            }
-        }
-        Command::Md { command } => {
-            let root = root();
-            let archive = store.md_archive_dir()?;
-            match command {
-                MdCommand::Scan { apply, exclude } => {
-                    admin::md_scan(store, &root, &archive, &exclude, apply)?;
-                }
-                MdCommand::Ls => {
-                    let files = store.md_files(None)?;
-                    out!("{}", mdarchive::inventory_text(&files));
-                    if !files.is_empty() {
-                        let refs = mdrefs::of_inventory(&root, &files);
-                        out!("{}", mdrefs::text(refs.as_ref()));
-                    }
-                }
-                MdCommand::Read {
-                    id,
-                    part,
-                    skim,
-                    take_over,
-                } => {
-                    if skim {
-                        out!("{}", store.md_skim(&archive, id)?);
-                    } else if take_over {
-                        out!("{}", store.md_take_over(&archive, id, part)?);
-                    } else {
-                        out!("{}", store.md_part(&archive, id, part)?);
-                    }
-                }
-                MdCommand::Classify {
-                    id,
-                    category,
-                    summary,
-                } => {
-                    store.md_classify(id, &category, &summary)?;
-                    outln!("md #{id}: {}", category.trim().to_lowercase());
-                }
-                MdCommand::Done { id, note, force } => {
-                    store.md_done(id, &note, force)?;
-                    outln!("md #{id}: converted");
-                }
-                MdCommand::Restore { id, note } => {
-                    let path = store.md_restore(&root, &archive, id, note.as_deref())?;
-                    outln!("md #{id}: put back at {path}");
-                }
-            }
-        }
-        Command::Rule { command } => match command {
-            RuleCommand::Add {
-                text,
-                scope,
-                always,
-                when,
-                when_cmd,
-            } => {
-                let triggers = RuleTrigger::list(&when, &when_cmd);
-                // Asked what it contradicts before it is written (#515), its
-                // text checked first (#245).
-                store.check_new_rule(&scope, &text, always, &triggers)?;
-                let judge = similar::from_env();
-                let read = similar::new_rule(store, &text, judge.is_some()).read(judge.as_deref());
-                let id = store.create_rule_with(&scope, &text, always, &triggers)?;
-                outln!("created rule R{id}");
-                out!("{}", read.notes(id, (&text, None), Via::Cli));
-                unused_words_note(store, id)?;
-                ensure_shell_hook(&root(), path, &triggers);
-            }
-            RuleCommand::Edit {
-                id,
-                text,
-                scope,
-                always,
-            } => {
-                let patch = nomd_core::RulePatch {
-                    text,
-                    scope,
-                    always,
-                    ..Default::default()
-                };
-                if patch.is_empty() {
-                    bail!("give what changes: `nomd rule edit --help` lists the options");
-                }
-                if store.update_rule(id, patch)? {
-                    outln!("updated R{id}");
-                } else {
-                    outln!("R{id}: nothing changed");
-                }
-                if always == Some(true) {
-                    unused_words_note(store, id)?;
-                }
-            }
-            RuleCommand::When {
-                id,
-                words,
-                commands,
-            } => {
-                let triggers = RuleTrigger::list(&words, &commands);
-                store.set_rule_triggers(id, &triggers)?;
-                outln!("{}", changes::triggers_line(id, &triggers));
-                unused_words_note(store, id)?;
-                ensure_shell_hook(&root(), path, &store.active_triggers(id)?);
-            }
-            RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
-            RuleCommand::Off { id } => {
-                store.set_rule_active(id, false)?;
-                outln!("R{id} deactivated");
-            }
-            RuleCommand::On { id } => {
-                store.set_rule_active(id, true)?;
-                outln!("R{id} activated");
-                ensure_shell_hook(&root(), path, &store.active_triggers(id)?);
-            }
-        },
-        Command::Topic { command } => match command {
-            TopicCommand::Ls => {
-                let (version, topics) = store.list_topics()?;
-                out!("{}", render::topic_list(version, &topics));
-            }
-            TopicCommand::Add {
-                name,
-                description,
-                aliases,
-                distinct_from,
-                seen_version,
-            } => {
-                let judge = judge::from_env();
-                let created = store.create_topic(
-                    nomd_core::topics::NewTopic {
-                        name,
-                        description,
-                        aliases,
-                        distinct_from,
-                        seen_version,
-                    },
-                    judge.as_ref(),
-                )?;
-                outln!("created topic {}", created.value);
-                if let Some(note) = created.note {
-                    outln!("note: {note}");
-                }
-            }
-            TopicCommand::Update {
-                name,
-                description,
-                add_aliases,
-                remove_aliases,
-                distinct_from,
-                seen_version,
-            } => {
-                let patch = nomd_core::topics::TopicPatch {
-                    description,
-                    add_aliases,
-                    remove_aliases,
-                    distinct_from,
-                    seen_version,
-                };
-                let judge = judge::from_env();
-                let updated = store.update_topic(&name, patch, judge.as_ref())?;
-                if updated.value {
-                    outln!("updated topic {name}");
-                } else {
-                    outln!("{name}: nothing changed");
-                }
-                if let Some(note) = updated.note {
-                    outln!("note: {note}");
-                }
-            }
-            TopicCommand::Merge { from, into } => {
-                let n = store.merge_topic(&from, &into)?;
-                outln!("merged {from} into {into} ({n} item(s) retagged)");
-            }
-        },
-        Command::Release { id } => {
-            store.release(id, None)?;
-            outln!("#{id} released");
-        }
-        Command::Attach { id, file } => {
-            let name = store.attach_image(id, &file)?;
-            outln!("#{id}: image {name}");
-            let alt = file.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-            outln!("in the body: ![{alt}]({name})");
+        } => reading::search(store, &query, limit, &tags, all_tags)?,
+        Command::Citations { id, limit } => reading::citations(store, id, limit)?,
+        Command::Similar {
+            id,
+            kind,
+            title,
+            body,
+            rule,
+        } => similar::run(store, id, kind, title, body, rule)?,
+        Command::Rule { command } => rules::run(store, command, path, root)?,
+        Command::Topic { command } => topics::run(store, command)?,
+        Command::Focus { topics, clear } => topics::focus(store, &topics, clear)?,
+        Command::Brief { set, file, clear } => project::brief(store, set, file, clear)?,
+        Command::Objective { set, file, clear } => project::objective(store, set, file, clear)?,
+        Command::Handoff {
+            summary,
+            next,
+            close,
+        } => project::handoff(store, summary, next, close)?,
+        Command::Md { command } => archive::run(store, command, &root())?,
+        Command::ImportMd { paths, apply } => admin::import_md(store, &root(), cwd, &paths, apply)?,
+        Command::Reindex => {
+            store.reindex()?;
+            outln!("search index rebuilt");
         }
         Command::Verify { fix, quick } => admin::verify(store, dir, fix, quick)?,
         Command::Branch { command } => match command {
@@ -1159,376 +214,8 @@ pub(super) fn dispatch(
             BranchCommand::Base { name } => admin::base(store, dir, name.as_deref())?,
         },
         Command::Backup { list, keep } => admin::backup(store, list, keep)?,
-        Command::Export { out } => {
-            let text = nomd_core::export::export(store)?;
-            match out {
-                Some(path) => {
-                    std::fs::write(&path, text)
-                        .with_context(|| format!("writing {}", path.display()))?;
-                    outln!("exported to {}", path.display());
-                }
-                None => out!("{text}"),
-            }
-        }
+        Command::Export { out } => admin::export(store, out.as_deref())?,
         Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
-        Command::ImportMd { paths, apply } => admin::import_md(store, &root(), cwd, &paths, apply)?,
-        Command::Handoff {
-            summary: Some(summary),
-            next: Some(next),
-            ..
-        } => {
-            // The agent of a Claude Code session records its session's
-            // handoff (joined above). Whoever else runs it, a person at a
-            // terminal above all, is not the agent of the session open in
-            // this worktree, and its handoff must not take the place of
-            // that session's (#260): it goes into a session of its own.
-            let ext = harness::session_from_env();
-            // A session the hooks opened, of whichever harness: the
-            // variable does not say which (ZCode sets Claude Code's). Not
-            // one an MCP server opened for a conversation of its own (#644).
-            // DeepSeek Harness has no hooks (#656): none open is its.
-            let guess = match (&ext, store.actor().session_id) {
-                (Some(_), None) if !harness::in_dsh() => store.newest_open_session(None)?,
-                _ => None,
-            };
-            if store.actor().session_id.is_some() {
-                let id = store.record_session(&summary, &next)?;
-                outln!("session {id} recorded");
-            } else if let (Some(ext), Some(open)) = (ext, guess) {
-                // Run by Claude Code, but its session is not open here (it
-                // ended, or no hook opened it): the newest open session
-                // of the worktree is a guess, said as one (#61).
-                store.set_session(Some(open));
-                let id = store.record_session(&summary, &next)?;
-                outln!("session {id} recorded");
-                eprintln!(
-                    "nomd: Claude Code session {ext} is not open in this database: the handoff \
-                     went to session {id}, the newest open one in this worktree"
-                );
-            } else {
-                let id = store.record_handoff_apart(None, &summary, &next)?;
-                outln!(
-                    "session {id} recorded, a session of its own, already ended: \
-                     not run by an open Claude Code session"
-                );
-            }
-        }
-        Command::Handoff {
-            close: Some(id), ..
-        } => {
-            store.close_handoff(id)?;
-            outln!("handoff of session {id} closed");
-        }
-        Command::Handoff { .. } => {
-            // Taken before the read: a rewrite after it is not in it (#252).
-            let mark = store.event_mark()?;
-            let pending = store.pending_handoffs()?;
-            if pending.is_empty() {
-                outln!("(no pending handoff)");
-            }
-            for (n, s) in pending.iter().enumerate() {
-                if n > 0 {
-                    outln!();
-                }
-                out!("{}", render::handoff(s));
-            }
-            // Those whose session opened after the oldest pending one's,
-            // with no room left at the start by them (#489): the start only
-            // names them.
-            let left: Vec<String> = store
-                .handoffs_crowded_out()?
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            if !left.is_empty() {
-                outln!(
-                    "\nleft out of the start, with no room for them beside the ones above: \
-                     session(s) {} (the Handoff page of `nomd web` has them; closing the \
-                     ones above already done, `nomd handoff --close N`, makes room for the \
-                     next)",
-                    left.join(", ")
-                );
-            }
-            // Inside a session: recording its own takes these over. Not in
-            // Codex's sandbox, where the database is read-only (#663, review
-            // of b8ff3e4): what was shown stays shown, as `show`'s.
-            if let Err(e) = store.record_handoffs_read(&pending, "nomd handoff", mark)
-                && !codex::sandboxed(&e)
-            {
-                return Err(e.into());
-            }
-            let open = store.open_sessions()?;
-            if !open.is_empty() {
-                outln!("\nother open sessions (no handoff yet):");
-                for o in &open {
-                    outln!("{}", render::open_session(o, &store.draft(o.id)?));
-                }
-            }
-        }
-        Command::Brief { set, file, clear } => {
-            let text = match (set, file) {
-                (Some(t), _) => Some(t),
-                (None, Some(f)) => {
-                    let text = std::fs::read_to_string(&f)
-                        .with_context(|| format!("reading {}", f.display()))?;
-                    // Not whitespace to the trim of what it becomes (#475).
-                    Some(nomd_core::import::strip_bom(&text).to_owned())
-                }
-                (None, None) if clear => Some(String::new()),
-                (None, None) => None,
-            };
-            match text {
-                Some(t) => {
-                    let what = if t.trim().is_empty() {
-                        "cleared"
-                    } else {
-                        "updated"
-                    };
-                    if store.set_brief(&t)? {
-                        outln!("brief {what}");
-                    } else {
-                        outln!("brief unchanged");
-                    }
-                }
-                None => match store.brief()? {
-                    Some(b) => outln!("{b}"),
-                    None => outln!("(no brief yet: nomd brief --set TEXT or --file PATH)"),
-                },
-            }
-        }
-        Command::Objective { set, file, clear } => {
-            let text = match (set, file) {
-                (Some(t), _) => Some(t),
-                (None, Some(f)) => {
-                    let text = std::fs::read_to_string(&f)
-                        .with_context(|| format!("reading {}", f.display()))?;
-                    // Not whitespace to the trim of what it becomes (#475).
-                    Some(nomd_core::import::strip_bom(&text).to_owned())
-                }
-                (None, None) if clear => Some(String::new()),
-                (None, None) => None,
-            };
-            match text {
-                Some(t) => {
-                    let what = if t.trim().is_empty() {
-                        "cleared"
-                    } else {
-                        "updated"
-                    };
-                    if store.set_objective(&t)? {
-                        outln!("objective {what}");
-                    } else {
-                        outln!("objective unchanged");
-                    }
-                }
-                None => match store.objective()? {
-                    // With its version, which a reading of a decision
-                    // against it names (`add --objective-version`, #668).
-                    Some(o) => outln!("{o}\n(version {})", nomd_core::objective_version(&o)),
-                    None => outln!(
-                        "(no objective yet: nomd objective --set TEXT or --file PATH; where the \
-                         project wants to go; a new decision that diverges from it goes to the \
-                         owner as a question)"
-                    ),
-                },
-            }
-        }
     }
     Ok(())
-}
-
-/// The query `nomd search` runs, from its arguments, and the arguments it
-/// made phrases (#365). The shell takes the quotes off (bash, PowerShell
-/// and cmd alike), so `"relevance judge"` arrives as one argument with a
-/// space and no quotes: only quotes put the space there, and the query
-/// syntax reads quotes as a phrase. One with its own `"` keeps its syntax
-/// (the whole query in one argument, as the MCP tool takes it); one with a
-/// `*` stays words, since a phrase holds no prefix.
-fn search_query(args: &[String]) -> (String, Vec<&str>) {
-    let mut phrases = Vec::new();
-    let query: Vec<String> = args
-        .iter()
-        .map(|a| {
-            let t = a.trim();
-            if t.contains(char::is_whitespace) && !t.contains(['"', '*']) {
-                phrases.push(t);
-                format!("\"{t}\"")
-            } else {
-                a.clone()
-            }
-        })
-        .collect();
-    (query.join(" "), phrases)
-}
-
-/// Under `(no matches)`, when arguments became phrases: how to search for
-/// any of their words instead, the reading of `nomd search "a b c"` that
-/// an agent used to quoting may have meant.
-fn phrase_hint(phrases: &[&str]) -> Option<String> {
-    let quoted: Vec<String> = phrases.iter().map(|p| format!("\"{p}\"")).collect();
-    let (what, verb) = match quoted.len() {
-        0 => return None,
-        1 => ("a phrase", "was"),
-        _ => ("phrases", "were"),
-    };
-    Some(format!(
-        "{} {verb} searched as {what}: an argument with spaces is one, its words in that \
-         order. For any of the words, pass them as separate arguments, without quotes.",
-        quoted.join(", ")
-    ))
-}
-
-/// Says that the words of `always` rule `id` change nothing (#604).
-fn unused_words_note(store: &Store, id: i64) -> Result<()> {
-    if let Some(note) = store.unused_words_note(id)? {
-        outln!("{note}");
-    }
-    Ok(())
-}
-
-/// A command trigger needs the hook on shell commands: added where nomd's
-/// hooks are, and the note about it ([`hook::ensure_shell_hook`]).
-fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[RuleTrigger]) {
-    if let Some(note) = hook::ensure_shell_hook(root, db, triggers) {
-        outln!("{note}");
-    }
-}
-
-/// Says on stderr what the relevance judge left out of `ctx`, or that it
-/// failed.
-fn say_left_out(ctx: &nomd_core::context::Context) {
-    if let Some(e) = &ctx.judge_error {
-        eprintln!("nomd: the relevance judge failed, nothing was left out: {e}");
-    } else if !ctx.dropped.is_empty() {
-        eprintln!(
-            "nomd: left out by the relevance judge: {}",
-            ctx.dropped.join(" ")
-        );
-    }
-}
-
-/// `nomd context --prompt ... --judge compare`: the mechanical selection,
-/// then what each judge keeps of the entries sent to it, and its time.
-fn compare_judges(store: &mut Store, prompt: &str, cwd: &Path, budget: usize) -> Result<()> {
-    use nomd_core::context::DEFAULT_COUNTER;
-    use std::time::Instant;
-    let changed = git::changed_files(cwd);
-    let plain = store.context_prompt(prompt, &changed, budget, &DEFAULT_COUNTER)?;
-    outln!(
-        "off    {:>7}  ~{} tokens injected, {} in full, {} as titles",
-        "",
-        plain.tokens,
-        plain.injected,
-        plain.indexed
-    );
-    // Each with the model the hook would give it (#377).
-    let judges = [
-        ("jev", relevance::named(relevance::Which::Jev)),
-        ("haiku", relevance::named(relevance::Which::Claude)),
-    ];
-    let mut judged_shown = false;
-    for (name, judge) in &judges {
-        let judge = match judge {
-            Ok(judge) => judge,
-            Err(e) => {
-                outln!("{name:<6} unavailable: {e}");
-                continue;
-            }
-        };
-        let start = Instant::now();
-        let ctx = store.context_prompt_with(
-            prompt,
-            &changed,
-            budget,
-            &DEFAULT_COUNTER,
-            Some(judge.as_ref()),
-        )?;
-        let secs = start.elapsed().as_secs_f64();
-        if ctx.asked.is_empty() {
-            outln!("judged: (nothing: no entry came only from weak signals)");
-            return Ok(());
-        }
-        // Both judges get the same entries: listed once, before the first
-        // that ran (Haiku's when Jev is unavailable).
-        if !judged_shown {
-            outln!("judged: {}", ctx.asked.join(" "));
-            judged_shown = true;
-        }
-        match &ctx.judge_error {
-            Some(e) => outln!("{name:<6} {secs:>5.1} s  failed: {e}"),
-            None => {
-                outln!(
-                    "{name:<6} {secs:>5.1} s  keeps: {}  (~{} tokens injected)",
-                    if ctx.kept.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        ctx.kept.join(" ")
-                    },
-                    ctx.tokens
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_argument_with_spaces_is_a_phrase() {
-        let q = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let (query, phrases) = search_query(&args);
-            let phrases: Vec<String> = phrases.into_iter().map(str::to_owned).collect();
-            (query, phrases)
-        };
-        let none: Vec<String> = Vec::new();
-        // Separate arguments: words, as before.
-        assert_eq!(
-            q(&["relevance", "judge"]),
-            ("relevance judge".into(), none.clone())
-        );
-        // What the shell leaves of `"relevance judge"` (#365).
-        assert_eq!(
-            q(&["relevance judge"]),
-            (
-                "\"relevance judge\"".into(),
-                vec!["relevance judge".to_owned()]
-            )
-        );
-        assert_eq!(
-            q(&[" banco de\tdados ", "lento"]),
-            (
-                "\"banco de\tdados\" lento".into(),
-                vec!["banco de\tdados".to_owned()]
-            )
-        );
-        // Spaces only around one word: still a word.
-        assert_eq!(q(&[" parser "]), (" parser ".into(), none.clone()));
-        // Its own quotes: the query syntax, whole, as the MCP tool takes it.
-        assert_eq!(
-            q(&["\"banco de dados\" lento"]),
-            ("\"banco de dados\" lento".into(), none.clone())
-        );
-        // A prefix: words, since a phrase holds none.
-        assert_eq!(q(&["config* parser"]), ("config* parser".into(), none));
-    }
-
-    #[test]
-    fn the_hint_names_the_phrases() {
-        assert_eq!(phrase_hint(&[]), None);
-        let one = phrase_hint(&["relevance judge"]).unwrap();
-        assert!(
-            one.starts_with("\"relevance judge\" was searched as a phrase:"),
-            "{one}"
-        );
-        let two = phrase_hint(&["a b", "c d"]).unwrap();
-        assert!(
-            two.starts_with("\"a b\", \"c d\" were searched as phrases:"),
-            "{two}"
-        );
-        assert!(two.contains("separate arguments, without quotes"), "{two}");
-    }
 }
