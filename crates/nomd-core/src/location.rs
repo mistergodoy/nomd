@@ -219,9 +219,10 @@ pub struct Places {
     /// a place that cannot be read, where nomd cannot tell whether there is
     /// one (`unreadable`). Whoever takes a database from it goes in this
     /// order, and an error fails it only when it comes before the database
-    /// taken: one after it does not matter. The same database comes once
-    /// per spelling: found by git and by the `.git` entries, it may come
-    /// again, and whoever asks each one about a session asks it once.
+    /// taken: one after it does not matter. The same database comes once,
+    /// where it first comes, however its path is spelled: git gives the
+    /// real path, and the way up goes by the folder's own, which may have
+    /// a link or a short 8.3 name in it (#820).
     pub list: Vec<io::Result<Found>>,
     /// How many of the first ones are the folder's own: those of the
     /// repository it is in or, outside git, all. The first of them is the
@@ -320,23 +321,33 @@ struct Walk {
     /// The `.nomd` places since the last repository: they come after the
     /// database in git of the one they are in (#299).
     below: Vec<io::Result<Found>>,
-    /// Every path looked at: each comes once.
+    /// Every path looked at, and the real path of every database found:
+    /// each comes once.
     seen: Vec<PathBuf>,
 }
 
 impl Walk {
     /// The database at `path`, found from `dir`; or the error that says
     /// nomd cannot tell ([`is_file`]). `None` when it is not there, or was
-    /// looked at already.
+    /// looked at already, by this path or by another to the same file.
     fn probe(&mut self, path: PathBuf, dir: &Path) -> Option<io::Result<Found>> {
         if self.seen.contains(&path) {
             return None;
         }
         let found = match is_file(&path) {
-            Ok(true) => Some(Ok(Found {
-                db: path.clone(),
-                dir: dir.to_owned(),
-            })),
+            Ok(true) => {
+                let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let new = !self.seen.contains(&real);
+                if new {
+                    self.seen.push(real);
+                }
+                new.then(|| {
+                    Ok(Found {
+                        db: path.clone(),
+                        dir: dir.to_owned(),
+                    })
+                })
+            }
             Ok(false) => None,
             Err(e) => Some(Err(e)),
         };

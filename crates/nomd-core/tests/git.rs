@@ -865,6 +865,53 @@ fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
     assert_eq!(found(), None);
 }
 
+/// #820: a database comes once in the places, also when the folder's path
+/// is not spelled as git spells it: through a link (macOS's temporary
+/// folder), or, on Windows, with a short 8.3 name (GitHub's runners) or,
+/// as here, which needs no privilege, in another case. Git's word is
+/// written by hand, with the real paths, so that the two spellings differ
+/// on every machine.
+#[test]
+fn a_database_comes_once_however_the_folder_is_spelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+    let git_dir = real.join(".git");
+    for sub in ["nomd", "objects", "refs"] {
+        std::fs::create_dir_all(git_dir.join(sub)).unwrap();
+    }
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(real.join("deep")).unwrap();
+    std::fs::create_dir(real.join(".nomd")).unwrap();
+    let dbs = [git_dir.join("nomd/state.db"), real.join(".nomd/state.db")];
+    for db in &dbs {
+        std::fs::write(db, "").unwrap();
+    }
+    #[cfg(unix)]
+    let spelled = {
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let spelled = tmp.path().join("REPO");
+    assert_ne!(spelled, real);
+    let info = git::GitInfo {
+        common_dir: git_dir,
+        toplevel: real,
+        branch: None,
+    };
+    let expected = dbs.map(|p| std::fs::canonicalize(p).unwrap());
+    for git in [Some(&info), None] {
+        let places = location::places(&spelled.join("deep"), git, location::Reach::Own);
+        let list: Vec<_> = places
+            .list
+            .into_iter()
+            .map(|f| std::fs::canonicalize(f.unwrap().db).unwrap())
+            .collect();
+        assert_eq!((list, places.own), (expected.to_vec(), 2), "{git:?}");
+    }
+}
+
 /// #455: a `.git` entry is a repository's when git takes it for one, read
 /// the same with git and from the `.git` entries (the hooks before every
 /// tool call). A `.git` folder git goes past (empty, a copy without its
