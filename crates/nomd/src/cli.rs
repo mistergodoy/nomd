@@ -1116,6 +1116,13 @@ fn parse_distinct(s: &str) -> Result<(String, String), String> {
 /// The environment variable that gives the database, as `--db` does.
 pub(super) const DB_ENV: &str = "NOMD_DB";
 
+/// The database [`DB_ENV`] gives, as clap takes it: empty is not set (#289).
+pub(super) fn db_from_env() -> Option<PathBuf> {
+    std::env::var_os(DB_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The command line: the derive's parser, with each command's examples in
 /// its --help. `NOMD_DB` set but empty counts as not set (#289): what
 /// `export NOMD_DB=` or `"NOMD_DB": ""` in Claude Code's settings mean is
@@ -1153,12 +1160,6 @@ pub(super) fn refused(e: &clap::Error) -> ExitCode {
             hook::refused(e, event.as_deref(), harness.as_ref())
         }
         Some(_) => e.exit(),
-        None => {
-            // What clap would take from `NOMD_DB` (empty: not set).
-            let db = std::env::var_os(DB_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            hook::bare(e, db).unwrap_or_else(|| e.exit())
-        }
+        None => hook::bare(e, db_from_env()).unwrap_or_else(|| e.exit()),
     }
 }
