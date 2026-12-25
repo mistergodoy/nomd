@@ -249,12 +249,18 @@ impl Store {
             if f.status != "pending" {
                 return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
             }
-            s.connection().execute(
-                "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
-                params![s.actor().session_id, id],
-            )?;
+            s.md_hold(id)?;
             s.md_part(archive_root, id, part)
         })
+    }
+
+    /// The actor's session, or none, holds file `id` from now on.
+    fn md_hold(&self, id: i64) -> Result<()> {
+        self.connection().execute(
+            "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
+            params![self.actor().session_id, id],
+        )?;
+        Ok(())
     }
 
     /// Whether part `part` of `f`, split in `total` now, is counted as read
@@ -289,10 +295,7 @@ impl Store {
         // read the file at once, one holds it and the other is refused.
         let session = self.actor().session_id;
         if f.status == "pending" && session.is_some() && f.held_by.is_none() {
-            self.connection().execute(
-                "UPDATE md_files SET reader_session = ?1 WHERE id = ?2",
-                params![session, id],
-            )?;
+            self.md_hold(id)?;
         }
         // The parts as split now: a file archived by an older version may
         // have been split otherwise (#349), and `md_done` counts the parts

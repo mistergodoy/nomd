@@ -393,12 +393,18 @@ pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
             up.execute(params![search_text(&text), id])?;
         }
     }
-    tx.execute_batch(
+    rebuild_fts(&tx)?;
+    db::set_meta(&tx, "search_version", Some(&SEARCH_VERSION.to_string()))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Makes the FTS indexes anew from the `search_*` columns.
+fn rebuild_fts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
         "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
          INSERT INTO rules_fts(rules_fts) VALUES ('rebuild');",
     )?;
-    db::set_meta(&tx, "search_version", Some(&SEARCH_VERSION.to_string()))?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -456,10 +462,7 @@ pub(crate) fn repair(conn: &mut Connection, stale: &StaleRows, rebuild: bool) ->
         }
     }
     if rebuild {
-        tx.execute_batch(
-            "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
-             INSERT INTO rules_fts(rules_fts) VALUES ('rebuild');",
-        )?;
+        rebuild_fts(&tx)?;
     }
     tx.commit()?;
     Ok(())

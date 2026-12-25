@@ -51,7 +51,7 @@ use rusqlite::{OptionalExtension, params};
 use super::inventory::{Action, Found, is_symlink, put_back};
 use super::origin::canonical;
 use super::text::{EMPTY_NOTE, sha256_hex};
-use super::{MD_COLUMNS, MdFile, md_from_row, meanwhile};
+use super::{MdFile, md_row, meanwhile};
 use crate::folder::{self, Folder, Removed, Sub};
 use crate::{Error, Result, Store};
 
@@ -436,15 +436,7 @@ fn take_out(
     )
     .map_err(|e| kept(format!("cannot take the database to remove it ({e})")))?;
     let again = |e: Error| kept(format!("cannot read its row again ({e})"));
-    let row = tx
-        .query_row(
-            &format!("SELECT {MD_COLUMNS} FROM md_files WHERE id = ?1"),
-            [id],
-            md_from_row,
-        )
-        .optional()
-        .map_err(|e| again(e.into()))?;
-    let Some(row) = row else {
+    let Some(row) = md_row(&tx, id).map_err(again)? else {
         copied.undo();
         return Err(format!("its row, md #{id}, went while it was archived"));
     };

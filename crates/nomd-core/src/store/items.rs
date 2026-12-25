@@ -636,6 +636,12 @@ impl Writer<'_> {
                 crate::topics::MAX_TAGS_PER_ITEM
             )));
         }
+        self.put_tag(id, tag)
+    }
+
+    /// Writes `tag`, a topic's name, on item `id`. Returns whether it is
+    /// new there.
+    pub(crate) fn put_tag(&self, id: i64, tag: &str) -> Result<bool> {
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO tags(item_id, name) VALUES (?1, ?2)",
             params![id, tag],
@@ -665,19 +671,24 @@ impl Writer<'_> {
                 _ => return Ok(false),
             },
         };
+        self.take_tag_off(id, &name)?;
+        Ok(true)
+    }
+
+    /// Takes `tag`, as stored, off item `id`, which has it.
+    pub(crate) fn take_tag_off(&self, id: i64, tag: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM tags WHERE item_id = ?1 AND name = ?2",
-            params![id, name],
+            params![id, tag],
         )?;
         self.event(
             "tag",
-            format!("{id}:{name}"),
+            format!("{id}:{tag}"),
             "delete",
             None,
-            Some(&name),
+            Some(tag),
             None,
-        )?;
-        Ok(true)
+        )
     }
 }
 

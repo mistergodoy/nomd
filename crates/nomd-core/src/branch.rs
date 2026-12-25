@@ -1143,6 +1143,12 @@ fn apply(w: &Writer<'_>, mut pending: Vec<(Step<'_>, &[i64])>) -> Result<Vec<Str
 const BASE_ROW: &str = "SELECT b.name, b.state FROM branches b
                           JOIN meta m ON m.key = 'base_branch' AND m.value = b.name";
 
+/// The state of branch `name`; none when nothing was written on it.
+fn state_of(conn: &Connection, name: &str) -> Result<Option<String>> {
+    let sql = "SELECT state FROM branches WHERE name = ?1";
+    Ok(conn.query_row(sql, [name], |r| r.get(0)).optional()?)
+}
+
 fn resolve(w: &Writer<'_>, name: &str, state: &str) -> Result<()> {
     w.conn.execute(
         &format!("UPDATE branches SET state = ?1, resolved_at = {NOW} WHERE name = ?2"),
@@ -1168,15 +1174,7 @@ pub(crate) fn resolved_mark(name: &str) -> String {
 /// now, and these writes are pending like any branch's. What it wrote
 /// before being resolved stays as the resolution left it.
 pub(crate) fn resume_if_resolved(w: &Writer<'_>, branch: &str, mark: i64) -> Result<()> {
-    let state: Option<String> = w
-        .conn
-        .query_row(
-            "SELECT state FROM branches WHERE name = ?1",
-            [branch],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(state) = state.filter(|s| s != "active") else {
+    let Some(state) = state_of(w.conn, branch)?.filter(|s| s != "active") else {
         return Ok(());
     };
     let wrote: bool = w.conn.query_row(
@@ -1246,13 +1244,7 @@ impl Store {
         if self.base_branch() == Some(name) {
             return Err(Error::invalid(format!("{name} is the base branch")));
         }
-        let state: Option<String> = self
-            .connection()
-            .query_row("SELECT state FROM branches WHERE name = ?1", [name], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        match state.as_deref() {
+        match state_of(self.connection(), name)?.as_deref() {
             None => Err(Error::invalid(format!(
                 "branch {name} has no writes in the database"
             ))),
@@ -1319,11 +1311,7 @@ impl Store {
             p.conflicts.extend(failed);
             mark_reverted(w, &p.noop_events)?;
             for id in &p.handoffs {
-                w.conn.execute(
-                    "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
-                    [id],
-                )?;
-                w.changed("session", id, "taken_over", None, Some("pending"))?;
+                w.pending_again(*id, None)?;
             }
             mark_reverted(w, &p.handoff_events)?;
 

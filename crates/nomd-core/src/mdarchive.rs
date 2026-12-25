@@ -140,6 +140,12 @@ fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
     })
 }
 
+/// The row of archived file `id`, if there is one.
+fn md_row(conn: &rusqlite::Connection, id: i64) -> Result<Option<MdFile>> {
+    let sql = format!("SELECT {MD_COLUMNS} FROM md_files WHERE id = ?1");
+    Ok(conn.query_row(&sql, [id], md_from_row).optional()?)
+}
+
 impl Store {
     /// The archive of this store's database ([`archive_dir`]); refused
     /// for a database in memory.
@@ -152,13 +158,7 @@ impl Store {
 
     /// One archived file.
     pub fn md_file(&self, id: i64) -> Result<MdFile> {
-        self.connection()
-            .query_row(
-                &format!("SELECT {MD_COLUMNS} FROM md_files WHERE id = ?1"),
-                [id],
-                md_from_row,
-            )
-            .optional()?
+        md_row(self.connection(), id)?
             .ok_or_else(|| Error::invalid(format!("md #{id} is not in the inventory")))
     }
 

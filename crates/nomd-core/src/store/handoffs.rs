@@ -185,12 +185,8 @@ impl Writer<'_> {
         // took it over saw an older version, so this one is pending again
         // for the next session. The same text again stays taken over.
         if taken_at.is_some() && old != (Some(summary), Some(next_step)) {
-            self.conn.execute(
-                "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
-                [id],
-            )?;
             let by = taken_by.map_or_else(|| "closed".to_owned(), |b| b.to_string());
-            self.changed("session", id, "taken_over", Some(&by), Some("pending"))?;
+            self.pending_again(id, Some(&by))?;
         }
         self.handoff_changed(id, old, (summary, next_step))?;
         // The pending handoffs this session received are carried on by
@@ -230,6 +226,16 @@ impl Writer<'_> {
             params![id, self.actor.branch, base, self.actor.agent],
             |r| r.get(0),
         )
+    }
+
+    /// The handoff of session `id`, taken over before (`by`, as the history
+    /// says it), is pending again.
+    pub(crate) fn pending_again(&self, id: i64, by: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
+            [id],
+        )?;
+        self.changed("session", id, "taken_over", by, Some("pending"))
     }
 
     /// Records which of the two parts of session `id`'s handoff, its

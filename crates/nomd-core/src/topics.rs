@@ -1123,33 +1123,9 @@ impl Store {
                 [&from],
                 |r| r.get(0),
             )?;
-            for id in &items {
-                w.conn.execute(
-                    "DELETE FROM tags WHERE item_id = ?1 AND name = ?2",
-                    params![id, from],
-                )?;
-                w.event(
-                    "tag",
-                    format!("{id}:{from}"),
-                    "delete",
-                    None,
-                    Some(&from),
-                    None,
-                )?;
-                let n = w.conn.execute(
-                    "INSERT OR IGNORE INTO tags(item_id, name) VALUES (?1, ?2)",
-                    params![id, into],
-                )?;
-                if n == 1 {
-                    w.event(
-                        "tag",
-                        format!("{id}:{into}"),
-                        "create",
-                        None,
-                        None,
-                        Some(&into),
-                    )?;
-                }
+            for &id in &items {
+                w.take_tag_off(id, &from)?;
+                w.put_tag(id, &into)?;
             }
             w.conn.execute(
                 "UPDATE topic_aliases SET topic = ?1 WHERE topic = ?2",
