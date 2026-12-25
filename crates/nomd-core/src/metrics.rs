@@ -93,7 +93,7 @@ use crate::context::{Piece, Signal};
 use crate::session_log::{JUDGE_COLUMNS, JudgeOutcome, JudgeRun, judge_run};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Result, Store};
+use crate::{Result, Store, db};
 
 /// How many items one signal brought, and what became of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -203,15 +203,15 @@ impl Store {
     /// wrote anything, newest first.
     pub fn session_stats(&self, limit: usize) -> Result<Vec<SessionStats>> {
         let conn = self.connection();
-        let sessions: Vec<(i64, String, Option<String>)> = conn
-            .prepare(
-                "SELECT s.id, s.started_at, s.branch FROM sessions s
+        let sessions: Vec<(i64, String, Option<String>)> = db::rows(
+            conn,
+            "SELECT s.id, s.started_at, s.branch FROM sessions s
                   WHERE EXISTS (SELECT 1 FROM injections j WHERE j.session_id = s.id)
                      OR EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id)
                   ORDER BY s.id DESC LIMIT ?1",
-            )?
-            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            [limit as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         sessions
             .into_iter()
             .map(|(sid, started_at, branch)| stats_of(conn, sid, started_at, branch))
@@ -235,23 +235,23 @@ impl Store {
     /// The texts injected into any conversation, each once, the newest
     /// first: what `nomd calibrate` takes its samples from (#227).
     pub fn injected_texts(&self) -> Result<Vec<InjectedText>> {
-        let mut stmt = self.connection().prepare(
+        let rows = db::rows(
+            self.connection(),
             "SELECT target_type, title_only, piece, text
                FROM injections
               WHERE text IS NOT NULL AND trim(text) <> ''
               GROUP BY target_type, title_only, piece, text
               ORDER BY max(id) DESC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
+            [],
+            |r| {
                 Ok(InjectedText {
                     target_type: r.get(0)?,
                     title_only: r.get(1)?,
                     piece: r.get(2)?,
                     text: r.get(3)?,
                 })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+            },
+        )?;
         Ok(rows)
     }
 
@@ -265,13 +265,13 @@ impl Store {
 /// The entries of `injections` of session `sid`, in the order they were
 /// recorded.
 fn injections_of(conn: &Connection, sid: i64) -> Result<Vec<Injection>> {
-    let mut stmt = conn.prepare(
+    let rows = db::rows(
+        conn,
         "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
                 via, message, text, title_only, piece, agent, seen_event
            FROM injections WHERE session_id = ?1 ORDER BY id",
-    )?;
-    let rows = stmt
-        .query_map([sid], |r| {
+        [sid],
+        |r| {
             Ok(Injection {
                 id: r.get(0)?,
                 origin: r.get(1)?,
@@ -290,8 +290,8 @@ fn injections_of(conn: &Connection, sid: i64) -> Result<Vec<Injection>> {
                 agent: r.get(14)?,
                 seen_event: r.get(15)?,
             })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+        },
+    )?;
     Ok(rows)
 }
 
@@ -540,16 +540,18 @@ struct MessageCalls(Vec<(i64, i64)>);
 impl MessageCalls {
     /// Those of session `sid`; what the judge did on each goes to `judge`.
     fn read(conn: &Connection, sid: i64, judge: &mut JudgeStats) -> Result<Self> {
-        let logged: Vec<(i64, i64, Option<JudgeRun>)> = conn
-            .prepare(&format!(
+        let logged: Vec<(i64, i64, Option<JudgeRun>)> = db::rows(
+            conn,
+            &format!(
                 "SELECT id, seen_injection, {JUDGE_COLUMNS}
                    FROM calls
                   WHERE session_id = ?1 AND via = 'hook' AND name = 'UserPromptSubmit'
                     AND agent IS NULL
                   ORDER BY id"
-            ))?
-            .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, judge_run(r, 2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            ),
+            [sid],
+            |r| Ok((r.get(0)?, r.get(1)?, judge_run(r, 2)?)),
+        )?;
         for run in logged.iter().filter_map(|(_, _, run)| run.as_ref()) {
             judge.add(run);
         }
@@ -639,16 +641,16 @@ struct Changes {
 impl Changes {
     /// Those of session `sid`; the subagents that made one go to `agents`.
     fn read(conn: &Connection, sid: i64, agents: &mut BTreeSet<String>) -> Result<Self> {
-        let events = conn
-            .prepare(
-                "SELECT id, target_type, target_id, action, old_value, new_value, at, agent
+        let events = db::rows(
+            conn,
+            "SELECT id, target_type, target_id, action, old_value, new_value, at, agent
                    FROM events
                   WHERE session_id = ?1
                     AND (target_type IN ('item', 'tag', 'ref')
                          OR (target_type = 'topic' AND field = 'merged_into'))
                   ORDER BY id",
-            )?
-            .query_map([sid], |r| {
+            [sid],
+            |r| {
                 Ok(ItemEvent {
                     id: r.get(0)?,
                     target_type: r.get(1)?,
@@ -659,8 +661,8 @@ impl Changes {
                     at: r.get(6)?,
                     agent: r.get(7)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            },
+        )?;
         let mut changes = Self::default();
         for e in without_merges(events) {
             let Some(item) = e.item() else { continue };

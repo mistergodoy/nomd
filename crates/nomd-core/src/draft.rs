@@ -84,7 +84,7 @@ use crate::model::Session;
 use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row};
 use crate::text::{cut, cut_chars, ids};
 use crate::verify::SEEN;
-use crate::{Result, Store, session_holder};
+use crate::{Result, Store, db, session_holder};
 
 /// How much of the user's last message is kept.
 pub const PROMPT_CHARS: usize = 300;
@@ -336,23 +336,23 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
         closed,
         other_writes,
     } = Touched::read(conn, id)?;
-    let claimed: Vec<i64> = conn
-        .prepare(
-            "SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%' ORDER BY id",
-        )?
-        .query_map([session_holder(id)], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let claimed: Vec<i64> = db::rows(
+        conn,
+        "SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%' ORDER BY id",
+        [session_holder(id)],
+        |r| r.get(0),
+    )?;
     // What it left waiting on someone else: in review, on the owner.
     let left = |status: &str| -> Result<Vec<i64>> {
-        Ok(conn
-            .prepare(
-                "SELECT DISTINCT i.id FROM events e JOIN items i ON i.id = e.target_id
+        db::rows(
+            conn,
+            "SELECT DISTINCT i.id FROM events e JOIN items i ON i.id = e.target_id
                   WHERE e.session_id = ?1 AND e.target_type = 'item' AND e.field = 'status'
                     AND e.new_value = ?2 AND e.reverted_at IS NULL AND i.status = ?2
                   ORDER BY i.id",
-            )?
-            .query_map(rusqlite::params![id, status], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+            rusqlite::params![id, status],
+            |r| r.get(0),
+        )
     };
     Ok(Draft {
         seen,
@@ -951,28 +951,34 @@ impl Store {
     /// oldest first: running in parallel, or dead before SessionEnd (until
     /// `verify` closes them). One that recorded a handoff shows as that.
     pub fn open_sessions(&self) -> Result<Vec<Session>> {
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions
+        db::rows(
+            self.connection(),
+            &format!(
+                "SELECT {SESSION_COLUMNS} FROM sessions
               WHERE ended_at IS NULL AND summary IS NULL AND id IS NOT ?1 ORDER BY id"
-        ))?;
-        let rows = stmt.query_map([self.actor().session_id], session_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [self.actor().session_id],
+            session_from_row,
+        )
     }
 
     /// The sessions whose handoff nomd recorded closed, with no room for it
     /// at the start (#286), and which no one took over since: the start
     /// never showed it. A handoff closed by hand is not one (#489).
     pub fn handoffs_without_room(&self) -> Result<BTreeSet<i64>> {
-        let mut stmt = self.connection().prepare(
+        Ok(db::rows(
+            self.connection(),
             "SELECT s.id FROM sessions s
               WHERE s.taken_over_at IS NOT NULL AND s.taken_over_by IS NULL
                 AND (SELECT e.new_value FROM events e
                       WHERE e.target_type = 'session' AND e.target_id = CAST(s.id AS TEXT)
                         AND e.field = 'taken_over'
                       ORDER BY e.id DESC LIMIT 1) = ?1",
-        )?;
-        let rows = stmt.query_map([NO_ROOM], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [NO_ROOM],
+            |r| r.get(0),
+        )?
+        .into_iter()
+        .collect())
     }
 
     /// Those of [`Store::handoffs_without_room`] whose session opened after
@@ -993,16 +999,15 @@ impl Store {
     /// Ended sessions whose handoff came from the draft and was never
     /// given to a model.
     pub fn sessions_to_summarize(&self) -> Result<Vec<i64>> {
-        Ok(self
-            .connection()
-            .prepare(
-                "SELECT id FROM sessions
+        db::rows(
+            self.connection(),
+            "SELECT id FROM sessions
                   WHERE handoff_source = 'draft' AND summarized_at IS NULL
                     AND transcript IS NOT NULL AND ended_at IS NOT NULL
                   ORDER BY id",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+            [],
+            |r| r.get(0),
+        )
     }
 
     /// Takes session `id`'s summary job: `None` if another process took it,

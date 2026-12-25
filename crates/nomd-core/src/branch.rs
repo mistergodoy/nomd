@@ -291,7 +291,7 @@ use crate::store::{
     NOW, Writer, blocks_cycle, check_reparent, get_item, link_id, mirrored, not_mirrored,
     replaced_by_link, replaced_is_closed, replacing_links, stays_replaced,
 };
-use crate::{Actor, Error, Result, Store, git, secrets};
+use crate::{Actor, Error, Result, Store, db, git, secrets};
 
 /// Prefix of the name a discard's own writes are recorded on:
 /// `discard:<branch>` (#270, see the module docs). Git refuses a `:` in a
@@ -501,14 +501,16 @@ fn touched_elsewhere(
 
 fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     // Only what it wrote since it was last resolved (#219).
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, target_type, target_id, action, field, old_value, new_value
+    let events = db::rows(
+        conn,
+        &format!(
+            "SELECT id, target_type, target_id, action, field, old_value, new_value
            FROM events WHERE branch = ?1 AND reverted_at IS NULL AND id > {}
           ORDER BY id",
-        resolved_mark("?1")
-    ))?;
-    let events = stmt
-        .query_map([branch], |r| {
+            resolved_mark("?1")
+        ),
+        [branch],
+        |r| {
             Ok(Ev {
                 id: r.get(0)?,
                 target_type: r.get(1)?,
@@ -518,8 +520,8 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 old: r.get(5)?,
                 new: r.get(6)?,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        },
+    )?;
 
     let mut p = DiscardPlan {
         branch: branch.to_owned(),
@@ -1275,26 +1277,29 @@ impl Store {
     pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
         // An active branch counts what it wrote since it was resumed
         // (#219); a resolved one, everything.
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT b.name, b.worktree, b.state, b.start_commit, b.created_at, b.resolved_at,
+        db::rows(
+            self.connection(),
+            &format!(
+                "SELECT b.name, b.worktree, b.state, b.start_commit, b.created_at, b.resolved_at,
                     (SELECT count(*) FROM events e
                       WHERE e.branch = b.name AND e.reverted_at IS NULL
                         AND (b.state <> 'active' OR e.id > {}))
                FROM branches b ORDER BY b.state = 'active' DESC, b.created_at, b.name",
-            resolved_mark("b.name")
-        ))?;
-        let rows = stmt.query_map([], |r| {
-            Ok(BranchInfo {
-                name: r.get(0)?,
-                worktree: r.get(1)?,
-                state: r.get(2)?,
-                start_commit: r.get(3)?,
-                created_at: r.get(4)?,
-                resolved_at: r.get(5)?,
-                events: r.get(6)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+                resolved_mark("b.name")
+            ),
+            [],
+            |r| {
+                Ok(BranchInfo {
+                    name: r.get(0)?,
+                    worktree: r.get(1)?,
+                    state: r.get(2)?,
+                    start_commit: r.get(3)?,
+                    created_at: r.get(4)?,
+                    resolved_at: r.get(5)?,
+                    events: r.get(6)?,
+                })
+            },
+        )
     }
 
     fn active_branch(&self, name: &str) -> Result<()> {

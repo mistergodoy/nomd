@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::items::{ITEM_COLUMNS, get_item, item_from_row};
 use super::{Store, Writer};
 use crate::model::{Item, LinkKind, Status};
-use crate::{Error, Result};
+use crate::{Error, Result, db};
 
 impl Store {
     /// `src <kind> dst`. Refuses a `blocks` link that would close a cycle,
@@ -79,13 +79,12 @@ impl Store {
     pub fn citations_without_links(&self, only: Option<i64>) -> Result<Vec<(Item, Vec<Item>)>> {
         let ids: Vec<i64> = match only {
             Some(id) => vec![self.get_item(id)?.id],
-            None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id FROM items WHERE NOT archived AND status <> 'discarded' ORDER BY id",
-                )?;
-                stmt.query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?
-            }
+            None => db::rows(
+                &self.conn,
+                "SELECT id FROM items WHERE NOT archived AND status <> 'discarded' ORDER BY id",
+                [],
+                |r| r.get(0),
+            )?,
         };
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -219,15 +218,15 @@ pub(crate) fn not_mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64
 
 /// The links that say item `id` is replaced by another, as (src, kind, dst).
 pub(crate) fn replacing_links(conn: &Connection, id: i64) -> Result<Vec<(i64, LinkKind, i64)>> {
-    Ok(conn
-        .prepare(
-            "SELECT src_id, kind, dst_id FROM links
+    db::rows(
+        conn,
+        "SELECT src_id, kind, dst_id FROM links
               WHERE (kind = 'supersedes' AND dst_id = ?1)
                  OR (kind = 'duplicates' AND src_id = ?1)
               ORDER BY src_id, dst_id",
-        )?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
 }
 
 /// The refusal to reopen item `id` while `links` say it is replaced (#322).

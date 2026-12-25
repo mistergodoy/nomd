@@ -10,7 +10,7 @@ use crate::model::{
     Choice, Event, Item, ItemDetail, ItemPatch, Kind, LinkInfo, NewItem, RefKind, Status,
 };
 use crate::search::{search_body, search_text};
-use crate::{Error, Result, secrets};
+use crate::{Error, Result, db, secrets};
 
 /// The columns [`item_from_row`] reads. The one before the last lists
 /// the active branches that wrote to the item (`Item::pending_on`, #148):
@@ -425,24 +425,22 @@ impl Store {
 
     pub fn show(&self, id: i64) -> Result<ItemDetail> {
         let item = get_item(&self.conn, id)?;
-
-        let children = {
-            let sql = format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.parent_id = ?1 {ORDER}");
-            let mut stmt = self.conn.prepare(&sql)?;
-            stmt.query_map([id], item_from_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let links = {
-            let mut stmt = self.conn.prepare(
-                "SELECT l.kind, 1, l.dst_id, i.title, i.status, i.kind
-                   FROM links l JOIN items i ON i.id = l.dst_id WHERE l.src_id = ?1
-                 UNION ALL
-                 SELECT l.kind, 0, l.src_id, i.title, i.status, i.kind
-                   FROM links l JOIN items i ON i.id = l.src_id WHERE l.dst_id = ?1
-                 ORDER BY 1, 3",
-            )?;
-            stmt.query_map([id], |r| {
+        let children = db::rows(
+            &self.conn,
+            &format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.parent_id = ?1 {ORDER}"),
+            [id],
+            item_from_row,
+        )?;
+        let links = db::rows(
+            &self.conn,
+            "SELECT l.kind, 1, l.dst_id, i.title, i.status, i.kind
+               FROM links l JOIN items i ON i.id = l.dst_id WHERE l.src_id = ?1
+             UNION ALL
+             SELECT l.kind, 0, l.src_id, i.title, i.status, i.kind
+               FROM links l JOIN items i ON i.id = l.src_id WHERE l.dst_id = ?1
+             ORDER BY 1, 3",
+            [id],
+            |r| {
                 Ok(LinkInfo {
                     kind: r.get(0)?,
                     outgoing: r.get(1)?,
@@ -451,26 +449,20 @@ impl Store {
                     other_title: r.get(3)?,
                     other_status: r.get(4)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let refs = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT kind, value FROM refs WHERE item_id = ?1 ORDER BY kind, value")?;
-            stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let tags = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT name FROM tags WHERE item_id = ?1 ORDER BY name")?;
-            stmt.query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
+            },
+        )?;
+        let refs = db::rows(
+            &self.conn,
+            "SELECT kind, value FROM refs WHERE item_id = ?1 ORDER BY kind, value",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let tags = db::rows(
+            &self.conn,
+            "SELECT name FROM tags WHERE item_id = ?1 ORDER BY name",
+            [id],
+            |r| r.get(0),
+        )?;
         Ok(ItemDetail {
             item,
             children,
@@ -484,17 +476,20 @@ impl Store {
 
     /// Events about the item and its links, refs and tags, oldest first.
     pub fn item_events(&self, id: i64) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {EVENT_COLUMNS}
+        db::rows(
+            &self.conn,
+            &format!(
+                "SELECT {EVENT_COLUMNS}
                FROM events
               WHERE (target_type = 'item' AND target_id = ?1)
                  OR (target_type IN ('ref','tag') AND target_id LIKE ?1 || ':%')
                  OR (target_type = 'link'
                      AND (target_id LIKE ?1 || ':%' OR target_id LIKE '%:' || ?1 || ':%'))
               ORDER BY id"
-        ))?;
-        let rows = stmt.query_map([id.to_string()], event_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [id.to_string()],
+            event_from_row,
+        )
     }
 
     /// The id of the newest item, 0 when there is none: an item with a
@@ -680,11 +675,12 @@ impl Writer<'_> {
 
     fn remove_tag(&self, id: i64, tag: &str) -> Result<bool> {
         let raw = tag.trim();
-        let stored: Vec<String> = self
-            .conn
-            .prepare("SELECT name FROM tags WHERE item_id = ?1")?
-            .query_map([id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let stored: Vec<String> = db::rows(
+            self.conn,
+            "SELECT name FROM tags WHERE item_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
         let slug = crate::topics::slug(raw);
         let name = match stored.iter().find(|s| *s == raw || **s == slug) {
             Some(s) => s.clone(),

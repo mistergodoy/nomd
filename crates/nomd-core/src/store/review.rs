@@ -10,7 +10,7 @@ use super::status::{ClaimTo, Kept, StatusChange, check_reason, checked_notes, ke
 use super::{NOW, Store, Writer};
 use crate::model::{Event, Item, Kind, PriorityBy, ReturnedPriority, Status};
 use crate::text::ids;
-use crate::{Error, Result, secrets};
+use crate::{Error, Result, db, secrets};
 
 impl Store {
     /// Returns work from review (#553) to `status`, in_progress or open,
@@ -384,11 +384,7 @@ impl Store {
                 "SELECT {ITEM_COLUMNS} FROM items i
                   WHERE i.status = 'review' AND i.claimed_by IS NULL AND i.archived = 0 {ORDER}"
             );
-            let waiting: Vec<Item> = w
-                .conn
-                .prepare(&sql)?
-                .query_map([], item_from_row)?
-                .collect::<rusqlite::Result<_>>()?;
+            let waiting: Vec<Item> = db::rows(w.conn, &sql, [], item_from_row)?;
             let mut next = None;
             for item in with_topics_of(w.conn, waiting, tags, all_tags)? {
                 if !submitted_by(w.conn, item.id, by)? {

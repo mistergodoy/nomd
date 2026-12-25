@@ -2,7 +2,7 @@
 //! ([`crate::secrets`]): where each text is kept, and what is done about it.
 
 use crate::search::search_body;
-use crate::{Result, Store};
+use crate::{Result, Store, db};
 
 /// A column of text written on purpose, as [`WRITTEN`] gives it.
 type Written = (&'static str, &'static str, &'static str, &'static str);
@@ -120,10 +120,12 @@ impl Store {
         use std::borrow::Cow;
 
         let conn = self.connection();
-        let summaries: Vec<(i64, Option<String>, String)> = conn
-            .prepare("SELECT id, body, resolution FROM items WHERE resolution IS NOT NULL")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let summaries: Vec<(i64, Option<String>, String)> = db::rows(
+            conn,
+            "SELECT id, body, resolution FROM items WHERE resolution IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         for (id, body, text) in summaries {
             if let Cow::Owned(masked) = crate::secrets::mask(&text) {
                 let searched = search_body(body.as_deref(), Some(&masked));
@@ -134,10 +136,12 @@ impl Store {
                 )?;
             }
         }
-        let distinctions: Vec<(String, String)> = conn
-            .prepare("SELECT name, distinctions FROM topics WHERE distinctions IS NOT NULL")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let distinctions: Vec<(String, String)> = db::rows(
+            conn,
+            "SELECT name, distinctions FROM topics WHERE distinctions IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         for (name, text) in distinctions {
             if let Cow::Owned(masked) = crate::secrets::mask(&text) {
                 conn.execute(
@@ -154,14 +158,15 @@ impl Store {
     fn secrets_written(&self, columns: &[Written]) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for (table, column, place, field) in columns {
-            let rows: Vec<(String, String)> = self
-                .connection()
-                .prepare(&format!(
+            let rows: Vec<(String, String)> = db::rows(
+                self.connection(),
+                &format!(
                     "SELECT {place}, {column} FROM {table}
                       WHERE {column} IS NOT NULL AND {place} IS NOT NULL"
-                ))?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             for (place, text) in rows {
                 if let Some(s) = crate::secrets::scan(&text).first() {
                     let place = if field.is_empty() {
@@ -189,12 +194,12 @@ impl Store {
             } else {
                 "0"
             };
-            let rows: Vec<(i64, String, bool)> = conn
-                .prepare(&format!(
-                    "SELECT rowid, {column}, {json} FROM {table} WHERE {column} IS NOT NULL"
-                ))?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+            let rows: Vec<(i64, String, bool)> = db::rows(
+                conn,
+                &format!("SELECT rowid, {column}, {json} FROM {table} WHERE {column} IS NOT NULL"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             for (rowid, text, json) in rows {
                 let masked = if json {
                     crate::secrets::mask_json(&text)
@@ -214,10 +219,12 @@ impl Store {
         }
         // The files of a candidate: a table with no rowid, its value in the
         // key, so two files under one mask become one.
-        let files: Vec<(i64, String)> = conn
-            .prepare("SELECT candidate, value FROM round_refs WHERE kind = 'file'")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let files: Vec<(i64, String)> = db::rows(
+            conn,
+            "SELECT candidate, value FROM round_refs WHERE kind = 'file'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         for (candidate, file) in files {
             if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&file) {
                 n += 1;

@@ -5,6 +5,7 @@ use rusqlite::{Connection, params};
 
 use super::signal::{PATH_CHANGED, PATH_IN_PROMPT, Signal, TEXT, TEXT_MIN_RATIO};
 use crate::Result;
+use crate::db;
 use crate::model::{Item, Status};
 use crate::search::{ITEMS_RANK, any_of, name_terms, terms};
 
@@ -190,17 +191,14 @@ fn text_search(conn: &Connection, text: &str, sql: &str) -> Result<Vec<(i64, f64
     let Some(q) = any_of(&terms) else {
         return Ok(Vec::new());
     };
-    let hits = conn
-        .prepare(sql)?
-        .query_map(params![q, TEXT_CANDIDATES as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                -r.get::<_, f64>(1)?,
-                r.get::<_, String>(2)?,
-                name_terms(&r.get::<_, String>(3)?),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<Hit>>>()?;
+    let hits = db::rows(conn, sql, params![q, TEXT_CANDIDATES as i64], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            -r.get::<_, f64>(1)?,
+            r.get::<_, String>(2)?,
+            name_terms(&r.get::<_, String>(3)?),
+        ))
+    })?;
     Ok(text_scores(&terms, &hits))
 }
 

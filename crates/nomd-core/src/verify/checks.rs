@@ -10,7 +10,7 @@ use super::open_sessions::{
 use super::stored_secrets::{FIX_MASKS, REWRITE, UNWRITABLE, WRITTEN};
 use crate::branch::Verdict;
 use crate::text::ids;
-use crate::{LinkKind, Result, Store, git};
+use crate::{LinkKind, Result, Store, db, git};
 
 /// Which checks a run makes (#706).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,18 +98,17 @@ impl Store {
 
         if light {
             // ---- cycles (the core refuses them; this catches outside edits)
-            let blocks: Vec<i64> = self
-                .connection()
-                .prepare(
-                    "WITH RECURSIVE r(start, id) AS (
+            let blocks: Vec<i64> = db::rows(
+                self.connection(),
+                "WITH RECURSIVE r(start, id) AS (
                      SELECT src_id, dst_id FROM links WHERE kind = 'blocks'
                      UNION
                      SELECT r.start, l.dst_id FROM r
                        JOIN links l ON l.src_id = r.id AND l.kind = 'blocks')
                  SELECT DISTINCT start FROM r WHERE start = id ORDER BY start",
-                )?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| r.get(0),
+            )?;
             if !blocks.is_empty() {
                 push(
                     Severity::Error,
@@ -118,18 +117,17 @@ impl Store {
                     Repair::None,
                 );
             }
-            let parents: Vec<i64> = self
-                .connection()
-                .prepare(
-                    "WITH RECURSIVE up(start, id) AS (
+            let parents: Vec<i64> = db::rows(
+                self.connection(),
+                "WITH RECURSIVE up(start, id) AS (
                      SELECT id, parent_id FROM items WHERE parent_id IS NOT NULL
                      UNION
                      SELECT up.start, i.parent_id FROM up
                        JOIN items i ON i.id = up.id WHERE i.parent_id IS NOT NULL)
                  SELECT DISTINCT start FROM up WHERE start = id ORDER BY start",
-                )?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| r.get(0),
+            )?;
             if !parents.is_empty() {
                 push(
                     Severity::Error,
@@ -140,15 +138,14 @@ impl Store {
             }
 
             // ---- tags from before topics (or written outside the core)
-            let loose: Vec<(String, i64)> = self
-                .connection()
-                .prepare(
-                    "SELECT t.name, count(*) FROM tags t
+            let loose: Vec<(String, i64)> = db::rows(
+                self.connection(),
+                "SELECT t.name, count(*) FROM tags t
                   WHERE NOT EXISTS (SELECT 1 FROM topics p WHERE p.name = t.name)
                   GROUP BY t.name ORDER BY t.name",
-                )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             if !loose.is_empty() {
                 let list: Vec<String> = loose.iter().map(|(t, n)| format!("{t} ({n})")).collect();
                 push(
@@ -196,15 +193,16 @@ impl Store {
             }
 
             // ---- work that went quiet
-            let quiet: Vec<i64> = self
-                .connection()
-                .prepare(&format!(
+            let quiet: Vec<i64> = db::rows(
+                self.connection(),
+                &format!(
                     "SELECT id FROM items WHERE status = 'in_progress' AND updated_at < {}
                  ORDER BY id",
                     ago(STALE_IN_PROGRESS_DAYS)
-                ))?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [],
+                |r| r.get(0),
+            )?;
             if !quiet.is_empty() {
                 push(
                     Severity::Warning,
@@ -217,15 +215,16 @@ impl Store {
                 );
             }
 
-            let unreviewed: Vec<i64> = self
-                .connection()
-                .prepare(&format!(
+            let unreviewed: Vec<i64> = db::rows(
+                self.connection(),
+                &format!(
                     "SELECT id FROM items WHERE status = 'review' AND updated_at < {}
                  ORDER BY id",
                     ago(STALE_REVIEW_DAYS)
-                ))?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [],
+                |r| r.get(0),
+            )?;
             if !unreviewed.is_empty() {
                 push(
                     Severity::Warning,
@@ -242,19 +241,18 @@ impl Store {
             // ---- knowledge in a state of work (#295): the triggers of v18
             // check new writes only. Whether it still holds is for whoever
             // reads it to say, so it is only reported.
-            let knowledge: Vec<String> = self
-                .connection()
-                .prepare(
-                    "SELECT id, kind, status FROM items
+            let knowledge: Vec<String> = db::rows(
+                self.connection(),
+                "SELECT id, kind, status FROM items
                   WHERE kind IN ('decision','note') AND status NOT IN ('open','discarded')
                   ORDER BY id",
-                )?
-                .query_map([], |r| {
+                [],
+                |r| {
                     let (id, kind, status): (i64, String, String) =
                         (r.get(0)?, r.get(1)?, r.get(2)?);
                     Ok(format!("#{id} ({kind}, {status})"))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+                },
+            )?;
             if !knowledge.is_empty() {
                 push(
                     Severity::Warning,
@@ -271,21 +269,20 @@ impl Store {
             // ---- replaced and open (#322): until v41 only making the link
             // checked it. Which of the two is wrong is for whoever reads
             // them to say.
-            let replaced: Vec<String> = self
-                .connection()
-                .prepare(
-                    "SELECT l.src_id, l.kind, l.dst_id FROM links l
+            let replaced: Vec<String> = db::rows(
+                self.connection(),
+                "SELECT l.src_id, l.kind, l.dst_id FROM links l
                        JOIN items i ON i.id = CASE l.kind WHEN 'supersedes' THEN l.dst_id
                                                           ELSE l.src_id END
                   WHERE l.kind IN ('supersedes','duplicates')
                     AND i.status NOT IN ('done','discarded')
                   ORDER BY i.id, l.src_id, l.dst_id",
-                )?
-                .query_map([], |r| {
+                [],
+                |r| {
                     let (src, kind, dst): (i64, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
                     Ok(format!("#{src} {kind} #{dst}"))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+                },
+            )?;
             if !replaced.is_empty() {
                 push(
                     Severity::Warning,
@@ -303,18 +300,17 @@ impl Store {
             // direction: the later one says nothing more, and goes. Of two
             // items that replace each other, which one holds is for whoever
             // reads them to say.
-            let mirrors: Vec<(i64, LinkKind, i64)> = self
-                .connection()
-                .prepare(
-                    "SELECT l.src_id, l.kind, l.dst_id FROM links l
+            let mirrors: Vec<(i64, LinkKind, i64)> = db::rows(
+                self.connection(),
+                "SELECT l.src_id, l.kind, l.dst_id FROM links l
                        JOIN links m ON m.src_id = l.dst_id AND m.dst_id = l.src_id
                                    AND m.kind = l.kind
                       WHERE l.kind <> 'blocks'
                         AND (l.created_at, l.src_id) > (m.created_at, m.src_id)
                       ORDER BY l.src_id, l.dst_id",
-                )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             let (twice, both): (Vec<_>, Vec<_>) = mirrors
                 .into_iter()
                 .partition(|(_, kind, _)| *kind == LinkKind::Related);
@@ -359,16 +355,17 @@ impl Store {
             }
 
             // ---- sessions left open
-            let open: Vec<i64> = self
-                .connection()
-                .prepare(&format!(
+            let open: Vec<i64> = db::rows(
+                self.connection(),
+                &format!(
                     "SELECT id FROM sessions
                   WHERE ended_at IS NULL AND {SEEN} < {}
                     AND id IS NOT ?1 ORDER BY id",
                     ago(OPEN_SESSION_DAYS)
-                ))?
-                .query_map([current], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [current],
+                |r| r.get(0),
+            )?;
             if !open.is_empty() {
                 let repair = self.end_sessions(opts.fix, &open);
                 push(
@@ -389,18 +386,19 @@ impl Store {
             // was deleted (the desktop app removes the file) after it stopped
             // without SessionEnd (the app quit). Only once it had a prompt, so
             // the file had time to be written.
-            let candidates: Vec<(i64, String)> = self
-                .connection()
-                .prepare(&format!(
+            let candidates: Vec<(i64, String)> = db::rows(
+                self.connection(),
+                &format!(
                     "SELECT id, transcript FROM sessions
                   WHERE ended_at IS NULL AND transcript IS NOT NULL AND last_prompt IS NOT NULL
                     AND {SEEN} < {} AND {SEEN} >= {}
                     AND id IS NOT ?1 ORDER BY id",
                     minutes_ago(GONE_TRANSCRIPT_MINUTES),
                     ago(OPEN_SESSION_DAYS)
-                ))?
-                .query_map([current], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [current],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let gone: Vec<i64> = candidates
                 .into_iter()
                 .filter(|(_, t)| transcript_deleted(Path::new(t)))
@@ -430,17 +428,16 @@ impl Store {
             // old says nothing of work going on. The test is that of the
             // trigger `items_claim_on_started_work`. Before the other two,
             // which leave these out.
-            let misplaced: Vec<(i64, String)> = self
-                .connection()
-                .prepare(
-                    "SELECT id, claimed_by FROM items
+            let misplaced: Vec<(i64, String)> = db::rows(
+                self.connection(),
+                "SELECT id, claimed_by FROM items
                   WHERE claimed_by IS NOT NULL
                     AND (kind NOT IN ('task','bug','debt')
                          OR status NOT IN ('in_progress','blocked','review','awaiting_owner'))
                   ORDER BY id",
-                )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let misplaced_ids: Vec<i64> = misplaced.iter().map(|m| m.0).collect();
             if !misplaced.is_empty() {
                 let repair = self.release_all(opts.fix, &misplaced);
@@ -454,16 +451,15 @@ impl Store {
                     repair,
                 );
             }
-            let orphan: Vec<(i64, String)> = self
-                .connection()
-                .prepare(
-                    "SELECT i.id, i.claimed_by FROM items i JOIN sessions s
+            let orphan: Vec<(i64, String)> = db::rows(
+                self.connection(),
+                "SELECT i.id, i.claimed_by FROM items i JOIN sessions s
                     ON i.claimed_by = 'session-' || s.id
                     OR i.claimed_by LIKE 'session-' || s.id || '/%'
                  WHERE s.ended_at IS NOT NULL ORDER BY i.id",
-                )?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let orphan: Vec<_> = orphan
                 .into_iter()
                 .filter(|(id, _)| !misplaced_ids.contains(id))
@@ -478,14 +474,15 @@ impl Store {
                     repair,
                 );
             }
-            let old: Vec<(i64, String)> = self
-                .connection()
-                .prepare(&format!(
+            let old: Vec<(i64, String)> = db::rows(
+                self.connection(),
+                &format!(
                     "SELECT id, claimed_by FROM items WHERE claimed_at < {} ORDER BY id",
                     ago(STALE_CLAIM_DAYS)
-                ))?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let old: Vec<_> = old
                 .into_iter()
                 .filter(|(id, _)| !misplaced_ids.contains(id) && !orphan.iter().any(|o| o.0 == *id))
@@ -616,18 +613,17 @@ impl Store {
         if light {
             // A review round's writes are no branch's work (`nomd_core::rounds`):
             // they leave a resolved branch resolved, and are not late.
-            let late: Vec<String> = self
-                .connection()
-                .prepare(
-                    "SELECT DISTINCT b.name FROM branches b JOIN events e ON e.branch = b.name
+            let late: Vec<String> = db::rows(
+                self.connection(),
+                "SELECT DISTINCT b.name FROM branches b JOIN events e ON e.branch = b.name
                   WHERE b.state <> 'active' AND e.at > b.resolved_at
                     AND e.reverted_at IS NULL
                     AND e.target_type NOT IN ('branch', 'session', 'round', 'round_batch',
                                               'round_candidate')
                   ORDER BY b.name",
-                )?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                [],
+                |r| r.get(0),
+            )?;
             for name in late {
                 push(
                     Severity::Warning,

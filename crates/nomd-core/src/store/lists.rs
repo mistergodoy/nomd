@@ -11,6 +11,7 @@ use super::focus::focus_of;
 use super::items::{ITEM_COLUMNS, get_item, item_from_row};
 use super::status::waits_on;
 use crate::Result;
+use crate::db;
 use crate::model::{Item, ItemFilter, Status, Waiting};
 
 /// Most urgent first (#178): by priority; inside one, bugs, then debts,
@@ -71,9 +72,12 @@ impl Store {
             "SELECT {ITEM_COLUMNS} FROM items i WHERE {} {ORDER}",
             clauses.join(" AND ")
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), item_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        db::rows(
+            &self.conn,
+            &sql,
+            rusqlite::params_from_iter(values.iter()),
+            item_from_row,
+        )
     }
 
     /// SQL condition on item `i` for a tag filter, its values appended to
@@ -190,11 +194,7 @@ impl Store {
                 AND i.id NOT IN (SELECT id FROM todo)
              {ORDER}"
         );
-        let items = {
-            let mut stmt = self.conn.prepare(&sql)?;
-            stmt.query_map([], item_from_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let items = db::rows(&self.conn, &sql, [], item_from_row)?;
         items
             .into_iter()
             .map(|item| {
@@ -219,22 +219,18 @@ impl Store {
         after: i64,
         upto: i64,
     ) -> Result<Vec<(i64, Item)>> {
-        let found: Vec<(i64, i64, String)> = self
-            .conn
-            .prepare(
-                "SELECT e.id, t.item_id, t.name
+        let found: Vec<(i64, i64, String)> = db::rows(
+            &self.conn,
+            "SELECT e.id, t.item_id, t.name
                    FROM events e JOIN tags t ON e.target_id = t.item_id || ':' || t.name
                   WHERE e.id > ?1 AND e.id <= ?2
                     AND e.target_type = 'tag' AND e.action = 'create'
                     AND e.reverted_at IS NULL
                     AND NOT (?3 IS NOT NULL AND e.session_id IS ?3 AND e.agent IS ?4)
                   ORDER BY e.id",
-            )?
-            .query_map(
-                params![after, upto, self.actor.session_id, self.actor.agent],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+            params![after, upto, self.actor.session_id, self.actor.agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         let mut entered: Vec<(i64, Item)> = Vec::new();
         for (event, id, topic) in found {
             if topics.contains(&topic) && entered.iter().all(|(_, i)| i.id != id) {
@@ -259,9 +255,7 @@ fn tags_by_item(conn: &Connection) -> Result<BTreeMap<i64, Vec<String>>> {
 /// [`Store::todo`] on `conn`.
 fn todo_items(conn: &Connection) -> Result<Vec<Item>> {
     let sql = format!("SELECT {ITEM_COLUMNS} FROM todo i WHERE i.status = 'open' {ORDER}");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], item_from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    db::rows(conn, &sql, [], item_from_row)
 }
 
 /// [`Store::with_topics`] on `conn`.

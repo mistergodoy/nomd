@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::{NOW, Store, Writer, flag};
 use crate::model::{Rule, RulePatch, RuleTrigger};
 use crate::search::search_text;
-use crate::{Error, Result, secrets};
+use crate::{Error, Result, db, secrets};
 
 impl Writer<'_> {
     /// Refuses the write (its transaction rolls back) if rule `id` has a
@@ -402,10 +402,11 @@ impl Store {
         } else {
             "WHERE active = 1"
         };
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {RULE_COLUMNS} FROM rules {filter} ORDER BY always DESC, scope, id"
-        ))?;
-        let rows = stmt.query_map([], rule_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        db::rows(
+            &self.conn,
+            &format!("SELECT {RULE_COLUMNS} FROM rules {filter} ORDER BY always DESC, scope, id"),
+            [],
+            rule_from_row,
+        )
     }
 }

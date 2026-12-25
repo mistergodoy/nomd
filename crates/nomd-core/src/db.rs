@@ -31,7 +31,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Params, Row, Transaction, TransactionBehavior};
 
 use crate::{Error, Result};
 
@@ -761,14 +761,14 @@ fn nothing_to_keep(conn: &Connection) -> Result<bool> {
 /// name: not SQLite's (`sqlite_*`), nor the search index, virtual tables
 /// that keep theirs in tables of their own (`shadow`).
 fn data_tables(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
+    let names = rows(
+        conn,
         r"SELECT name FROM pragma_table_list
            WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
            ORDER BY name",
+        [],
+        |r| r.get(0),
     )?;
-    let names = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
     Ok(names)
 }
 
@@ -843,20 +843,30 @@ fn fingerprint(conn: &Connection) -> Result<String> {
         .collect())
 }
 
+/// What `read` makes of each row of `sql`, in its order.
+pub(crate) fn rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(conn
+        .prepare(sql)?
+        .query_map(params, read)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// The rows that break a foreign key: `table row N -> parent`.
 fn broken_foreign_keys(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
-    let broken = stmt
-        .query_map([], |r| {
-            Ok(format!(
-                "{} row {} -> {}",
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?
-                    .map_or_else(|| "?".to_owned(), |n| n.to_string()),
-                r.get::<_, String>(2)?
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let broken = rows(conn, "PRAGMA foreign_key_check", [], |r| {
+        Ok(format!(
+            "{} row {} -> {}",
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<i64>>(1)?
+                .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+            r.get::<_, String>(2)?
+        ))
+    })?;
     Ok(broken)
 }
 

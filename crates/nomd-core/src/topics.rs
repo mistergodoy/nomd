@@ -43,7 +43,7 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::search::{name_words, name_words_unstemmed, terms};
 use crate::store::Writer;
-use crate::{Error, Result, Status, Store};
+use crate::{Error, Result, Status, Store, db};
 
 /// The topic `nomd import-md` tags what it brings in with (migration 0006).
 /// It marks where an item came from, not what it is about, so the semantic
@@ -434,10 +434,12 @@ fn known(conn: &Connection) -> Result<Vec<Known>> {
         let (alias, topic) = r?;
         aliases.entry(topic).or_default().push(alias);
     }
-    let mut stmt = conn.prepare("SELECT name, description FROM topics ORDER BY name")?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = db::rows(
+        conn,
+        "SELECT name, description FROM topics ORDER BY name",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
     Ok(rows
         .into_iter()
         .map(|(name, description)| {
@@ -1123,11 +1125,12 @@ impl Store {
                     .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM events", [], |r| {
                         r.get(0)
                     })?;
-            let items: Vec<i64> = w
-                .conn
-                .prepare("SELECT item_id FROM tags WHERE name = ?1 ORDER BY item_id")?
-                .query_map([&from], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+            let items: Vec<i64> = db::rows(
+                w.conn,
+                "SELECT item_id FROM tags WHERE name = ?1 ORDER BY item_id",
+                [&from],
+                |r| r.get(0),
+            )?;
             for id in &items {
                 w.conn.execute(
                     "DELETE FROM tags WHERE item_id = ?1 AND name = ?2",

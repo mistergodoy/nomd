@@ -10,7 +10,7 @@ use super::project::project_text;
 use super::sessions::{SESSION_COLUMNS, session_from_row};
 use super::{Actor, NOW, Store, Writer};
 use crate::model::Session;
-use crate::{Error, Result, secrets};
+use crate::{Error, Result, db, secrets};
 
 /// SQL condition: the delivery `j` (an alias of `injections`) holds the
 /// handoff of session `id` (an SQL expression) as its text is now, with
@@ -55,13 +55,16 @@ pub(crate) fn start_budget_used(conn: &Connection, skip: Option<i64>) -> Result<
 
 /// The sessions whose handoff is pending, oldest first, but `skip`'s.
 pub(crate) fn pending_sessions(conn: &Connection, skip: Option<i64>) -> Result<Vec<Session>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {SESSION_COLUMNS} FROM sessions
+    db::rows(
+        conn,
+        &format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions
           WHERE summary IS NOT NULL AND taken_over_at IS NULL AND id IS NOT ?1
           ORDER BY id"
-    ))?;
-    let rows = stmt.query_map([skip], session_from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        ),
+        [skip],
+        session_from_row,
+    )
 }
 
 /// Tokens the handoff of `s` takes at the start of a session, as it shows
@@ -222,9 +225,9 @@ impl Writer<'_> {
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
-        let received: Vec<i64> = self
-            .conn
-            .prepare(&format!(
+        let received: Vec<i64> = db::rows(
+            self.conn,
+            &format!(
                 "SELECT s.id FROM sessions s
                   WHERE s.id <> ?1 AND s.summary IS NOT NULL AND s.taken_over_at IS NULL
                     AND EXISTS (SELECT 1 FROM injections j
@@ -234,12 +237,10 @@ impl Writer<'_> {
                     AND (?2 IS NULL OR ?3 IS NULL OR ?2 = ?3 OR s.branch IS ?2)
                   ORDER BY s.id",
                 handoff_seen("j", "s.id")
-            ))?
-            .query_map(
-                params![id, self.actor.branch, base, self.actor.agent],
-                |r| r.get(0),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+            ),
+            params![id, self.actor.branch, base, self.actor.agent],
+            |r| r.get(0),
+        )?;
         for other in received {
             self.take_over(other, Some(id))?;
         }
@@ -400,12 +401,15 @@ impl Store {
     /// Handoffs not taken over yet, newest first: what the start of a
     /// session shows.
     pub fn pending_handoffs(&self) -> Result<Vec<Session>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions
+        db::rows(
+            &self.conn,
+            &format!(
+                "SELECT {SESSION_COLUMNS} FROM sessions
               WHERE summary IS NOT NULL AND taken_over_at IS NULL ORDER BY id DESC"
-        ))?;
-        let rows = stmt.query_map([], session_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [],
+            session_from_row,
+        )
     }
 
     /// Closes a pending handoff by hand (its next step was done or dropped),
@@ -452,12 +456,15 @@ impl Store {
 
     /// Sessions that left a summary (the handoffs), newest first.
     pub fn handoffs(&self, limit: usize) -> Result<Vec<Session>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE summary IS NOT NULL
+        db::rows(
+            &self.conn,
+            &format!(
+                "SELECT {SESSION_COLUMNS} FROM sessions WHERE summary IS NOT NULL
               ORDER BY id DESC LIMIT ?1"
-        ))?;
-        let rows = stmt.query_map([limit as i64], session_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [limit as i64],
+            session_from_row,
+        )
     }
 
     /// The session read these handoffs outside the start context (`todo`,

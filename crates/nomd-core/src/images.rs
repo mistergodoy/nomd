@@ -192,12 +192,12 @@ impl Store {
         let Some(dir) = db::files_dir(self.connection()) else {
             return Ok(Vec::new());
         };
-        let mut stmt = self.connection().prepare(
+        let rows = db::rows(
+            self.connection(),
             "SELECT item_id, value FROM refs WHERE kind = 'image' ORDER BY item_id, value",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
             .filter(|(_, name)| !is_stored_name(name) || !dir.join(name).is_file())

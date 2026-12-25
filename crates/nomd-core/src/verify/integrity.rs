@@ -1,16 +1,15 @@
 //! The database itself: what SQLite's own checks and the search index say.
 
 use crate::search::{StaleRows, search_body, search_text};
-use crate::{Result, Store};
+use crate::{Result, Store, db};
 
 impl Store {
     /// What SQLite's own check `pragma` found, if anything.
     pub(super) fn integrity_message(&self, pragma: &str) -> Result<Option<String>> {
-        let problems: Vec<String> = self
-            .connection()
-            .prepare(&format!("PRAGMA {pragma}"))?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let problems: Vec<String> =
+            db::rows(self.connection(), &format!("PRAGMA {pragma}"), [], |r| {
+                r.get(0)
+            })?;
         Ok((problems != ["ok"]).then(|| {
             format!(
                 "{pragma}: {}; restore a backup (nomd backup --list)",

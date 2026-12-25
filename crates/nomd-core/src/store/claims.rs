@@ -8,7 +8,7 @@ use super::lists::{TodoView, todo_view_of};
 use super::status::waiting_error;
 use super::{Actor, NOW, Store, Writer};
 use crate::model::{Item, Kind, Status};
-use crate::{Error, Result};
+use crate::{Error, Result, db};
 
 impl Actor {
     /// The claim holder this actor works as: its conversation's in a
@@ -171,14 +171,13 @@ impl Writer<'_> {
     /// Each event's old value is the holder the item had, a subagent's
     /// included (#324): the history says who held it.
     pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
-        let claimed: Vec<(i64, String)> = self
-            .conn
-            .prepare(
-                "SELECT id, claimed_by FROM items
+        let claimed: Vec<(i64, String)> = db::rows(
+            self.conn,
+            "SELECT id, claimed_by FROM items
                   WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%'",
-            )?
-            .query_map([holder], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            [holder],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         for (item, held_by) in claimed {
             self.release_claim(item, &held_by)?;
         }

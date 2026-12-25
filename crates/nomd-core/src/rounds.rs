@@ -70,7 +70,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::model::str_enum;
 use crate::store::{NOW, Writer, clean_opt, clean_title, get_item, link_id};
-use crate::{AskOwner, Error, Kind, LinkKind, NewItem, RefKind, Result, Store, secrets};
+use crate::{AskOwner, Error, Kind, LinkKind, NewItem, RefKind, Result, Store, db, secrets};
 
 str_enum!(
     /// How bad a finding is, as its reviewer read it: the priority of the
@@ -536,12 +536,15 @@ impl Store {
 
     /// The rounds, oldest first; only the open ones with `open_only`.
     pub fn rounds(&self, open_only: bool) -> Result<Vec<Round>> {
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT {ROUND_COLUMNS} FROM rounds
+        db::rows(
+            self.connection(),
+            &format!(
+                "SELECT {ROUND_COLUMNS} FROM rounds
               WHERE NOT ?1 OR closed_at IS NULL ORDER BY id"
-        ))?;
-        let rows = stmt.query_map([open_only], round_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            ),
+            [open_only],
+            round_from_row,
+        )
     }
 
     /// Closes round `id`. Refused while confirmed candidates wait to be
@@ -619,13 +622,15 @@ impl Store {
     /// batch `batch`.
     pub fn candidates(&self, round: i64, batch: Option<i64>) -> Result<Vec<Candidate>> {
         get_round(self.connection(), round)?;
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT {CANDIDATE_COLUMNS} FROM round_candidates
+        let mut out: Vec<Candidate> = db::rows(
+            self.connection(),
+            &format!(
+                "SELECT {CANDIDATE_COLUMNS} FROM round_candidates
               WHERE round_id = ?1 AND (?2 IS NULL OR batch_id = ?2) ORDER BY id"
-        ))?;
-        let mut out: Vec<Candidate> = stmt
-            .query_map(params![round, batch], candidate_from_row)?
-            .collect::<rusqlite::Result<_>>()?;
+            ),
+            params![round, batch],
+            candidate_from_row,
+        )?;
         for c in &mut out {
             fill_refs(self.connection(), c)?;
         }
@@ -642,13 +647,15 @@ impl Store {
         }
         let made = self.write_with(false, |w| {
             open_round(w.conn, round)?;
-            let mut stmt = w.conn.prepare(&format!(
-                "SELECT {CANDIDATE_COLUMNS} FROM round_candidates
+            let mut loose: Vec<Candidate> = db::rows(
+                w.conn,
+                &format!(
+                    "SELECT {CANDIDATE_COLUMNS} FROM round_candidates
                   WHERE round_id = ?1 AND batch_id IS NULL AND verdict IS NULL ORDER BY id"
-            ))?;
-            let mut loose: Vec<Candidate> = stmt
-                .query_map([round], candidate_from_row)?
-                .collect::<rusqlite::Result<_>>()?;
+                ),
+                [round],
+                candidate_from_row,
+            )?;
             for c in &mut loose {
                 fill_refs(w.conn, c)?;
             }
@@ -1401,25 +1408,26 @@ fn insert_candidate(
 }
 
 fn batches(conn: &Connection, round: i64) -> Result<Vec<Batch>> {
-    let mut stmt = conn.prepare(
+    db::rows(
+        conn,
         "SELECT b.id, b.round_id, b.label, b.holder, b.taken_at,
                 count(c.id), count(c.id) - count(c.verdict)
            FROM round_batches b LEFT JOIN round_candidates c ON c.batch_id = b.id
           WHERE b.round_id = ?1
           GROUP BY b.id ORDER BY b.id",
-    )?;
-    let rows = stmt.query_map([round], |r| {
-        Ok(Batch {
-            id: r.get(0)?,
-            round_id: r.get(1)?,
-            label: r.get(2)?,
-            holder: r.get(3)?,
-            taken_at: r.get(4)?,
-            candidates: r.get::<_, i64>(5)? as usize,
-            pending: r.get::<_, i64>(6)? as usize,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        [round],
+        |r| {
+            Ok(Batch {
+                id: r.get(0)?,
+                round_id: r.get(1)?,
+                label: r.get(2)?,
+                holder: r.get(3)?,
+                taken_at: r.get(4)?,
+                candidates: r.get::<_, i64>(5)? as usize,
+                pending: r.get::<_, i64>(6)? as usize,
+            })
+        },
+    )
 }
 
 /// Whether `a` and `b` are the same candidate as far as its item goes:

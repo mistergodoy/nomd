@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::Store;
 use crate::Result;
+use crate::db;
 
 impl Store {
     /// The topics this worktree focuses on (#167): `todo` and the start of
@@ -89,11 +90,12 @@ impl Store {
 
     /// The worktrees that have a focus (#192): (root, topics as stored).
     pub fn focused_worktrees(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
+        db::rows(
+            &self.conn,
             "SELECT substr(key, 7), value FROM meta WHERE key LIKE 'focus:%' ORDER BY key",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     /// Moves the focus of worktree `from` (gone) to worktree `to`, or drops

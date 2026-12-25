@@ -41,7 +41,7 @@ use super::parts::{PART_CHARS, split_parts};
 use super::text::{EMPTY_NOTE, Text, decode, is_empty_text, sha256_hex};
 use super::{MdFile, meanwhile};
 use crate::markdown::Fences;
-use crate::{Error, Result, Store};
+use crate::{Error, Result, Store, db};
 
 /// How to convert, for the agent: said with the inventory (#136).
 pub const CONVERT_GUIDE: &str = "\
@@ -364,13 +364,14 @@ impl Store {
     /// recorded is not among them.
     fn md_read_by_others(&self, id: i64, total: i64) -> Result<Vec<i64>> {
         let who = self.actor();
-        let mut stmt = self.connection().prepare(
+        db::rows(
+            self.connection(),
             "SELECT part FROM md_reads WHERE md_id = ?1 AND part <= ?2
               GROUP BY part HAVING NOT max(session_id IS ?3 AND agent IS ?4)
               ORDER BY part",
-        )?;
-        let rows = stmt.query_map(params![id, total, who.session_id, who.agent], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            params![id, total, who.session_id, who.agent],
+            |r| r.get(0),
+        )
     }
 
     /// What follows file `id` in the order of the conversion, for the

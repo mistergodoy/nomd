@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
 
-use crate::{Error, Result, Store};
+use crate::{Error, Result, Store, db};
 
 mod archiving;
 mod convert;
@@ -164,10 +164,13 @@ impl Store {
 
     /// The inventory: every file archived, or those with `status`.
     pub fn md_files(&self, status: Option<&str>) -> Result<Vec<MdFile>> {
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT {MD_COLUMNS} FROM md_files WHERE ?1 IS NULL OR status = ?1 ORDER BY id"
-        ))?;
-        let rows = stmt.query_map([status], md_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        db::rows(
+            self.connection(),
+            &format!(
+                "SELECT {MD_COLUMNS} FROM md_files WHERE ?1 IS NULL OR status = ?1 ORDER BY id"
+            ),
+            [status],
+            md_from_row,
+        )
     }
 }

@@ -25,6 +25,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::Result;
+use crate::db;
 
 /// Version of the normalization below. Bump it whenever [`search_text`]
 /// changes, or what goes into the `search_*` columns: databases with
@@ -375,10 +376,12 @@ pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
 pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
-        let rows: Vec<(i64, String, Option<String>, Option<String>)> = tx
-            .prepare("SELECT id, title, body, resolution FROM items")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = db::rows(
+            &tx,
+            "SELECT id, title, body, resolution FROM items",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
         let mut up =
             tx.prepare("UPDATE items SET search_title = ?1, search_body = ?2 WHERE id = ?3")?;
         for (id, title, body, resolution) in rows {
@@ -389,10 +392,9 @@ pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
             ])?;
         }
 
-        let rows: Vec<(i64, String)> = tx
-            .prepare("SELECT id, text FROM rules")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<(i64, String)> = db::rows(&tx, "SELECT id, text FROM rules", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
         let mut up = tx.prepare("UPDATE rules SET search_text = ?1 WHERE id = ?2")?;
         for (id, text) in rows {
             up.execute(params![search_text(&text), id])?;

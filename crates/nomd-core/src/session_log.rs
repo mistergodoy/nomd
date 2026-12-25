@@ -52,7 +52,7 @@ use crate::context::{Context, DEFAULT_COUNTER, TokenCounter};
 use crate::metrics::Injection;
 use crate::store::{EVENT_COLUMN_COUNT, EVENT_COLUMNS, NOW, event_from_row};
 use crate::text::cut;
-use crate::{Event, Result, Store, secrets, session_holder};
+use crate::{Event, Result, Store, db, secrets, session_holder};
 
 /// How much of a call's arguments is kept.
 pub const ARGS_CHARS: usize = 600;
@@ -328,13 +328,15 @@ impl Store {
 
     /// The calls of session `id`, in the order they were recorded.
     pub fn session_calls(&self, id: i64) -> Result<Vec<Call>> {
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT id, via, name, args, error, tokens, commits, agent, seen_event,
+        let rows = db::rows(
+            self.connection(),
+            &format!(
+                "SELECT id, via, name, args, error, tokens, commits, agent, seen_event,
                     seen_injection, at, {JUDGE_COLUMNS}
                FROM calls WHERE session_id = ?1 ORDER BY id"
-        ))?;
-        let rows = stmt
-            .query_map([id], |r| {
+            ),
+            [id],
+            |r| {
                 Ok(Call {
                     id: r.get(0)?,
                     via: r.get(1)?,
@@ -349,24 +351,26 @@ impl Store {
                     seen_injection: r.get(9)?,
                     at: r.get(10)?,
                 })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+            },
+        )?;
         Ok(rows)
     }
 
     /// What session `id` wrote, and the claims nomd released for it when
     /// it or one of its subagents ended, oldest first.
     pub fn session_changes(&self, id: i64) -> Result<Vec<Change>> {
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT {EVENT_COLUMNS}, agent
+        let rows = db::rows(
+            self.connection(),
+            &format!(
+                "SELECT {EVENT_COLUMNS}, agent
                FROM events
               WHERE session_id = ?1
                  OR (session_id IS NULL AND target_type = 'item' AND field = 'claimed_by'
                      AND new_value IS NULL AND (old_value = ?2 OR old_value LIKE ?2 || '/%'))
               ORDER BY id"
-        ))?;
-        let rows = stmt
-            .query_map(params![id, session_holder(id)], |r| {
+            ),
+            params![id, session_holder(id)],
+            |r| {
                 let event = event_from_row(r)?;
                 Ok(Change {
                     by_nomd: event.session_id.is_none(),
@@ -381,8 +385,8 @@ impl Store {
                     },
                     event,
                 })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+            },
+        )?;
         Ok(rows)
     }
 

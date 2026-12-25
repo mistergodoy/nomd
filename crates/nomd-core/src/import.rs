@@ -94,7 +94,7 @@ use rusqlite::OptionalExtension;
 use crate::markdown::{Fenced, Fences, Line};
 use crate::model::{ItemPatch, Kind, NewItem, RefKind, Status};
 use crate::text::cut_chars;
-use crate::{AskOwner, Error, Kept, Result, Store};
+use crate::{AskOwner, Error, Kept, Result, Store, db};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileClass {
@@ -930,18 +930,16 @@ impl Store {
         parent: Option<i64>,
         taken: &HashSet<i64>,
     ) -> Result<Option<i64>> {
-        let mut stmt = self.connection().prepare(
+        let found: Vec<(i64, Option<i64>)> = db::rows(
+            self.connection(),
             "SELECT i.id, i.parent_id FROM items i
               WHERE i.kind = ?1 AND lower(i.title) = lower(?2)
                 AND EXISTS (SELECT 1 FROM refs r
                              WHERE r.item_id = i.id AND r.kind = 'file' AND r.value = ?3)
               ORDER BY i.id",
+            rusqlite::params![kind, title, source.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let found: Vec<(i64, Option<i64>)> = stmt
-            .query_map(rusqlite::params![kind, title, source.trim()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
         let free: Vec<&(i64, Option<i64>)> =
             found.iter().filter(|(id, _)| !taken.contains(id)).collect();
         let same_parent = free.iter().find(|(_, p)| *p == parent);

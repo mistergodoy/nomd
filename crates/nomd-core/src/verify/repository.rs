@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 
 use super::finding::{Repair, Severity};
 use super::open_sessions::{GONE_TRANSCRIPT_MINUTES, SEEN, minutes_ago};
-use crate::{Result, Store, git};
+use crate::{Result, Store, db, git};
 
 /// Two worktree roots are the same folder: git writes them with forward
 /// slashes; Windows paths ignore case.
@@ -42,15 +42,14 @@ impl Store {
         let Some(root) = git::info(repo).map(|g| g.toplevel) else {
             return Ok(());
         };
-        let refs: Vec<(i64, String)> = self
-            .connection()
-            .prepare(
-                "SELECT r.item_id, r.value FROM refs r JOIN items i ON i.id = r.item_id
+        let refs: Vec<(i64, String)> = db::rows(
+            self.connection(),
+            "SELECT r.item_id, r.value FROM refs r JOIN items i ON i.id = r.item_id
                   WHERE r.kind = 'file' AND i.status NOT IN ('done','discarded')
                   ORDER BY r.item_id, r.value",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut moved = Vec::new();
         let mut gone = Vec::new();
         for (id, path) in refs {
@@ -225,17 +224,18 @@ impl Store {
             push(Severity::Info, "worktrees", message, repair);
         }
 
-        let open: Vec<(i64, String)> = self
-            .connection()
-            .prepare(&format!(
+        let open: Vec<(i64, String)> = db::rows(
+            self.connection(),
+            &format!(
                 "SELECT id, worktree FROM sessions
                   WHERE ended_at IS NULL AND worktree IS NOT NULL
                     AND {SEEN} < {}
                     AND id IS NOT ?1 ORDER BY id",
                 minutes_ago(GONE_TRANSCRIPT_MINUTES)
-            ))?
-            .query_map([current], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            ),
+            [current],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let gone: Vec<i64> = open
             .into_iter()
             .filter(|(_, w)| !exists(w) && root_gone(w))

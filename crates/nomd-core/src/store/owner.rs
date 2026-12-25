@@ -10,7 +10,7 @@ use super::{Store, Writer};
 use crate::model::{
     Choice, Item, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, Status,
 };
-use crate::{Error, Result, secrets};
+use crate::{Error, Result, db, secrets};
 
 /// A question put to the owner about an item being created, in the same
 /// write ([`Store::create_item_asking_owner`], #668).
@@ -165,11 +165,12 @@ impl Store {
             };
             let task = s.write(|w| {
                 let item = get_item(w.conn, id)?;
-                let tags: Vec<String> = w
-                    .conn
-                    .prepare("SELECT name FROM tags WHERE item_id = ?1 ORDER BY name")?
-                    .query_map([id], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
+                let tags: Vec<String> = db::rows(
+                    w.conn,
+                    "SELECT name FROM tags WHERE item_id = ?1 ORDER BY name",
+                    [id],
+                    |r| r.get(0),
+                )?;
                 w.put_owner_question(id, item.priority, tags, ask(id))
             })?;
             Ok((changed, Some(task)))
@@ -302,16 +303,15 @@ impl Store {
                     ..StatusChange::default()
                 },
             )?;
-            let waiting: Vec<i64> = w
-                .conn
-                .prepare(
-                    "SELECT l.dst_id FROM links l JOIN items d ON d.id = l.dst_id
+            let waiting: Vec<i64> = db::rows(
+                w.conn,
+                "SELECT l.dst_id FROM links l JOIN items d ON d.id = l.dst_id
                       WHERE l.src_id = ?1 AND l.kind = 'blocks'
                         AND d.status NOT IN ('done','discarded')
                       ORDER BY l.dst_id",
-                )?
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+                [id],
+                |r| r.get(0),
+            )?;
             Ok(Answered { status, waiting })
         })
     }
@@ -348,10 +348,9 @@ impl Store {
         let Some(session) = self.actor.session_id else {
             return Ok(Vec::new());
         };
-        let ids: Vec<i64> = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT CAST(e.target_id AS INTEGER) FROM events e
+        let ids: Vec<i64> = db::rows(
+            &self.conn,
+            "SELECT DISTINCT CAST(e.target_id AS INTEGER) FROM events e
                   WHERE e.target_type = 'item' AND e.field = 'status'
                     AND e.new_value = 'awaiting_owner' AND e.reverted_at IS NULL
                     AND e.session_id = ?1
@@ -359,9 +358,9 @@ impl Store {
                                           WHERE c.session_id = ?1 AND c.via = 'hook'
                                             AND c.name = 'Stop'), 0)
                   ORDER BY 1",
-            )?
-            .query_map([session], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            [session],
+            |r| r.get(0),
+        )?;
         let mut asked = Vec::new();
         for id in ids {
             let item = get_item(&self.conn, id)?;

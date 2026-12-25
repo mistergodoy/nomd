@@ -108,7 +108,7 @@ use super::titles::{START_TITLES_MIN_PERCENT, TitleLine, TitleSection, titles_cu
 use super::{Context, Piece};
 use crate::draft::unix_ms;
 use crate::model::Item;
-use crate::{Result, Store, render};
+use crate::{Result, Store, db, render};
 
 /// Room kept under the start's characters, while what was recorded is
 /// placed, for the closing lines (what was left out and where it is,
@@ -280,22 +280,25 @@ impl Store {
     /// (local date) or overdue, soonest first, each with its days from today
     /// (negative: overdue).
     pub fn due_soon(&self, days: i64) -> Result<Vec<(Item, i64)>> {
-        let mut stmt = self.connection().prepare(&format!(
-            "SELECT {}, CAST(julianday(i.due) - julianday(date('now', 'localtime')) AS INTEGER)
+        db::rows(
+            self.connection(),
+            &format!(
+                "SELECT {}, CAST(julianday(i.due) - julianday(date('now', 'localtime')) AS INTEGER)
                FROM items i
               WHERE i.due IS NOT NULL AND i.status NOT IN ('done', 'discarded')
                 AND i.archived = 0
                 AND i.due <= date('now', 'localtime', '+' || ?1 || ' days')
               ORDER BY i.due, i.priority, i.id",
-            crate::store::ITEM_COLUMNS
-        ))?;
-        let rows = stmt.query_map([days], |r| {
-            Ok((
-                crate::store::item_from_row(r)?,
-                r.get::<_, i64>(crate::store::ITEM_COLUMN_COUNT)?,
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+                crate::store::ITEM_COLUMNS
+            ),
+            [days],
+            |r| {
+                Ok((
+                    crate::store::item_from_row(r)?,
+                    r.get::<_, i64>(crate::store::ITEM_COLUMN_COUNT)?,
+                ))
+            },
+        )
     }
 
     /// The current time, local and UTC, for the start of a session (#119):

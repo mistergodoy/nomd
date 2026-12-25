@@ -18,7 +18,7 @@ use rusqlite::params;
 
 use crate::model::{Item, LinkKind, RefKind};
 use crate::store::{ITEM_COLUMNS, item_from_row};
-use crate::{Result, Store};
+use crate::{Result, Store, db};
 
 /// Markdown-ish text; an indented body keeps its line breaks.
 pub fn export(store: &Store) -> Result<String> {
@@ -78,16 +78,18 @@ pub fn export(store: &Store) -> Result<String> {
             aliases.entry(topic).or_default().push(alias);
         }
     }
-    let topics = conn
-        .prepare("SELECT name, description, distinctions FROM topics ORDER BY name")?
-        .query_map([], |r| {
+    let topics = db::rows(
+        conn,
+        "SELECT name, description, distinctions FROM topics ORDER BY name",
+        [],
+        |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        },
+    )?;
     if topics.is_empty() {
         out.push_str("\n(none)\n");
     }
@@ -128,10 +130,12 @@ pub fn export(store: &Store) -> Result<String> {
     let tags = store.tags_by_item()?;
 
     out.push_str("\n## Items\n");
-    let items: Vec<Item> = conn
-        .prepare(&format!("SELECT {ITEM_COLUMNS} FROM items i ORDER BY i.id"))?
-        .query_map(params![], item_from_row)?
-        .collect::<rusqlite::Result<_>>()?;
+    let items: Vec<Item> = db::rows(
+        conn,
+        &format!("SELECT {ITEM_COLUMNS} FROM items i ORDER BY i.id"),
+        params![],
+        item_from_row,
+    )?;
     if items.is_empty() {
         out.push_str("\n(none)\n");
     }
@@ -208,13 +212,13 @@ pub fn export(store: &Store) -> Result<String> {
 
     // ---- handoffs
     out.push_str("\n## Sessions\n");
-    let mut stmt = conn.prepare(
+    let sessions = db::rows(
+        conn,
         "SELECT id, started_at, ended_at, branch, commit_hash, summary, next_step,
                 taken_over_at, taken_over_by, handoff_source
            FROM sessions WHERE summary IS NOT NULL ORDER BY id",
-    )?;
-    let sessions = stmt
-        .query_map([], |r| {
+        [],
+        |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -227,8 +231,8 @@ pub fn export(store: &Store) -> Result<String> {
                 r.get::<_, Option<i64>>(8)?,
                 r.get::<_, Option<String>>(9)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        },
+    )?;
     if sessions.is_empty() {
         out.push_str("\n(none)\n");
     }

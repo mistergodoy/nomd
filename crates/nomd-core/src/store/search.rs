@@ -7,6 +7,7 @@ use super::Store;
 use super::items::{ITEM_COLUMN_COUNT, ITEM_COLUMNS, item_from_row};
 use super::rules::{RULE_COLUMNS, rule_from_row};
 use crate::Result;
+use crate::db;
 use crate::model::{Kind, Rule, SearchHit};
 use crate::search::{ITEMS_RANK, any_of, fts_query, terms};
 
@@ -53,14 +54,17 @@ impl Store {
               ORDER BY rank, i.id
               LIMIT ?2"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            Ok(SearchHit {
-                item: item_from_row(r)?,
-                score: -r.get::<_, f64>(ITEM_COLUMN_COUNT)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        db::rows(
+            &self.conn,
+            &sql,
+            rusqlite::params_from_iter(values.iter()),
+            |r| {
+                Ok(SearchHit {
+                    item: item_from_row(r)?,
+                    score: -r.get::<_, f64>(ITEM_COLUMN_COUNT)?,
+                })
+            },
+        )
     }
 
     /// Live items of `kind` whose text is close to `title` and `body`
@@ -121,18 +125,16 @@ impl Store {
         let Some(q) = any_of(&terms) else {
             return Ok(Vec::new());
         };
-        let mut stmt = self.conn.prepare(
+        let hits = db::rows(
+            &self.conn,
             "SELECT r.id, r.search_text
                FROM rules_fts JOIN rules r ON r.id = rules_fts.rowid
               WHERE rules_fts MATCH ?1 AND r.active = 1
               ORDER BY bm25(rules_fts), r.id
               LIMIT ?2",
+            params![q, SIMILAR_CANDIDATES as i64],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )?;
-        let hits = stmt
-            .query_map(params![q, SIMILAR_CANDIDATES as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut out = Vec::new();
         for (id, text) in hits {
             let words: std::collections::HashSet<&str> = text.split(' ').collect();
