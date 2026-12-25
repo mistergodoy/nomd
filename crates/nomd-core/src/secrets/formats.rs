@@ -1,0 +1,447 @@
+//! Keys known by their prefix and shape, PEM private keys, passwords in URLs,
+//! and strings that look random.
+//!
+//! Known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
+//! keys (20 characters or more of base64url, with a digit but after
+//! `sk-ant-`),
+//! Helicone's (`sk-` or `pk-helicone-` and four groups of 7) and
+//! Langfuse's, which its operator may choose (`sk-lf-` and 8 characters
+//! with a digit, or that do not read as words), but no `sk-` key after a
+//! name that is none, in any of these shapes (scikit-learn's in the slug
+//! of an article, `sk-learn-…`, #483), GitHub
+//! (`ghp_`, `github_pat_`...), GitLab (the routable format,
+//! with a dot before its version and CRC, too), Slack, AWS access key
+//! ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
+//! keys (also indented, or on one line with its breaks written as `\n`,
+//! as in a service account's JSON) and passwords in URLs
+//! (`scheme://user:password@host`). A key is
+//! found also inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or
+//! `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
+//! `**ghp_…**`).
+//!
+//! Long random-looking strings: 40+ characters of base64 or base62 with
+//! upper case, lower case and digits, and a high Shannon entropy; inside a
+//! word too, cut at the same characters but `/` (base64 uses it, and a
+//! long id in a URL path is not a key).
+
+use super::Secret;
+use super::value::{placeholder, tail_ok};
+
+/// The kind of a PEM private key.
+pub(super) const PRIVATE_KEY: &str = "a private key";
+
+/// Prefixes of ids that look random and are not secrets.
+const NOT_SECRET_PREFIXES: &[&str] = &["toolu_", "srvtoolu_", "msg_", "req_", "agent_"];
+
+/// The kind of an `sk-ant-` key.
+const ANTHROPIC: &str = "an Anthropic API key";
+
+/// The kind of any other `sk-` key.
+const SK: &str = "an API key (sk-)";
+
+/// The kind of a Helicone key that is not an `sk-` one (`pk-helicone-`).
+const HELICONE: &str = "a Helicone key";
+
+/// Names written right after `sk-` that are no key (#483): scikit-learn's
+/// (`sk-learn`, which starts the slug of many an article) and those of the
+/// SK group's companies that start news slugs (`sk-hynix`, `sk-telecom`,
+/// `sk-innovation`). Each has 5 letters or more: with `-` or `_` after it,
+/// in any case, it starts fewer than 2 in a billion random bodies.
+const SK_NAMES: &[&str] = &["learn", "hynix", "telecom", "innovation"];
+
+/// What Helicone puts between `sk-` or `pk-` and the four groups of its
+/// keys, if anything: its name, a region and a kind.
+const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
+
+/// The kind of key `sk-` and `tail` make, if they make one: the rule
+/// before #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and
+/// 20 or more with a digit, but for a name that is no key ([`named`]): the
+/// slug of an article on scikit-learn (`sk-learn-tutorial-2024-intro`),
+/// alone or in a URL (#280), is none. Nor is one in any other shape of
+/// key after a bare `sk-`: a slug of four words of 7 letters or digits is
+/// in the shape of Helicone's older keys
+/// (`sk-telecom-network-upgrade-2024_q3`, the review of 0e99d2e). What it
+/// lets go is a key whose body starts with a name and `-` or `_`: fewer than
+/// 2 in a billion bodies of 20 random characters of base64url, and about 1
+/// in a billion of Helicone's older keys (a first group that is `telecom`,
+/// or `learn` or `hynix`, `_` and one character), if their groups are of
+/// letters, digits and `_` in any case.
+///
+/// Any other slug after `sk-` is taken for a key (#483). Words joined by
+/// hyphens cannot be told by their shape from a random body of lower-case
+/// letters and digits, which LiteLLM's keys (`sk-` and 22 characters of
+/// base64url) may be: every rule by shape that was tried let go some keys
+/// the rule before #483 takes, and an operator may choose words for a key
+/// after a provider's mark (`sk-ant-usr-`, `sk-proj-`). Langfuse lets its
+/// operator set its keys, `sk-lf-` and any value, so after `lf-` 8
+/// characters are enough, with a digit or not read as words
+/// ([`word_runs`]: `NqVpZmtKaXwr` is a key, `prefixed` or `xxxxxxxx` is
+/// not); Helicone's keys are known by their shape too ([`helicone`]), even
+/// with no digit.
+fn sk_key(tail: &str) -> Option<&'static str> {
+    if let Some(rest) = tail.strip_prefix("ant-") {
+        return tail_ok(rest, 20).then_some(ANTHROPIC);
+    }
+    if named(tail) {
+        return None;
+    }
+    let digit = tail.contains(|c: char| c.is_ascii_digit());
+    let langfuse = tail
+        .strip_prefix("lf-")
+        .is_some_and(|r| tail_ok(r, 8) && (digit || word_runs(r).is_none()));
+    let taken = tail_ok(tail, 20) && digit;
+    (taken || langfuse || helicone(tail)).then_some(SK)
+}
+
+/// Whether `tail`, what follows `sk-`, starts with one of [`SK_NAMES`], in
+/// any case (`sk-Learn-Python3-Tutorial`), then `-`, `_` or nothing.
+pub(super) fn named(tail: &str) -> bool {
+    SK_NAMES.iter().any(|n| {
+        tail.get(..n.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(n))
+            && matches!(tail.as_bytes().get(n.len()), None | Some(b'-' | b'_'))
+    })
+}
+
+/// Whether `tail`, what follows `sk-` or `pk-`, is a Helicone key in the
+/// shape its own code reads them (`worker/src/lib/util/apiKeyRegex.ts`):
+/// four groups of 7 letters, digits or `_`, after its name, a region or a
+/// kind ([`HELICONE_PARTS`]), or nothing (its older keys, `sk-` and the
+/// groups). The groups may all be words and have no digit. Not the
+/// placeholders of its documentation and examples, each group a letter
+/// repeated (`xxxxxxx-…`, `rrrrrrr-xxxxxxx-…`).
+fn helicone(tail: &str) -> bool {
+    let parts: Vec<&str> = tail.split('-').collect();
+    let Some(at) = parts.len().checked_sub(4) else {
+        return false;
+    };
+    let (head, groups) = parts.split_at(at);
+    head.iter().all(|p| HELICONE_PARTS.contains(p))
+        && groups
+            .iter()
+            .all(|g| g.len() == 7 && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        && groups
+            .iter()
+            .any(|g| g.bytes().any(|b| b != g.as_bytes()[0]))
+}
+
+/// How many runs `rest` has between `-` and `_`, if every one is a [`word`]:
+/// if it reads as words, as the placeholder of a Langfuse key does
+/// (`sk-lf-prefixed`, `sk-lf-YOUR_SECRET_KEY`). An id of hex digits is no
+/// word, nor is a run of a random body, most of the time.
+fn word_runs(rest: &str) -> Option<usize> {
+    rest.split(['-', '_'])
+        .filter(|r| !r.is_empty())
+        .try_fold(0, |n, r| word(r).then_some(n + 1))
+}
+
+/// Whether `run` reads as a word: a number, or words of letters and
+/// then the digits of a number, if any (`python3`, `Part2`, `API2`). The
+/// letters are one word in capitals (`API`), or words in camel case: lower
+/// case first, if any (`learn`), then each a capital and three or more
+/// lower-case letters (`Learn`, `learnPython`), with digits only before a
+/// capital (`Python3Developers`), and never five consonants in a row
+/// ([`consonants`]). A random body mixes them in ways a word does not
+/// (`x9fq`, `aB`, `Ab7c`, `kvjnrytbzcw`), and so do some words, which after
+/// `sk-lf-` make a key (`k8s`, `3rd`, `XGBoost`, `To`, `lengths`, `https`).
+pub(super) fn word(run: &str) -> bool {
+    let b = run.as_bytes();
+    if consonants(b) {
+        return false;
+    }
+    let n = b.len() - b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    let w = &b[..n];
+    if w.is_empty() || (w.len() >= 2 && w.iter().all(u8::is_ascii_uppercase)) {
+        return !b.is_empty();
+    }
+    let mut i = 0;
+    while i < w.len() {
+        // Digits inside go on to a capital, or to lower case that is no
+        // word's (`w` ends in a letter).
+        i += w[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let capital = w[i].is_ascii_uppercase();
+        let start = i + usize::from(capital);
+        let lower = w[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_lowercase())
+            .count();
+        let ok = if capital {
+            lower >= 3
+        } else {
+            i == 0 && lower > 0
+        };
+        if !ok {
+            return false;
+        }
+        i = start + lower;
+    }
+    true
+}
+
+/// Whether `run` has five consonants in a row, of either case, but for one
+/// letter repeated (`xxxxxxxx`, `XXXX`: placeholders). `y` counts as a
+/// vowel (`rhythm`, `mysql`). Words seldom have them (`lengths`, `https`,
+/// `rustfmt`); a random run of letters often does (`kvjnrytbzcw`): random
+/// runs of lower-case letters all read as words without this, and with it
+/// 61% of those of 7 letters, 48% of 9 and 37% of 11 (#483).
+fn consonants(run: &[u8]) -> bool {
+    run.windows(5).any(|s| {
+        s.iter()
+            .all(|c| c.is_ascii_alphabetic() && !b"aeiouyAEIOUY".contains(c))
+            && s.iter().any(|c| !c.eq_ignore_ascii_case(&s[0]))
+    })
+}
+
+/// The kind of a token in a known secret format.
+pub(super) fn known(t: &str) -> Option<&'static str> {
+    let after = |p: &str| t.strip_prefix(p);
+    if let Some(r) = after("sk-") {
+        return sk_key(r);
+    }
+    if let Some(r) = after("pk-") {
+        // A `pk-` key is mostly a public one, but Helicone's is its key to
+        // write, which may go in the path of its gateway's URL.
+        return (r.starts_with("helicone-") && helicone(r)).then_some(HELICONE);
+    }
+    for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        if let Some(r) = after(p) {
+            return tail_ok(r, 30).then_some("a GitHub token");
+        }
+    }
+    if let Some(r) = after("glpat-") {
+        // The routable format (#423) has a dot: 27 characters or more, then
+        // 2 of version and 7 of CRC in lowercase base36.
+        let routable = r.split_once('.').is_some_and(|(body, tail)| {
+            tail_ok(body, 27)
+                && tail.len() == 9
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        });
+        return (tail_ok(r, 20) || routable).then_some("a GitLab token");
+    }
+    for p in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-"] {
+        if let Some(r) = after(p) {
+            return tail_ok(r, 10).then_some("a Slack token");
+        }
+    }
+    for p in ["AKIA", "ASIA"] {
+        if let Some(r) = after(p) {
+            return (r.len() == 16
+                && r.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+            .then_some("an AWS access key");
+        }
+    }
+    if let Some(r) = after("AIza") {
+        return (r.len() == 35 && tail_ok(r, 35)).then_some("a Google API key");
+    }
+    for p in ["sk_live_", "rk_live_", "sk_test_", "rk_test_"] {
+        if let Some(r) = after(p) {
+            return tail_ok(r, 16).then_some("a Stripe key");
+        }
+    }
+    if let Some(r) = after("npm_") {
+        return (r.len() == 36 && tail_ok(r, 36)).then_some("an npm token");
+    }
+    if let Some(r) = after("pypi-") {
+        return tail_ok(r, 50).then_some("a PyPI token");
+    }
+    if let Some(r) = after("SG.") {
+        let parts: Vec<&str> = r.split('.').collect();
+        return (parts.len() == 2 && parts.iter().all(|p| tail_ok(p, 16)))
+            .then_some("a SendGrid key");
+    }
+    if t.starts_with("eyJ") {
+        let parts: Vec<&str> = t.split('.').collect();
+        return (parts.len() == 3 && t.len() >= 40 && parts.iter().all(|p| tail_ok(p, 10)))
+            .then_some("a JWT");
+    }
+    None
+}
+
+/// Where a word is cut to find a key inside it: after a name
+/// (`AWS_ACCESS_KEY_ID=AKIA…`, `GitHub:ghp_…`), in a URL
+/// (`https://ghp_…@github.com`, `?token=…&`, `#access_token=…`) or in
+/// markdown (`**ghp_…**`).
+pub(super) const INNER_SEPS: &[char] = &['=', ':', '/', '@', '?', '&', '#', '*'];
+
+/// [`INNER_SEPS`] but `/`, which base64 uses: where a random-looking string
+/// is cut. A long id in a URL path (a Google Docs link) then stays part of
+/// the path, whose dots mean it is not a key.
+const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
+
+/// Known formats between [`INNER_SEPS`] and random-looking strings between
+/// [`RANDOM_SEPS`] inside the word `t` at `pos` (#280): what a word that is
+/// not a key as a whole holds after a name, in a URL or in markdown.
+pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
+    for (at, piece) in pieces(t, INNER_SEPS) {
+        let piece = piece.trim_end_matches(['.', '!']);
+        if let Some(kind) = known(piece) {
+            found.push(Secret {
+                start: pos + at,
+                end: pos + at + piece.len(),
+                kind,
+            });
+        }
+    }
+    for (at, piece) in pieces(t, RANDOM_SEPS) {
+        let trimmed = piece.trim_start_matches('/');
+        let at = at + piece.len() - trimmed.len();
+        let piece = trimmed.trim_end_matches(['/', '.', '!']);
+        if random_looking(piece) {
+            found.push(Secret {
+                start: pos + at,
+                end: pos + at + piece.len(),
+                kind: "a long random-looking string",
+            });
+        }
+    }
+}
+
+/// The non-empty runs of `t` between `seps`, with their byte offsets.
+fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<(usize, &'a str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in t.char_indices() {
+        if seps.contains(&c) {
+            if i > start {
+                out.push((start, &t[start..i]));
+            }
+            start = i + c.len_utf8();
+        }
+    }
+    if start < t.len() {
+        out.push((start, &t[start..]));
+    }
+    out
+}
+
+/// The password of `scheme://user:password@host`, as a byte range of `t`.
+pub(super) fn url_password(t: &str) -> Option<(usize, usize)> {
+    let scheme_end = t.find("://")? + 3;
+    let rest = &t[scheme_end..];
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let at = authority.rfind('@')?;
+    let colon = authority[..at].find(':')?;
+    let pass = &authority[colon + 1..at];
+    (!pass.is_empty() && !placeholder(pass)).then_some((scheme_end + colon + 1, scheme_end + at))
+}
+
+pub(super) fn random_looking(t: &str) -> bool {
+    if t.len() < 40
+        || NOT_SECRET_PREFIXES.iter().any(|p| t.starts_with(p))
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+        || t.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return false;
+    }
+    t.chars().any(|c| c.is_ascii_uppercase())
+        && t.chars().any(|c| c.is_ascii_lowercase())
+        && t.chars().any(|c| c.is_ascii_digit())
+        && entropy(t) >= 4.5
+}
+
+/// Shannon entropy of `t`, in bits per character.
+fn entropy(t: &str) -> f64 {
+    let mut counts = [0u32; 128];
+    for b in t.bytes() {
+        counts[(b & 0x7f) as usize] += 1;
+    }
+    let n = t.len() as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = f64::from(c) / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// PEM private keys: the header, then key material on the next line, up to
+/// the footer (or the end of the text). The line breaks may be written as
+/// `\n` or `\r\n`, as in a service account's JSON or a one-line `.env`, and
+/// the lines may be indented (#282).
+pub(super) fn private_keys(text: &str, out: &mut Vec<Secret>) {
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("-----BEGIN ") {
+        let start = from + rel;
+        let head_rest = &text[start + 11..];
+        let Some(dash) = head_rest.find("-----") else {
+            break;
+        };
+        let label = &head_rest[..dash];
+        let header_end = start + 11 + dash + 5;
+        from = header_end;
+        if !label.ends_with("PRIVATE KEY")
+            || !label.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+            || !material_line(skip_breaks(&text[header_end..]))
+        {
+            continue;
+        }
+        let end = text[header_end..]
+            .find("-----END ")
+            .and_then(|e| {
+                let footer = header_end + e;
+                text[footer + 9..].find("-----").map(|d| footer + 9 + d + 5)
+            })
+            .unwrap_or(text.len());
+        out.push(Secret {
+            start,
+            end,
+            kind: PRIVATE_KEY,
+        });
+        from = end;
+    }
+}
+
+/// `t` without the line breaks and indentation it starts with, real or
+/// written (`\n`, `\r\n`, `\\n`).
+fn skip_breaks(t: &str) -> &str {
+    let mut rest = t;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        match escape(rest) {
+            Some((len, b'n' | b'r')) => rest = &rest[len..],
+            _ => return rest,
+        }
+    }
+}
+
+/// Whether `t` starts with a line of key material: 20 or more characters of
+/// base64 (JSON may write its `/` as `\/`), then a line break, real or
+/// written, or the end of the text.
+fn material_line(t: &str) -> bool {
+    let b = t.as_bytes();
+    let (mut at, mut chars) = (0, 0);
+    while at < b.len() {
+        if b[at].is_ascii_alphanumeric() || matches!(b[at], b'+' | b'/' | b'=') {
+            at += 1;
+        } else if let Some((len, b'/')) = escape(&t[at..]) {
+            at += len;
+        } else {
+            break;
+        }
+        chars += 1;
+    }
+    let rest = &t[at..];
+    chars >= 20
+        && (rest.is_empty()
+            || rest.starts_with(['\r', '\n'])
+            || matches!(escape(rest), Some((_, b'n' | b'r'))))
+}
+
+/// The escape `t` starts with: its length in bytes and the escaped
+/// character, after one or more backslashes (a JSON string inside another
+/// doubles them).
+pub(super) fn escape(t: &str) -> Option<(usize, u8)> {
+    let slashes = t.len() - t.trim_start_matches('\\').len();
+    let c = *t.as_bytes().get(slashes)?;
+    (slashes > 0).then_some((slashes + 1, c))
+}
+
+#[cfg(test)]
+mod tests;

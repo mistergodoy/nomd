@@ -1,0 +1,802 @@
+use super::*;
+use std::borrow::Cow;
+
+use crate::secrets::masking::mask;
+use crate::secrets::tests::{GH, kind, pem};
+use crate::secrets::{refuse, scan};
+
+/// A GitLab token built at run time, so that the source holds nothing
+/// shaped like one: the classic format (`glpat-` and 20 characters) or
+/// the routable one (#423: 27 characters or more, a dot, 2 of version
+/// and 7 of CRC in lowercase base36).
+fn glpat(routable: bool) -> String {
+    let fake = "Fake_0nly-";
+    if routable {
+        format!("glpat-{}.{}{}", fake.repeat(3), "01", "testcrc")
+    } else {
+        format!("glpat-{}", fake.repeat(2))
+    }
+}
+
+#[test]
+fn known_formats() {
+    let (classic, routable) = (glpat(false), glpat(true));
+    let cases = [
+        (
+            "key sk-ant-api03-AbCdEf1234567890xyzXYZ-_abc here",
+            "Anthropic",
+        ),
+        ("OPENAI sk-proj-1234567890abcdefABCDEF", "sk-"),
+        (GH, "GitHub"),
+        (
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuv",
+            "GitHub",
+        ),
+        (classic.as_str(), "GitLab"),
+        (routable.as_str(), "GitLab"),
+        ("xoxb-123456789012-abcdefABCDEF", "Slack"),
+        ("AKIAIOSFODNN7EXAMPLE", "AWS"),
+        ("AIzaSyA1234567890abcdefghijklmnopqrstuv", "Google"),
+        ("sk_live_51H8abcdefghijklmnop", "Stripe"),
+        ("npm_abcdefghijklmnopqrstuvwxyz0123456789", "npm"),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "JWT",
+        ),
+        ("postgres://admin:hunter22@db.example.com/app", "URL"),
+    ];
+    for (text, want) in cases {
+        let k = kind(text).unwrap_or_else(|| panic!("not found in {text}"));
+        assert!(k.contains(want), "{text}: {k}");
+    }
+}
+
+/// Letters and digits, for the bodies of the fake keys below.
+const B62: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Hex digits, for the bodies of the fake keys below.
+const HEX: &str = "0123456789abcdef";
+
+/// `n` characters of `alphabet`, the same on every run: the random body
+/// of a fake key, made at run time so that the source holds nothing
+/// shaped like one.
+fn body(seed: u64, n: usize, alphabet: &str) -> String {
+    let a = alphabet.as_bytes();
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            // A 64-bit LCG (the constants of Knuth's MMIX), its high bits.
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            char::from(a[(x >> 33) as usize % a.len()])
+        })
+        .collect()
+}
+
+/// [`body`] of base62 with a hyphen as every `every`-th character, from
+/// the `from`-th on: no run between them reaches `every` characters.
+fn hyphenated(seed: u64, n: usize, every: usize, from: usize) -> String {
+    body(seed, n, B62)
+        .chars()
+        .enumerate()
+        .map(|(i, c)| if i % every == from { '-' } else { c })
+        .collect()
+}
+
+/// A UUID of [`body`]'s hex digits.
+fn uuid(seed: u64) -> String {
+    let h = body(seed, 32, HEX);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+/// Base64 of `OpenAI`, in the middle of every OpenAI key.
+const OPENAI_MARK: &str = "T3BlbkFJ";
+
+/// Lower-case letters, for the groups of the fake Helicone keys.
+const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
+
+/// `n` characters of words joined by hyphens, as a slug is made.
+fn words(n: usize) -> String {
+    "Fake-Only-Body-".repeat(n / 15 + 1)[..n].to_string()
+}
+
+/// Four groups of 7 characters of `alphabet` joined by hyphens, as
+/// Helicone's keys end.
+fn groups(seed: u64, alphabet: &str) -> String {
+    (0..4)
+        .map(|i| body(seed + i, 7, alphabet))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Keys in the shape of the real ones (#483), with their kind: OpenAI's
+/// (`sk-proj-`, `sk-svcacct-`, `sk-admin-`, 58 or 74 characters of
+/// base64url on each side of the mark; the legacy ones, 20 of base62 on
+/// each side and no family), Anthropic's (`sk-ant-api03-`,
+/// `sk-ant-admin01-`, 93 of base64url and `AA`, and families with no
+/// version), OpenRouter's (`sk-or-v1-` and 64 hex digits), Langfuse's
+/// (`sk-lf-` and a UUID, or what its operator sets), Helicone's (four
+/// groups of 7 after `sk-`, `sk-helicone-` or `pk-helicone-`, and its
+/// proxy keys) and the `sk-` of other services (32 hex digits, 22
+/// characters, a UUID).
+fn sk_keys() -> Vec<(String, &'static str)> {
+    let b64 = format!("{B62}-_");
+    let sk = SK;
+    let mark = |family: &str, half: usize, seed: u64, alphabet: &str| {
+        format!(
+            "sk-{family}{}{OPENAI_MARK}{}",
+            body(seed, half, alphabet),
+            body(seed + 1, half, alphabet)
+        )
+    };
+    // Groups that are words: letters, then the digits of a number.
+    let worded = (0..4)
+        .map(|i| {
+            format!(
+                "{}{}",
+                body(80 + i, 4, LOWER),
+                body(90 + i, 3, "0123456789")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("-");
+    vec![
+        (mark("proj-", 74, 1, &b64), sk),
+        (mark("proj-", 58, 3, &b64), sk),
+        (mark("svcacct-", 74, 5, &b64), sk),
+        (mark("admin-", 58, 7, &b64), sk),
+        (mark("", 20, 9, B62), sk),
+        (format!("sk-ant-api03-{}AA", body(11, 93, &b64)), ANTHROPIC),
+        (
+            format!("sk-ant-admin01-{}AA", body(12, 93, &b64)),
+            ANTHROPIC,
+        ),
+        // Hyphens of base64url in the body, one right before `AA`.
+        (
+            format!(
+                "sk-ant-api03-{}-{}_{}-AA",
+                body(13, 40, B62),
+                body(14, 30, B62),
+                body(15, 20, B62)
+            ),
+            ANTHROPIC,
+        ),
+        // Hyphens that leave no run of 16 (the 98847e2 rule needed
+        // one), `AA` in a short run, and the mark in one.
+        (
+            format!("sk-ant-api03-{}-AA", hyphenated(22, 92, 13, 12)),
+            ANTHROPIC,
+        ),
+        (
+            format!("sk-ant-admin01-{}AA", hyphenated(23, 93, 11, 5)),
+            ANTHROPIC,
+        ),
+        (
+            format!(
+                "sk-proj-{}{OPENAI_MARK}-{}",
+                hyphenated(24, 74, 12, 6),
+                hyphenated(25, 73, 12, 11)
+            ),
+            sk,
+        ),
+        (
+            format!(
+                "sk-proj-{}-{}{OPENAI_MARK}{}-{}",
+                body(16, 3, B62),
+                body(17, 70, B62),
+                body(18, 70, B62),
+                body(19, 3, B62)
+            ),
+            sk,
+        ),
+        (format!("sk-or-v1-{}", body(20, 64, HEX)), sk),
+        (format!("sk-lf-{}", uuid(26)), sk),
+        // Only letters in the groups: words, and no digit.
+        (format!("sk-helicone-{}", groups(27, LOWER)), sk),
+        (
+            format!("sk-helicone-eu-{}", groups(31, "abc0123456789")),
+            sk,
+        ),
+        // Its older keys, the groups after a bare `sk-`: words, with no
+        // digit or with the digits of a number.
+        (format!("sk-{}", groups(50, LOWER)), sk),
+        (format!("sk-{worded}"), sk),
+        // Any letter, digit or `_` in the groups, after a region and a
+        // kind; a proxy key (base32 groups and a UUID); a key to write.
+        (format!("sk-eu-cp-{}", groups(54, &format!("{B62}_"))), sk),
+        (format!("sk-helicone-eu-rl-{worded}"), sk),
+        (
+            format!(
+                "sk-helicone-proxy-{}-{}",
+                groups(58, "abcdefghijklmnopqrstuvwxyz234567"),
+                uuid(62)
+            ),
+            sk,
+        ),
+        (format!("pk-helicone-{}", groups(63, LOWER)), HELICONE),
+        (format!("pk-helicone-eu-{worded}"), HELICONE),
+        // Anthropic's of a family with no version, and words in the
+        // body: after `sk-ant-` the words are a key.
+        (format!("sk-ant-usr-{}", words(39)), ANTHROPIC),
+        (format!("sk-ant-svc-{}", words(24)), ANTHROPIC),
+        // Langfuse's as its operator sets them: the example of its
+        // documentation, short, and words with a number.
+        (format!("sk-lf-{}", "1234567890"), sk),
+        (format!("sk-lf-acme-prod-{}-{}", "secret", "2024"), sk),
+        // And with no digit, if it does not read as words (the review of
+        // 4b38862): letters of both cases, or lower case with five
+        // consonants in a row.
+        (format!("sk-lf-{}", "NqVpZmtKaXwr"), sk),
+        (format!("sk-lf-{}", body(64, 16, &B62[..52])), sk),
+        (format!("sk-lf-{}", "qwhfkzmtrb"), sk),
+        (format!("sk-{}", body(21, 32, HEX)), sk),
+        (format!("sk-{}", uuid(35)), sk),
+        // 22 characters a hyphen cuts short (a proxy's, as LiteLLM's).
+        (
+            format!("sk-{}-{}", body(36, 10, B62), body(37, 11, B62)),
+            sk,
+        ),
+        // The same in lower case, in runs that read as words, or would
+        // with no limit of consonants (the reviews of 4b38862 and
+        // 5c79a37): words after `sk-` are a key.
+        (format!("sk-{}-{}", "muspqcwgh8", "kvjnrytbzcw"), sk),
+        (
+            format!("sk-{}8-{}", body(65, 9, LOWER), body(66, 11, LOWER)),
+            sk,
+        ),
+        (format!("sk-{}-{}", "kavomebuxi8", "tolerifan"), sk),
+        (format!("sk-{}-{}-{}", "qavomebu8", "toler", "ivanog"), sk),
+        (
+            format!(
+                "sk-{}-{}-{}2",
+                body(67, 8, LOWER),
+                body(68, 5, LOWER),
+                body(69, 6, LOWER)
+            ),
+            sk,
+        ),
+        // Anthropic's cut short.
+        (
+            format!("sk-ant-api03-{}", hyphenated(38, 40, 9, 8)),
+            ANTHROPIC,
+        ),
+        // With no hyphen, no slug: digits only at the end of lower-case
+        // letters, and `sk-ant-` of no known family, without a digit.
+        (
+            format!("sk-{}{}", body(46, 28, LOWER), body(47, 4, "0123456789")),
+            sk,
+        ),
+        (format!("sk-ant-{}", body(48, 40, &B62[..52])), ANTHROPIC),
+    ]
+}
+
+#[test]
+fn sk_keys_in_their_real_shapes() {
+    // #483: the rule that leaves a name out still takes every format.
+    for (key, kind) in sk_keys() {
+        let k = format!("[secret: {kind}]");
+        let cases = [
+            (key.clone(), k.clone()),
+            (
+                format!("a chave {key} vazou."),
+                format!("a chave {k} vazou."),
+            ),
+            (
+                format!("OPENAI_API_KEY={key}"),
+                format!("OPENAI_API_KEY={k}"),
+            ),
+            (
+                format!("export KEY=\"{key}\""),
+                format!("export KEY=\"{k}\""),
+            ),
+            (
+                format!("https://api.example.com/v1/x?key={key}&page=2"),
+                format!("https://api.example.com/v1/x?key={k}&page=2"),
+            ),
+            (
+                format!("https://example.com/keys/{key}/edit"),
+                format!("https://example.com/keys/{k}/edit"),
+            ),
+            (format!("**{key}**"), format!("**{k}**")),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&mask(&text)).is_empty(), "{text}");
+            let err = refuse("the body", &text).unwrap_err().to_string();
+            assert!(err.contains(kind), "{err}");
+            assert!(!err.contains(&key[key.len().saturating_sub(20)..]), "{err}");
+        }
+    }
+}
+
+#[test]
+fn words_after_sk_are_a_key() {
+    // #483: what reads as words after `sk-` is a key all the same, but
+    // after a name that is none (`SK_NAMES`): after a provider's mark
+    // (`sk-ant-`, a family) an operator may choose them, and a random
+    // body of lower-case letters may read as words. So is a Helicone
+    // key with no digit. Helicone's groups as words: four of 7
+    // lower-case letters, none with five consonants in a row.
+    let hel = ["fake", "only", "test", "demo"]
+        .map(|w| format!("{w}key"))
+        .join("-");
+    // Capitals and `_` in the groups, still with no digit.
+    let caps: Vec<String> = hel
+        .split('-')
+        .map(|g| g[..1].to_uppercase() + &g[1..])
+        .collect();
+    let caps = caps.join("-");
+    let under = format!("ab_cdef-{}", &hel[8..]);
+    let keys = [
+        (format!("sk-ant-api03-{}ab-AA", words(90)), ANTHROPIC),
+        (format!("sk-ant-admin01-{}ab-AA", words(90)), ANTHROPIC),
+        // Families with no version, or none.
+        (format!("sk-ant-usr-{}", words(20)), ANTHROPIC),
+        (format!("sk-ant-svc-{}", words(20)), ANTHROPIC),
+        (format!("sk-ant-{}", words(20)), ANTHROPIC),
+        (
+            "sk-ant-colony-optimization-2024-tutorial-part-1".to_string(),
+            ANTHROPIC,
+        ),
+        (
+            format!("sk-proj-{}{OPENAI_MARK}{}", words(74), words(74)),
+            SK,
+        ),
+        (format!("sk-proj-{}-2024", words(19)), SK),
+        (format!("sk-svcacct-{}-2024", words(19)), SK),
+        (format!("sk-admin-{}-2024", words(19)), SK),
+        (format!("sk-or-{}-2024", words(19)), SK),
+        (format!("sk-lf-{}-2024", words(19)), SK),
+        // Langfuse's from 8 characters after `lf-`.
+        (format!("sk-lf-{}-{}", "secret", "1"), SK),
+        (format!("sk-helicone-{}-2024", words(19)), SK),
+        // Helicone's groups, after a bare `sk-`, its parts, or `pk-helicone-`.
+        (format!("sk-{hel}"), SK),
+        (format!("sk-helicone-{hel}"), SK),
+        (format!("sk-helicone-rl-{hel}"), SK),
+        (format!("sk-eu-cp-{hel}"), SK),
+        (format!("sk-cp-{caps}"), SK),
+        (format!("sk-helicone-{under}"), SK),
+        (format!("pk-helicone-{hel}"), HELICONE),
+        (format!("pk-helicone-eu-rl-{hel}"), HELICONE),
+        // Words with a digit after a bare `sk-`.
+        (format!("sk-{}-2024", words(19)), SK),
+        (format!("sk-blog-tutorial-{}", "2024-intro"), SK),
+    ];
+    for (key, kind) in &keys {
+        assert_eq!(known(key), Some(*kind), "{key}");
+    }
+    // Near them, not keys: short after `sk-ant-` or `lf-`, the prefix
+    // in prose, words or a placeholder after `lf-` with no digit,
+    // Langfuse's public key, `pk-` with no `helicone-`, a group of 6 or
+    // a part that is not Helicone's (and no digit), the placeholders of
+    // Helicone's documentation, and words with no digit after a bare
+    // `sk-`.
+    for t in [
+        format!("sk-ant-{}", words(19)),
+        format!("sk-lf-{}", "secret1"),
+        format!("sk-lf-{}", "NqVpZmt"),
+        "sk-lf-prefixed".to_string(),
+        "sk-lf-acme-production-secret".to_string(),
+        "sk-lf-YOUR_SECRET_KEY".to_string(),
+        "sk-lf-xxxxxxxxxxxx".to_string(),
+        "sk-lf-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX".to_string(),
+        format!("pk-lf-{}", uuid(45)),
+        format!("pk-{hel}"),
+        format!("sk-{}", &hel[1..]),
+        format!("sk-helicone-{}", &hel[1..]),
+        format!("sk-blog-{hel}"),
+        "sk-helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
+        "sk-helicone-rrrrrrr-xxxxxxx-vvvvvvv-wwwwwww".to_string(),
+        "pk-helicone-xxxxxxx-xxxxxxx-xxxxxxx-xxxxxxx".to_string(),
+    ] {
+        assert_eq!(known(&t), None, "{t}");
+    }
+}
+
+#[test]
+fn a_name_after_sk_is_no_key() {
+    // #483: `sk-` and 20 characters with a digit were taken for a key,
+    // and the name of scikit-learn starts many a slug: alone or in a URL
+    // (#280), none is one, whatever follows the name (the review of
+    // 5c79a37), even in the shape of a Helicone key (that of 0e99d2e),
+    // nor is the slug of a company of the SK group.
+    let slug = "sk-learn-tutorial-2024-intro";
+    let texts = [
+        slug.to_string(),
+        format!("veja {slug}."),
+        format!("https://example.com/blog/{slug}"),
+        format!("https://example.com/blog/{slug}/"),
+        format!("[o artigo](https://example.com/blog/{slug}?utm_source=x#parte-2)"),
+        format!("https://example.com/login?next=/{slug}&page=2"),
+        format!("**{slug}**"),
+        "https://example.com/sk-learn-0-24-2-release-highlights-for-2024".to_string(),
+        // Capitals and digits in its words: still words.
+        "https://example.com/wiki/sk-Learn-Python3-Tutorial-Part2-Intro".to_string(),
+        "https://example.com/sk-learn-Python3Developers-guide-2024".to_string(),
+        "https://example.com/sk-learn-RandomForestClassifier-API-v1-2".to_string(),
+        "https://example.com/blog/sk-learn-rhythm-of-mysql-and-html5-in-2024".to_string(),
+        "https://exemplo.com.br/sk-learn-aprendizado-de-maquina-em-2024".to_string(),
+        // Whatever follows the name: two words, five consonants in a
+        // row, digits between letters, a blog's id, a UUID.
+        "https://example.com/sk-learn-introduction2024".to_string(),
+        "https://example.com/sk-learn-strengths-and-weaknesses-2024".to_string(),
+        "https://example.com/sk-learn-on-k8s-in-2024".to_string(),
+        "https://medium.com/@autor/sk-learn-pipelines-explained-3f9a2c1b7e4d".to_string(),
+        "https://example.com/sk-learn-6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b".to_string(),
+        // The SK group's companies, in any case.
+        "https://example.com/news/sk-hynix-q3-2024-earnings-record-high".to_string(),
+        "https://example.com/news/sk-Hynix-Q3-2024-Earnings-Record".to_string(),
+        "https://example.com/news/sk-telecom-5g-network-in-2024".to_string(),
+        "https://example.com/news/sk-innovation-battery-plant-2025".to_string(),
+        // In the shape of Helicone's older keys, four groups of 7 after
+        // a bare `sk-` (the review of 0e99d2e): with a digit or not, and
+        // the name and `_` in the first group.
+        "sk-telecom-network-upgrade-2024_q3".to_string(),
+        "https://example.com/news/sk-telecom-network-upgrade-2024_q3".to_string(),
+        "https://example.com/news/sk-Telecom-Network-Upgrade-Release".to_string(),
+        "https://example.com/sk-learn_1-release-summary-2024_q3".to_string(),
+        // Words joined by `_`.
+        "sk-learn_tutorial_2024_intro_to_machine_learning_part_3".to_string(),
+        // The formats written about.
+        "the prefixes sk-proj- and sk-ant-api03- come before the body".to_string(),
+    ];
+    let taken: Vec<(&str, Vec<Secret>)> = texts
+        .iter()
+        .map(|t| (t.as_str(), scan(t)))
+        .filter(|(_, found)| !found.is_empty())
+        .collect();
+    assert!(taken.is_empty(), "{taken:#?}");
+    for text in &texts {
+        assert!(refuse("the body", text).is_ok(), "{text}");
+        assert!(matches!(mask(text), Cow::Borrowed(_)), "{text}");
+    }
+    // Next to a key, the slug stays and the key goes.
+    let (key, what) = &sk_keys()[0];
+    assert_eq!(
+        mask(&format!(
+            "https://example.com/blog/{slug} e OPENAI_API_KEY={key}"
+        )),
+        format!("https://example.com/blog/{slug} e OPENAI_API_KEY=[secret: {what}]")
+    );
+    // Any other slug after `sk-` is taken for a key: by its shape it
+    // cannot be told from a random body of lower-case letters and
+    // digits, nor from words an operator chose after a provider's mark.
+    // So is a name with no `-` or `_` after it, or not right after
+    // `sk-`.
+    for (text, want) in [
+        (
+            "https://example.com/sk-ant-colony-optimization-2024-tutorial-part-1",
+            ANTHROPIC,
+        ),
+        ("https://example.com/sk-proj-management-tips-for-2024", SK),
+        ("https://example.com/sk-planner-tutorial-2024-intro", SK),
+        ("https://example.com/sk-learner-tutorial-2024-intro", SK),
+        ("https://example.com/sk-learn2024-tutorial-intro", SK),
+        ("https://example.com/sk-my-learn-tutorial-2024", SK),
+        // Helicone's groups, with no digit: after its name, or after a
+        // name with no `-` or `_` after it.
+        (
+            "https://example.com/sk-helicone-telecom-network-upgrade-release",
+            SK,
+        ),
+        ("https://example.com/sk-learnxy-network-upgrade-release", SK),
+    ] {
+        assert_eq!(kind(text), Some(want), "{text}");
+    }
+    // The slugs in Helicone's shape above are its shape indeed: only
+    // the name keeps them from being a key.
+    for tail in [
+        "telecom-network-upgrade-2024_q3",
+        "Telecom-Network-Upgrade-Release",
+        "learn_1-release-summary-2024_q3",
+    ] {
+        assert!(helicone(tail) && named(tail), "{tail}");
+        assert_eq!(sk_key(tail), None, "{tail}");
+    }
+    assert!(named("learn"));
+    assert!(named("LEARN_x"));
+    assert!(!named("lear"));
+    assert!(!named("learn.x"));
+}
+
+#[test]
+fn what_reads_as_words() {
+    // #483: what reads as a word (a placeholder after `sk-lf-`), and
+    // what a random body gives.
+    for w in [
+        "learn",
+        "Learn",
+        "2024",
+        "python3",
+        "Part2",
+        "API",
+        "API2",
+        "q3",
+        "learnPython",
+        "Python3Developers",
+        "RandomForestClassifier",
+        "api03",
+        "v1",
+        // Four consonants in a row, `y` as a vowel, a letter repeated.
+        "html5",
+        "rhythm",
+        "mysql",
+        "Postgresql",
+        "xxxxxxxx",
+        "XXXXXXXX",
+    ] {
+        assert!(word(w), "{w}");
+    }
+    for w in [
+        "k8s",
+        "3rd",
+        "XGBoost",
+        "To",
+        "aB",
+        "Ab7c",
+        "x9fq",
+        "3f9a2c1b7e4d",
+        "T3BlbkFJ",
+        "learnAPI",
+        "A",
+        // Five consonants in a row (the review of 4b38862), and words
+        // that have them.
+        "muspqcwgh8",
+        "kvjnrytbzcw",
+        "HTTPS",
+        "lengths",
+        "xxxxyxxxxz",
+    ] {
+        assert!(!word(w), "{w}");
+    }
+    // How many runs read as words, if all do.
+    assert_eq!(word_runs("learn-tutorial_2024--intro"), Some(4));
+    assert_eq!(word_runs("--"), Some(0));
+    assert_eq!(word_runs("learn-kvjnrytbzcw"), None);
+}
+
+#[test]
+fn gitlab_tokens_loose_in_a_sentence() {
+    // #423: the dot of the routable format no longer hides it. Loose in
+    // a sentence, with or without a full stop after it, the token is
+    // found whole, as the classic one is.
+    let gl = "[secret: a GitLab token]";
+    for tok in [glpat(true), glpat(false)] {
+        let cases = [
+            (
+                format!("o token {tok} vazou"),
+                format!("o token {gl} vazou"),
+            ),
+            (
+                format!("o token vazou: {tok}"),
+                format!("o token vazou: {gl}"),
+            ),
+            (
+                format!("o token vazou: {tok}."),
+                format!("o token vazou: {gl}."),
+            ),
+            (
+                format!("Use {tok}. Depois troque."),
+                format!("Use {gl}. Depois troque."),
+            ),
+            (format!("(era {tok})."), format!("(era {gl}).")),
+            (format!("o token **{tok}**."), format!("o token **{gl}**.")),
+            // Assigned to a name, it keeps its kind.
+            (
+                format!("GITLAB_TOKEN={tok}."),
+                format!("GITLAB_TOKEN={gl}."),
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&mask(&text)).is_empty(), "{text}");
+            let err = refuse("the body", &text).unwrap_err().to_string();
+            assert!(err.contains("a GitLab token"), "{err}");
+            assert!(!err.contains(&tok[6..]), "{err}");
+        }
+    }
+    // The format written about is not a token.
+    for text in [
+        "o formato `glpat-….01…` tem um ponto",
+        "o prefixo glpat-. e depois",
+        r"a regra: glpat-[0-9a-zA-Z_-]{27,300}\.[0-9a-z]{2}[0-9a-z]{7}",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
+#[test]
+fn private_key_blocks() {
+    let pem = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\nVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxK\n-----END RSA PRIVATE KEY-----\nafter";
+    let s = scan(pem);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].kind, "a private key");
+    assert_eq!(mask(pem), "before\n[secret: a private key]\nafter");
+    // Talking about the format is not a key.
+    assert!(scan("-----BEGIN ... PRIVATE KEY-----").is_empty());
+    assert!(scan("-----BEGIN RSA PRIVATE KEY----- headers").is_empty());
+}
+
+#[test]
+fn private_keys_with_written_line_breaks() {
+    // #282: `\n` written, as in a service account's JSON or a `.env`.
+    let pk = "[secret: a private key]";
+    let json = |key: &str| {
+        format!(
+            r#"{{"type": "service_account", "private_key": "{key}\n", "client_email": "a@b.iam.gserviceaccount.com"}}"#
+        )
+    };
+    let cases = [
+        (json(&pem(r"\n")), json(pk)),
+        // JSON may write `/` as `\/`.
+        (json(&pem(r"\n").replace('/', r"\/")), json(pk)),
+        // The mask takes the whole block, not only `-----BEGIN`.
+        (
+            format!(r#"PRIVATE_KEY="{}""#, pem(r"\n")),
+            format!(r#"PRIVATE_KEY="{pk}""#),
+        ),
+        (
+            format!("PRIVATE_KEY={}", pem(r"\n")),
+            format!("PRIVATE_KEY={pk}"),
+        ),
+        (pem(r"\r\n"), pk.to_string()),
+        // Real CRLF breaks, at the margin (#364).
+        (
+            format!("key:\r\n{}\r\nend", pem("\r\n")),
+            format!("key:\r\n{pk}\r\nend"),
+        ),
+        // A JSON string inside another doubles the backslashes.
+        (
+            format!(r#""{{\"private_key\": \"{}\\n\"}}""#, pem(r"\\n")),
+            format!(r#""{{\"private_key\": \"{pk}\\n\"}}""#),
+        ),
+        // Indented, as in YAML: the short last line goes with the rest.
+        (
+            format!("tls:\n  key: |\n    {}\n  cert: x", pem("\n    ")),
+            format!("tls:\n  key: |\n    {pk}\n  cert: x"),
+        ),
+        (
+            format!("key:\r\n\t{}", pem("\r\n\t")),
+            format!("key:\r\n\t{pk}"),
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(mask(&text), want, "{text}");
+        assert!(scan(&mask(&text)).is_empty(), "{text}");
+        assert!(refuse("the body", &text).is_err(), "{text}");
+    }
+    // Talking about the format is not a key.
+    for text in [
+        r"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+        r#""private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANSyntheticKey…""#,
+        r#""private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANSyntheticKey\x""#,
+        r"-----BEGIN PRIVATE KEY-----\nnot the key itself\n",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
+#[test]
+fn legitimate_ids_are_not_secrets() {
+    for text in [
+        "commit 3dcd1e8a5b7c9d0e1f2a3b4c5d6e7f8091a2b3c4 on main",
+        "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "session 6f1c2d3e-4b5a-6978-8a9b-0c1d2e3f4a5b",
+        "call toolu_01AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+        "crates/nomd-core/migrations/0017_agents.sql",
+        "SessionStartHookAdditionalContextBudget",
+        "https://github.com/owner/repo/pull/12",
+        "ssh user@sd-server",
+        "sk-learn and sk-ant- are names",
+        "JWT eyJ... and the sk- prefix",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
+/// Synthetic: 42 characters, upper, lower and digits, high entropy.
+const RANDOM: &str = "Zx9Qm2Lp7Rt4Vb8Nc1Hy6Kd3Wf5Gs0Ja2Ue7Io4Pz";
+
+#[test]
+fn keys_inside_a_word() {
+    // #280: after a name, in a URL, in markdown.
+    let gh = "[secret: a GitHub token]";
+    let rnd = "[secret: a long random-looking string]";
+    let cases = [
+        (
+            format!("git clone https://{GH}@github.com/o/r.git"),
+            format!("git clone https://{gh}@github.com/o/r.git"),
+        ),
+        (
+            format!("https://{GH}:x-oauth-basic@github.com/o/r.git"),
+            format!("https://{gh}:x-oauth-basic@github.com/o/r.git"),
+        ),
+        (
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".to_string(),
+            "AWS_ACCESS_KEY_ID=[secret: an AWS access key]".to_string(),
+        ),
+        (
+            "STRIPE_KEY=sk_live_FAKE0000fake0000FAKE".to_string(),
+            "STRIPE_KEY=[secret: a Stripe key]".to_string(),
+        ),
+        (format!("GitHub:{GH}."), format!("GitHub:{gh}.")),
+        (
+            format!("o token **{GH}** vale"),
+            format!("o token **{gh}** vale"),
+        ),
+        (
+            format!("https://example.com/hook?token={GH}&x=1"),
+            format!("https://example.com/hook?token={gh}&x=1"),
+        ),
+        (format!("MY_KEY={GH}"), format!("MY_KEY={gh}")),
+        (
+            format!("https://{RANDOM}@host.example.com/"),
+            format!("https://{rnd}@host.example.com/"),
+        ),
+        (
+            format!("db.example.com:{RANDOM}"),
+            format!("db.example.com:{rnd}"),
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(mask(&text), want, "{text}");
+        assert!(scan(&mask(&text)).is_empty(), "{text}");
+        assert!(refuse("the body", &text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_key_is_apart_from_what_delimits_it_and_from_accented_text() {
+    // #364: each delimiter of a word, with letters of more than one
+    // byte around it: the mask takes the key and nothing else.
+    let gh = "[secret: a GitHub token]";
+    for d in "\"'`()<>[]{},;| \t\n\r\u{a0}\u{3000}".chars() {
+        let text = format!("não é{d}{GH}{d}ção");
+        assert_eq!(mask(&text), format!("não é{d}{gh}{d}ção"), "{d:?}");
+    }
+    // A value with accents is whole, and so is the text around it.
+    let a = "[secret: a password or token assigned to a name]";
+    assert_eq!(
+        mask("a conexão usa senha=coração22 até amanhã"),
+        format!("a conexão usa senha={a} até amanhã")
+    );
+    assert_eq!(
+        mask("vá em https://joão:coração22@bd.example.com/é"),
+        "vá em https://joão:[secret: a password in a URL]@bd.example.com/é"
+    );
+}
+
+#[test]
+fn words_with_separators_are_not_keys() {
+    // A Google Docs id looks random, but in its URL it is part of a path.
+    let id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE";
+    assert!(random_looking(id));
+    for text in [
+        format!("planilha: https://docs.google.com/spreadsheets/d/{id}/edit?usp=sharing"),
+        "crate::secrets::scan and nomd_core::store::Store".to_string(),
+        "glob **/*.rs and src/**/mod.rs".to_string(),
+        "npm i @types/node; mail dono@example.com".to_string(),
+        "C:\\Users\\dono\\x at 12:34:56".to_string(),
+        "the prefixes `KEY=ghp_`, **ghp_**, `sk_live_` and AKIA".to_string(),
+        "https://github.com/owner/repo/blob/3dcd1e8a5b7c9d0e1f2a3b4c5d6e7f8091a2b3c4/src/lib.rs"
+            .to_string(),
+        "https://user@example.com:8080/path?q=1&page=2#top".to_string(),
+    ] {
+        assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+    }
+}
+
+#[test]
+fn random_strings() {
+    let s = "the value Zx9Qm2Lp7Rt4Vb8Nc1Hy6Kd3Wf5Gs0Ja2Ue7Io4Pz is long";
+    assert_eq!(kind(s), Some("a long random-looking string"));
+}
