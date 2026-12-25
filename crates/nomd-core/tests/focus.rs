@@ -360,10 +360,22 @@ fn start_takes_the_first_of_the_list_todo_shows() {
 /// claimed in one write transaction, so each item is taken once and no
 /// session is refused while the list still has one. The same for two
 /// reviewers taking work in review.
+///
+/// On a loaded disk, a session may wait its whole busy timeout (5 s) while
+/// the other one, writing in a loop, takes the lock again each time (#812):
+/// SQLite tries for a lock, it does not queue for it. That refusal says
+/// nothing of the list, and the session tries again. One that comes before
+/// the timeout did not wait for the lock (a read that became a write), and
+/// is a failure.
 #[test]
 fn sessions_starting_at_once_take_each_item_once() {
     use nomd_core::Kept;
     use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    // Under the 5 s of the busy timeout.
+    const WAITED: Duration = Duration::from_secs(4);
+    const GIVE_UP: Duration = Duration::from_secs(120);
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
@@ -403,7 +415,9 @@ fn sessions_starting_at_once_take_each_item_once() {
                     let parser = vec!["parser".to_owned()];
                     let mut taken = Vec::new();
                     barrier.wait();
+                    let began = Instant::now();
                     loop {
+                        let asked = Instant::now();
                         let got = if reviewing {
                             s.start_next_review(&holder, &parser, false)
                         } else {
@@ -411,7 +425,17 @@ fn sessions_starting_at_once_take_each_item_once() {
                         };
                         match got {
                             Ok(id) => taken.push(id),
-                            Err(e) => return (taken, e.to_string()),
+                            Err(e) => {
+                                let e = e.to_string();
+                                let waited = asked.elapsed();
+                                if e.contains("database is locked")
+                                    && waited >= WAITED
+                                    && began.elapsed() < GIVE_UP
+                                {
+                                    continue;
+                                }
+                                return (taken, format!("{e} (after {waited:?})"));
+                            }
                         }
                     }
                 })
