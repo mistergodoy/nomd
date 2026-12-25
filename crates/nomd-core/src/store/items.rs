@@ -355,32 +355,6 @@ impl Store {
         })
     }
 
-    /// Returns whether the item had the reference; the removal goes to the
-    /// history like any other change.
-    pub fn remove_ref(&mut self, id: i64, kind: RefKind, value: &str) -> Result<bool> {
-        self.write(|w| {
-            get_item(w.conn, id)?;
-            w.remove_ref(id, kind, value)
-        })
-    }
-
-    /// Returns whether the tag is new.
-    pub fn add_tag(&mut self, id: i64, tag: &str) -> Result<bool> {
-        self.write(|w| {
-            get_item(w.conn, id)?;
-            w.add_tag(id, tag)
-        })
-    }
-
-    /// Returns whether the item had the tag. Takes the tag as stored (also
-    /// one that is not a topic, from before topics) or a topic's alias.
-    pub fn remove_tag(&mut self, id: i64, tag: &str) -> Result<bool> {
-        self.write(|w| {
-            get_item(w.conn, id)?;
-            w.remove_tag(id, tag)
-        })
-    }
-
     // ----------------------------------------------------------------- reads
 
     pub fn get_item(&self, id: i64) -> Result<Item> {

@@ -1,5 +1,8 @@
 //! #167: the to-do list filtered by topic, and a worktree's focus.
 
+mod common;
+
+use common::{add_tag, remove_tag};
 use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
 use nomd_core::topics::{NewTopic, NoJudge};
 use nomd_core::{Actor, Kind, NewItem, Store, render};
@@ -481,11 +484,11 @@ fn items_that_enter_a_topic() {
     let new = item(&mut s, "Fix the lexer", &["parser", "cli"]);
     let later = item(&mut s, "Add --json", &["cli"]);
     let gone = item(&mut s, "Wrong topic", &["parser"]);
-    s.remove_tag(gone, "parser").unwrap();
+    remove_tag(&mut s, gone, "parser").unwrap();
     s.set_status(old, nomd_core::Status::InProgress, None)
         .unwrap();
     assert_eq!(entered(&s, &["parser"], start), [new]);
-    s.add_tag(later, "parser").unwrap();
+    add_tag(&mut s, later, "parser").unwrap();
     assert_eq!(entered(&s, &["parser"], start), [new, later]);
     assert_eq!(
         entered(&s, &["parser", "cli"], start),

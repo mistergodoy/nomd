@@ -1080,7 +1080,7 @@ mod tests {
     /// before it reads too (review of edfadf8): after a transaction left
     /// stranded, a text, a hint, a context and a compaction go by what the
     /// database has, and stay. Before, `record_text` read the epoch a
-    /// `reset_context` in the transaction moved, wrote in it and said it
+    /// compaction in the transaction moved, wrote in it and said it
     /// recorded the text, which the next write undid; `hint_once` found
     /// the hint recorded in it and gave none; the start context and the
     /// compaction read in it and were refused at their own `BEGIN`, as was
@@ -1104,7 +1104,14 @@ mod tests {
                 .unwrap()
         };
 
-        strand(&mut s, &refusals, Store::reset_context);
+        // What a compaction does to the session, in the transaction it is
+        // written in here.
+        let compacted = |s: &mut Store| -> Result<()> {
+            s.connection()
+                .execute("UPDATE sessions SET context_epoch = context_epoch + 1", [])?;
+            Ok(())
+        };
+        strand(&mut s, &refusals, compacted);
         assert_eq!(s.context_epoch().unwrap(), epoch + 1, "in it");
         s.record_text(
             "stop",
@@ -1130,13 +1137,13 @@ mod tests {
         assert_eq!(given(Piece::HintStart), [epoch]);
         assert_eq!(hint(&mut s), None, "given once");
 
-        strand(&mut s, &refusals, Store::reset_context);
+        strand(&mut s, &refusals, compacted);
         let start = s.context_start(4000, &DEFAULT_COUNTER).unwrap();
         assert!(!start.text.is_empty());
         assert!(s.connection().is_autocommit(), "undone first");
         assert_eq!(given(Piece::Guide), [epoch]);
 
-        strand(&mut s, &refusals, Store::reset_context);
+        strand(&mut s, &refusals, compacted);
         let taken = s.take_compaction("conversation", "compaction-1").unwrap();
         assert!(matches!(taken, Compaction::Opened), "{taken:?}");
         let committed: i64 = other
@@ -1148,7 +1155,7 @@ mod tests {
             .unwrap();
         assert_eq!(committed, epoch + 1);
 
-        strand(&mut s, &refusals, Store::reset_context);
+        strand(&mut s, &refusals, compacted);
         s.reindex().unwrap();
         assert!(s.connection().is_autocommit(), "undone first");
         takes_the_write_lock(&other).unwrap();

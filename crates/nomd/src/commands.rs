@@ -182,7 +182,7 @@ pub(super) fn start(
     let mark = store.event_mark()?;
     let text = store.show_text(id, render::History::from_flags(false, false), false)?;
     out!("{text}");
-    store.record_pull_seen(id, "nomd start", &text, mark)?;
+    store.record_pull(id, "nomd start", &text, mark)?;
     Ok(())
 }
 
@@ -950,7 +950,7 @@ pub(super) fn dispatch(
             // Counts as a pull for the metrics, inside a session; not in
             // Codex's sandbox, where the database is read-only (#663): what
             // was shown stays shown.
-            if let Err(e) = store.record_pull_seen(id, "nomd show", &text, mark)
+            if let Err(e) = store.record_pull(id, "nomd show", &text, mark)
                 && !codex::sandboxed(&e)
             {
                 return Err(e.into());

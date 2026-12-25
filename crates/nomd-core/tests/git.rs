@@ -1,6 +1,6 @@
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{CHILD_WITHOUT_GIT_CONFIG, runs_without_git_config, without_callers_git_env};
@@ -715,7 +715,17 @@ fn outside_git_nothing_changed() {
     assert_eq!(git::head_commit(dir.path()), None);
 }
 
-/// #299: `location::find_without_git` (the hooks before every tool call)
+/// The database of `cwd` as the hooks before every tool call find it
+/// (#202): from the `.git` entries, git asked only where its environment
+/// sets the repository.
+fn find_by_entries(cwd: &Path) -> Option<PathBuf> {
+    let git = location::git_set_by_env(cwd);
+    location::places(cwd, git.as_ref(), location::Reach::Own)
+        .nearest()
+        .unwrap()
+}
+
+/// #299: what the `.git` entries say (the hooks before every tool call)
 /// gives the database `location::find` gives, from the main worktree and
 /// from the others, inside it (`.claude/worktrees/`) or beside it. A
 /// `.nomd` in a subfolder of the repository (a project copied into it)
@@ -759,9 +769,7 @@ fn finding_without_git_gives_what_find_gives() {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
     let both = |cwd: &Path| {
         let found = location::find(cwd).unwrap().map(|p| canonical(&p));
-        let without = location::find_without_git(cwd)
-            .unwrap()
-            .map(|p| canonical(&p));
+        let without = find_by_entries(cwd).map(|p| canonical(&p));
         assert_eq!(without, found, "from {cwd:?}");
         found
     };
@@ -795,9 +803,8 @@ fn finding_without_git_gives_what_find_gives() {
 /// git before the `.nomd` below its root (#299); then the one it is in,
 /// the same way, with the one made before `git init` at its root (#194);
 /// then the `.nomd` of the folder outside git above them. The first of the
-/// folder's own places is what `find` and `find_without_git` give, and a
-/// repository with no database of its own has none, whatever is above it
-/// (#290).
+/// folder's own places is what `find` gives, and a repository with no
+/// database of its own has none, whatever is above it (#290).
 #[test]
 fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
     if !runs_without_git_config("every_place_on_the_way_up_comes_in_the_order_find_takes_them") {
@@ -828,7 +835,7 @@ fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
     // The places from `cwd`, up to the folder outside git (what is above
     // the temporary folder is the machine's), and how many are its own.
-    let listed = |git: Option<&git::GitInfo>| -> (Vec<std::path::PathBuf>, usize) {
+    let listed = |git: Option<&git::GitInfo>| -> (Vec<PathBuf>, usize) {
         let places = location::places(&cwd, git, location::Reach::All);
         let list = places
             .list
@@ -844,9 +851,7 @@ fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
     assert_eq!(listed(Some(&info())), (all(0), 2));
     let found = || {
         let with = location::find(&cwd).unwrap().map(|p| canonical(&p));
-        let without = location::find_without_git(&cwd)
-            .unwrap()
-            .map(|p| canonical(&p));
+        let without = find_by_entries(&cwd).map(|p| canonical(&p));
         assert_eq!(with, without);
         with
     };
@@ -945,7 +950,7 @@ fn a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder() {
     make(&outer_db);
     make(&below);
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
-    let listed = |git: Option<&git::GitInfo>| -> (Vec<std::path::PathBuf>, usize) {
+    let listed = |git: Option<&git::GitInfo>| -> (Vec<PathBuf>, usize) {
         let places = location::places(&cwd, git, location::Reach::All);
         let list = places
             .list
@@ -1025,9 +1030,7 @@ fn a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder() {
         assert_eq!(listed(None), (expected.clone(), 2), "{case}");
         assert_eq!(listed(Some(&info)), (expected.clone(), 2), "{case}");
         let with = location::find(&cwd).unwrap().map(|p| canonical(&p));
-        let without = location::find_without_git(&cwd)
-            .unwrap()
-            .map(|p| canonical(&p));
+        let without = find_by_entries(&cwd).map(|p| canonical(&p));
         assert_eq!(with, Some(expected[0].clone()), "{case}");
         assert_eq!(without, with, "{case}");
     }
@@ -1175,10 +1178,10 @@ fn git_env_cases() -> Vec<GitEnvCase> {
 /// `GIT_COMMON_DIR`, every one has that common dir. Where the environment
 /// sets the repository with no `.git` entry to read it from (`GIT_DIR`,
 /// a relative `GIT_COMMON_DIR`, which git gives from the root of the
-/// worktree), `find_without_git` asks git. Each case runs in a child of
-/// this binary given its variables, and no other test sees them; its
-/// places, read with what git says and from the `.git` entries, are
-/// checked against what git says.
+/// worktree), git is asked. Each case runs in a child of this binary given
+/// its variables, and no other test sees them; its places, read with what
+/// git says and from the `.git` entries, are checked against what git
+/// says.
 #[test]
 fn the_git_environment_counts_in_the_places_as_it_does_for_git() {
     const THIS: &str = "the_git_environment_counts_in_the_places_as_it_does_for_git";
@@ -1271,7 +1274,7 @@ fn git_env_case(root: &Path, case: &GitEnvCase) {
     // The databases on the way up, below `root` (what is above it is the
     // machine's), each once: one found by git and from the `.git` entries
     // may come again, spelled each one's way (`location::Places`).
-    let listed = |git: Option<&git::GitInfo>| -> Vec<std::path::PathBuf> {
+    let listed = |git: Option<&git::GitInfo>| -> Vec<PathBuf> {
         let mut list = Vec::new();
         for found in location::places(&cwd, git, location::Reach::All).list {
             let Ok(found) = found else { break };
@@ -1297,9 +1300,7 @@ fn git_env_case(root: &Path, case: &GitEnvCase) {
         assert_eq!(listed(None), expected, "{name}, from the .git entries");
     }
     let with = location::find(&cwd).unwrap().map(|p| canonical(&p));
-    let without = location::find_without_git(&cwd)
-        .unwrap()
-        .map(|p| canonical(&p));
+    let without = find_by_entries(&cwd).map(|p| canonical(&p));
     assert_eq!(with, expected.first().cloned(), "{name}");
     assert_eq!(without, with, "{name}");
 }

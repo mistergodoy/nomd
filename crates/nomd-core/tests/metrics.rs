@@ -1,3 +1,6 @@
+mod common;
+
+use common::{add_tag, compact, pull, remove_file, remove_tag};
 use nomd_core::context::{
     DEFAULT_COUNTER, PROMPT_BUDGET, Piece, RelevanceAsk, RelevanceJudge, START_BUDGET, Signal,
 };
@@ -47,10 +50,10 @@ fn hits_reads_noise_and_misses() {
         },
     )
     .unwrap();
-    s.record_pull(read, "MCP show", "").unwrap();
-    s.record_pull(pulled, "MCP show", "").unwrap();
+    pull(&mut s, read, "MCP show", "");
+    pull(&mut s, pulled, "MCP show", "");
     s.set_status(changed, Status::InProgress, None).unwrap();
-    s.record_pull(listed, "MCP show", "").unwrap();
+    pull(&mut s, listed, "MCP show", "");
     s.set_status(listed, Status::InProgress, None).unwrap();
     s.create_item(NewItem::new(Kind::Note, "created here: not a miss"))
         .unwrap();
@@ -208,7 +211,7 @@ fn every_delivery_counts_not_only_the_first_recorded() {
     };
     deliver(&mut s);
     // A compaction: the item may come again.
-    s.reset_context().unwrap();
+    compact(&mut s);
     deliver(&mut s);
     assert!(
         s.update_item(
@@ -220,7 +223,7 @@ fn every_delivery_counts_not_only_the_first_recorded() {
         )
         .unwrap()
     );
-    s.record_pull(id, "MCP show", "the item").unwrap();
+    pull(&mut s, id, "MCP show", "the item");
     let c = s.connection();
     let change: i64 = c
         .query_row(
@@ -300,11 +303,11 @@ fn a_show_before_the_delivery_is_not_a_read() {
     let early = new(&mut s, "looked for an hour before it was given");
     let close = new(&mut s, "looked for in the second it was given");
     let sid = s.start_session(Some("claude-1")).unwrap();
-    s.record_pull(early, "MCP show", "the item").unwrap();
-    s.record_pull(close, "MCP show", "the item").unwrap();
+    pull(&mut s, early, "MCP show", "the item");
+    pull(&mut s, close, "MCP show", "the item");
     // A compaction: the conversation lost both, a message brings them
     // whole, and the agent leaves them alone.
-    s.reset_context().unwrap();
+    compact(&mut s);
     let ctx = s
         .context_prompt(
             &format!("#{early} #{close}"),
@@ -347,7 +350,7 @@ fn a_show_before_the_delivery_is_not_a_read() {
     assert_eq!(st.missed, vec![early, close], "{st:?}");
 
     // Pulled again, after the delivery: now a read, and still a miss.
-    s.record_pull(early, "MCP show", "the item").unwrap();
+    pull(&mut s, early, "MCP show", "the item");
     let st = s.session_stat(sid).unwrap().unwrap();
     assert_eq!((st.read, st.noise), (1, 1), "{st:?}");
     assert_eq!(st.outcomes.get(&early), Some(&ItemOutcome::Read));
@@ -384,7 +387,7 @@ fn a_subagent_is_counted_apart() {
         &DEFAULT_COUNTER,
     )
     .unwrap();
-    s.record_pull(other, "MCP show", "the item").unwrap();
+    pull(&mut s, other, "MCP show", "the item");
     s.set_status(given, Status::InProgress, None).unwrap();
     s.set_agent(None);
 
@@ -413,14 +416,12 @@ fn a_subagents_pulls_are_the_items_it_got_whole() {
     let sid = s.start_session(Some("claude-1")).unwrap();
 
     s.set_agent(Some("agent-1".into()));
-    s.record_pull(work, "MCP start", "#1 bug: the work")
-        .unwrap();
+    pull(&mut s, work, "MCP start", "#1 bug: the work");
     s.context_related(work, "MCP start", &DEFAULT_COUNTER, None)
         .unwrap();
-    s.record_pull(work, "MCP show", "#1: nothing changed")
-        .unwrap();
+    pull(&mut s, work, "MCP show", "#1: nothing changed");
     s.set_agent(Some("agent-2".into()));
-    s.record_pull(work, "MCP show", "#1 bug: the work").unwrap();
+    pull(&mut s, work, "MCP show", "#1 bug: the work");
     s.set_agent(None);
 
     let titles: i64 = s
@@ -449,8 +450,7 @@ fn the_total_is_the_sum_of_the_history_lines() {
     s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     s.context_prompt(&format!("#{id}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
         .unwrap();
-    s.record_pull(id, "MCP show", "#1 task: given\nstatus: open")
-        .unwrap();
+    pull(&mut s, id, "MCP show", "#1 task: given\nstatus: open");
     s.record_text(
         "stop",
         Piece::Stop,
@@ -467,8 +467,7 @@ fn the_total_is_the_sum_of_the_history_lines() {
     let read = s.get_session(other).unwrap().unwrap();
     s.record_handoffs_read(&[read], "MCP todo", mark).unwrap();
     // A pull recorded before #212: no tokens, its text kept.
-    s.record_pull(id, "nomd show", "#1 task: given, again")
-        .unwrap();
+    pull(&mut s, id, "nomd show", "#1 task: given, again");
     s.connection()
         .execute(
             "UPDATE injections SET tokens = NULL WHERE id = (SELECT max(id) FROM injections)",
@@ -782,9 +781,9 @@ fn a_tag_or_a_reference_is_a_change_of_the_item() {
         )
         .unwrap();
     assert_eq!(ctx.injected, 5);
-    s.add_tag(tagged, "parser").unwrap();
+    add_tag(&mut s, tagged, "parser").unwrap();
     s.add_ref(filed, RefKind::File, "src/a.rs").unwrap();
-    s.remove_ref(unfiled, RefKind::File, "src/old.rs").unwrap();
+    remove_file(&mut s, unfiled, "src/old.rs").unwrap();
     s.add_ref(looked_up, RefKind::File, "src/a.rs").unwrap();
 
     let st = s.session_stat(sid).unwrap().unwrap();
@@ -825,7 +824,7 @@ fn a_topic_merge_is_no_change_of_its_items() {
     let sid = s.start_session(Some("claude-1")).unwrap();
     s.context_prompt(&format!("#{given}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
         .unwrap();
-    s.add_tag(tagged, "parser").unwrap();
+    add_tag(&mut s, tagged, "parser").unwrap();
     assert_eq!(s.merge_topic("lexer", "parser").unwrap(), 3);
 
     let st = s.session_stat(sid).unwrap().unwrap();
@@ -865,9 +864,9 @@ fn a_tag_changed_by_hand_right_before_the_merge_counts() {
         &DEFAULT_COUNTER,
     )
     .unwrap();
-    s.remove_tag(swapped, "lexer").unwrap();
-    s.add_tag(swapped, "parser").unwrap();
-    s.remove_tag(untagged, "lexer").unwrap();
+    remove_tag(&mut s, swapped, "lexer").unwrap();
+    add_tag(&mut s, swapped, "parser").unwrap();
+    remove_tag(&mut s, untagged, "lexer").unwrap();
     assert_eq!(s.merge_topic("lexer", "parser").unwrap(), 1);
 
     let st = s.session_stat(sid).unwrap().unwrap();

@@ -498,10 +498,9 @@ impl Store {
     ///
     /// A write around the Store's: it asks `Store::check_atomic` before it
     /// reads the epoch and the last event it records the text with (review
-    /// of edfadf8). In a transaction left stranded (a `reset_context` in
-    /// it, its `ROLLBACK` failed) it read the epoch that transaction moved,
-    /// wrote in it and said it recorded the text, which the next write of
-    /// the store undid.
+    /// of edfadf8). In a transaction left stranded (one that moved the
+    /// epoch, its `ROLLBACK` failed) it read that epoch, wrote in it and
+    /// said it recorded the text, which the next write of the store undid.
     pub fn record_text(
         &mut self,
         origin: &str,

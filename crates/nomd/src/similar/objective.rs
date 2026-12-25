@@ -718,7 +718,7 @@ fn undeclared(objective: &str, text: Option<Text<'_>>, act: Act, via: Via) -> St
 
 /// Checks a decision, `title` and `body`, against the project objective
 /// alone (#668): what an import asks of each decision it brings
-/// (`Store::import_entries_checked`). The question to the owner when the
+/// (`Store::import_entries`). The question to the owner when the
 /// judge reads it as diverging, `None` when it does not; an error when the
 /// check did not run.
 pub fn objective_check(

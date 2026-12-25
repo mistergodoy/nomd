@@ -307,7 +307,7 @@ impl Nomd {
         mark: i64,
         related: Related,
     ) -> nomd_core::Result<String> {
-        s.record_pull_seen(id, "MCP show", &text, mark)?;
+        s.record_pull(id, "MCP show", &text, mark)?;
         let related = related.text();
         if !related.is_empty() {
             text = format!("{}\n\n{}", text.trim_end(), related.trim_end()) + "\n";

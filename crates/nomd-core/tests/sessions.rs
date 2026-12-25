@@ -1,3 +1,6 @@
+mod common;
+
+use common::{done, pull, resume};
 use nomd_core::{Actor, Error, Kind, NewItem, Store};
 
 fn store() -> Store {
@@ -179,7 +182,7 @@ fn a_compaction_opens_its_window_once() {
 #[test]
 fn handoff_is_the_latest_session_with_a_summary() {
     let mut s = store();
-    assert!(s.last_handoff().unwrap().is_none());
+    assert!(s.handoffs(1).unwrap().is_empty());
     assert!(matches!(
         s.record_session("  ", "next"),
         Err(Error::Invalid(_))
@@ -187,20 +190,20 @@ fn handoff_is_the_latest_session_with_a_summary() {
 
     s.record_session("did A", "do B").unwrap();
     s.record_session("did A and C", "do B").unwrap();
-    let h = s.last_handoff().unwrap().unwrap();
+    let h = s.handoffs(1).unwrap().remove(0);
     assert_eq!(h.summary.as_deref(), Some("did A and C"));
     assert_eq!(h.next_step.as_deref(), Some("do B"));
 
     // A newer session without a summary does not hide the handoff.
     s.start_session(Some("new")).unwrap();
-    assert_eq!(s.last_handoff().unwrap().unwrap().id, h.id);
+    assert_eq!(s.handoffs(1).unwrap()[0].id, h.id);
 }
 
 #[test]
 fn pulls_are_recorded_only_with_a_session() {
     let mut s = store();
     let id = s.create_item(NewItem::new(Kind::Note, "n")).unwrap();
-    s.record_pull(id, "MCP show", "").unwrap();
+    pull(&mut s, id, "MCP show", "");
     let count = |s: &Store| -> i64 {
         s.connection()
             .query_row(
@@ -212,7 +215,7 @@ fn pulls_are_recorded_only_with_a_session() {
     };
     assert_eq!(count(&s), 0);
     s.ensure_session().unwrap();
-    s.record_pull(id, "MCP show", "").unwrap();
+    pull(&mut s, id, "MCP show", "");
     assert_eq!(count(&s), 1);
 }
 
@@ -360,7 +363,7 @@ fn mcp_process_joins_the_hook_session_of_its_worktree() {
 /// takes it over, and whoever reopens one that ended becomes who opened it.
 #[test]
 fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
-    use nomd_core::{Opener, SessionBy};
+    use nomd_core::{Opener, SessionBy, SessionKey};
     let mut s = store();
     let hook = |harness| Opener {
         harness,
@@ -374,9 +377,12 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
     let codex = s.open_session(Some("cx-1"), hook("codex")).unwrap();
     let meta = s.open_session(Some("ses_1"), mcp("opencode")).unwrap();
     let meta_claude = s.open_session(Some("other"), mcp("claude")).unwrap();
-    assert_eq!(s.opened_by(claude).unwrap(), Some(SessionBy::Hook));
-    assert_eq!(s.opened_by(meta).unwrap(), Some(SessionBy::Mcp));
-    assert_eq!(s.opened_by(999).unwrap(), None);
+    let opened_by = |s: &Store, id: i64| -> Option<SessionBy> {
+        s.see_session(SessionKey::Id(id)).unwrap()?.opened_by
+    };
+    assert_eq!(opened_by(&s, claude), Some(SessionBy::Hook));
+    assert_eq!(opened_by(&s, meta), Some(SessionBy::Mcp));
+    assert_eq!(opened_by(&s, 999), None);
 
     assert_eq!(s.newest_open_session(Some("claude")).unwrap(), Some(claude));
     assert_eq!(s.newest_open_session(Some("codex")).unwrap(), Some(codex));
@@ -387,7 +393,7 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
     s.set_session(None);
     let (own, started) = s.join_or_start_session("opencode").unwrap();
     assert!(started);
-    assert_eq!(s.opened_by(own).unwrap(), Some(SessionBy::Mcp));
+    assert_eq!(opened_by(&s, own), Some(SessionBy::Mcp));
     assert!(![claude, codex, meta, meta_claude].contains(&own));
 
     // A hook goes on with the session an MCP server opened: its hooks end
@@ -396,15 +402,15 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
         s.open_session(Some("ses_1"), hook("opencode")).unwrap(),
         meta
     );
-    assert_eq!(s.opened_by(meta).unwrap(), Some(SessionBy::Hook));
+    assert_eq!(opened_by(&s, meta), Some(SessionBy::Hook));
     assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(meta));
     // An MCP server joining a hook's leaves it the hook's.
     s.open_session(Some("ses_1"), mcp("opencode")).unwrap();
-    assert_eq!(s.opened_by(meta).unwrap(), Some(SessionBy::Hook));
+    assert_eq!(opened_by(&s, meta), Some(SessionBy::Hook));
     // Ended, then reopened by an MCP server: the server's.
     s.close_session(claude, None).unwrap();
     s.open_session(Some("cc-1"), mcp("claude")).unwrap();
-    assert_eq!(s.opened_by(claude).unwrap(), Some(SessionBy::Mcp));
+    assert_eq!(opened_by(&s, claude), Some(SessionBy::Mcp));
     assert_eq!(s.newest_open_session(Some("claude")).unwrap(), None);
 }
 
@@ -746,12 +752,6 @@ fn a_handoff_rewritten_after_it_was_read_is_given_again() {
 /// (#223), and recording then takes it over.
 #[test]
 fn a_resume_brings_a_handoff_rewritten_after_the_start_again() {
-    use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
-    let resume = |s: &mut Store| {
-        s.context_resume(START_BUDGET, &DEFAULT_COUNTER)
-            .unwrap()
-            .text
-    };
     let mut s = store();
     start(&mut s, "a");
     let a = s.record_session("did A", "do A2").unwrap();
@@ -1220,7 +1220,7 @@ fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
                 "decisions",
                 "## Uploads are never retried\n\nThe client gives up.\n",
             );
-            let stopped = s.import_entries("decisions.md", &entries).is_err();
+            let stopped = s.import_entries("decisions.md", &entries, None).is_err();
             (s, stopped)
         },
     );
@@ -1384,22 +1384,6 @@ fn migrating_marks_every_handoff_but_the_latest_as_taken_over() {
 // ------------------------------------------------- the draft and automatic handoffs
 
 use nomd_core::draft::Activity;
-
-/// Closes work as the rules ask (#229): through in_progress, with a
-/// summary.
-fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
-    let i = s.get_item(id)?;
-    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
-        s.set_status(id, nomd_core::Status::InProgress, None)?;
-    }
-    s.finish_item(
-        id,
-        Some("done in a test"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-}
 
 fn files(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -1646,7 +1630,6 @@ fn ends_with_a_draft(s: &mut Store, external: &str, title: &str) -> i64 {
 /// and takes it over when it records its own; the next start leaves it out.
 #[test]
 fn a_model_rewrite_after_the_draft_was_given_is_the_same_version() {
-    use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
     let mut s = store();
     let n = ends_with_a_draft(&mut s, "claude-n", "x");
     let draft = s.get_session(n).unwrap().unwrap().summary.unwrap();
@@ -1656,11 +1639,8 @@ fn a_model_rewrite_after_the_draft_was_given_is_the_same_version() {
     assert!(s.take_summary_job(n).unwrap().is_some());
     assert!(s.set_model_handoff(n, "Started #1.", "Finish #1.").unwrap());
     assert!(s.handoff_given(n).unwrap(), "the version it got");
-    let resume = s
-        .context_resume(START_BUDGET, &DEFAULT_COUNTER)
-        .unwrap()
-        .text;
-    assert!(!resume.contains("Started #1."), "{resume}");
+    let again = resume(&mut s);
+    assert!(!again.contains("Started #1."), "{again}");
 
     s.record_session("did N1", "do N1b").unwrap();
     assert_eq!(s.get_session(n).unwrap().unwrap().taken_over_by, Some(n1));

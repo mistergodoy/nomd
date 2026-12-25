@@ -3,7 +3,7 @@ use nomd_core::Status;
 use nomd_core::topics::{NewTopic, NoJudge};
 
 use crate::web::i18n;
-use crate::web::tests::{get, store};
+use crate::web::tests::{get, pull, store};
 
 #[test]
 fn sessions_and_their_context_history() {
@@ -17,7 +17,7 @@ fn sessions_and_their_context_history() {
     s.context_prompt("look at #1", &[], 2000, &DEFAULT_COUNTER)
         .unwrap();
     s.set_status(1, Status::InProgress, None).unwrap();
-    s.record_pull(2, "MCP show", "").unwrap();
+    pull(&mut s, 2, "MCP show", "");
     s.connection()
         .execute(
             "UPDATE injections SET text = NULL WHERE origin = 'pulled'",
@@ -104,12 +104,10 @@ fn miss_badge_skips_a_subagents_pull() {
     let mut s = store();
     let sid = s.actor().session_id.unwrap();
     s.set_agent(Some("a1".into()));
-    s.record_pull(2, "MCP show", "#2 Use SQLite for state")
-        .unwrap();
-    s.record_pull(1, "MCP show", "#1 Write the parser").unwrap();
+    pull(&mut s, 2, "MCP show", "#2 Use SQLite for state");
+    pull(&mut s, 1, "MCP show", "#1 Write the parser");
     s.set_agent(None);
-    s.record_pull(2, "MCP show", "#2 Use SQLite for state")
-        .unwrap();
+    pull(&mut s, 2, "MCP show", "#2 Use SQLite for state");
 
     let b = get(&s, &format!("/session/{sid}")).body;
     assert!(
@@ -144,10 +142,8 @@ fn miss_badge_goes_on_the_change_not_a_later_title_line() {
     assert!(s.update_item(2, patch).unwrap());
     // A claim of another item lists #2 by its title; the agent then
     // pulls it whole.
-    s.record_pull(2, "MCP claim", "#2 Use SQLite for state")
-        .unwrap();
-    s.record_pull(2, "MCP show", "#2 Use SQLite for state")
-        .unwrap();
+    pull(&mut s, 2, "MCP claim", "#2 Use SQLite for state");
+    pull(&mut s, 2, "MCP show", "#2 Use SQLite for state");
     // Both in the second of the change: they read it (`seen_event`),
     // so they come after it, in the metrics too (#441).
     let c = s.connection();
@@ -186,8 +182,7 @@ fn miss_badge_goes_on_the_change_not_a_later_title_line() {
 fn miss_badge_goes_by_the_event_the_pull_read() {
     let mut s = store();
     let sid = s.actor().session_id.unwrap();
-    s.record_pull(2, "MCP show", "#2 Use SQLite for state")
-        .unwrap();
+    pull(&mut s, 2, "MCP show", "#2 Use SQLite for state");
     let patch = nomd_core::ItemPatch {
         priority: Some(1),
         ..nomd_core::ItemPatch::default()
@@ -247,7 +242,7 @@ fn session_log_has_calls_changes_and_context_in_order() {
     s.log_call(&mark, &hook).unwrap();
     // A show over MCP and what it gave.
     let mark = s.call_mark().unwrap();
-    s.record_pull(1, "MCP show", "#1 Write the parser").unwrap();
+    pull(&mut s, 1, "MCP show", "#1 Write the parser");
     let mut show = NewCall::new(CallVia::Mcp, "show");
     show.args = Some(r#"{"id":1}"#);
     show.answer = Some("#1 Write the parser");

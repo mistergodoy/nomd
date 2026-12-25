@@ -47,6 +47,13 @@ pub(super) fn store() -> Store {
     s
 }
 
+/// The conversation reads item `id` itself through `via` (`MCP show`), and
+/// gets `text`.
+pub(super) fn pull(s: &mut Store, id: i64, via: &str, text: &str) {
+    let mark = s.event_mark().unwrap();
+    s.record_pull(id, via, text, mark).unwrap();
+}
+
 pub(super) fn get(s: &Store, target: &str) -> Page {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     route(s, path, &Query::parse(query))
@@ -92,8 +99,8 @@ fn every_page_in_portuguese() {
         &nomd_core::context::DEFAULT_COUNTER,
     )
     .unwrap();
-    s.record_pull(2, "MCP show", "#2 decision").unwrap();
-    s.reset_context().unwrap();
+    pull(&mut s, 2, "MCP show", "#2 decision");
+    s.take_compaction("ext-2", "compaction-1").unwrap();
     s.context_start(2500, &nomd_core::context::DEFAULT_COUNTER)
         .unwrap();
     let sid = s.actor().session_id.unwrap();

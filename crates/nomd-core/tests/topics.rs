@@ -1,3 +1,6 @@
+mod common;
+
+use common::{add_tag, remove_tag};
 use nomd_core::topics::{IMPORTED, MAX_TOPICS, NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
 use nomd_core::{Actor, Error, ItemFilter, ItemPatch, Kind, NewItem, RefKind, Status, Store};
 
@@ -382,24 +385,24 @@ fn tags_are_topics_or_their_aliases() {
     let id = s.create_item(n).unwrap();
     assert_eq!(s.show(id).unwrap().tags, ["busca"], "alias stored as topic");
 
-    let m = refused(s.add_tag(id, "buscas-textuais"));
+    let m = refused(add_tag(&mut s, id, "buscas-textuais"));
     assert!(m.contains("not a topic") && m.contains("'busca'"), "{m}");
-    let m = refused(s.add_tag(id, "deploy"));
+    let m = refused(add_tag(&mut s, id, "deploy"));
     assert!(m.contains("list_topics"), "{m}");
 
     assert!(
-        !s.add_tag(id, "Buscas").unwrap(),
+        !add_tag(&mut s, id, "Buscas").unwrap(),
         "plural of busca: the same topic"
     );
-    s.add_tag(id, "hooks").unwrap();
-    s.add_tag(id, "imported").unwrap();
+    add_tag(&mut s, id, "hooks").unwrap();
+    add_tag(&mut s, id, "imported").unwrap();
     create(
         &mut s,
         topic("backup", "Cópias do banco antes de migrar e diárias"),
     )
     .unwrap();
-    assert!(refused(s.add_tag(id, "backup")).contains("one to 3"));
-    assert!(!s.add_tag(id, "pesquisa").unwrap(), "already there");
+    assert!(refused(add_tag(&mut s, id, "backup")).contains("one to 3"));
+    assert!(!add_tag(&mut s, id, "pesquisa").unwrap(), "already there");
 
     let found = s
         .list_items(&ItemFilter {
@@ -429,17 +432,20 @@ fn tags_come_off_by_name_alias_or_old_spelling() {
             [id],
         )
         .unwrap();
-    assert!(refused(s.add_tag(id, "imported")).contains("one to 3"));
+    assert!(refused(add_tag(&mut s, id, "imported")).contains("one to 3"));
 
     assert!(
-        s.remove_tag(id, "decisao").unwrap(),
+        remove_tag(&mut s, id, "decisao").unwrap(),
         "not a topic, still removable"
     );
-    assert!(s.remove_tag(id, "Pesquisa").unwrap(), "alias of busca");
-    assert!(!s.remove_tag(id, "busca").unwrap(), "already gone");
-    assert!(!s.remove_tag(id, "deploy").unwrap(), "never there");
+    assert!(
+        remove_tag(&mut s, id, "Pesquisa").unwrap(),
+        "alias of busca"
+    );
+    assert!(!remove_tag(&mut s, id, "busca").unwrap(), "already gone");
+    assert!(!remove_tag(&mut s, id, "deploy").unwrap(), "never there");
     assert_eq!(s.show(id).unwrap().tags, ["hooks"]);
-    assert!(s.add_tag(id, "imported").unwrap(), "room again");
+    assert!(add_tag(&mut s, id, "imported").unwrap(), "room again");
 
     let events = s.show(id).unwrap().events;
     let deleted = events
@@ -448,7 +454,7 @@ fn tags_come_off_by_name_alias_or_old_spelling() {
         .count();
     assert_eq!(deleted, 2, "each removal is an event");
     assert!(matches!(
-        s.remove_tag(999, "busca"),
+        remove_tag(&mut s, 999, "busca"),
         Err(Error::NotFound(999))
     ));
 }
@@ -582,7 +588,7 @@ fn merging_moves_the_items_and_keeps_the_name_as_alias() {
     assert_eq!(busca.aliases, ["indexacao", "pesquisa"]);
     assert!(!topics.iter().any(|t| t.name == "indexacao"));
     assert!(
-        !s.add_tag(one, "indexacao").unwrap(),
+        !add_tag(&mut s, one, "indexacao").unwrap(),
         "the old name finds busca, already there"
     );
 
@@ -631,7 +637,7 @@ fn merging_takes_the_aliases_along() {
     assert_eq!(hooks.aliases, ["busca", "pesquisa"]);
     assert_eq!(s.show(id).unwrap().tags, ["hooks"]);
     for name in ["busca", "pesquisa"] {
-        assert!(!s.add_tag(id, name).unwrap(), "{name} is hooks");
+        assert!(!add_tag(&mut s, id, name).unwrap(), "{name} is hooks");
     }
 }
 
@@ -1064,7 +1070,7 @@ fn aliases_are_removed_from_their_own_topic() {
     let id = s
         .create_item(NewItem::new(Kind::Task, "Ordenar os resultados"))
         .unwrap();
-    assert!(refused(s.add_tag(id, "pesquisa")).contains("not a topic"));
+    assert!(refused(add_tag(&mut s, id, "pesquisa")).contains("not a topic"));
 }
 
 /// #372: the topic past the limit is refused before the judge is asked, and

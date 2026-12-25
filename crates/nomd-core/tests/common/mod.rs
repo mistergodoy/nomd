@@ -1,12 +1,14 @@
 //! Shared by the integration tests of both crates (`nomd`'s take it by its
 //! path): processes and git reads out of the git configuration of the
-//! machine and of the git environment the tests were run with (#340).
-//! `tests/git_env.rs` requires every test to go through it.
+//! machine and of the git environment the tests were run with (#340), and
+//! what several ask of the store (`store.rs`). `tests/git_env.rs` requires
+//! every test to go through it for the processes.
 
 // Each test binary uses its own part of it.
 #![allow(dead_code, unused_imports, unused_macros)]
 
 mod git_env;
+mod store;
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Write as _};
@@ -14,6 +16,7 @@ use std::process::{Child, Command};
 
 pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::process;
+pub use store::{add_tag, compact, done, pull, remove_file, remove_tag, resume};
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
 /// slow checks itself (`NOMD_UPKEEP`, #706): no process outlives the test.

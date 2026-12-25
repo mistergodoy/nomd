@@ -533,13 +533,13 @@ pub fn import_md(
                     let mut check = |objective: &str, title: &str, body: Option<&str>| {
                         crate::similar::objective_check(j.as_ref(), objective, title, body)
                     };
-                    store.import_entries_checked(&source, &entries, Some(&mut check))?
+                    store.import_entries(&source, &entries, Some(&mut check))?
                 }
                 None => {
                     let mut ask = |objective: &str, title: &str, _: Option<&str>| {
                         Ok::<_, String>(Some(crate::similar::import_question(objective, title)))
                     };
-                    store.import_entries_checked(&source, &entries, Some(&mut ask))?
+                    store.import_entries(&source, &entries, Some(&mut ask))?
                 }
             };
             let brief = if r.brief { ", the brief" } else { "" };

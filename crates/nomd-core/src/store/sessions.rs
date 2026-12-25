@@ -165,13 +165,6 @@ pub(super) fn last_event(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
 }
 
-/// Advances the context epoch of session `?1`: its conversation lost what
-/// was injected ([`Store::reset_context`], [`Store::take_compaction`]).
-const RESET_CONTEXT: &str = "UPDATE sessions SET context_epoch = context_epoch + 1,
-        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-        context_reset_event = (SELECT COALESCE(MAX(id), 0) FROM events)
-  WHERE id = ?1";
-
 impl Store {
     /// A subagent of the actor's session finished: its claims go (#150),
     /// and the record of its tool calls (#336) and of its shell commands
@@ -433,18 +426,6 @@ impl Store {
         Ok((id, out))
     }
 
-    /// What opened session `id` ([`Opener`]); `None` when nothing did (a
-    /// handoff recorded apart) or there is no such session.
-    pub fn opened_by(&self, id: i64) -> Result<Option<SessionBy>> {
-        let by: Option<Option<SessionBy>> = self
-            .conn
-            .query_row("SELECT opened_by FROM sessions WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(by.flatten())
-    }
-
     /// Makes the session with `external_id` the actor's, without creating
     /// or reopening it. Returns its id, if it exists.
     pub fn attach_session(&mut self, external_id: &str) -> Result<Option<i64>> {
@@ -643,26 +624,18 @@ impl Store {
             .unwrap_or(0))
     }
 
-    /// The conversation lost what was injected (compaction): everything
-    /// relevant may be injected again. Telemetry, not an audited write.
-    pub fn reset_context(&mut self) -> Result<()> {
-        if let Some(id) = self.actor.session_id {
-            self.check_atomic()?;
-            self.conn.execute(RESET_CONTEXT, [id])?;
-        }
-        Ok(())
-    }
-
     /// Opens the new context window of Claude Code session `external_id`
     /// for the compaction `token` names (#449), once: in one transaction,
-    /// the token goes into `compactions` and the epoch advances (as
-    /// [`Store::reset_context`]), unless the token is already there. Any
+    /// the token goes into `compactions` and the epoch advances (the
+    /// conversation lost what was injected: everything relevant may be
+    /// injected again), unless the token is already there. Any
     /// number of processes may take the same compaction, at the same time
     /// or one after another: the epoch advances for the first only. One
     /// taken before is known without the write lock: a token, once in,
     /// never leaves. What it reads first decides the write: read with
     /// nothing stranded (`Store::check_atomic`, review of edfadf8), not
     /// a session or a token that the next write of the store undoes.
+    /// Telemetry, not an audited write.
     pub fn take_compaction(&mut self, external_id: &str, token: &str) -> Result<Compaction> {
         self.check_atomic()?;
         let Some(id) = session_named(&self.conn, external_id, false)? else {
@@ -685,7 +658,13 @@ impl Store {
             params![id, token],
         )? == 1;
         if new {
-            tx.execute(RESET_CONTEXT, [id])?;
+            tx.execute(
+                "UPDATE sessions SET context_epoch = context_epoch + 1,
+                        context_reset_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                        context_reset_event = (SELECT COALESCE(MAX(id), 0) FROM events)
+                  WHERE id = ?1",
+                [id],
+            )?;
         }
         tx.commit()?;
         Ok(if new {
@@ -720,28 +699,11 @@ impl Store {
 
     /// Telemetry: the agent pulled an item it was not necessarily given
     /// (a miss in [`crate::metrics`]). `via` is the tool or command that
-    /// read it (`MCP show`, `nomd show`). No-op without a session. The
-    /// mark is read once a transaction left stranded is undone
-    /// (`Store::check_atomic`, review of 55f359a): read before, it
-    /// counted events that the check then undid.
-    pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str) -> Result<()> {
-        if self.session_to_write()?.is_none() {
-            return Ok(());
-        }
-        let mark = self.event_mark()?;
-        self.record_pull_seen(item_id, via, text, mark)
-    }
-
-    /// [`Store::record_pull`] of a text read when `mark` was the last event
-    /// ([`Store::event_mark`], taken before the read): a change after it
-    /// is not in the text, even in the same second.
-    pub fn record_pull_seen(
-        &mut self,
-        item_id: i64,
-        via: &str,
-        text: &str,
-        mark: i64,
-    ) -> Result<()> {
+    /// read it (`MCP show`, `nomd show`), and `text` what it got, read when
+    /// `mark` was the last event ([`Store::event_mark`], taken before the
+    /// read): a change after it is not in the text, even in the same
+    /// second. No-op without a session.
+    pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.check_interrupt()?;
             self.check_atomic()?;

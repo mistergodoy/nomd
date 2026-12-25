@@ -1,22 +1,9 @@
+mod common;
+
+use common::{done, pull, remove_file};
 use nomd_core::{
     Actor, Error, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, db,
 };
-
-/// Closes work as the rules ask (#229): through in_progress, with a
-/// summary.
-fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
-    let i = s.get_item(id)?;
-    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
-        s.set_status(id, nomd_core::Status::InProgress, None)?;
-    }
-    s.finish_item(
-        id,
-        Some("done in a test"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-}
 
 fn actor(branch: &str) -> Actor {
     Actor {
@@ -747,13 +734,13 @@ fn file_references_come_off_with_an_event() {
     ];
     let id = s.create_item(n).unwrap();
 
-    assert!(s.remove_ref(id, RefKind::File, " docs/DESIGN.md ").unwrap());
+    assert!(remove_file(&mut s, id, " docs/DESIGN.md ").unwrap());
     assert!(
-        !s.remove_ref(id, RefKind::File, "docs/DESIGN.md").unwrap(),
+        !remove_file(&mut s, id, "docs/DESIGN.md").unwrap(),
         "already gone"
     );
     assert!(
-        !s.remove_ref(id, RefKind::File, "README.md").unwrap(),
+        !remove_file(&mut s, id, "README.md").unwrap(),
         "never there"
     );
     let d = s.show(id).unwrap();
@@ -770,7 +757,7 @@ fn file_references_come_off_with_an_event() {
         "one event, with the path"
     );
     assert!(matches!(
-        s.remove_ref(999, RefKind::File, "src/context.rs"),
+        remove_file(&mut s, 999, "src/context.rs"),
         Err(Error::NotFound(999))
     ));
 }
@@ -2009,7 +1996,8 @@ fn a_store_whose_caller_gave_up_writes_nothing_more() {
     assert!(matches!(s.check_interrupt(), Err(Error::Cancelled)));
     let after = s.create_item(NewItem::new(Kind::Task, "Written after"));
     assert!(matches!(after, Err(Error::Cancelled)), "{after:?}");
-    let pulled = s.record_pull(id, "MCP show", "#1 Written before");
+    let mark = s.event_mark().unwrap();
+    let pulled = s.record_pull(id, "MCP show", "#1 Written before", mark);
     assert!(matches!(pulled, Err(Error::Cancelled)), "{pulled:?}");
     let counter = nomd_core::context::DEFAULT_COUNTER;
     let text = s.record_text(
@@ -2031,7 +2019,7 @@ fn a_store_whose_caller_gave_up_writes_nothing_more() {
     s.set_interrupt(None);
     s.create_item(NewItem::new(Kind::Task, "Written again"))
         .unwrap();
-    s.record_pull(id, "MCP show", "#1 Written before").unwrap();
+    pull(&mut s, id, "MCP show", "#1 Written before");
 }
 
 /// Whether `other` takes the write lock now: it begins a write transaction

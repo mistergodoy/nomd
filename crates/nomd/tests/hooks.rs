@@ -5722,7 +5722,7 @@ fn stats_puts_each_number_under_its_name() {
     s.set_session(Some(1));
     s.set_agent(Some("agent-1".into()));
     for id in [4, 5] {
-        s.record_pull(id, "MCP show", "the item").unwrap();
+        common::pull(&mut s, id, "MCP show", "the item");
     }
     let st = s.session_stat(1).unwrap().unwrap();
     drop(s);

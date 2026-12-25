@@ -169,6 +169,7 @@ fn what_is_captured_is_masked() {
                     text: "Connect with postgres://app:hunter22@db/app".to_owned(),
                 },
             ],
+            None,
         )
         .unwrap();
     assert_eq!((report.items, report.rules), (1, 1));
@@ -331,6 +332,7 @@ fn a_word_in_place_of_the_password_is_kept() {
             done: false,
             parent: None,
         }],
+        None,
     )
     .unwrap();
     for want in [&body, url] {

@@ -318,22 +318,18 @@ impl Store {
     /// Context for the start of a session (SessionStart hook), within
     /// `START_CHARS` (Claude Code's measure).
     pub fn context_start(&mut self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
-        self.start_context(true, budget, START_CHARS, HookLimit::ClaudeCode, counter)
+        self.context_start_within(false, budget, START_CHARS, HookLimit::ClaudeCode, counter)
     }
 
-    /// Context for a session that starts again in the same epoch (a
-    /// resume): its conversation still has the first start, so only what
-    /// is recorded and new comes (rules, handoffs, items in progress), not
-    /// the guide, the brief, the open sessions or the to-do lines. Empty
-    /// when nothing is new.
-    pub fn context_resume(&mut self, budget: usize, counter: &dyn TokenCounter) -> Result<Context> {
-        self.start_context(false, budget, START_CHARS, HookLimit::ClaudeCode, counter)
-    }
-
-    /// [`Store::context_start`], or with `resume` [`Store::context_resume`],
-    /// within `chars` of `limit`'s measure instead of `START_CHARS`
-    /// characters: the start hook keeps room for its own notes (#244), and
-    /// measures as the harness that runs it does (#649).
+    /// [`Store::context_start`] within `chars` of `limit`'s measure instead
+    /// of `START_CHARS` characters: the start hook keeps room for its own
+    /// notes (#244), and measures as the harness that runs it does (#649).
+    ///
+    /// With `resume`, for a session that starts again in the same epoch:
+    /// its conversation still has the first start, so only what is recorded
+    /// and new comes (rules, handoffs, items in progress), not the guide,
+    /// the brief, the open sessions or the to-do lines. Empty when nothing
+    /// is new.
     pub fn context_start_within(
         &mut self,
         resume: bool,
@@ -342,20 +338,10 @@ impl Store {
         limit: HookLimit,
         counter: &dyn TokenCounter,
     ) -> Result<Context> {
-        self.start_context(!resume, budget, chars, limit, counter)
-    }
-
-    fn start_context(
-        &mut self,
-        full: bool,
-        budget: usize,
-        len_max: usize,
-        limit: HookLimit,
-        counter: &dyn TokenCounter,
-    ) -> Result<Context> {
         // What it reads decides what it records as given (review of
         // edfadf8): nothing stranded is read.
         self.check_atomic()?;
+        let full = !resume;
         let mark = self.event_mark()?;
         let preamble = if full { GUIDE } else { RESUME_PREAMBLE };
         let mut b = Builder::new(self, counter, "start", budget, mark, preamble)?;
@@ -377,8 +363,7 @@ impl Store {
         // given; the closing lines name it (the first `LEFT_OUT_IDS` of a
         // kind, then how many more) and where it is.
         b.budget = usize::MAX;
-        b.len_max =
-            len_max.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));
+        b.len_max = chars.saturating_sub(START_TAIL_CHARS + limit.len(&titles_cut_note(&all_cut)));
         let mut left = LeftOut {
             limit,
             ..LeftOut::default()
@@ -397,7 +382,7 @@ impl Store {
         // percent of it (#98), under the harness's limit less the room the
         // closing lines take.
         b.budget = budget.max(b.used + budget * START_TITLES_MIN_PERCENT / 100);
-        b.len_max = len_max.saturating_sub(left.room(&all_cut));
+        b.len_max = chars.saturating_sub(left.room(&all_cut));
         let cut = give_titles(&mut b, &titles);
 
         // Always said, past the budget, in the room kept for them:
@@ -405,7 +390,7 @@ impl Store {
         if let Some(note) = left.note(&cut) {
             b.section("left out");
             b.budget = usize::MAX;
-            b.len_max = len_max;
+            b.len_max = chars;
             b.push_text(&note, Piece::Note);
         }
         b.finish(full)

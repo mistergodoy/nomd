@@ -1,20 +1,7 @@
-use nomd_core::{Actor, ItemPatch, Kept, Kind, NewItem, Status, Store, search};
+mod common;
 
-/// Closes work as the rules ask (#229): through in_progress, with a
-/// summary.
-fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
-    let i = s.get_item(id)?;
-    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
-        s.set_status(id, nomd_core::Status::InProgress, None)?;
-    }
-    s.finish_item(
-        id,
-        Some("done in a test"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-}
+use common::done;
+use nomd_core::{Actor, ItemPatch, Kept, Kind, NewItem, Status, Store, search};
 
 fn store_with(items: &[(&str, Option<&str>)]) -> (Store, Vec<i64>) {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();

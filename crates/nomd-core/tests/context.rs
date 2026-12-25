@@ -1,26 +1,11 @@
 mod common;
 
+use common::{add_tag, compact, done, pull, remove_file, remove_tag, resume};
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, LEFT_OUT_IDS, PROMPT_BUDGET, RelevanceAsk,
     RelevanceJudge, START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
-
-/// Closes work as the rules ask (#229): through in_progress, with a
-/// summary.
-fn done(s: &mut Store, id: i64) -> nomd_core::Result<()> {
-    let i = s.get_item(id)?;
-    if i.kind.is_work() && i.status != nomd_core::Status::InProgress {
-        s.set_status(id, nomd_core::Status::InProgress, None)?;
-    }
-    s.finish_item(
-        id,
-        Some("done in a test"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-}
 
 fn store() -> Store {
     Store::open_in_memory(Actor {
@@ -143,11 +128,11 @@ fn start_brings_rules_handoff_and_work_in_progress_once() {
 
     // A resume in the same epoch: nothing is repeated, the title lines
     // included (the conversation still has them).
-    let again = s.context_resume(START_BUDGET, &DEFAULT_COUNTER).unwrap();
-    assert!(again.text.is_empty(), "{}", again.text);
+    let again = resume(&mut s);
+    assert!(again.is_empty(), "{again}");
 
     // After a compaction everything comes back.
-    s.reset_context().unwrap();
+    compact(&mut s);
     let after = s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     assert!(after.text.contains("Always answer"), "{}", after.text);
     assert!(after.text.contains("Hook installer"), "{}", after.text);
@@ -535,7 +520,7 @@ fn prompt_dedupes_until_the_item_changes_or_context_resets() {
     );
     assert_eq!(prompt(&mut s, &q), "");
 
-    s.reset_context().unwrap();
+    compact(&mut s);
     assert!(prompt(&mut s, &q).contains("Budget overflow"), "new epoch");
 }
 
@@ -570,7 +555,7 @@ fn what_the_session_created_is_not_given_back_to_it() {
     let other = item(&mut s, Kind::Note, "Pilot started on Sunday", None, &[]);
     let q = format!("#{other}");
     assert_eq!(prompt(&mut s, &q), "");
-    s.reset_context().unwrap();
+    compact(&mut s);
     assert!(
         prompt(&mut s, &q).contains("Pilot started"),
         "after compaction"
@@ -658,7 +643,7 @@ fn a_rule_the_session_wrote_is_not_given_back_to_it() {
 
     // Switched on by this session: it knows the rule as it is.
     s.set_rule_active(r, false).unwrap();
-    s.reset_context().unwrap();
+    compact(&mut s);
     s.set_rule_active(r, true).unwrap();
     s.connection()
         .execute(
@@ -673,7 +658,7 @@ fn a_rule_the_session_wrote_is_not_given_back_to_it() {
     );
 
     // A compaction after the write brings it back.
-    s.reset_context().unwrap();
+    compact(&mut s);
     let t = prompt(&mut s, "next step");
     assert!(t.contains("Commit without asking"), "after compaction: {t}");
 }
@@ -1367,7 +1352,7 @@ fn a_weak_entry_the_conversation_has_brings_no_blocker_or_parent() {
         // Created before the session: not by it.
         s.ensure_session().unwrap();
         let text = s.show_text(child, History::Hidden, false).unwrap();
-        s.record_pull(child, "MCP show", &text).unwrap();
+        pull(&mut s, child, "MCP show", &text);
         (s, parent, blocker, note)
     };
     let came = |s: &Store, id: i64| -> bool {
@@ -1651,7 +1636,7 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     s.start_session(Some("a")).unwrap();
     let show = |s: &mut Store, full: bool| {
         let text = s.show_text(id, History::Hidden, full).unwrap();
-        s.record_pull(id, "MCP show", &text).unwrap();
+        pull(s, id, "MCP show", &text);
         text
     };
 
@@ -1711,7 +1696,7 @@ fn an_item_the_conversation_has_comes_as_its_changes_until_a_compaction() {
     assert!(!p.contains("line one"), "{p}");
 
     // After a compaction the conversation lost it: whole again.
-    s.reset_context().unwrap();
+    compact(&mut s);
     let whole = show(&mut s, false);
     assert!(
         whole.contains("line one") && !whole.contains("changed since"),
@@ -1750,10 +1735,10 @@ fn a_rewritten_body_and_the_tags_and_files_come_as_changes() {
         Some("first old line\nsecond old line\nthird old line"),
         &["src/old.rs"],
     );
-    s.add_tag(id, "parser").unwrap();
+    add_tag(&mut s, id, "parser").unwrap();
     s.start_session(Some("a")).unwrap();
     let text = s.show_text(id, History::Hidden, false).unwrap();
-    s.record_pull(id, "MCP show", &text).unwrap();
+    pull(&mut s, id, "MCP show", &text);
     age_injections(&s);
 
     s.start_session(Some("b")).unwrap();
@@ -1766,12 +1751,12 @@ fn a_rewritten_body_and_the_tags_and_files_come_as_changes() {
         },
     )
     .unwrap();
-    s.add_tag(id, "cli").unwrap();
-    s.remove_tag(id, "parser").unwrap();
-    s.add_tag(id, "backup").unwrap();
-    s.remove_tag(id, "backup").unwrap();
+    add_tag(&mut s, id, "cli").unwrap();
+    remove_tag(&mut s, id, "parser").unwrap();
+    add_tag(&mut s, id, "backup").unwrap();
+    remove_tag(&mut s, id, "backup").unwrap();
     s.add_ref(id, RefKind::File, "src/new.rs").unwrap();
-    s.remove_ref(id, RefKind::File, "src/old.rs").unwrap();
+    remove_file(&mut s, id, "src/old.rs").unwrap();
 
     s.start_session(Some("a")).unwrap();
     let changes = s.show_text(id, History::Hidden, false).unwrap();
@@ -1800,7 +1785,7 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     let show = |s: &mut Store| {
         let mark = s.event_mark().unwrap();
         let text = s.show_text(id, History::Hidden, false).unwrap();
-        s.record_pull_seen(id, "MCP show", &text, mark).unwrap();
+        s.record_pull(id, "MCP show", &text, mark).unwrap();
         text
     };
     assert!(show(&mut s).contains("body"));
@@ -1823,7 +1808,7 @@ fn a_change_in_the_same_second_as_the_delivery_is_not_lost() {
     // Written before a compaction in the same second: it comes back;
     // written after it: the conversation has it.
     let before = item(&mut s, Kind::Note, "Written before", None, &[]);
-    s.reset_context().unwrap();
+    compact(&mut s);
     let after = item(&mut s, Kind::Note, "Written after", None, &[]);
     let p = prompt(&mut s, &format!("about #{before} and #{after}"));
     assert!(p.contains("Written before"), "{p}");
@@ -1870,7 +1855,7 @@ fn the_compaction_gets_the_current_state_of_what_the_conversation_has() {
         "nothing given yet"
     );
     let text = s.show_text(id, History::Hidden, false).unwrap();
-    s.record_pull(id, "MCP show", &text).unwrap();
+    pull(&mut s, id, "MCP show", &text);
     s.start_session(Some("b")).unwrap();
     done(&mut s, id).unwrap();
     s.start_session(Some("a")).unwrap();
@@ -1892,7 +1877,7 @@ fn the_compaction_gets_the_current_state_of_what_the_conversation_has() {
         "{c}"
     );
 
-    s.reset_context().unwrap();
+    compact(&mut s);
     assert!(s.compact_instructions().unwrap().is_none());
 }
 
@@ -2089,7 +2074,7 @@ fn a_brief_the_start_left_out_is_not_given() {
     assert!(t.contains("- the project brief: call todo for it"), "{t}");
     assert!(!s.brief_given().unwrap());
     // After a compaction the start has its room again.
-    s.reset_context().unwrap();
+    compact(&mut s);
     s.context_start(START_BUDGET, &DEFAULT_COUNTER).unwrap();
     assert!(s.brief_given().unwrap());
 }
@@ -2159,7 +2144,7 @@ fn the_notice_of_a_missed_start_counts_once_written_and_for_starts_before_it() {
     s.missed_start_written().unwrap();
     assert!(s.missed_start_told().unwrap());
 
-    s.reset_context().unwrap();
+    compact(&mut s);
     assert!(!s.missed_start_told().unwrap());
     assert!(!s.missed_start_since(began).unwrap());
     tell(&mut s);
@@ -2385,7 +2370,7 @@ fn a_rule_comes_with_its_words_and_its_commands() {
         )
         .unwrap();
     assert!(signals.contains("trigger"), "{signals}");
-    s.reset_context().unwrap();
+    compact(&mut s);
 
     // Commands: once per conversation.
     let command = |s: &mut Store, c: &str| {
@@ -2412,7 +2397,7 @@ fn a_rule_comes_with_its_words_and_its_commands() {
         "the conversation has it"
     );
     // A new context epoch (a compaction) brings it again.
-    s.reset_context().unwrap();
+    compact(&mut s);
     assert!(command(&mut s, "GH_TOKEN=\"x y\" gh release create v0.4.0").contains("Release notes"));
 }
 

@@ -115,7 +115,7 @@ impl Nomd {
         hint: Piece,
     ) -> nomd_core::Result<String> {
         let related = Self::related(s, read, "MCP start").text();
-        s.record_pull_seen(id, "MCP start", text, mark)?;
+        s.record_pull(id, "MCP start", text, mark)?;
         let line = match hint {
             Piece::HintReview => nomd_core::context::HINT_REVIEW,
             _ => nomd_core::context::HINT_DONE,

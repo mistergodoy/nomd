@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::items::clean_opt;
 use super::project::{base_branch_of, project_text};
@@ -377,21 +377,6 @@ impl Store {
         }
         let by = self.actor.session_id;
         self.write(|w| w.take_over(id, by))
-    }
-
-    /// Most recent session that left a summary (the latest handoff).
-    pub fn last_handoff(&self) -> Result<Option<Session>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE summary IS NOT NULL
-                     ORDER BY id DESC LIMIT 1"
-                ),
-                [],
-                session_from_row,
-            )
-            .optional()?)
     }
 
     /// Sessions that left a summary (the handoffs), newest first.

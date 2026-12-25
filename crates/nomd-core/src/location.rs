@@ -19,10 +19,10 @@
 //!
 //! Every place a database may be, on the way up from a folder, comes in
 //! one list, in the order they take precedence ([`places`]): what
-//! [`find`] gives (with git), what [`find_without_git`] gives (from the
-//! `.git` entries) and the session's database the hooks and the agent's
-//! nomd look for above are all read from it, so they cannot take them in
-//! different orders (#455). A database on the way that cannot be read,
+//! [`find`] gives (with git), what the hooks before every tool call find
+//! (from the `.git` entries) and the session's database the hooks and the
+//! agent's nomd look for above are all read from it, so they cannot take
+//! them in different orders (#455). A database on the way that cannot be read,
 //! which may be the session's, stops the search with an error instead of
 //! passing it on to another (`db::knows_session`); so does a place that
 //! cannot be read, where nomd cannot tell whether there is one
@@ -80,9 +80,8 @@ pub(crate) fn in_repository(dir: &Path) -> bool {
 /// that folder's memory and get its context; it asks for `nomd init`.
 /// The repository is the one git says `cwd` is in; when git does not
 /// answer (not installed, a `.git` it cannot read), the one the `.git`
-/// entries say, as [`find_without_git`] reads them. A place before the
-/// database that cannot be read is an error (`unreadable`): the first of
-/// `cwd`'s own [`places`].
+/// entries say. A place before the database that cannot be read is an
+/// error (`unreadable`): the first of `cwd`'s own [`places`].
 pub fn find(cwd: &Path) -> io::Result<Option<PathBuf>> {
     places(cwd, git::info(cwd).as_ref(), Reach::Own).nearest()
 }
@@ -110,26 +109,6 @@ pub fn root_outside_git(dir: &Path, found: Option<&Path>) -> PathBuf {
         .to_owned()
 }
 
-/// The database [`find`] would find, read from the `.git` entries on the
-/// way up instead of asking git (#202): a hook that runs before every
-/// shell command cannot pay for a git process (about 40 ms on Windows).
-/// A `.git` folder is the common dir when git takes it for a
-/// repository's, and otherwise a plain folder, as for git; a `.git` file
-/// (a worktree, a submodule) points at the git dir, whose `commondir`
-/// file, if any, points at the common one. A `.nomd` below the root of the
-/// repository (a project copied into it, a folder initialized before it
-/// went in) is the database only when the repository has none in git, as
-/// in [`find`] (#299): one that cannot be read below the root does not
-/// matter when there is one in git (#455). `None` when that does not lead
-/// to a database: the caller falls back to [`find`]. A place before the
-/// database that cannot be read is an error (`unreadable`). Git's
-/// environment counts as it does in [`find`]: where it says the repository
-/// is with no `.git` entry to read it from, git is asked
-/// ([`git_set_by_env`]).
-pub fn find_without_git(cwd: &Path) -> io::Result<Option<PathBuf>> {
-    places(cwd, git_set_by_env(cwd).as_ref(), Reach::Own).nearest()
-}
-
 /// The variables of git's environment that set the repository git finds
 /// from a folder, or the common dir it gives, where its `.git` entries do
 /// not say: `GIT_DIR` (git looks for none, the repository is that one),
@@ -141,9 +120,10 @@ pub const SET_BY_ENV: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
 
 /// What git says about `cwd` ([`git::info`]) when its environment sets the
 /// repository there ([`SET_BY_ENV`]), so that what reads the `.git`
-/// entries instead of starting git (the hooks before every tool call,
-/// #202) takes the repository [`find`] takes (#455); `None`, without
-/// starting git, when it does not, or when git does not answer.
+/// entries instead of starting git takes the repository [`find`] takes
+/// (#455): the hooks before every tool call, which cannot pay for a git
+/// process (about 40 ms on Windows, #202). `None`, without starting git,
+/// when it does not, or when git does not answer.
 pub fn git_set_by_env(cwd: &Path) -> Option<GitInfo> {
     SET_BY_ENV
         .iter()

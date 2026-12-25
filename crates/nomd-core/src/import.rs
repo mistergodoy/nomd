@@ -73,7 +73,7 @@
 //!
 //! While the project has an objective, a decision goes through the check
 //! the caller gives before it is written (#668: one that diverges from it
-//! is the owner's to settle; [`Store::import_entries_checked`]): `nomd
+//! is the owner's to settle; [`Store::import_entries`]): `nomd
 //! import-md` gives its judge's, which reads it against the objective, or,
 //! with no judge, one that reads nothing and puts every decision to the
 //! owner, who reads it after (the owner's answer of 20/12/2026). One the
@@ -1081,15 +1081,8 @@ impl Store {
     }
 
     /// Writes the entries of one file. `source` is recorded as a file
-    /// reference of each item. With nothing to check a decision against
-    /// the project objective, one while there is an objective stops the
-    /// import ([`Store::import_entries_checked`]).
-    pub fn import_entries(&mut self, source: &str, entries: &[Entry]) -> Result<ImportReport> {
-        self.import_entries_checked(source, entries, None)
-    }
-
-    /// [`Store::import_entries`], each decision, while the project has an
-    /// objective, put through `check` before it is written (#668: one that
+    /// reference of each item. While the project has an objective, each
+    /// decision is put through `check` before it is written (#668: one that
     /// diverges from it is the owner's to settle): a judge reading it
     /// against the objective, or one that reads nothing and asks the owner
     /// about every decision.
@@ -1097,7 +1090,7 @@ impl Store {
     /// or an objective that changes while one runs, stops the import there,
     /// an error: what came before stays, and importing the file again goes
     /// on from it.
-    pub fn import_entries_checked(
+    pub fn import_entries(
         &mut self,
         source: &str,
         entries: &[Entry],
@@ -1411,9 +1404,13 @@ mod tests {
 
         let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
         let entries = parse(FileClass::Brief, "projectbrief", md);
-        assert!(s.import_entries("projectbrief.md", &entries).unwrap().brief);
+        assert!(
+            s.import_entries("projectbrief.md", &entries, None)
+                .unwrap()
+                .brief
+        );
         // Imported again, or over a brief already written: kept as it is.
-        let again = s.import_entries("projectbrief.md", &entries).unwrap();
+        let again = s.import_entries("projectbrief.md", &entries, None).unwrap();
         assert!(!again.brief);
         assert_eq!(
             s.brief().unwrap().as_deref(),
@@ -1524,7 +1521,7 @@ mod tests {
         let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
         let todo = "- [ ] Parser\n  - [ ] Testes\n- [ ] Docs\n  - [ ] Testes\n    - [ ] Exemplos\n";
         let e = parse(FileClass::List(Kind::Task), "TODO", todo);
-        let r = s.import_entries("TODO.md", &e).unwrap();
+        let r = s.import_entries("TODO.md", &e, None).unwrap();
         assert_eq!((r.items, r.skipped), (5, 0), "{r:?}");
         let got = items(&s);
         let parents: Vec<(&str, Option<i64>)> =
@@ -1544,11 +1541,11 @@ mod tests {
         // them apart: two notes, each with its text.
         let notes = "## Banco\n\nUsa WAL.\n\n## Banco\n\nCheckpoint a cada 1000 páginas.\n";
         let e = parse(FileClass::Sections(Kind::Note), "MEMORY", notes);
-        let r = s.import_entries("MEMORY.md", &e).unwrap();
+        let r = s.import_entries("MEMORY.md", &e, None).unwrap();
         assert_eq!((r.items, r.skipped), (2, 0), "{r:?}");
 
         let e = parse(FileClass::Sections(Kind::Decision), "decisions", ADRS);
-        let r = s.import_entries("decisions.md", &e).unwrap();
+        let r = s.import_entries("decisions.md", &e, None).unwrap();
         assert_eq!((r.items, r.skipped), (7, 0), "{r:?}");
         let bodies: Vec<String> = items(&s).into_iter().filter_map(|i| i.2).collect();
         for text in ["Checkpoint a cada", "Search speed", "Triggers keep it"] {
@@ -1564,7 +1561,7 @@ mod tests {
         let todo = "- [ ] Docs\n  - [ ] Testes\n    - [ ] Exemplos\n    - [ ] Integração\n\
                     - [ ] Parser\n  - [ ] Testes\n";
         let e = parse(FileClass::List(Kind::Task), "TODO", todo);
-        let r = s.import_entries("TODO.md", &e).unwrap();
+        let r = s.import_entries("TODO.md", &e, None).unwrap();
         assert_eq!((r.items, r.skipped), (1, 5), "{r:?}");
         let new = items(&s).pop().unwrap();
         assert_eq!((new.1.as_str(), new.3), ("Integração", Some(4)));
@@ -1573,7 +1570,7 @@ mod tests {
             ("decisions.md", "decisions", ADRS, Kind::Decision),
         ] {
             let e = parse(FileClass::Sections(kind), stem, text);
-            let r = s.import_entries(file, &e).unwrap();
+            let r = s.import_entries(file, &e, None).unwrap();
             assert_eq!(r.items, 0, "{file}: {r:?}");
             assert_eq!(r.skipped, e.len(), "{file}: {r:?}");
         }
@@ -1594,7 +1591,7 @@ mod tests {
         let tasks = |text: &str| parse(FileClass::List(Kind::Task), "TODO", text);
         let todo =
             "- [x] Alpha done\n- [x] Beta done\n- [ ] Gamma open\n- [x] Parser\n  - [ ] AST\n";
-        let r = s.import_entries("TODO.md", &tasks(todo)).unwrap();
+        let r = s.import_entries("TODO.md", &tasks(todo), None).unwrap();
         assert_eq!((r.items, r.closed), (5, 2), "{r:?}");
         assert_eq!(
             r.left_open,
@@ -1607,13 +1604,13 @@ mod tests {
         assert_eq!(statuses(&s), [Done, Done, Open, Open, Open]);
 
         // Nothing new in the file: nothing more closes, the same is told.
-        let r = s.import_entries("TODO.md", &tasks(todo)).unwrap();
+        let r = s.import_entries("TODO.md", &tasks(todo), None).unwrap();
         assert_eq!((r.items, r.skipped, r.closed), (0, 5, 0), "{r:?}");
         assert_eq!(r.left_open.len(), 1, "{r:?}");
 
         // The subtask checked: it closes, then the parent over it.
         let todo = todo.replace("  - [ ] AST", "  - [x] AST");
-        let r = s.import_entries("TODO.md", &tasks(&todo)).unwrap();
+        let r = s.import_entries("TODO.md", &tasks(&todo), None).unwrap();
         assert_eq!((r.items, r.skipped, r.closed), (0, 5, 2), "{r:?}");
         assert!(r.left_open.is_empty(), "{r:?}");
         assert_eq!(statuses(&s), [Done, Done, Open, Done, Done]);
@@ -1622,14 +1619,14 @@ mod tests {
         s.set_status(1, Open, None).unwrap();
         s.set_status(3, InProgress, None).unwrap();
         let todo = todo.replace("[ ] Gamma", "[x] Gamma");
-        let r = s.import_entries("TODO.md", &tasks(&todo)).unwrap();
+        let r = s.import_entries("TODO.md", &tasks(&todo), None).unwrap();
         assert_eq!((r.items, r.skipped, r.closed), (0, 5, 0), "{r:?}");
         assert_eq!(statuses(&s), [Open, Done, InProgress, Done, Done]);
 
         // The same title checked in another file is not that file's item:
         // it is one of its own, closed (#478).
         let r = s
-            .import_entries("BACKLOG.md", &tasks("- [x] Alpha done\n"))
+            .import_entries("BACKLOG.md", &tasks("- [x] Alpha done\n"), None)
             .unwrap();
         assert_eq!((r.items, r.skipped, r.closed), (1, 0, 1), "{r:?}");
         assert_eq!((status(&s, 1), status(&s, 6)), (Open, Done));
@@ -1669,7 +1666,7 @@ mod tests {
             Ok(Some(ask))
         };
         let err = s
-            .import_entries_checked("decisions.md", &entries, Some(&mut failing))
+            .import_entries("decisions.md", &entries, Some(&mut failing))
             .unwrap_err()
             .to_string();
         assert!(
@@ -1701,7 +1698,7 @@ mod tests {
         // The check runs: the rest comes in, nothing closes twice.
         let mut agreeing = |_: &str, _: &str, _: Option<&str>| Ok(None);
         let r = s
-            .import_entries_checked("decisions.md", &entries, Some(&mut agreeing))
+            .import_entries("decisions.md", &entries, Some(&mut agreeing))
             .unwrap();
         assert_eq!((r.items, r.skipped, r.closed), (1, 3, 0), "{r:?}");
         assert!(r.asked.is_empty(), "{r:?}");
@@ -1719,7 +1716,7 @@ mod tests {
         let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
         s.set_objective("A local memory for any harness.").unwrap();
         let err = s
-            .import_entries("decisions.md", &entries)
+            .import_entries("decisions.md", &entries, None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1732,7 +1729,7 @@ mod tests {
         assert_eq!(s.get_item(1).unwrap().status, Status::Done);
         assert!(s.get_item(2).is_err(), "the decision came in unchecked");
         let mut none = Store::open_in_memory(crate::Actor::default()).unwrap();
-        let r = none.import_entries("decisions.md", &entries).unwrap();
+        let r = none.import_entries("decisions.md", &entries, None).unwrap();
         assert_eq!((r.items, r.closed), (2, 1), "{r:?}");
     }
 
@@ -1821,7 +1818,7 @@ mod tests {
             Err::<Option<AskOwner<'static>>, String>("down".to_owned())
         };
         let err = s
-            .import_entries_checked("decisions.md", &entries, Some(&mut failing))
+            .import_entries("decisions.md", &entries, Some(&mut failing))
             .unwrap_err()
             .to_string();
         assert!(!err.contains("Before it"), "{err}");
@@ -1847,7 +1844,7 @@ mod tests {
         };
         let mut import = |s: &mut Store, md: &str| {
             let entries = parse(FileClass::Sections(Kind::Decision), "decisions", md);
-            s.import_entries_checked("decisions.md", &entries, Some(&mut failing))
+            s.import_entries("decisions.md", &entries, Some(&mut failing))
                 .unwrap_err()
                 .to_string()
         };
@@ -1865,10 +1862,10 @@ mod tests {
         // The same in an import that goes to its end.
         let todo = "- [ ] Test it\n- [ ] Ship it\n";
         let tasks = |md: &str| parse(FileClass::List(Kind::Task), "TODO", md);
-        s.import_entries("TODO.md", &tasks(todo)).unwrap();
+        s.import_entries("TODO.md", &tasks(todo), None).unwrap();
         s.link(3, LinkKind::Blocks, 4).unwrap();
         let r = s
-            .import_entries("TODO.md", &tasks(&todo.replace("[ ]", "[x]")))
+            .import_entries("TODO.md", &tasks(&todo.replace("[ ]", "[x]")), None)
             .unwrap();
         assert_eq!(r.closed, 2, "{r:?}");
         assert!(r.left_open.is_empty(), "{r:?}");
@@ -1929,7 +1926,7 @@ mod tests {
         }
         let mut s = Store::open_in_memory(crate::Actor::default()).unwrap();
         for want in [(2, 0), (0, 2)] {
-            let r = s.import_entries("doc/adr/0001.md", &e).unwrap();
+            let r = s.import_entries("doc/adr/0001.md", &e, None).unwrap();
             assert_eq!((r.items, r.skipped), want);
         }
 
@@ -1973,7 +1970,7 @@ mod tests {
         ];
         let import = |s: &mut Store, (source, stem, md): (&str, &str, &str)| {
             let e = parse(FileClass::Sections(Kind::Decision), stem, md);
-            s.import_entries(source, &e).unwrap()
+            s.import_entries(source, &e, None).unwrap()
         };
         for (file, want) in files.into_iter().zip([4, 4, 1]) {
             let r = import(&mut s, file);
@@ -2452,7 +2449,7 @@ mod tests {
         // One that fits is a pending handoff.
         let md = "Fiz o parser.\n\n## Next steps\n\nEscrever testes.\n";
         let e = parse(FileClass::Handoff, "HANDOFF", md);
-        let r = s.import_entries("HANDOFF.md", &e).unwrap();
+        let r = s.import_entries("HANDOFF.md", &e, None).unwrap();
         assert_eq!((r.handoffs, r.items, r.as_notes.len()), (1, 0, 0), "{r:?}");
         assert_eq!(s.pending_handoffs().unwrap().len(), 1);
 
@@ -2463,7 +2460,7 @@ mod tests {
             format!("# Progress\n\n{long}\n\n## Next steps\n\nGo on.\n\n- [ ] Write the docs\n");
         let e = parse(FileClass::Handoff, "progress", &md);
         let before = sessions(&s);
-        let r = s.import_entries("docs/progress.md", &e).unwrap();
+        let r = s.import_entries("docs/progress.md", &e, None).unwrap();
         assert_eq!((r.handoffs, r.items), (0, 2), "{r:?}");
         assert_eq!(r.as_notes.len(), 1, "{r:?}");
         assert_eq!(r.as_notes[0].what, "handoff");
@@ -2478,7 +2475,7 @@ mod tests {
             body.contains(long.trim()) && body.ends_with("Go on."),
             "{body}"
         );
-        let again = s.import_entries("docs/progress.md", &e).unwrap();
+        let again = s.import_entries("docs/progress.md", &e, None).unwrap();
         assert_eq!(
             (
                 again.items,
@@ -2498,7 +2495,9 @@ mod tests {
         let md = "The project is a tracker for agents. ".repeat(50);
         let e = parse(FileClass::Brief, "projectbrief", &md);
         assert!(matches!(&e[..], [Entry::Brief { .. }]), "{e:?}");
-        let r = s.import_entries("memory-bank/projectbrief.md", &e).unwrap();
+        let r = s
+            .import_entries("memory-bank/projectbrief.md", &e, None)
+            .unwrap();
         assert!(!r.brief, "{r:?}");
         assert_eq!(r.as_notes.len(), 1, "{r:?}");
         assert_eq!(r.as_notes[0].what, "brief");
@@ -2506,7 +2505,9 @@ mod tests {
         let note = s.get_item(r.as_notes[0].id).unwrap();
         assert_eq!(note.title, "projectbrief");
         assert_eq!(note.body.as_deref(), Some(md.trim()));
-        let again = s.import_entries("memory-bank/projectbrief.md", &e).unwrap();
+        let again = s
+            .import_entries("memory-bank/projectbrief.md", &e, None)
+            .unwrap();
         assert_eq!((again.items, again.skipped, again.brief), (0, 1, false));
     }
 
@@ -2531,7 +2532,9 @@ mod tests {
             "notes\nfrom the team",
             "Some text.\n",
         );
-        let r = s.import_entries("notes\nfrom the team.md", &e).unwrap();
+        let r = s
+            .import_entries("notes\nfrom the team.md", &e, None)
+            .unwrap();
         assert_eq!(r.items, 1);
         let i = s.list_items(&Default::default()).unwrap();
         assert_eq!(i[0].title, "notes from the team");

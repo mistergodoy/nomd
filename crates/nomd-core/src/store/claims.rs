@@ -344,7 +344,7 @@ pub fn conversation_holder(session_id: i64, agent: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::NewItem;
+    use crate::model::{ItemPatch, NewItem};
 
     /// Another session starts, and takes the topic off the first item,
     /// between one session's read of the to-do list and its claim of the
@@ -412,7 +412,11 @@ mod tests {
                             "{:?}",
                             other.start_next("session-2", &topic, false, false)
                         ));
-                        log.push(format!("{:?}", other.remove_tag(first, "parser")));
+                        let untag = ItemPatch {
+                            remove_tags: topic.clone(),
+                            ..ItemPatch::default()
+                        };
+                        log.push(format!("{:?}", other.update_item(first, untag)));
                     }
                     read |= sql.contains("FROM tags ORDER BY item_id, name");
                 }),
