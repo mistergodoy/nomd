@@ -205,7 +205,7 @@ pub use notes::subagent_guide;
 pub(crate) use notes::{attention, maintenance};
 pub(crate) use outcome::NoDatabase;
 pub use place::DB_WAIT;
-pub(crate) use place::{Place, locate, real_path, same_file};
+pub(crate) use place::{Place, beside, locate, real_path, same_file};
 pub(crate) use starts::{START_TAIL, START_WAIT, gate};
 
 use compactions::{mark_compaction, mark_compactions};

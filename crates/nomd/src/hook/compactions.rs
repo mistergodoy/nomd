@@ -6,21 +6,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use nomd_core::Store;
 
-use super::place::{candidates, real_path};
+use super::place::{beside, candidates};
 
 /// Where compactions wait to open their context window (#449): next to
 /// the database, as `files/` and `backups/`, in a folder of each database
 /// file ([`marks_dir`]).
 pub(super) const COMPACTIONS_DIR: &str = "compactions";
 
-/// The folder of the compaction marks of the database at `db`:
-/// `compactions/<its file name>` beside it, so that two databases in one
-/// folder never take each other's (the name is one the folder already
-/// holds). By its own path ([`real_path`]): a hook given a link to the
-/// database marks where the server given the database takes.
+/// The folder of the compaction marks of the database at `db` ([`beside`]): a
+/// hook given a link to the database marks where the server given the database
+/// takes.
 pub(super) fn marks_dir(db: &Path) -> Option<PathBuf> {
-    let db = real_path(db);
-    Some(db.parent()?.join(COMPACTIONS_DIR).join(db.file_name()?))
+    beside(db, COMPACTIONS_DIR)
 }
 
 /// A compaction waiting in [`marks_dir`] to open its context window: an

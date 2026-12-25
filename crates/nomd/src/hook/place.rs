@@ -223,6 +223,15 @@ pub(crate) fn real_path(db: &Path) -> PathBuf {
         .unwrap_or_else(|_| db.to_owned())
 }
 
+/// Where nomd keeps something of the database at `db` beside it: in `folder`,
+/// next to `files/` and `backups/`, a folder named as the database's file, so
+/// that two databases in one folder never take each other's (the name is one
+/// the folder already holds). By its own path ([`real_path`]).
+pub(crate) fn beside(db: &Path, folder: &str) -> Option<PathBuf> {
+    let db = real_path(db);
+    Some(db.parent()?.join(folder).join(db.file_name()?))
+}
+
 /// Every database a hook of a Claude Code session run in `cwd` may work
 /// in, found without opening any and without git (#449), unless git's
 /// environment sets the repository where the `.git` entries do not say

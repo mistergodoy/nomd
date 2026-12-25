@@ -66,14 +66,12 @@ pub(crate) struct Owner {
 impl Owners {
     /// The owners of the sessions of the database at `db` (a relative
     /// path is the process's folder's), by the database's own path
-    /// (`hook::real_path`): two servers given two paths to one database
+    /// (`hook::beside`): two servers given two paths to one database
     /// (`--db` a link to it) keep one list, not one each, where the one
     /// would end the session under the other.
     pub(crate) fn of(db: &Path) -> Option<Self> {
-        let db = crate::hook::real_path(db);
-        Some(Self {
-            dir: db.parent()?.join(OWNERS_DIR).join(db.file_name()?),
-        })
+        let dir = crate::hook::beside(db, OWNERS_DIR)?;
+        Some(Self { dir })
     }
 
     /// The folder where they are kept.
