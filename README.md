@@ -1422,7 +1422,7 @@ The main ones:
   | total | ~107,500 | ~41,400 |
 
   So the comparison above does not describe these sessions: by the estimate, 5
-  of the 20 passed 18,700 tokens with the start and the messages alone, and 15
+  of the 20 passed 18,700 tokens with the start and the messages alone, and 13
   did with what the agent opened. The markdown side was not measured again,
   and it would have grown too: 109 open decisions and 213 open notes on
   25/12/2026, against the 33 and 6 above. Long sessions pull the mean up: the
@@ -1494,7 +1494,8 @@ The main ones:
   item the user cited by number was the best signal: 24 of 45 changed, 36%
   noise. A text match had 87% noise (199 of 230) and a file changed in git
   91% (71 of 78). Of the 52 items the relevance judge kept, 42 were noise
-  (81%), far from what the answer key above shows, and so were all 12 that
+  (81%) by this measure (the answer key above counts something else, whether
+  an item was needed), and so were all 12 that
   went in unfiltered when it failed (on 6 of the 187 messages).
 
   Limits of these rates: noise means "not touched", so a decision the agent

@@ -1453,7 +1453,7 @@ módulo. As principais:
   | total | ~107.500 | ~41.400 |
 
   Ou seja, a comparação acima não descreve estas sessões: pela estimativa, 5
-  das 20 passaram de 18.700 tokens só com o início e as mensagens, e 15
+  das 20 passaram de 18.700 tokens só com o início e as mensagens, e 13
   passaram contando o que o agente abriu. O lado do markdown não foi medido de
   novo, e também teria crescido: 109 decisões e 213 notas abertas em
   25/12/2026, contra as 33 e 6 acima. As sessões longas puxam a média para
@@ -1526,8 +1526,9 @@ módulo. As principais:
   melhor sinal foi o item que o usuário citou pelo número: 24 de 45
   alterados, 36% de ruído. O que veio por busca de texto teve 87% de ruído
   (199 de 230), e por arquivo alterado no git, 91% (71 de 78). Dos 52 itens
-  que o juiz de relevância manteve, 42 foram ruído (81%), longe do que o
-  gabarito acima mostra, e também todos os 12 que entraram sem filtro quando
+  que o juiz de relevância manteve, 42 foram ruído (81%) por esta medida (o gabarito acima conta outra coisa,
+  se o item era
+  necessário), e também todos os 12 que entraram sem filtro quando
   ele falhou (em 6 das 187 mensagens).
 
   Limites destas taxas: ruído quer dizer "não tocado", então uma decisão que
