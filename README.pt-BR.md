@@ -44,9 +44,9 @@ esse banco. Funciona melhor com o **Jev, da TypeSafe AI**, como juiz de
 relevância (veja [O juiz de relevância: Jev](#o-juiz-de-relevância-jev)): sem
 chave, a seleção é só mecânica.
 
-> Estado: inicial (0.3). Construído e usado no próprio repositório. Os números
-> abaixo são o que foi medido até agora; o piloto de um mês que ajusta os
-> pesos do contexto ainda está em andamento.
+> Estado: inicial (0.4). Construído e usado no próprio repositório. O piloto
+> nele terminou em 25/12/2026, e o agente não tocou na maioria dos itens que o
+> nomd entregou: as taxas estão em [Números até agora](#números-até-agora).
 
 > [!TIP]
 > **Já usa `CLAUDE.md`, `TODO.md` e outros arquivos markdown?**
@@ -1440,7 +1440,29 @@ módulo. As principais:
   tokens** para carregar no início de toda sessão, crescendo a cada decisão.
   O nomd injetou **~4.100 tokens por sessão** nas suas 13 primeiras sessões,
   início e todas as mensagens incluídos (mais a lista de ferramentas MCP, ~4
-  mil fixos na época).
+  mil fixos na época, e o guia de uso e o brief, que o `nomd stats` ainda não
+  contava).
+- **Tokens por sessão no fim do piloto** (`nomd stats`, este repositório, as
+  últimas 20 sessões dele, 45 a 64, de 17/12 a 25/12/2026, estimativas):
+
+  | | média | mediana |
+  |---|---|---|
+  | início e mensagens (o que os ~4.100 acima são) | ~13.800 | ~8.000 |
+  | itens que o agente abriu (`show`, `start`, `todo`) | ~88.200 | ~29.400 |
+  | hook `Stop` e compactações | ~5.500 | ~3.100 |
+  | total | ~107.500 | ~41.400 |
+
+  Ou seja, a comparação acima não descreve estas sessões: pela estimativa, 5
+  das 20 passaram de 18.700 tokens só com o início e as mensagens, e 15
+  passaram contando o que o agente abriu. O lado do markdown não foi medido de
+  novo, e também teria crescido: 109 decisões e 213 notas abertas em
+  25/12/2026, contra as 33 e 6 acima. As sessões longas puxam a média para
+  cima: o início entra de novo depois de cada compactação, e uma sessão
+  sozinha abriu ~749 mil tokens de itens. Fora da tabela: a lista de
+  ferramentas MCP, as respostas de `search` e `list_items`, e 483 subagentes,
+  que receberam mais ~2,9 milhões de tokens. As sessões antes da 21 foram
+  gravadas sem o guia e o brief, e as antes da 20 sem o que o agente abriu,
+  então não há um total assim para o piloto inteiro.
 - **Juiz de relevância, Jev contra Haiku** (08/12/2026): 14 mensagens reais do
   dono, cada uma rodada contra uma cópia do banco como estava quando a
   mensagem foi enviada, para os itens criados a partir de uma mensagem não
@@ -1485,8 +1507,35 @@ módulo. As principais:
   nenhum com ele. Buscar "remarcação" não acha os itens que dizem
   "remarcada" ou "remarcar". O projeto e o gabarito são nossos: leia-os
   como um teste que pega regressão, não como taxas de uso real.
-- **Pendente**: as taxas de hit / ruído / miss de um mês de uso real. Serão
-  publicadas aqui.
+- **Taxas de hit, ruído e miss em uso real** (`nomd stats` do nomd 0.4.0, o
+  piloto, só neste repositório: sessões 1 a 64, de 06/12 a 25/12/2026). Conta
+  o item que entrou inteiro, no início ou com uma mensagem, uma vez por
+  sessão; o que veio só como linha de título não conta.
+
+  | | sessões 1–64 | as últimas 20 (45–64) |
+  |---|---|---|
+  | mensagens que receberam contexto | 187 | 52 |
+  | itens entregues | 380 | 34 |
+  | hit: a sessão o alterou depois | 59 (16%) | 5 (15%) |
+  | read: aberto depois, sem ser alterado | 12 (3%) | 0 |
+  | **ruído: nenhum dos dois** | **309 (81%)** | **29 (85%)** |
+  | misses: abertos ou alterados sem terem sido entregues nem listados pelo título | 653 | 363 |
+
+  Quatro de cada cinco itens entregues foram ruído, e a taxa não estava menor
+  no fim; o limite do próprio piloto para mexer nos pesos era cerca de 50%. O
+  melhor sinal foi o item que o usuário citou pelo número: 24 de 45
+  alterados, 36% de ruído. O que veio por busca de texto teve 87% de ruído
+  (199 de 230), e por arquivo alterado no git, 91% (71 de 78). Dos 52 itens
+  que o juiz de relevância manteve, 42 foram ruído (81%), longe do que o
+  gabarito acima mostra, e também todos os 12 que entraram sem filtro quando
+  ele falhou (em 6 das 187 mensagens).
+
+  Limites destas taxas: ruído quer dizer "não tocado", então uma decisão que
+  o agente leu no contexto e seguiu conta como ruído, e um hit não prova que
+  foi a entrega do item que levou à alteração. Os misses são uma contagem,
+  não uma taxa, e três sessões somam 381 dos 653. A seleção mudou durante o
+  piloto (o juiz entrou em 08/12), então a primeira coluna mistura versões, e
+  a segunda tem só 34 itens. É um projeto só, o próprio nomd, e um usuário só.
 
 As contagens de tokens são estimadas como caracteres / 2,0, atrás de um
 trait. Calibrada em 25/12/2026 contra a contagem real do Claude (a mesma com

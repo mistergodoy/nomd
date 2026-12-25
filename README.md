@@ -42,9 +42,9 @@ database. It works best with **TypeSafe AI's Jev** as the relevance judge
 (see [The relevance judge: Jev](#the-relevance-judge-jev)): without a key,
 the selection is mechanical only.
 
-> Status: early (0.3). Built and used in its own repository. The numbers below
-> are what has been measured so far; the one-month pilot that tunes the
-> context weights is still running.
+> Status: early (0.4). Built and used in its own repository. The pilot there
+> ended on 25/12/2026, and the agent never touched most of the items nomd gave
+> it: the rates are in [Numbers so far](#numbers-so-far).
 
 > [!TIP]
 > **Already running on `CLAUDE.md`, `TODO.md` and other markdown files?**
@@ -1408,7 +1408,30 @@ The main ones:
   the last handoff as a HANDOFF.md would cost **18,700 tokens** to load at
   the start of every session, growing with every decision. nomd injected
   **~4,100 tokens per session** over its first 13 sessions, start and every
-  message included (plus the MCP tool list, a fixed ~4k at the time).
+  message included (plus the MCP tool list, a fixed ~4k at the time, and the
+  usage guide and the brief, which `nomd stats` did not count yet).
+- **Tokens per session at the end of the pilot** (`nomd stats`, this
+  repository, its last 20 sessions, 45 to 64, 17/12 to 25/12/2026,
+  estimates):
+
+  | | mean | median |
+  |---|---|---|
+  | start and messages (what the ~4,100 above is) | ~13,800 | ~8,000 |
+  | items the agent opened (`show`, `start`, `todo`) | ~88,200 | ~29,400 |
+  | `Stop` hook and compactions | ~5,500 | ~3,100 |
+  | total | ~107,500 | ~41,400 |
+
+  So the comparison above does not describe these sessions: by the estimate, 5
+  of the 20 passed 18,700 tokens with the start and the messages alone, and 15
+  did with what the agent opened. The markdown side was not measured again,
+  and it would have grown too: 109 open decisions and 213 open notes on
+  25/12/2026, against the 33 and 6 above. Long sessions pull the mean up: the
+  start goes in again after each compaction, and one session alone opened
+  ~749,000 tokens of items. Not in the table: the MCP tool list, the answers
+  of `search` and `list_items`, and 483 subagents, which took ~2.9 million
+  tokens more. Sessions before 21 were recorded without the guide and the
+  brief, and those before 20 without what the agent opened, so there is no
+  such total for the whole pilot.
 - **Relevance judge, Jev against Haiku** (08/12/2026): 14 real messages
   from the owner, each run against a copy of the database as it was when
   the message was sent, so items created from a message don't show up in
@@ -1452,8 +1475,35 @@ The main ones:
   it. Searching "remarcação" misses the items that say "remarcada" or
   "remarcar". The project and the key are ours, so read them as a test
   that catches regressions, not as rates of real use.
-- **Pending**: hit / noise / miss rates from a month of real use. They will
-  be published here.
+- **Hit, noise and miss rates in real use** (`nomd stats` of nomd 0.4.0, the
+  pilot, in this repository only: sessions 1 to 64, 06/12 to 25/12/2026).
+  What counts is an item that went in whole, at the start or with a message,
+  once per session; an item that came as a title line does not.
+
+  | | sessions 1–64 | the last 20 (45–64) |
+  |---|---|---|
+  | messages that got context | 187 | 52 |
+  | items given | 380 | 34 |
+  | hit: the session changed it afterwards | 59 (16%) | 5 (15%) |
+  | read: opened afterwards, not changed | 12 (3%) | 0 |
+  | **noise: neither** | **309 (81%)** | **29 (85%)** |
+  | misses: opened or changed without having been given or listed by title | 653 | 363 |
+
+  Four of every five items given were noise, and the rate was no lower at
+  the end; the pilot's own bar for changing the weights was about 50%. An
+  item the user cited by number was the best signal: 24 of 45 changed, 36%
+  noise. A text match had 87% noise (199 of 230) and a file changed in git
+  91% (71 of 78). Of the 52 items the relevance judge kept, 42 were noise
+  (81%), far from what the answer key above shows, and so were all 12 that
+  went in unfiltered when it failed (on 6 of the 187 messages).
+
+  Limits of these rates: noise means "not touched", so a decision the agent
+  read in its context and followed counts as noise, and a hit does not show
+  that giving the item is what led to the change. Misses are a count, not a
+  rate, and three sessions hold 381 of the 653. The selection changed during
+  the pilot (the judge came on 08/12), so the first column mixes versions,
+  and the second has only 34 items. It is one project, nomd itself, and one
+  user.
 
 Token counts are estimated as characters / 2.0 behind a trait. Calibrated on
 25/12/2026 against Claude's real count (the same with Haiku 5.5, Sonnet 5.6
