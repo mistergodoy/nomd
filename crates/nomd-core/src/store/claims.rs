@@ -4,7 +4,7 @@
 use rusqlite::{Connection, params};
 
 use super::items::get_item;
-use super::lists::{TodoView, todo_view_of};
+use super::lists::{TodoView, in_topics, todo_view_of};
 use super::sessions::session_open;
 use super::status::waiting_error;
 use super::{Actor, NOW, Store, Writer};
@@ -226,11 +226,8 @@ pub(super) fn refuse_ended_holder(conn: &Connection, id: i64, holder: &str) -> R
 /// filter: an empty list in it is not an empty to-do list.
 fn nothing_to_do(view: &TodoView, tags: &[String], all_tags: bool) -> Error {
     use std::fmt::Write as _;
-    let mut msg = String::from("nothing to do");
-    if !tags.is_empty() {
-        let every = if all_tags { ", every one" } else { "" };
-        let _ = write!(msg, " in the topics given ({}{every})", tags.join(", "));
-    } else if !view.focus.is_empty() {
+    let mut msg = format!("nothing to do{}", in_topics(tags, all_tags));
+    if tags.is_empty() && !view.focus.is_empty() {
         let _ = write!(msg, " in this worktree's focus ({})", view.focus.join(", "));
     }
     msg.push_str(": the to-do list is empty");

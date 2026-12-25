@@ -34,6 +34,9 @@ subject is complemented instead, with update_item, or nomd update --append in th
 pass their ids in notes (--note in the CLI); or, if there is nothing, say why in no_notes \
 (--no-notes)";
 
+const DONE_NEEDS_SUMMARY: &str = "done on a task, bug or debt needs a summary: what was done, \
+fixed or implemented, with commits and files";
+
 impl Store {
     /// Changes the status. `blocked` requires a reason, of one line (#363),
     /// and so does `awaiting_owner`, whose reason is the question for the
@@ -99,10 +102,7 @@ impl Store {
     ) -> Result<()> {
         let cur = get_item(&self.conn, id)?;
         if status == Status::Done && cur.kind.is_work() {
-            return Err(Error::invalid(
-                "done on a task, bug or debt needs a summary: what was done, fixed or \
-                 implemented, with commits and files",
-            ));
+            return Err(Error::invalid(DONE_NEEDS_SUMMARY));
         }
         if status == Status::AwaitingOwner {
             // The alternatives go with the question: refused without them.
@@ -115,7 +115,7 @@ impl Store {
                  none)",
             ));
         }
-        self.apply_status(
+        self.change_status(
             id,
             status,
             StatusChange {
@@ -130,18 +130,9 @@ impl Store {
     /// Changes the status with what goes with it, in one write: see
     /// [`StatusChange`]. Returns the status the item is left in, which is
     /// not the one asked for work returned from review to a subagent or a
-    /// conversation that is over (see [`Store::set_status`]).
-    pub(crate) fn apply_status(
-        &mut self,
-        id: i64,
-        status: Status,
-        ch: StatusChange<'_>,
-    ) -> Result<Status> {
-        self.change_status(id, status, ch).map(|(s, _)| s)
-    }
-
-    /// [`Store::apply_status`], with what it did to the priority too, as
-    /// the write found and left it (who decided it only for a return).
+    /// conversation that is over (see [`Store::set_status`]), and what it
+    /// did to the priority, as the write found and left it (who decided it
+    /// only for a return).
     pub(super) fn change_status(
         &mut self,
         id: i64,
@@ -211,33 +202,20 @@ impl Store {
     ) -> Result<()> {
         let summary = clean_opt(summary);
         let cur = get_item(&self.conn, id)?;
-        let Some(summary) = summary else {
-            if cur.kind.is_work() {
-                return Err(Error::invalid(if cur.status == Status::Review {
-                    "approving work in review needs a summary: what the review checked"
-                } else {
-                    "done on a task, bug or debt needs a summary: what was done, fixed or \
-                     implemented, with commits and files"
-                }));
-            }
-            return self
-                .apply_status(id, Status::Done, StatusChange::default())
-                .map(drop);
-        };
-        secrets::refuse("the summary", summary)?;
+        secrets::refuse_opt("the summary", summary)?;
         if !cur.kind.is_work() {
             // Refused there: a decision or note is never done.
             return self
-                .apply_status(
-                    id,
-                    Status::Done,
-                    StatusChange {
-                        resolution: Some(summary),
-                        ..StatusChange::default()
-                    },
-                )
+                .change_status(id, Status::Done, StatusChange::default())
                 .map(drop);
         }
+        let Some(summary) = summary else {
+            return Err(Error::invalid(if cur.status == Status::Review {
+                "approving work in review needs a summary: what the review checked"
+            } else {
+                DONE_NEEDS_SUMMARY
+            }));
+        };
         if cur.status == Status::Review {
             return self.approve(id, summary, kept);
         }
@@ -534,11 +512,7 @@ impl Writer<'_> {
         if !ch.over_claim {
             held_elsewhere(w.actor, &cur)?;
         }
-        let closed_at = match (cur.status.is_closed(), status.is_closed()) {
-            (true, true) => "closed_at",
-            (false, true) => NOW,
-            (_, false) => "NULL",
-        };
+        let closed_at = closed_at_after(cur.status, status);
         // A claim is held on started work only: in progress, waiting,
         // in review (the reviewer's) or waiting on the owner.
         let holds = cur.kind.is_work() && status.holds_claim();
@@ -737,7 +711,7 @@ impl Writer<'_> {
 }
 
 /// What goes with a change of status, written with it
-/// ([`Store::apply_status`]).
+/// ([`Writer::change_status`]).
 #[derive(Debug, Default)]
 pub(crate) struct StatusChange<'a> {
     /// The reason: of a wait (`blocked`), the question for the owner
@@ -769,6 +743,16 @@ pub(crate) struct StatusChange<'a> {
     pub(crate) owner_wait: bool,
     /// Done without the review the kind requires (an import).
     pub(crate) unreviewed: bool,
+}
+
+/// What `closed_at` becomes with the status, in SQL: kept while the item
+/// stays closed, now as it closes, nothing while it is not closed.
+pub(crate) fn closed_at_after(old: Status, new: Status) -> &'static str {
+    match (old.is_closed(), new.is_closed()) {
+        (true, true) => "closed_at",
+        (false, true) => NOW,
+        (_, false) => "NULL",
+    }
 }
 
 /// Where the claim goes with a change of status.

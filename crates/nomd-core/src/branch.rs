@@ -288,8 +288,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{
-    NOW, Writer, blocks_cycle, check_reparent, get_item, link_exists, link_id, mirrored,
-    not_mirrored, replaced_by_link, replaced_is_closed, replacing_links, stays_replaced,
+    NOW, Writer, blocks_cycle, check_reparent, closed_at_after, flag, get_item, link_exists,
+    link_id, mirrored, not_mirrored, replaced_by_link, replaced_is_closed, replacing_links,
+    stays_replaced,
 };
 use crate::{Actor, Error, Result, Store, db, git, secrets};
 
@@ -425,10 +426,6 @@ fn is_work(item: &Item) -> bool {
     matches!(item.kind, Kind::Task | Kind::Debt) && !item.permanent
 }
 
-fn flag(b: bool) -> String {
-    if b { "1" } else { "0" }.to_owned()
-}
-
 /// Current value of an item field, encoded as events encode it.
 fn field_value(i: &Item, field: &str) -> Option<String> {
     match field {
@@ -437,17 +434,17 @@ fn field_value(i: &Item, field: &str) -> Option<String> {
         "body" => i.body.clone(),
         "priority" => Some(i.priority.to_string()),
         "parent_id" => i.parent_id.map(|p| p.to_string()),
-        "permanent" => Some(flag(i.permanent)),
+        "permanent" => Some(flag(i.permanent).to_owned()),
         "status" => Some(i.status.as_str().to_owned()),
         "blocked_reason" => i.blocked_reason.clone(),
         "claimed_by" => i.claimed_by.clone(),
-        "archived" => Some(flag(i.archived)),
+        "archived" => Some(flag(i.archived).to_owned()),
         "due" => i.due.clone(),
         "every" => i.every.map(|n| n.to_string()),
         "resolution" => i.resolution.clone(),
         "review_note" => i.review_note.clone(),
         "choices" => Choice::stored(&i.choices),
-        "owner_wait" => Some(flag(i.owner_wait)),
+        "owner_wait" => Some(flag(i.owner_wait).to_owned()),
         _ => None,
     }
 }
@@ -939,11 +936,7 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
     }
     under_closed_parent(w.conn, &next, changes)?;
     reopened_while_replaced(w.conn, &cur, &next, |_| true)?;
-    let closed_at = match (cur.status.is_closed(), next.status.is_closed()) {
-        (true, true) => "closed_at",
-        (false, true) => NOW,
-        (_, false) => "NULL",
-    };
+    let closed_at = closed_at_after(cur.status, next.status);
     let claimed_at = match (&cur.claimed_by, &next.claimed_by) {
         (_, None) => "NULL",
         (Some(a), Some(b)) if a == b => "claimed_at",
@@ -999,19 +992,15 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[&FieldChange]) -> Result<()>
             "item",
             id,
             "owner_wait",
-            Some(flag(cur.owner_wait).as_str()),
-            Some(flag(next.owner_wait).as_str()),
+            Some(flag(cur.owner_wait)),
+            Some(flag(next.owner_wait)),
         )?;
     }
     Ok(())
 }
 
 fn discard_item(w: &Writer<'_>, item: &Item) -> Result<()> {
-    let closed_at = if item.status.is_closed() {
-        "closed_at"
-    } else {
-        NOW
-    };
+    let closed_at = closed_at_after(item.status, Status::Discarded);
     w.conn.execute(
         &format!(
             "UPDATE items SET status = 'discarded', blocked_reason = NULL, claimed_by = NULL,

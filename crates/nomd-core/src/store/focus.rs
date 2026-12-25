@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 
 use super::Store;
+use super::lists::with_topics;
 use crate::{Result, db};
 
 impl Store {
@@ -28,7 +29,9 @@ impl Store {
         let mut out = Vec::new();
         for (root, value) in self.focused_worktrees()? {
             let topics = focus_topics(&self.conn, &value);
-            if topics.is_empty() || !self.with_topics(item.clone(), &topics, false)?.is_empty() {
+            if topics.is_empty()
+                || !with_topics(&self.conn, item.clone(), &topics, false)?.is_empty()
+            {
                 continue;
             }
             if root == here {

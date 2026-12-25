@@ -29,7 +29,7 @@ impl Store {
     /// on a claim whose session ended. Not registered as a write of the
     /// branch it runs on, which it does not write.
     pub(crate) fn release_for_upkeep(&mut self, id: i64, holder: &str) -> Result<()> {
-        self.write_with(false, |w| w.release_claim(id, holder).map(|_| ()))
+        self.write_with(false, |w| w.release_claim(id, holder))
     }
 
     /// Removes `src related dst` for nomd, while `dst related src` is there
@@ -48,9 +48,28 @@ impl Store {
 }
 
 impl Writer<'_> {
+    /// Runs `f` signed by no session nor subagent, on `branch`.
+    fn as_upkeep<T>(
+        &self,
+        branch: Option<String>,
+        f: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let actor = Actor {
+            session_id: None,
+            agent: None,
+            branch,
+            ..self.actor.clone()
+        };
+        f(&Writer {
+            conn: self.conn,
+            actor: &actor,
+        })
+    }
+
     /// Releases the claim `held_by` has on `item` for nomd: at the end of
     /// a session or subagent ([`Writer::release_claims`]), or when verify
-    /// finds its session over. False if `held_by` no longer holds it.
+    /// finds its session over. Nothing to do if `held_by` no longer holds
+    /// it.
     ///
     /// Signed by no session nor subagent (#285), and not on the branch the
     /// command runs on (#338): nomd's upkeep is no branch's work. Recorded
@@ -58,7 +77,7 @@ impl Writer<'_> {
     /// session that ends on it after the merge), and on an active branch it
     /// was pending work, whose discard put back the claim of a session that
     /// is over. It goes where the claim stands ([`Writer::claim_branch`]).
-    pub(crate) fn release_claim(&self, item: i64, held_by: &str) -> Result<bool> {
+    pub(super) fn release_claim(&self, item: i64, held_by: &str) -> Result<()> {
         let n = self.conn.execute(
             &format!(
                 "UPDATE items SET claimed_by = NULL, claimed_at = NULL, updated_at = {NOW}
@@ -67,20 +86,12 @@ impl Writer<'_> {
             params![item, held_by],
         )?;
         if n == 0 {
-            return Ok(false);
+            return Ok(());
         }
-        let upkeep = Actor {
-            session_id: None,
-            agent: None,
-            branch: self.claim_branch(item, held_by)?,
-            ..self.actor.clone()
-        };
-        Writer {
-            conn: self.conn,
-            actor: &upkeep,
-        }
-        .changed("item", item, "claimed_by", Some(held_by), None)?;
-        Ok(true)
+        let branch = self.claim_branch(item, held_by)?;
+        self.as_upkeep(branch, |w| {
+            w.changed("item", item, "claimed_by", Some(held_by), None)
+        })
     }
 
     /// The branch nomd's release of `held_by`'s claim on `item` is
@@ -158,23 +169,9 @@ impl Writer<'_> {
                 None => base_branch_of(self.conn)?,
             },
         };
-        let upkeep = Actor {
-            session_id: None,
-            agent: None,
-            branch,
-            ..self.actor.clone()
-        };
-        Writer {
-            conn: self.conn,
-            actor: &upkeep,
-        }
-        .event(
-            "link",
-            link_id(src, LinkKind::Related, dst),
-            "delete",
-            None,
-            None,
-            None,
-        )
+        let link = link_id(src, LinkKind::Related, dst);
+        self.as_upkeep(branch, |w| {
+            w.event("link", link, "delete", None, None, None)
+        })
     }
 }

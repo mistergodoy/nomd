@@ -65,7 +65,7 @@ pub use review::{CHANGED_WHILE_READ, JudgedPriority, ReturnCheck, ReturnPriority
 pub use sessions::{CallOrigin, Compaction, OpenedBy, Opener, SessionKey, SessionSeen};
 pub(crate) use sessions::{SESSION_COLUMNS, session_from_row, session_named};
 pub use status::Kept;
-pub(crate) use status::waiting_reason;
+pub(crate) use status::{closed_at_after, waiting_reason};
 
 use atomic::Atomic;
 use project::base_branch_of;
@@ -302,6 +302,7 @@ impl Writer<'_> {
     }
 }
 
-fn flag(b: bool) -> &'static str {
+/// A flag of an item or of a rule, as the history keeps it.
+pub(crate) fn flag(b: bool) -> &'static str {
     if b { "1" } else { "0" }
 }

@@ -6,11 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::project::base_branch_of;
 use super::sessions::last_event;
-use super::{Store, Writer};
+use super::{Actor, Store, Writer};
 use crate::{Error, Result};
 
 /// The transaction [`Store::atomically`] holds (the outermost one, when
@@ -462,61 +462,60 @@ impl Store {
             base_branch,
             ..
         } = self;
-        let tx = &*conn;
-        if register_branch
-            && let Some(b) = actor.branch.as_deref()
-            && Some(b) != base_branch.as_deref()
-        {
-            let known: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1)",
-                [b],
-                |r| r.get(0),
-            )?;
-            if !known {
-                let dir = actor.worktree.as_deref().map(Path::new);
-                // A renamed branch (#182) keeps tracking from where its
-                // old name started: its HEAD now may be past the base.
-                let inherited = match dir {
-                    Some(d) => {
-                        let mut found = None;
-                        for old in crate::git::renamed_from(d, b) {
-                            found = tx
-                                .query_row(
-                                    "SELECT start_commit FROM branches WHERE name = ?1",
-                                    [&old],
-                                    |r| r.get::<_, Option<String>>(0),
-                                )
-                                .optional()?
-                                .flatten();
-                            if found.is_some() {
-                                break;
-                            }
-                        }
-                        found
-                    }
-                    None => None,
-                };
-                let start = inherited.or_else(|| dir.and_then(crate::git::head_commit));
-                tx.execute(
-                    "INSERT INTO branches(name, worktree, start_commit) VALUES (?1, ?2, ?3)",
-                    params![b, actor.worktree, start],
-                )?;
-            }
+        // What is written on another branch than the base is pending.
+        let pending = actor
+            .branch
+            .as_deref()
+            .filter(|b| register_branch && Some(*b) != base_branch.as_deref());
+        if let Some(branch) = pending {
+            track_branch(conn, actor, branch)?;
         }
-        let mark = last_event(tx)?;
-        let w = Writer {
-            conn: tx,
-            actor: &*actor,
-        };
+        let mark = last_event(conn)?;
+        let w = Writer { conn, actor };
         let out = f(&w)?;
-        if register_branch
-            && let Some(b) = actor.branch.as_deref()
-            && Some(b) != base_branch.as_deref()
-        {
-            crate::branch::resume_if_resolved(&w, b, mark)?;
+        if let Some(branch) = pending {
+            crate::branch::resume_if_resolved(&w, branch, mark)?;
         }
         Ok(out)
     }
+}
+
+/// Records `branch`, the actor's, the first time something is written on it,
+/// with the commit it starts from.
+fn track_branch(conn: &Connection, actor: &Actor, branch: &str) -> Result<()> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1)",
+        [branch],
+        |r| r.get(0),
+    )?;
+    if known {
+        return Ok(());
+    }
+    let dir = actor.worktree.as_deref().map(Path::new);
+    let mut start: Option<String> = None;
+    if let Some(dir) = dir {
+        // A renamed branch (#182) keeps tracking from where its old name
+        // started: its HEAD now may be past the base.
+        for old in crate::git::renamed_from(dir, branch) {
+            start = conn
+                .query_row(
+                    "SELECT start_commit FROM branches WHERE name = ?1",
+                    [&old],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if start.is_some() {
+                break;
+            }
+        }
+    }
+    let start = start.or_else(|| dir.and_then(crate::git::head_commit));
+    conn.execute(
+        "INSERT INTO branches(name, worktree, start_commit) VALUES (?1, ?2, ?3)",
+        params![branch, actor.worktree, start],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -524,10 +523,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    use rusqlite::Connection;
-
     use crate::model::{ItemPatch, Kind, LinkKind, NewItem};
-    use crate::store::Actor;
     use crate::store::sessions::Compaction;
 
     /// Makes SQLite refuse to prepare, on `s`'s connection, the next
@@ -636,11 +632,6 @@ mod tests {
         let (_dir, mut s, id, other) = store_and_other();
         let refusals = Arc::new(AtomicUsize::new(usize::MAX));
         refuse_rollbacks(&mut s, true, false, &refusals);
-        let not_authorized = |e: &Error| {
-            matches!(e, Error::Sqlite(e)
-                if e.sqlite_error_code()
-                    == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied))
-        };
 
         let r = s.atomically(|s| {
             s.set_base_branch("trunk")?;
@@ -698,11 +689,6 @@ mod tests {
             .unwrap();
         let refusals = Arc::new(AtomicUsize::new(usize::MAX));
         refuse_rollbacks(&mut s, false, true, &refusals);
-        let undone = |e: &Error| {
-            matches!(e, Error::Sqlite(e)
-                if e.sqlite_error().map(|f| f.extended_code)
-                    == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
-        };
 
         for nested in [false, true] {
             let r = s.atomically(|s| {
@@ -741,11 +727,6 @@ mod tests {
         let (_dir, mut s, id, other) = store_and_other();
         let refusals = Arc::new(AtomicUsize::new(usize::MAX));
         refuse_rollbacks(&mut s, true, true, &refusals);
-        let undone = |e: &Error| {
-            matches!(e, Error::Sqlite(e)
-                if e.sqlite_error().map(|f| f.extended_code)
-                    == Some(rusqlite::ffi::SQLITE_ABORT_ROLLBACK))
-        };
         let trunk = Some("trunk".to_owned());
 
         let r = s.atomically(|s| {

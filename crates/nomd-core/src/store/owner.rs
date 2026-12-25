@@ -178,7 +178,7 @@ impl Store {
     /// through the agent.
     pub fn ask_owner(&mut self, id: i64, question: &str, choices: &[Choice]) -> Result<()> {
         check_choices(choices)?;
-        self.apply_status(
+        self.change_status(
             id,
             Status::AwaitingOwner,
             StatusChange {

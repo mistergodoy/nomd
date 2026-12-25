@@ -110,12 +110,6 @@ impl Store {
         crate::topics::resolve_filter(&self.conn, raw)
     }
 
-    /// `items` with any of the topics `tags` (every one with `all`), each
-    /// as [`Store::filter_tag`] reads it. No tags: all of them.
-    pub fn with_topics(&self, items: Vec<Item>, tags: &[String], all: bool) -> Result<Vec<Item>> {
-        with_topics_of(&self.conn, items, tags, all)
-    }
-
     /// The to-do list as `todo` shows it (#167): with `tags`, the items with
     /// any of them (every one with `all_tags`); without, the items of this
     /// worktree's focus ([`Store::focus`]) unless `all_topics`.
@@ -148,9 +142,10 @@ impl Store {
         ] {
             let items = self.list_items(&ItemFilter {
                 statuses: vec![status],
+                tags: tags.to_vec(),
+                all_tags,
                 ..ItemFilter::default()
             })?;
-            let items = self.with_topics(items, tags, all_tags)?;
             if !items.is_empty() {
                 out.push((status, items));
             }
@@ -247,8 +242,9 @@ fn todo_items(conn: &Connection) -> Result<Vec<Item>> {
     db::rows(conn, &sql, [], item_from_row)
 }
 
-/// [`Store::with_topics`] on `conn`.
-pub(super) fn with_topics_of(
+/// `items` with any of the topics `tags` (every one with `all`), each as
+/// [`Store::filter_tag`] reads it. No tags: all of them.
+pub(super) fn with_topics(
     conn: &Connection,
     items: Vec<Item>,
     tags: &[String],
@@ -275,6 +271,16 @@ pub(super) fn with_topics_of(
         .collect())
 }
 
+/// What a refusal says of the topics it looked in: ` in the topics given
+/// (a, b)`, and nothing when none was given.
+pub(super) fn in_topics(tags: &[String], all_tags: bool) -> String {
+    if tags.is_empty() {
+        return String::new();
+    }
+    let every = if all_tags { ", every one" } else { "" };
+    format!(" in the topics given ({}{every})", tags.join(", "))
+}
+
 /// [`Store::todo_view`] on `conn`, with the focus of the worktree whose
 /// root is `worktree`: on the store's connection to show it, in a write's
 /// transaction to start its first item ([`Store::start_next`]).
@@ -288,7 +294,7 @@ pub(super) fn todo_view_of(
     let todo = todo_items(conn)?;
     if !tags.is_empty() {
         return Ok(TodoView {
-            items: with_topics_of(conn, todo, tags, all_tags)?,
+            items: with_topics(conn, todo, tags, all_tags)?,
             focus: Vec::new(),
             outside: 0,
         });
@@ -299,7 +305,7 @@ pub(super) fn todo_view_of(
         focus_of(conn, worktree)?
     };
     let total = todo.len();
-    let items = with_topics_of(conn, todo, &focus, false)?;
+    let items = with_topics(conn, todo, &focus, false)?;
     let outside = total - items.len();
     Ok(TodoView {
         items,

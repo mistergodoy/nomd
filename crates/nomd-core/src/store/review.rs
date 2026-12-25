@@ -7,7 +7,7 @@ use super::claims::{
     conversation_holder, held_elsewhere, holder_session, refuse_ended_holder, session_holder,
 };
 use super::items::{ITEM_COLUMNS, check_priority, clean_opt, get_item, item_from_row};
-use super::lists::{ORDER, with_topics_of};
+use super::lists::{ORDER, in_topics, with_topics};
 use super::sessions::session_open;
 use super::status::{ClaimTo, Kept, StatusChange, check_reason, checked_notes, kept_resolution};
 use super::{NOW, Store, Writer};
@@ -371,7 +371,7 @@ impl Store {
     /// ([`Store::work_sections`]: most urgent first, then bugs, debts and
     /// tasks, then the oldest); with `tags`, of any of those topics (every
     /// one with `all_tags`), each read as `todo` reads it
-    /// ([`Store::with_topics`]). The worktree's focus does not apply: what
+    /// ([`Store::filter_tag`]). The worktree's focus does not apply: what
     /// waits for review is taken wherever it is, as `todo` shows it.
     /// Returns its id.
     ///
@@ -389,19 +389,14 @@ impl Store {
             );
             let waiting: Vec<Item> = db::rows(w.conn, &sql, [], item_from_row)?;
             let mut next = None;
-            for item in with_topics_of(w.conn, waiting, tags, all_tags)? {
+            for item in with_topics(w.conn, waiting, tags, all_tags)? {
                 if !submitted_by(w.conn, item.id, by)? {
                     next = Some(item.id);
                     break;
                 }
             }
             let Some(id) = next else {
-                let given = if tags.is_empty() {
-                    String::new()
-                } else {
-                    let every = if all_tags { ", every one" } else { "" };
-                    format!(" in the topics given ({}{every})", tags.join(", "))
-                };
+                let given = in_topics(tags, all_tags);
                 let there = if tags.is_empty() { "" } else { " of them" };
                 return Err(Error::invalid(format!(
                     "nothing to review{given}: no work{there} is in review, or other \
