@@ -1,7 +1,6 @@
 //! The project's Markdown files, archived and converted to items.
 
-use std::path::PathBuf;
-
+use nomd_core::{mdarchive, mdrefs};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
@@ -70,7 +69,6 @@ impl Nomd {
         )
     )]
     fn md_read(&self, Parameters(p): Parameters<MdRead>) -> ToolResult {
-        let root = self.root.clone();
         self.with(true, |s| match p.id {
             None => {
                 let files = s.md_files(None)?;
@@ -78,13 +76,12 @@ impl Nomd {
                 let refs = if files.is_empty() {
                     String::new()
                 } else {
-                    let root = s.actor().worktree.as_ref().map_or(root, PathBuf::from);
-                    nomd_core::mdrefs::text(nomd_core::mdrefs::of_inventory(&root, &files).as_ref())
+                    mdrefs::text(mdrefs::of_inventory(&self.root_for(s), &files).as_ref())
                 };
                 Ok(format!(
                     "{}{refs}\n{}\n",
-                    nomd_core::mdarchive::inventory_text(&files),
-                    nomd_core::mdarchive::CONVERT_GUIDE
+                    mdarchive::inventory_text(&files),
+                    mdarchive::CONVERT_GUIDE
                 ))
             }
             Some(id) => {
@@ -129,16 +126,14 @@ impl Nomd {
         )
     )]
     fn md_done(&self, Parameters(p): Parameters<MdDone>) -> ToolResult {
-        let root = self.root.clone();
         self.with(true, |s| {
             if p.keep {
                 // Asked from the worktree the call comes from (#454), as the
                 // CLI from the one it runs in: the file goes back into the
                 // one it was archived from (#421), into this one only when
                 // that one is gone.
-                let root = s.actor().worktree.as_ref().map_or(root, PathBuf::from);
                 let dir = s.md_archive_dir()?;
-                let path = s.md_restore(&root, &dir, p.id, p.note.as_deref())?;
+                let path = s.md_restore(&self.root_for(s), &dir, p.id, p.note.as_deref())?;
                 Ok(format!("md #{}: put back at {path}", p.id))
             } else {
                 s.md_done(p.id, p.note.as_deref().unwrap_or(""), p.force)?;

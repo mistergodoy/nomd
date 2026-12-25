@@ -551,17 +551,9 @@ impl Nomd {
             return Ok(done);
         };
         Ok(self.after_claim(done, ask, |s, done, read| {
-            let related = Self::related(s, read, "MCP set_status").text();
-            let hint = Self::hint(
-                s,
-                Piece::HintDone,
-                "MCP set_status",
-                nomd_core::context::HINT_DONE,
-            );
-            Ok(Self::with_hint(
-                format!("{done}\n{related}").trim_end().to_owned(),
-                hint,
-            ))
+            let (via, hint) = ("MCP set_status", Piece::HintDone);
+            let related = Self::related(s, read, via);
+            Ok(Self::end_of_claim(s, done, related, via, hint))
         }))
     }
 

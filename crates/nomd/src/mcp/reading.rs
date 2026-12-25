@@ -1,9 +1,7 @@
 //! Reading: the to-do list, the lists, the search, an item whole.
 
-use std::sync::PoisonError;
-
-use nomd_core::context::Piece;
-use nomd_core::{ItemFilter, Kind, Store, render};
+use nomd_core::context::{DEFAULT_COUNTER, GUIDE, GUIDE_POINTER, HINT_START, Piece};
+use nomd_core::{ItemFilter, Store, render};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
@@ -111,6 +109,87 @@ pub(super) struct Show {
     full: bool,
 }
 
+/// Records `text`, the piece `piece`, as given to this conversation by `todo`.
+fn give(s: &mut Store, piece: Piece, text: &str) -> nomd_core::Result<()> {
+    s.record_text("pulled", piece, Some("MCP todo"), text, &DEFAULT_COUNTER)
+}
+
+/// The guide the instructions point to, for `todo` to bring once, when the start
+/// that gives it never reached this conversation (#257): the SessionStart hook
+/// failed or timed out, or the message hook waited for it no more and it built
+/// nothing (#700). A subagent's conversation gets the subagent's; the main one,
+/// also the start's line on the markdown files still to convert (#133), as they
+/// are now (#700): without it a conversation asked to convert them does not know
+/// where they are.
+fn guide_missed(s: &mut Store) -> nomd_core::Result<String> {
+    if s.guide_given()? {
+        return Ok(String::new());
+    }
+    let subagent = s.actor().agent.is_some();
+    let guide = if subagent {
+        crate::hook::subagent_guide(s)?
+    } else {
+        GUIDE.to_owned()
+    };
+    give(s, Piece::Guide, &guide)?;
+    let mut out = guide + "\n\n";
+    if !subagent
+        && !s.text_given(Piece::Md)?
+        && let Some(md) = s.md_pending_line()?
+    {
+        give(s, Piece::Md, &md)?;
+        out.push_str(&md);
+        out.push_str("\n\n");
+    }
+    Ok(out)
+}
+
+/// The brief with the objective below it (#668), one piece, for `todo`. What the
+/// start context already put in this conversation is not sent again: one line
+/// stands for it. What it left out, or a start that never came, is sent (#244),
+/// and recorded: the next call does not send it again (#257). So are the handoffs
+/// ([`handoffs_section`]).
+fn project_section(s: &mut Store) -> nomd_core::Result<String> {
+    let Some(project) = s.project_text()? else {
+        return Ok(String::new());
+    };
+    if s.brief_given()? {
+        let what = match (s.brief()?.is_some(), s.objective()?.is_some()) {
+            (true, true) => "the brief and the objective",
+            (true, false) => "the brief",
+            _ => "the objective",
+        };
+        return Ok(format!("project: {what}, already in this conversation\n\n"));
+    }
+    give(s, Piece::Project, &project)?;
+    Ok(format!("project:\n{project}\n\n"))
+}
+
+/// The handoffs not taken over yet, for `todo`: recorded as read now, so that this
+/// session's own takes them over.
+fn handoffs_section(s: &mut Store) -> nomd_core::Result<String> {
+    // The last event before the handoffs are read: one rewritten after it is
+    // not in this text, even in the same second (#252).
+    let mark = s.event_mark()?;
+    let pending = s.pending_handoffs()?;
+    let mut out = String::new();
+    let mut read = Vec::new();
+    if !pending.is_empty() {
+        out.push_str("pending handoffs:\n");
+        for h in pending {
+            if s.handoff_given(h.id)? {
+                out.push_str(&format!("session {}: already in this conversation\n", h.id));
+            } else {
+                out.push_str(&render::handoff_aged(&h, Some(&s.age(&h.started_at)?)));
+                read.push(h);
+            }
+        }
+        out.push('\n');
+    }
+    s.record_handoffs_read(&read, "MCP todo", mark)?;
+    Ok(out)
+}
+
 #[tool_router(router = reading_tools, vis = "pub(super)")]
 impl Nomd {
     #[tool(
@@ -119,83 +198,14 @@ impl Nomd {
     )]
     fn todo(&self, Parameters(p): Parameters<Todo>) -> ToolResult {
         // The instructions only point to the guide: the start brings it.
-        let pointer = self.instructions == nomd_core::context::GUIDE_POINTER;
+        let pointer = self.instructions == GUIDE_POINTER;
         let mut text = self.with(false, |s| {
             let mut out = String::new();
-            let counter = &nomd_core::context::DEFAULT_COUNTER;
-            // A start that never reached this conversation (the SessionStart
-            // hook failed or timed out, or the message hook waited for it no
-            // more and it built nothing, #700) did not give the guide the
-            // instructions point to (#257): it comes here, once. A
-            // subagent's conversation gets the subagent's.
-            if pointer && !s.guide_given()? {
-                let guide = if s.actor().agent.is_some() {
-                    crate::hook::subagent_guide(s)?
-                } else {
-                    nomd_core::context::GUIDE.to_owned()
-                };
-                s.record_text("pulled", Piece::Guide, Some("MCP todo"), &guide, counter)?;
-                out.push_str(&guide);
-                out.push_str("\n\n");
-                // The start's line on the markdown files still to convert
-                // (#133), as they are now (#700): without it a conversation
-                // asked to convert them does not know where they are.
-                if s.actor().agent.is_none()
-                    && !s.text_given(Piece::Md)?
-                    && let Some(md) = s.md_pending_line()?
-                {
-                    s.record_text("pulled", Piece::Md, Some("MCP todo"), &md, counter)?;
-                    out.push_str(&md);
-                    out.push_str("\n\n");
-                }
+            if pointer {
+                out.push_str(&guide_missed(s)?);
             }
-            // What the start context already put in this conversation is
-            // not sent again: one line stands for it. What it left out, or
-            // a start that never came, is sent (#244), and recorded: the
-            // next call does not send it again (#257).
-            // The brief with the objective below it (#668): one piece.
-            if let Some(project) = s.project_text()? {
-                if s.brief_given()? {
-                    let what = match (s.brief()?.is_some(), s.objective()?.is_some()) {
-                        (true, true) => "the brief and the objective",
-                        (true, false) => "the brief",
-                        _ => "the objective",
-                    };
-                    out.push_str(&format!(
-                        "project: {what}, already in this conversation\n\n"
-                    ));
-                } else {
-                    s.record_text(
-                        "pulled",
-                        Piece::Project,
-                        Some("MCP todo"),
-                        &project,
-                        counter,
-                    )?;
-                    out.push_str("project:\n");
-                    out.push_str(&project);
-                    out.push_str("\n\n");
-                }
-            }
-            // The last event before the handoffs are read: one rewritten
-            // after it is not in this text, even in the same second (#252).
-            let mark = s.event_mark()?;
-            let pending = s.pending_handoffs()?;
-            let mut read = Vec::new();
-            if !pending.is_empty() {
-                out.push_str("pending handoffs:\n");
-                for h in pending {
-                    if s.handoff_given(h.id)? {
-                        out.push_str(&format!("session {}: already in this conversation\n", h.id));
-                    } else {
-                        out.push_str(&render::handoff_aged(&h, Some(&s.age(&h.started_at)?)));
-                        read.push(h);
-                    }
-                }
-                out.push('\n');
-            }
-            // Read now: recording this session's handoff takes them over.
-            s.record_handoffs_read(&read, "MCP todo", mark)?;
+            out.push_str(&project_section(s)?);
+            out.push_str(&handoffs_section(s)?);
             let open = s.open_sessions()?;
             if !open.is_empty() {
                 out.push_str("other open sessions:\n");
@@ -220,8 +230,7 @@ impl Nomd {
         })?;
         // What the maintenance of a session this server opened left (#539),
         // once: with hooks, the start says it.
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let attention = std::mem::take(&mut state.attention);
+        let attention = std::mem::take(&mut self.state().attention);
         if !attention.is_empty() {
             text.push('\n');
             text.push_str(&attention);
@@ -315,13 +324,12 @@ impl Nomd {
         // How to start on it (#221): an open work item this conversation
         // does not hold, once per conversation.
         let item = s.get_item(id)?;
-        if matches!(item.kind, Kind::Task | Kind::Bug | Kind::Debt)
+        if item.kind.is_work()
             && !item.status.is_closed()
             && item.claimed_by.as_deref() != Some(Self::holder(s).as_str())
         {
-            let line = nomd_core::context::HINT_START.replace("{id}", &id.to_string());
-            let hint = Self::hint(s, Piece::HintStart, "MCP show", &line);
-            if !hint.is_empty() {
+            let line = HINT_START.replace("{id}", &id.to_string());
+            if let Some(hint) = Self::hint(s, Piece::HintStart, "MCP show", &line) {
                 text = format!("{}\n\n{hint}\n", text.trim_end());
             }
         }

@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use nomd_core::Store;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -82,7 +82,7 @@ struct State {
     at: PathBuf,
     /// The conversation (session and subagent) the instructions were last
     /// recorded for.
-    told: Option<(i64, Option<String>)>,
+    instructed: Option<(i64, Option<String>)>,
     /// The sessions this server ends when it stops (#317): the one it
     /// started itself, with no hook to open one, and those an MCP server
     /// opened under the id a call's `_meta` named, this one or another,
@@ -92,10 +92,10 @@ struct State {
     /// The MCP servers that work in each session of the database
     /// (`owners`); `None` when its path has no folder.
     owners: Option<Owners>,
-    /// The Claude Code id of the session of the last call, by the session
-    /// it is: its compactions are looked for at each call (#449), without
+    /// The harness's id of the session of the last call, by the session it
+    /// is: its compactions are looked for at each call (#449), without
     /// reading it again from the database.
-    external: Option<(i64, String)>,
+    external_id: Option<(i64, String)>,
     /// This call opened its session, or reopened it: no SessionStart hook
     /// did, nor its maintenance (#539).
     opened: bool,
@@ -105,10 +105,13 @@ struct State {
 
 type ToolResult = Result<String, String>;
 
+/// An error of the store as a tool's answer says it.
+fn said(e: nomd_core::Error) -> String {
+    e.to_string()
+}
+
 fn parse<T: FromStr<Err = nomd_core::Error>>(s: &str) -> Result<T, String> {
-    s.trim()
-        .parse()
-        .map_err(|e: nomd_core::Error| e.to_string())
+    s.trim().parse().map_err(said)
 }
 
 fn parse_all<T: FromStr<Err = nomd_core::Error>>(items: &[String]) -> Result<Vec<T>, String> {
@@ -133,9 +136,9 @@ impl Nomd {
                 // The store's location was read in `cwd` when it opened.
                 at: cwd.clone(),
                 cwd,
-                told: None,
+                instructed: None,
                 own: BTreeMap::new(),
-                external: None,
+                external_id: None,
                 opened: false,
                 attention: String::new(),
             })),
@@ -144,6 +147,16 @@ impl Nomd {
             db,
             harness,
         }
+    }
+
+    /// The state, under its lock. A panic in an earlier call poisoned it
+    /// (#255): what that call had under way was rolled back as it unwound, so
+    /// the state goes on.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| {
+            self.state.clear_poison();
+            poisoned.into_inner()
+        })
     }
 
     /// The root file references are from (#562): that of the worktree the
@@ -318,18 +331,16 @@ impl ServerHandler for Nomd {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        use rmcp::handler::server::tool::IntoCallToolResult;
         let nomd = self.clone();
         let tool = request.name.clone();
         let runtime = tokio::runtime::Handle::current();
         let work = tokio::task::spawn_blocking(move || nomd.serve_call(&runtime, request, context));
         match work.await {
             Ok(answer) => answer,
-            Err(e) => Err::<String, String>(format!(
+            Err(e) => call::tool_error(format!(
                 "internal error: nomd's work on {tool} ended without an answer ({e}). This is a \
                  bug in nomd; the server goes on. Check what it wrote before repeating the call"
-            ))
-            .into_call_tool_result(),
+            )),
         }
     }
 
@@ -425,6 +436,6 @@ pub fn serve(
     // service's end cancelled: they stop before their next write and go
     // into the session's log before it ends.
     drop(runtime);
-    nomd.end_own_session();
+    nomd.end_own_sessions();
     served
 }

@@ -7,6 +7,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 
+use super::related::with_line;
 use super::{Nomd, ToolResult, flex};
 use crate::changes::triggers_line;
 use crate::similar::Via;
@@ -17,10 +18,10 @@ impl Nomd {
     /// worktree the call comes from ([`Self::root_for`]): added now, or how
     /// to (#256, #708, [`crate::hook::ensure_shell_hook`]).
     fn with_hook_note(&self, text: String, root: &Path, triggers: &[RuleTrigger]) -> String {
-        match crate::hook::ensure_shell_hook(root, &self.db, triggers) {
-            Some(note) => format!("{text}\n{note}"),
-            None => text,
-        }
+        with_line(
+            text,
+            crate::hook::ensure_shell_hook(root, &self.db, triggers),
+        )
     }
 }
 
@@ -87,10 +88,7 @@ pub(super) struct SetRuleTriggers {
 /// `text`, with the note that the words of `always` rule `id` change
 /// nothing (#604) when it has any.
 fn with_words_note(s: &Store, id: i64, text: String) -> nomd_core::Result<String> {
-    Ok(match s.unused_words_note(id)? {
-        Some(note) => format!("{text}\n{note}"),
-        None => text,
-    })
+    Ok(with_line(text, s.unused_words_note(id)?))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

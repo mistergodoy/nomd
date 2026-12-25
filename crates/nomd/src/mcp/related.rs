@@ -2,7 +2,7 @@
 //! the one-line hints.
 
 use nomd_core::Store;
-use nomd_core::context::{Piece, RelatedAsk, RelatedRead};
+use nomd_core::context::{DEFAULT_COUNTER, HINT_DONE, HINT_REVIEW, Piece, RelatedAsk, RelatedRead};
 
 use super::Nomd;
 
@@ -21,8 +21,7 @@ impl Nomd {
         read: nomd_core::Result<RelatedRead>,
         via: &str,
     ) -> Related {
-        let counter = &nomd_core::context::DEFAULT_COUNTER;
-        Related::of(read.and_then(|read| store.give_related(read, via, counter)))
+        Related::of(read.and_then(|read| store.give_related(read, via, &DEFAULT_COUNTER)))
     }
 
     /// The answer of a call that claimed an item, `head`, then what `rest`
@@ -40,26 +39,35 @@ impl Nomd {
             .unwrap_or_else(|e| with_note(head.trim_end().to_owned(), Some(not_looked_up(&e))))
     }
 
+    /// The end of the answer of a call, `via`, that took an item to work on it, or
+    /// to review it: what it says, `head`, what is `related`, then how to end the
+    /// work (`hint`, of the two), the first time in this conversation.
+    pub(super) fn end_of_claim(
+        store: &mut Store,
+        head: &str,
+        related: Related,
+        via: &str,
+        hint: Piece,
+    ) -> String {
+        let how = match hint {
+            Piece::HintReview => HINT_REVIEW,
+            _ => HINT_DONE,
+        };
+        let hint = Self::hint(store, hint, via, how);
+        let text = format!("{head}\n{}", related.text());
+        with_line(text.trim_end().to_owned(), hint)
+    }
+
     /// The one-line hint `piece` (#221), the first time in this
-    /// conversation; empty after that. One that could not be recorded is
-    /// left out, the reason on stderr: the call's work stands without it.
-    pub(super) fn hint(store: &mut Store, piece: Piece, via: &str, text: &str) -> String {
+    /// conversation. One that could not be recorded is left out, the reason
+    /// on stderr: the call's work stands without it.
+    pub(super) fn hint(store: &mut Store, piece: Piece, via: &str, text: &str) -> Option<String> {
         store
-            .hint_once(piece, via, text, &nomd_core::context::DEFAULT_COUNTER)
+            .hint_once(piece, via, text, &DEFAULT_COUNTER)
             .unwrap_or_else(|e| {
                 eprintln!("nomd: the hint of {via} was left out: {e}");
                 None
             })
-            .unwrap_or_default()
-    }
-
-    /// `text`, then `hint` on a line of its own if there is one.
-    pub(super) fn with_hint(text: String, hint: String) -> String {
-        if hint.is_empty() {
-            text
-        } else {
-            format!("{}\n{hint}", text.trim_end())
-        }
     }
 }
 
@@ -119,10 +127,15 @@ impl Related {
     }
 }
 
-/// A result line plus, when the semantic check did not run, why.
-pub(super) fn with_note(text: String, note: Option<String>) -> String {
-    match note {
-        Some(n) => format!("{text}\nnote: {n}"),
+/// `text`, then `line`, if there is one, on a line of its own.
+pub(super) fn with_line(text: String, line: Option<String>) -> String {
+    match line {
+        Some(line) => format!("{text}\n{line}"),
         None => text,
     }
+}
+
+/// A result line plus, when the semantic check did not run, why.
+pub(super) fn with_note(text: String, note: Option<String>) -> String {
+    with_line(text, note.map(|n| format!("note: {n}")))
 }

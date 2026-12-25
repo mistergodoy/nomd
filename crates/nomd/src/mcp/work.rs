@@ -97,31 +97,23 @@ impl Nomd {
             Ok((id, head, text, mark, s.related_ask(id)))
         })?;
         Ok(self.after_claim(head, ask, |s, head, read| {
-            Self::started(s, head, (id, &text, mark), read, Piece::HintDone)
+            Self::start_answer(s, head, (id, &text, mark), read, Piece::HintDone)
         }))
     }
 
     /// The end of `start`: what is related to item `id`, which `head` shows
     /// with `text` read at `mark`, recorded as given only now: a start
     /// cancelled while the judge read leaves it not given (#314).
-    fn started(
+    fn start_answer(
         s: &mut Store,
         head: &str,
         (id, text, mark): (i64, &str, i64),
         read: nomd_core::Result<RelatedRead>,
         hint: Piece,
     ) -> nomd_core::Result<String> {
-        let related = Self::related(s, read, "MCP start").text();
+        let related = Self::related(s, read, "MCP start");
         s.record_pull(id, "MCP start", text, mark)?;
-        let line = match hint {
-            Piece::HintReview => nomd_core::context::HINT_REVIEW,
-            _ => nomd_core::context::HINT_DONE,
-        };
-        let hint = Self::hint(s, hint, "MCP start", line);
-        Ok(Self::with_hint(
-            format!("{head}\n{related}").trim_end().to_owned(),
-            hint,
-        ))
+        Ok(Self::end_of_claim(s, head, related, "MCP start", hint))
     }
 
     /// `start` with review (#553): takes work in review for this
@@ -140,7 +132,7 @@ impl Nomd {
             Ok((id, head, text, mark, s.related_ask(id)))
         })?;
         Ok(self.after_claim(head, ask, |s, head, read| {
-            Self::started(s, head, (id, &text, mark), read, Piece::HintReview)
+            Self::start_answer(s, head, (id, &text, mark), read, Piece::HintReview)
         }))
     }
 
@@ -186,16 +178,8 @@ impl Nomd {
                     eprintln!("nomd: recording what the claim of #{} said: {e}", p.id);
                 }
             }
-            let hint = Self::hint(
-                s,
-                Piece::HintDone,
-                "MCP claim",
-                nomd_core::context::HINT_DONE,
-            );
-            Ok(Self::with_hint(
-                format!("{head}\n{}", related.text()).trim_end().to_owned(),
-                hint,
-            ))
+            let hint = Piece::HintDone;
+            Ok(Self::end_of_claim(s, head, related, "MCP claim", hint))
         }))
     }
 }

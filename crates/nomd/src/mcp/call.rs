@@ -45,14 +45,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
-use nomd_core::context::Piece;
-use nomd_core::session_log::{CallVia, NewCall};
+use nomd_core::context::{DEFAULT_COUNTER, Piece};
+use nomd_core::session_log::{CallMark, CallVia, NewCall};
 use nomd_core::{Interrupt, Store};
+use rmcp::ErrorData;
+use rmcp::handler::server::tool::{IntoCallToolResult, ToolCallContext};
+use rmcp::model::CallToolResponse;
 
 use super::items::misplaced;
 use super::session::{Own, Way};
-use super::{Nomd, State};
+use super::{Nomd, State, said};
 use crate::changes::OnStore;
+use crate::harness::{self, Harness};
+use crate::hook;
 
 tokio::task_local! {
     /// The tool call being served.
@@ -64,21 +69,22 @@ tokio::task_local! {
 /// where [`Nomd::with`] leaves the conversation it works in and when it
 /// started, to record it in the session's log once answered (#499), and
 /// whether the client cancelled it (#314).
+#[derive(Clone)]
 struct CallScope {
     id: Option<String>,
     /// The session the call's `_meta` names (`harness::session_from_meta`).
     session: Option<String>,
     /// And its subagent there (`harness::agent_from_meta`).
     agent: Option<String>,
-    started: Arc<Mutex<Option<Started>>>,
+    started: Arc<Mutex<Option<CallStart>>>,
     cancelled: Interrupt,
 }
 
 /// A call's conversation and start, for `calls`.
-struct Started {
+struct CallStart {
     session: i64,
     agent: Option<String>,
-    mark: nomd_core::session_log::CallMark,
+    mark: CallMark,
 }
 
 impl Nomd {
@@ -92,126 +98,15 @@ impl Nomd {
         write: bool,
         f: impl FnOnce(&mut Store) -> nomd_core::Result<T>,
     ) -> Result<T, String> {
-        // A panic in an earlier call poisoned the lock (#255): what it had
-        // under way was rolled back as it unwound, so the state goes on.
-        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
-            self.state.clear_poison();
-            poisoned.into_inner()
-        });
-        let state = &mut *guard;
-        let err = |e: nomd_core::Error| e.to_string();
-        // The store hears of a cancellation from now on (#314): one that
-        // came while the call waited (for a judge, for this lock) stops it
-        // here, before it reads or writes anything.
-        let cancelled = CALL.try_with(|c| Arc::clone(&c.cancelled)).ok();
-        state.store.set_interrupt(cancelled.clone());
-        state.store.check_interrupt().map_err(err)?;
-        // A newer nomd may have migrated the database under this server
-        // (#165): nothing is read or written in a schema it does not know.
-        state.store.check_version().map_err(|e| {
-            format!("{e}. This MCP server is an older nomd than the database: restart it (/mcp) after installing the new nomd")
-        })?;
-        // A transaction an earlier call left open, its rollback failed, is
-        // undone before this one reads anything (review of 55f359a): what
-        // it wrote would be in what this call reads, shows and records as
-        // read, and the next write would undo it.
-        state.store.settle().map_err(err)?;
-        // The conversation the call comes from, as nomd's PreToolUse hook
-        // recorded it: its session (#254) and its subagent, if one made it
-        // (#146). It holds after a /clear, when this process goes on in
-        // another session and another conversation may have the newest.
-        let origin = match CALL.try_with(|c| c.id.clone()).ok().flatten() {
-            Some(call) => state.store.call_origin(&call).map_err(err)?,
-            None => None,
-        };
+        let call = CALL.try_with(Clone::clone).ok();
+        let cancelled = call.as_ref().map(|c| Arc::clone(&c.cancelled));
+        let mut state = self.state();
+        state.ready(cancelled.clone())?;
         let mut fresh = false;
-        // Whichever way leads the call to its session, it goes in by
-        // `State::enter`: one an MCP server opened makes this server one of
-        // its owners (#644).
-        let (agent, recorded) = match origin {
-            Some(o) => {
-                state.enter(Way::Found(o.session), self.harness)?;
-                (o.agent, o.dir)
-            }
-            None => {
-                let cwd = state.cwd.clone();
-                state.go_to(&cwd, write, &mut fresh)?;
-                let mut agent = None;
-                match CALL.try_with(|c| c.session.clone()).ok().flatten() {
-                    // Without the hook, the session the call names (#648,
-                    // #644).
-                    Some(ext) => {
-                        state.enter(Way::Meta(&ext), self.harness)?;
-                        agent = CALL.try_with(|c| c.agent.clone()).ok().flatten();
-                    }
-                    // Then the harness's session, while open. After a
-                    // /clear it has ended, and the server guesses from its
-                    // worktree among the sessions its harness's hooks
-                    // opened (#644), where a new session opens: this
-                    // server's own (#317).
-                    None => {
-                        let env = self.harness.session_from_env();
-                        let entered = match env.as_deref() {
-                            Some(ext) => state.enter(Way::Env(ext), self.harness)?,
-                            None => None,
-                        };
-                        if entered.is_none() {
-                            let (id, started) = state
-                                .store
-                                .join_or_start_session(self.harness.name())
-                                .map_err(err)?;
-                            if started {
-                                state.own.insert(id, Own::Alone);
-                                state.opened = true;
-                            } else {
-                                state.enter(Way::Found(id), self.harness)?;
-                            }
-                        }
-                    }
-                }
-                (agent, None)
-            }
-        };
-        state.store.set_agent(agent);
-        // The compactions of the session waiting next to the database
-        // (#449): taken here too, not left to nomd's PreToolUse hook
-        // before the call, which may have failed (its failure blocks no
-        // call), not run, or not be installed. What the call reads and
-        // gives goes by the conversation's current context window, or the
-        // call fails, saying why. This server's database is noted as one
-        // the session works in (`session_dbs`): when the session has gone
-        // where its hooks do not find it (up out of a nested repository
-        // with a database of its own), the start after a compaction still
-        // marks it here.
-        if let Some(id) = state.store.actor().session_id {
-            let ext = match &state.external {
-                Some((known, ext)) if *known == id => Some(ext.clone()),
-                _ => state
-                    .store
-                    .get_session(id)
-                    .map_err(err)?
-                    .and_then(|s| s.external_id),
-            };
-            if let Some(ext) = ext {
-                crate::hook::take_compactions(&state.db, &mut state.store, Some(&ext))
-                    .map_err(|e| format!("{e:#}"))?;
-                state.external = Some((id, ext));
-            }
-        }
-        // Where the call works (#454): this server stays in the folder it
-        // started in, while the session goes to another worktree (`cd`,
-        // EnterWorktree) or a subagent works in its own. The folder the
-        // hook saw the call made from; without it, the worktree the
-        // session's hooks last read HEAD in (#261); without either, the
-        // server's own.
-        let dir = match (recorded, state.store.actor().session_id) {
-            (Some(d), _) => PathBuf::from(d),
-            (None, Some(id)) => match state.store.hooks_worktree(id).map_err(err)? {
-                Some(w) => PathBuf::from(w),
-                None => state.cwd.clone(),
-            },
-            (None, None) => state.cwd.clone(),
-        };
+        let (session, made_in) =
+            state.enter_call(call.as_ref(), self.harness, write, &mut fresh)?;
+        state.take_compactions(session)?;
+        let dir = state.folder(session, made_in)?;
         state.go_to(&dir, write, &mut fresh)?;
         // Not the call's work: it is done whole, cancelled call or not.
         if std::mem::take(&mut state.opened) {
@@ -219,45 +114,170 @@ impl Nomd {
             state.maintain();
             state.store.set_interrupt(cancelled);
         }
-        let State { store, told, .. } = state;
-        // When the call started, in its conversation: the session's log
-        // records it once answered (#499), before what it gave and wrote.
-        if let Some(session) = store.actor().session_id {
-            let slot = CALL.try_with(|c| Arc::clone(&c.started)).ok();
-            if let Some(slot) = slot {
-                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(Started {
-                        session,
-                        agent: store.actor().agent.clone(),
-                        mark: store.call_mark().map_err(err)?,
-                    });
+        if let Some(call) = &call {
+            state.call_started(session, &call.started)?;
+        }
+        state.give_instructions(session, self.instructions)?;
+        let out = f(&mut state.store);
+        state.store.set_interrupt(None);
+        out.map_err(said)
+    }
+}
+
+impl State {
+    /// Makes the store ready for a call, `cancelled` once its client says so.
+    fn ready(&mut self, cancelled: Option<Interrupt>) -> Result<(), String> {
+        // The store hears of a cancellation from now on (#314): one that
+        // came while the call waited (for a judge, for the lock) stops it
+        // here, before it reads or writes anything.
+        self.store.set_interrupt(cancelled);
+        self.store.check_interrupt().map_err(said)?;
+        // A newer nomd may have migrated the database under this server
+        // (#165): nothing is read or written in a schema it does not know.
+        self.store.check_version().map_err(|e| {
+            format!(
+                "{e}. This MCP server is an older nomd than the database: restart it (/mcp) \
+                 after installing the new nomd"
+            )
+        })?;
+        // A transaction an earlier call left open, its rollback failed, is
+        // undone before this one reads anything (review of 55f359a): what
+        // it wrote would be in what this call reads, shows and records as
+        // read, and the next write would undo it.
+        self.store.settle().map_err(said)
+    }
+
+    /// Enters the conversation `call` comes from, and says its session, and the
+    /// folder the call was made from when nomd's PreToolUse hook saw it.
+    ///
+    /// The conversation is the one the hook recorded: its session (#254) and its
+    /// subagent, if one made the call (#146). It holds after a /clear, when this
+    /// process goes on in another session and another conversation may have the
+    /// newest. Without the hook, the session the call names (#648, #644). Then the
+    /// harness's session, while open. After a /clear it has ended, and the server
+    /// guesses. Whichever way leads the call to its session, it goes in by
+    /// [`State::enter`]: one an MCP server opened makes this server one of its
+    /// owners (#644).
+    fn enter_call(
+        &mut self,
+        call: Option<&CallScope>,
+        harness: Harness,
+        write: bool,
+        fresh: &mut bool,
+    ) -> Result<(i64, Option<String>), String> {
+        let origin = match call.and_then(|c| c.id.as_deref()) {
+            Some(id) => self.store.call_origin(id).map_err(said)?,
+            None => None,
+        };
+        let (entered, agent, made_in) = match origin {
+            Some(o) => (self.enter(Way::Found(o.session), harness)?, o.agent, o.dir),
+            None => {
+                let cwd = self.cwd.clone();
+                self.go_to(&cwd, write, fresh)?;
+                match call.and_then(|c| Some((c.session.as_deref()?, c.agent.clone()))) {
+                    Some((ext, agent)) => (self.enter(Way::Meta(ext), harness)?, agent, None),
+                    None => {
+                        let entered = match harness.session_from_env() {
+                            Some(ext) => self.enter(Way::Env(&ext), harness)?,
+                            None => None,
+                        };
+                        (entered, None, None)
+                    }
                 }
             }
+        };
+        let session = match entered {
+            Some(id) => id,
+            None => self.guess(harness)?,
+        };
+        self.store.set_agent(agent);
+        Ok((session, made_in))
+    }
+
+    /// Enters the session of a call that nothing names: the latest open one of
+    /// this server's worktree among those its harness's hooks opened (#61, #644),
+    /// or, with none, this server's own, opened now (#317).
+    fn guess(&mut self, harness: Harness) -> Result<i64, String> {
+        let (id, started) = self
+            .store
+            .join_or_start_session(harness.name())
+            .map_err(said)?;
+        if started {
+            self.own.insert(id, Own::Alone);
+            self.opened = true;
+            return Ok(id);
         }
-        // The instructions are in every conversation this server serves;
-        // recorded once per conversation, at its first call (#103).
-        let conv = store
-            .actor()
-            .session_id
-            .map(|id| (id, store.actor().agent.clone()));
-        if conv.is_some() && conv != *told {
-            if !store.text_ever_given(Piece::Instructions).map_err(err)? {
-                store
-                    .record_text(
-                        "start",
-                        Piece::Instructions,
-                        Some("MCP instructions"),
-                        self.instructions,
-                        &nomd_core::context::DEFAULT_COUNTER,
-                    )
-                    .map_err(err)?;
+        Ok(self.enter(Way::Found(id), harness)?.unwrap_or(id))
+    }
+
+    /// Takes the compactions of `session` waiting next to the database (#449):
+    /// here too, not left to nomd's PreToolUse hook before the call, which may
+    /// have failed (its failure blocks no call), not run, or not be installed.
+    /// What the call reads and gives goes by the conversation's current context
+    /// window, or the call fails, saying why. This server's database is noted as
+    /// one the session works in (`session_dbs`): when the session has gone where
+    /// its hooks do not find it (up out of a nested repository with a database of
+    /// its own), the start after a compaction still marks it here.
+    fn take_compactions(&mut self, session: i64) -> Result<(), String> {
+        let ext = match &self.external_id {
+            Some((known, ext)) if *known == session => Some(ext.clone()),
+            _ => {
+                let known = self.store.get_session(session).map_err(said)?;
+                known.and_then(|s| s.external_id)
             }
-            *told = conv;
+        };
+        if let Some(ext) = ext {
+            hook::take_compactions(&self.db, &mut self.store, Some(&ext))
+                .map_err(|e| format!("{e:#}"))?;
+            self.external_id = Some((session, ext));
         }
-        let out = f(store);
-        store.set_interrupt(None);
-        out.map_err(err)
+        Ok(())
+    }
+
+    /// Where a call of `session` works (#454): this server stays in the folder it
+    /// started in, while the session goes to another worktree (`cd`,
+    /// EnterWorktree) or a subagent works in its own. The folder the hook saw the
+    /// call `made_in`; without it, the worktree the session's hooks last read HEAD
+    /// in (#261); without either, the server's own.
+    fn folder(&self, session: i64, made_in: Option<String>) -> Result<PathBuf, String> {
+        let seen = match made_in {
+            Some(dir) => Some(dir),
+            None => self.store.hooks_worktree(session).map_err(said)?,
+        };
+        Ok(seen.map_or_else(|| self.cwd.clone(), PathBuf::from))
+    }
+
+    /// Notes in `slot` when the call started, in its conversation, the first time
+    /// it takes the store: the session's log records it once answered (#499),
+    /// before what it gave and wrote.
+    fn call_started(&self, session: i64, slot: &Mutex<Option<CallStart>>) -> Result<(), String> {
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(CallStart {
+                session,
+                agent: self.store.actor().agent.clone(),
+                mark: self.store.call_mark().map_err(said)?,
+            });
+        }
+        Ok(())
+    }
+
+    /// Records the server's instructions, `text`, as given to the conversation of
+    /// the call: they are in every conversation it serves; recorded once per
+    /// conversation, at its first call (#103).
+    fn give_instructions(&mut self, session: i64, text: &str) -> Result<(), String> {
+        let conversation = Some((session, self.store.actor().agent.clone()));
+        if conversation == self.instructed {
+            return Ok(());
+        }
+        let (piece, via) = (Piece::Instructions, Some("MCP instructions"));
+        if !self.store.text_ever_given(piece).map_err(said)? {
+            self.store
+                .record_text("start", piece, via, text, &DEFAULT_COUNTER)
+                .map_err(said)?;
+        }
+        self.instructed = conversation;
+        Ok(())
     }
 }
 
@@ -279,14 +299,18 @@ impl OnStore for &Nomd {
     }
 }
 
+/// The answer of a tool call that failed, and why.
+pub(super) fn tool_error(why: String) -> Result<CallToolResponse, ErrorData> {
+    Err::<String, String>(why).into_call_tool_result()
+}
+
 /// The answer of the tool call `answer` makes; when it panics, a tool
 /// error with the panic's message (#255). Left to rmcp, the panic would end
 /// the task serving the call, which then never answers.
 async fn unpanicked(
     tool: &str,
-    answer: impl Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>,
-) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-    use rmcp::handler::server::tool::IntoCallToolResult;
+    answer: impl Future<Output = Result<CallToolResponse, ErrorData>>,
+) -> Result<CallToolResponse, ErrorData> {
     match AssertUnwindSafe(answer).catch_unwind().await {
         Ok(answer) => answer,
         Err(panic) => {
@@ -295,12 +319,11 @@ async fn unpanicked(
                 .copied()
                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("no message");
-            Err::<String, String>(format!(
+            tool_error(format!(
                 "internal error: nomd panicked in {tool}: {message}. This is a bug in nomd; \
                  the server goes on. A write still under way was undone, one already finished \
                  stands: check before repeating the call"
             ))
-            .into_call_tool_result()
         }
     }
 }
@@ -338,9 +361,9 @@ fn call_args(args: &rmcp::model::JsonObject) -> String {
 const ARG_CHARS: usize = 160;
 
 /// The text of an answer, and whether it is an error.
-fn answer_text(answer: &Result<rmcp::model::CallToolResponse, rmcp::ErrorData>) -> (String, bool) {
+fn answer_text(answer: &Result<CallToolResponse, ErrorData>) -> (String, bool) {
     match answer {
-        Ok(rmcp::model::CallToolResponse::Complete(r)) => (
+        Ok(CallToolResponse::Complete(r)) => (
             r.content
                 .iter()
                 .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
@@ -362,47 +385,39 @@ impl Nomd {
         runtime: &tokio::runtime::Handle,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        use rmcp::handler::server::tool::IntoCallToolResult;
-        // Where the server's harness puts them (Codex's `callId` and
-        // `sessionId`, #649).
-        let call = self.harness.call_from_meta(&context.meta);
-        let call_id = call.clone();
-        let session = crate::harness::session_from_meta(&context.meta, self.harness);
-        let agent = crate::harness::agent_from_meta(&context.meta, self.harness);
-        let named = session.clone().map(|s| (s, agent.clone()));
-        let tool = request.name.clone();
-        let args = request.arguments.as_ref().map(call_args);
-        let misplaced = misplaced(&tool, request.arguments.as_ref());
-        let started = Arc::new(Mutex::new(None));
+    ) -> Result<CallToolResponse, ErrorData> {
         // rmcp cancels it when the client cancels the call, or when the
         // server stops with the call under way.
         let token = context.ct.clone();
-        let cancelled: Interrupt = Arc::new(move || token.is_cancelled());
-        let scope = CallScope {
-            id: call,
-            session,
-            agent,
-            started: Arc::clone(&started),
-            cancelled: Arc::clone(&cancelled),
+        let call = CallScope {
+            // Where the server's harness puts them (Codex's `callId` and
+            // `sessionId`, #649).
+            id: self.harness.call_from_meta(&context.meta),
+            session: harness::session_from_meta(&context.meta, self.harness),
+            agent: harness::agent_from_meta(&context.meta, self.harness),
+            started: Arc::default(),
+            cancelled: Arc::new(move || token.is_cancelled()),
         };
-        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let tool = request.name.clone();
+        let args = request.arguments.as_ref().map(call_args);
         // The tools are blocking functions: their futures end at the first
         // poll, which happens here, on this thread.
-        let answer = match misplaced {
-            Some(why) => Err::<String, String>(why).into_call_tool_result(),
-            None => runtime.block_on(unpanicked(
-                &tool,
-                CALL.scope(scope, Self::tool_router().call(tcc)),
-            )),
+        let answer = match misplaced(&tool, request.arguments.as_ref()) {
+            Some(why) => tool_error(why),
+            None => {
+                let tools = Self::tool_router();
+                let answer = tools.call(ToolCallContext::new(self, request, context));
+                runtime.block_on(unpanicked(&tool, CALL.scope(call.clone(), answer)))
+            }
         };
-        let started = started
+        let started = call
+            .started
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .or_else(|| self.refused_call(call_id.as_deref(), named));
-        if let Some(started) = started {
-            self.log_call(started, &tool, args.as_deref(), &answer, cancelled());
+            .take();
+        if let Some(started) = started.or_else(|| self.refused_call(&call)) {
+            let cancelled = (call.cancelled)();
+            self.log_call(started, &tool, args.as_deref(), &answer, cancelled);
         }
         answer
     }
@@ -410,37 +425,28 @@ impl Nomd {
     /// The conversation of a call refused before [`Nomd::with`] (its
     /// arguments did not parse), as the PreToolUse hook recorded it, so the
     /// session's log has it too; without that record, the session the
-    /// call's `_meta` names (`named`, with its subagent), if it is open
-    /// (#651); `None` with neither.
-    fn refused_call(
-        &self,
-        call: Option<&str>,
-        named: Option<(String, Option<String>)>,
-    ) -> Option<Started> {
-        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
-            self.state.clear_poison();
-            poisoned.into_inner()
-        });
-        let store = &mut guard.store;
+    /// call's `_meta` names, with its subagent, if it is open (#651); `None`
+    /// with neither.
+    fn refused_call(&self, call: &CallScope) -> Option<CallStart> {
+        let store = &mut self.state().store;
         store.check_version().ok()?;
         // The mark is read with nothing stranded, as every call reads
         // (review of 55f359a).
         store.settle().ok()?;
-        let origin = match call {
-            Some(call) => store.call_origin(call).ok()?,
+        let origin = match &call.id {
+            Some(id) => store.call_origin(id).ok()?,
             None => None,
         };
         let (session, agent) = match origin {
             Some(o) => (o.session, o.agent),
             None => {
                 let before = store.actor().session_id;
-                let (ext, agent) = named?;
-                let open = store.join_open_session(&ext);
+                let open = store.join_open_session(call.session.as_deref()?);
                 store.set_session(before);
-                (open.ok()??, agent)
+                (open.ok()??, call.agent.clone())
             }
         };
-        Some(Started {
+        Some(CallStart {
             session,
             agent,
             mark: store.call_mark().ok()?,
@@ -453,10 +459,10 @@ impl Nomd {
     /// answer, which the error keeps when the call went to its end.
     fn log_call(
         &self,
-        started: Started,
+        started: CallStart,
         tool: &str,
         args: Option<&str>,
-        answer: &Result<rmcp::model::CallToolResponse, rmcp::ErrorData>,
+        answer: &Result<CallToolResponse, ErrorData>,
         cancelled: bool,
     ) {
         let (mut text, failed) = answer_text(answer);
@@ -464,11 +470,7 @@ impl Nomd {
             text =
                 format!("cancelled by the client; it went to its end, its answer not sent: {text}");
         }
-        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
-            self.state.clear_poison();
-            poisoned.into_inner()
-        });
-        let store = &mut guard.store;
+        let store = &mut self.state().store;
         store.set_session(Some(started.session));
         store.set_agent(started.agent);
         // A call that stopped early (an error before its work, a panic)
@@ -492,12 +494,9 @@ mod tests {
     use super::*;
     use nomd_core::{Actor, Kind, NewItem};
 
-    use crate::harness::Harness;
-
     /// A tool whose work panics inside the store, as `md_read` did on a cut
     /// in the middle of a multibyte space (#272).
-    fn panicking_tool(nomd: &Nomd) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        use rmcp::handler::server::tool::IntoCallToolResult;
+    fn panicking_tool(nomd: &Nomd) -> Result<CallToolResponse, ErrorData> {
         nomd.with(false, |_| -> nomd_core::Result<String> {
             panic!("start byte index 3 is not a char boundary")
         })
@@ -517,7 +516,7 @@ mod tests {
         );
 
         let answer = unpanicked("md_read", async { panicking_tool(&nomd) }).await;
-        let Ok(rmcp::model::CallToolResponse::Complete(result)) = answer else {
+        let Ok(CallToolResponse::Complete(result)) = answer else {
             panic!("the panic did not become a tool result: {answer:?}");
         };
         assert_eq!(result.is_error, Some(true));
@@ -544,11 +543,10 @@ mod tests {
     #[tokio::test]
     async fn an_answer_without_a_panic_passes_through() {
         let answer = unpanicked("todo", async {
-            use rmcp::handler::server::tool::IntoCallToolResult;
             Ok::<String, String>("all done".into()).into_call_tool_result()
         })
         .await;
-        let Ok(rmcp::model::CallToolResponse::Complete(result)) = answer else {
+        let Ok(CallToolResponse::Complete(result)) = answer else {
             panic!("{answer:?}");
         };
         assert_ne!(result.is_error, Some(true));

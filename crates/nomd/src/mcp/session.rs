@@ -103,7 +103,7 @@ use std::path::Path;
 
 use nomd_core::{SessionBy, SessionKey, SessionSeen, Store};
 
-use super::{Nomd, State};
+use super::{Nomd, State, said};
 use crate::harness::Harness;
 use crate::owners::{Held, Owner, Owners};
 
@@ -189,7 +189,7 @@ impl State {
     ///
     /// The order is what keeps a session from ending under a server that
     /// comes to it (review of 0b253b4). A server ends a session only under
-    /// the owners' lock, the last of its owners (`end_own_session`). So this
+    /// the owners' lock, the last of its owners (`end_own_sessions`). So this
     /// one goes by a read without the lock only where no server's end can
     /// change what it found: a session it owns already (no other server
     /// ends one while this one holds its file), a hook's that is open (a
@@ -223,7 +223,6 @@ impl State {
     /// noted in the transaction that opens it (`Store::open_session_then`),
     /// and stays as it was when the note fails. The next call tries again.
     pub(super) fn enter(&mut self, way: Way<'_>, harness: Harness) -> Result<Option<i64>, String> {
-        let err = |e: nomd_core::Error| e.to_string();
         let State {
             store, own, owners, ..
         } = self;
@@ -237,7 +236,7 @@ impl State {
         };
         let by_server = |s: &SessionSeen| s.opened_by == Some(SessionBy::Mcp);
         // Without the owners' lock: what no server's end changes.
-        let seen = see(store).map_err(err)?;
+        let seen = see(store).map_err(said)?;
         match (way, &seen) {
             (_, Some(s)) if s.open && (own.contains_key(&s.id) || !by_server(s)) => {
                 return go_in(store, s.id);
@@ -260,7 +259,7 @@ impl State {
             .ok_or_else(|| refused(&"the database's path has no folder"))?;
         let refused = |e: std::io::Error| refused(&format!("in {}: {e}", owners.dir().display()));
         let held = owners.lock().map_err(refused)?;
-        let ext = match (way, see(store).map_err(err)?) {
+        let ext = match (way, see(store).map_err(said)?) {
             (_, Some(s)) if s.open => {
                 if by_server(&s) && !own.contains_key(&s.id) {
                     let owner = owners.take(&held, s.id).map_err(refused)?;
@@ -302,7 +301,7 @@ impl State {
             .open_session_then(Some(&ext), harness.mcp_opener(), note)
             .map_err(|e| match e {
                 nomd_core::Error::Io(e) => refused(e),
-                e => e.to_string(),
+                e => said(e),
             })?;
         if let Some(owner) = owner {
             own.insert(id, Own::Shared(owner));
@@ -349,12 +348,8 @@ impl Nomd {
     /// end: who opened it is read by the update that ends it
     /// (`Store::close_session_opened_by`). A failure goes to stderr: the
     /// session stays open, for `verify --fix`.
-    pub(super) fn end_own_session(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|poisoned| {
-            self.state.clear_poison();
-            poisoned.into_inner()
-        });
-        let state = &mut *guard;
+    pub(super) fn end_own_sessions(&self) {
+        let state = &mut *self.state();
         let own = std::mem::take(&mut state.own);
         if own.is_empty() {
             return;
@@ -509,7 +504,7 @@ mod tests {
                 [None, Some(holder.clone())],
                 "by {by}"
             );
-            b.end_own_session();
+            b.end_own_sessions();
             assert_eq!(seen(&db, id), (false, MCP, MCP), "by {by}");
             assert_eq!(holders(&db, &[first, second]), [None, None], "by {by}");
 
@@ -588,7 +583,7 @@ mod tests {
                     assert_eq!(seen(&db, id), (true, MCP, None), "{case}");
                     claimed.unwrap();
                     drop(state);
-                    b.end_own_session();
+                    b.end_own_sessions();
                     assert_eq!(seen(&db, id), (false, MCP, MCP), "{case}");
                     assert_eq!(holders(&db, &[second]), [None], "{case}");
                     continue;
