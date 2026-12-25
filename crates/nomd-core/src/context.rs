@@ -42,9 +42,7 @@ pub use related::{RelatedAsk, RelatedRead};
 pub use rules::COMMAND_BUDGET;
 pub(crate) use rules::{command_cost, scope_matcher};
 pub use shell::{Shell, command_matches};
-pub(crate) use shell::{
-    command_pattern_problem, shell_commands, without_assignment, without_keyword,
-};
+pub(crate) use shell::{command_pattern_problem, from_program, shell_commands};
 pub use signal::Signal;
 pub use start::LEFT_OUT_IDS;
 

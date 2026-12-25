@@ -183,13 +183,11 @@ impl Writer<'_> {
               WHERE id = ?3",
             params![summary, next_step, id],
         )?;
-        let sid = id.to_string();
+        let old = (old_summary.as_deref(), old_next.as_deref());
         // Taken over, then written again with something new (#211): who
         // took it over saw an older version, so this one is pending again
         // for the next session. The same text again stays taken over.
-        let changed =
-            old_summary.as_deref() != Some(summary) || old_next.as_deref() != Some(next_step);
-        if taken_at.is_some() && changed {
+        if taken_at.is_some() && old != (Some(summary), Some(next_step)) {
             self.conn.execute(
                 "UPDATE sessions SET taken_over_at = NULL, taken_over_by = NULL WHERE id = ?1",
                 [id],
@@ -197,33 +195,14 @@ impl Writer<'_> {
             let by = taken_by.map_or_else(|| "closed".to_owned(), |b| b.to_string());
             self.event(
                 "session",
-                &sid,
+                &id.to_string(),
                 "update",
                 Some("taken_over"),
                 Some(&by),
                 Some("pending"),
             )?;
         }
-        if old_summary.as_deref() != Some(summary) {
-            self.event(
-                "session",
-                &sid,
-                "update",
-                Some("summary"),
-                old_summary.as_deref(),
-                Some(summary),
-            )?;
-        }
-        if old_next.as_deref() != Some(next_step) {
-            self.event(
-                "session",
-                &sid,
-                "update",
-                Some("next_step"),
-                old_next.as_deref(),
-                Some(next_step),
-            )?;
-        }
+        self.handoff_changed(id, old, (summary, next_step))?;
         // The pending handoffs this session received are carried on by
         // the one it just recorded. On a branch other than the base,
         // only those of the same branch (#149): a session on a side
@@ -264,6 +243,36 @@ impl Writer<'_> {
         for other in received {
             self.take_over(other, Some(id))?;
         }
+        self.handoff_covers(id, head)
+    }
+
+    /// Records which of the two parts of session `id`'s handoff, its
+    /// summary and its next step, changed from `old` to `new`.
+    pub(crate) fn handoff_changed(
+        &self,
+        id: i64,
+        old: (Option<&str>, Option<&str>),
+        new: (&str, &str),
+    ) -> Result<()> {
+        for (field, old, new) in [("summary", old.0, new.0), ("next_step", old.1, new.1)] {
+            if old != Some(new) {
+                self.event(
+                    "session",
+                    &id.to_string(),
+                    "update",
+                    Some(field),
+                    old,
+                    Some(new),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The handoff of session `id` covers what it did up to now: the last
+    /// event, the commit `head` (else the one its hooks last saw) and its
+    /// files.
+    pub(crate) fn handoff_covers(&self, id: i64, head: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
                     handoff_commit = coalesce(?2, commit_hash), handoff_files = files
@@ -467,23 +476,7 @@ impl Store {
             self.check_atomic()?;
             for s in read.iter().filter(|s| s.id != sid) {
                 // What `todo` and `nomd handoff` printed, without the age.
-                let text = crate::render::handoff(s);
-                let text = secrets::mask(text.trim_end());
-                self.conn.execute(
-                    "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
-                                            seen_event, agent, tokens)
-                     VALUES (?1, 'pulled', 'session', ?2,
-                             (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        sid,
-                        s.id,
-                        via,
-                        text,
-                        mark,
-                        self.actor.agent,
-                        crate::metrics::entry_tokens(None, Some(text.as_ref()))
-                    ],
-                )?;
+                self.record_pulled(sid, "session", s.id, via, &crate::render::handoff(s), mark)?;
             }
         }
         Ok(())

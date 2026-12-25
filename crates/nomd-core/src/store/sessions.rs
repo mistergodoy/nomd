@@ -785,23 +785,39 @@ impl Store {
         if let Some(sid) = self.actor.session_id {
             self.check_interrupt()?;
             self.check_atomic()?;
-            let text = secrets::mask(text.trim_end());
-            self.conn.execute(
-                "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
-                                        seen_event, agent, tokens)
-                 VALUES (?1, 'pulled', 'item', ?2,
-                         (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    sid,
-                    item_id,
-                    via,
-                    text,
-                    mark,
-                    self.actor.agent,
-                    crate::metrics::entry_tokens(None, Some(text.as_ref()))
-                ],
-            )?;
+            self.record_pulled(sid, "item", item_id, via, text, mark)?;
         }
+        Ok(())
+    }
+
+    /// The conversation of session `sid` read `text` itself, that of the
+    /// `kind` (`item`, `session`) `id`, when `mark` was the last event.
+    pub(super) fn record_pulled(
+        &self,
+        sid: i64,
+        kind: &str,
+        id: i64,
+        via: &str,
+        text: &str,
+        mark: i64,
+    ) -> Result<()> {
+        let text = secrets::mask(text.trim_end());
+        self.conn.execute(
+            "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,
+                                    seen_event, agent, tokens)
+             VALUES (?1, 'pulled', ?8, ?2,
+                     (SELECT context_epoch FROM sessions WHERE id = ?1), ?3, ?4, ?5, ?6, ?7)",
+            params![
+                sid,
+                id,
+                via,
+                text,
+                mark,
+                self.actor.agent,
+                crate::metrics::entry_tokens(None, Some(text.as_ref())),
+                kind
+            ],
+        )?;
         Ok(())
     }
 

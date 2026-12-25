@@ -33,6 +33,10 @@ use crate::Result;
 /// word (#367). 6: a noun in -ção has its verb's stem (#602).
 pub const SEARCH_VERSION: i64 = 6;
 
+/// What ranks an item found in `items_fts`, in SQL (lower is better): its
+/// title weighs ten times its body.
+pub(crate) const ITEMS_RANK: &str = "bm25(items_fts, 10.0, 1.0)";
+
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Portuguese));
 
 /// Words ignored in queries (still indexed, so phrases keep working).

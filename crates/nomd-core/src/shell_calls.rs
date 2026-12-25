@@ -60,7 +60,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, params};
 
-use crate::context::{Shell, shell_commands, without_assignment, without_keyword};
+use crate::context::{Shell, from_program, shell_commands};
 use crate::{Result, Store, secrets};
 
 /// How long a row of `shell_calls` waits for the nomd of its command: an
@@ -115,7 +115,7 @@ impl Store {
             conn.execute(
                 "INSERT INTO shell_calls(session_id, agent_id, shell, command)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![session, agent, shell_name(shell), kept(run, shell)],
+                params![session, agent, shell, kept(run, shell)],
             )?;
         }
         Ok(runs.len())
@@ -210,8 +210,8 @@ fn matching(conn: &Connection, session: i64, args: &[String]) -> Result<Vec<Row>
     let mut rows = stmt.query([session])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        let (shell, command): (String, String) = (r.get(3)?, r.get(4)?);
-        if parse_shell(&shell).is_some_and(|shell| runs_with(&command, shell, args)) {
+        let (shell, command): (Shell, String) = (r.get(3)?, r.get(4)?);
+        if runs_with(&command, shell, args) {
             out.push(Row {
                 id: r.get(0)?,
                 agent: r.get(1)?,
@@ -228,21 +228,6 @@ fn window_start() -> String {
         "strftime('%Y-%m-%dT%H:%M:%SZ','now','-{} seconds')",
         WINDOW.as_secs()
     )
-}
-
-fn shell_name(shell: Shell) -> &'static str {
-    match shell {
-        Shell::Bash => "bash",
-        Shell::PowerShell => "powershell",
-    }
-}
-
-fn parse_shell(name: &str) -> Option<Shell> {
-    match name {
-        "bash" => Some(Shell::Bash),
-        "powershell" => Some(Shell::PowerShell),
-        _ => None,
-    }
 }
 
 /// The commands of the line `command` whose program is nomd, each from its
@@ -290,16 +275,6 @@ fn kept(command: &str, shell: Shell) -> String {
         at = end + 1;
     }
     out
-}
-
-/// A command of a line without the shell keywords (`then`, `!`) and the
-/// `NAME=value` in front, trimmed.
-fn from_program(piece: &str) -> &str {
-    let mut text = piece.trim();
-    while let Some(rest) = without_keyword(text).or_else(|| without_assignment(text)) {
-        text = rest;
-    }
-    text
 }
 
 /// Whether a program word runs nomd: `nomd`, `nomd.exe`, a path to one

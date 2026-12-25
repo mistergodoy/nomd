@@ -50,6 +50,7 @@ use rusqlite::params;
 use crate::context::{Context, DEFAULT_COUNTER, TokenCounter};
 use crate::draft::cut;
 use crate::metrics::Injection;
+use crate::store::{EVENT_COLUMN_COUNT, EVENT_COLUMNS, NOW, event_from_row};
 use crate::{Event, Result, Store, secrets, session_holder};
 
 /// How much of a call's arguments is kept.
@@ -59,31 +60,14 @@ pub const ERROR_CHARS: usize = 600;
 /// How many commits a hook keeps of a move of HEAD.
 pub const COMMITS_MAX: usize = 20;
 
-/// What made a call: a tool over MCP, a CLI command, a hook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CallVia {
-    Mcp,
-    Cli,
-    Hook,
-}
-
-impl CallVia {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CallVia::Mcp => "mcp",
-            CallVia::Cli => "cli",
-            CallVia::Hook => "hook",
-        }
+crate::model::str_enum!(
+    /// What made a call: a tool over MCP, a CLI command, a hook.
+    CallVia {
+        Mcp => "mcp",
+        Cli => "cli",
+        Hook => "hook",
     }
-
-    fn parse(s: &str) -> Self {
-        match s {
-            "mcp" => CallVia::Mcp,
-            "cli" => CallVia::Cli,
-            _ => CallVia::Hook,
-        }
-    }
-}
+);
 
 /// When a call started ([`Store::call_mark`]): what places it in the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,8 +239,13 @@ impl Entry {
     }
 }
 
-/// What the relevance judge did, in the six columns from `at` on; `None`
-/// when the first is NULL.
+/// The columns of `calls` that hold a [`JudgeRun`], as [`judge_run`] reads
+/// them.
+pub(crate) const JUDGE_COLUMNS: &str =
+    "judge, judge_asked, judge_kept, judge_dropped, judge_ms, judge_error";
+
+/// What the relevance judge did, in the [`JUDGE_COLUMNS`] from `at` on;
+/// `None` when the first is NULL.
 pub(crate) fn judge_run(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<JudgeRun>> {
     let Some(outcome) = r.get(at)? else {
         return Ok(None);
@@ -278,9 +267,8 @@ impl Store {
     pub fn call_mark(&self) -> Result<CallMark> {
         Ok(self.connection().query_row(
             &format!(
-                "SELECT {}, (SELECT COALESCE(MAX(id), 0) FROM events),
-                        (SELECT COALESCE(MAX(id), 0) FROM injections)",
-                crate::store::NOW
+                "SELECT {NOW}, (SELECT COALESCE(MAX(id), 0) FROM events),
+                        (SELECT COALESCE(MAX(id), 0) FROM injections)"
             ),
             [],
             |r| {
@@ -314,14 +302,15 @@ impl Store {
         let judge = call.judge;
         self.check_atomic()?;
         self.connection().execute(
-            "INSERT INTO calls(session_id, agent, via, name, args, error, tokens, commits,
-                               seen_event, seen_injection, at, judge, judge_asked, judge_kept,
-                               judge_dropped, judge_ms, judge_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            &format!(
+                "INSERT INTO calls(session_id, agent, via, name, args, error, tokens, commits,
+                                   seen_event, seen_injection, at, {JUDGE_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+            ),
             params![
                 session,
                 self.actor().agent,
-                call.via.as_str(),
+                call.via,
                 call.name,
                 kept(args, ARGS_CHARS),
                 kept(secrets::mask_opt(call.error), ERROR_CHARS),
@@ -346,17 +335,16 @@ impl Store {
 
     /// The calls of session `id`, in the order they were recorded.
     pub fn session_calls(&self, id: i64) -> Result<Vec<Call>> {
-        let mut stmt = self.connection().prepare(
+        let mut stmt = self.connection().prepare(&format!(
             "SELECT id, via, name, args, error, tokens, commits, agent, seen_event,
-                    seen_injection, at, judge, judge_asked, judge_kept, judge_dropped,
-                    judge_ms, judge_error
-               FROM calls WHERE session_id = ?1 ORDER BY id",
-        )?;
+                    seen_injection, at, {JUDGE_COLUMNS}
+               FROM calls WHERE session_id = ?1 ORDER BY id"
+        ))?;
         let rows = stmt
             .query_map([id], |r| {
                 Ok(Call {
                     id: r.get(0)?,
-                    via: CallVia::parse(&r.get::<_, String>(1)?),
+                    via: r.get(1)?,
                     name: r.get(2)?,
                     args: r.get(3)?,
                     error: r.get(4)?,
@@ -376,33 +364,20 @@ impl Store {
     /// What session `id` wrote, and the claims nomd released for it when
     /// it or one of its subagents ended, oldest first.
     pub fn session_changes(&self, id: i64) -> Result<Vec<Change>> {
-        let mut stmt = self.connection().prepare(
-            "SELECT id, target_type, target_id, action, field, old_value, new_value,
-                    session_id, branch, at, reverted_at, agent
+        let mut stmt = self.connection().prepare(&format!(
+            "SELECT {EVENT_COLUMNS}, agent
                FROM events
               WHERE session_id = ?1
                  OR (session_id IS NULL AND target_type = 'item' AND field = 'claimed_by'
                      AND new_value IS NULL AND (old_value = ?2 OR old_value LIKE ?2 || '/%'))
-              ORDER BY id",
-        )?;
+              ORDER BY id"
+        ))?;
         let rows = stmt
             .query_map(params![id, session_holder(id)], |r| {
-                let event = Event {
-                    id: r.get(0)?,
-                    target_type: r.get(1)?,
-                    target_id: r.get(2)?,
-                    action: r.get(3)?,
-                    field: r.get(4)?,
-                    old_value: r.get(5)?,
-                    new_value: r.get(6)?,
-                    session_id: r.get(7)?,
-                    branch: r.get(8)?,
-                    at: r.get(9)?,
-                    reverted_at: r.get(10)?,
-                };
+                let event = event_from_row(r)?;
                 Ok(Change {
                     by_nomd: event.session_id.is_none(),
-                    agent: match r.get::<_, Option<String>>(11)? {
+                    agent: match r.get::<_, Option<String>>(EVENT_COLUMN_COUNT)? {
                         // A claim released for a subagent is its own.
                         None if event.session_id.is_none() => event
                             .old_value

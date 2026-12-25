@@ -90,7 +90,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::context::{Piece, Signal};
-use crate::session_log::{JudgeOutcome, JudgeRun, judge_run};
+use crate::session_log::{JUDGE_COLUMNS, JudgeOutcome, JudgeRun, judge_run};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, Store};
@@ -541,14 +541,13 @@ impl MessageCalls {
     /// Those of session `sid`; what the judge did on each goes to `judge`.
     fn read(conn: &Connection, sid: i64, judge: &mut JudgeStats) -> Result<Self> {
         let logged: Vec<(i64, i64, Option<JudgeRun>)> = conn
-            .prepare(
-                "SELECT id, seen_injection, judge, judge_asked, judge_kept, judge_dropped, judge_ms,
-                        judge_error
+            .prepare(&format!(
+                "SELECT id, seen_injection, {JUDGE_COLUMNS}
                    FROM calls
                   WHERE session_id = ?1 AND via = 'hook' AND name = 'UserPromptSubmit'
                     AND agent IS NULL
-                  ORDER BY id",
-            )?
+                  ORDER BY id"
+            ))?
             .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, judge_run(r, 2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for run in logged.iter().filter_map(|(_, _, run)| run.as_ref()) {

@@ -50,7 +50,8 @@ pub use claims::{conversation_holder, session_holder};
 pub(crate) use handoffs::handoff_seen;
 pub use items::item_version;
 pub(crate) use items::{
-    ITEM_COLUMN_COUNT, ITEM_COLUMNS, clean_opt, clean_title, get_item, item_from_row,
+    EVENT_COLUMN_COUNT, EVENT_COLUMNS, ITEM_COLUMN_COUNT, ITEM_COLUMNS, clean_opt, clean_title,
+    event_from_row, get_item, item_from_row,
 };
 pub(crate) use links::{
     blocks_cycle, check_reparent, link_id, mirrored, not_mirrored, replaced_by_link,

@@ -8,7 +8,7 @@ use super::items::{ITEM_COLUMN_COUNT, ITEM_COLUMNS, item_from_row};
 use super::rules::{RULE_COLUMNS, rule_from_row};
 use crate::Result;
 use crate::model::{Kind, Rule, SearchHit};
-use crate::search::{any_of, fts_query, terms};
+use crate::search::{ITEMS_RANK, any_of, fts_query, terms};
 
 /// Terms of a new item [`Store::similar_items`] and [`Store::related_items`]
 /// look for, at most.
@@ -47,7 +47,7 @@ impl Store {
             format!("AND {}", self.tag_clause(tags, all, &mut values)?)
         };
         let sql = format!(
-            "SELECT {ITEM_COLUMNS}, bm25(items_fts, 10.0, 1.0) AS rank
+            "SELECT {ITEM_COLUMNS}, {ITEMS_RANK} AS rank
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
               WHERE items_fts MATCH ?1 {tag_clause}
               ORDER BY rank, i.id
@@ -174,7 +174,7 @@ impl Store {
             format!("AND i.kind IN ({})", names.join(", "))
         };
         let sql = format!(
-            "SELECT {ITEM_COLUMNS}, bm25(items_fts, 10.0, 1.0) AS rank,
+            "SELECT {ITEM_COLUMNS}, {ITEMS_RANK} AS rank,
                     i.search_title || ' ' || coalesce(i.search_body, '')
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
               WHERE items_fts MATCH ?1 {kind_clause} AND i.id <> ?2

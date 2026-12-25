@@ -1,15 +1,16 @@
 //! The commands a shell line runs, as Bash or PowerShell chains them, and the
 //! patterns of a rule's command trigger against them.
 
-/// The shell a command is written for (#458), as its harness and its tool say
-/// (`Harness::command_shell`, in the `nomd` crate). They escape, and quote
-/// text that is not a command, differently: `\` and here-documents (`<<EOF`)
-/// in Bash, `` ` `` and here-strings (`@'`…`'@`) in PowerShell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shell {
-    Bash,
-    PowerShell,
-}
+crate::model::str_enum!(
+    /// The shell a command is written for (#458), as its harness and its tool
+    /// say (`Harness::command_shell`, in the `nomd` crate). They escape, and
+    /// quote text that is not a command, differently: `\` and here-documents
+    /// (`<<EOF`) in Bash, `` ` `` and here-strings (`@'`…`'@`) in PowerShell.
+    Shell {
+        Bash => "bash",
+        PowerShell => "powershell",
+    }
+);
 
 /// Whether a command pattern matches the command, or one of the commands
 /// it runs (`shell_commands`), each without the shell keywords and the
@@ -234,10 +235,7 @@ fn after_heredoc(line: &str, from: usize, word: &str, tabs: bool) -> usize {
 /// program out of its quotes (PowerShell's `& "git" tag v1`). `None` when
 /// nothing is left.
 fn command_text(piece: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let mut text = piece.trim();
-    while let Some(rest) = without_keyword(text).or_else(|| without_assignment(text)) {
-        text = rest;
-    }
+    let text = from_program(piece);
     if text.is_empty() {
         return None;
     }
@@ -249,6 +247,16 @@ fn command_text(piece: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(text.into())
 }
 
+/// A command of a line without the shell keywords (`then`, `!`) and the
+/// `NAME=value` in front, trimmed.
+pub(crate) fn from_program(piece: &str) -> &str {
+    let mut text = piece.trim();
+    while let Some(rest) = without_keyword(text).or_else(|| without_assignment(text)) {
+        text = rest;
+    }
+    text
+}
+
 /// The shell keywords a command can follow (Bash's, and PowerShell's `if`,
 /// `else`, `do`, `while` and `until`, whose own commands come in braces).
 const COMMAND_KEYWORDS: [&str; 9] = [
@@ -257,7 +265,7 @@ const COMMAND_KEYWORDS: [&str; 9] = [
 
 /// `text` without the shell keyword in front (any case: PowerShell's
 /// `Else`), or `None` when it does not start with one.
-pub(crate) fn without_keyword(text: &str) -> Option<&str> {
+fn without_keyword(text: &str) -> Option<&str> {
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     COMMAND_KEYWORDS
         .iter()
@@ -267,7 +275,7 @@ pub(crate) fn without_keyword(text: &str) -> Option<&str> {
 
 /// `text` without the `NAME=value` in front (a quoted value whole), or
 /// `None` when it does not start with one followed by more.
-pub(crate) fn without_assignment(text: &str) -> Option<&str> {
+fn without_assignment(text: &str) -> Option<&str> {
     let (name, value) = text.split_once('=')?;
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;

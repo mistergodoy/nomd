@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use super::signal::{PATH_CHANGED, PATH_IN_PROMPT, Signal, TEXT, TEXT_MIN_RATIO};
 use crate::Result;
 use crate::model::{Item, Status};
-use crate::search::{any_of, name_terms, terms};
+use crate::search::{ITEMS_RANK, any_of, name_terms, terms};
 
 /// Words of a text the full-text search looks for, at most.
 const MAX_TERMS: usize = 48;
@@ -160,7 +160,7 @@ pub(super) fn text_items(
         conn,
         text,
         &format!(
-            "SELECT i.id, bm25(items_fts, 10.0, 1.0),
+            "SELECT i.id, {ITEMS_RANK},
                     i.search_title || ' ' || coalesce(i.search_body, ''), i.title
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
               WHERE items_fts MATCH ?1 AND {UNCITED_SQL} {among}

@@ -485,27 +485,11 @@ impl Writer<'_> {
               WHERE id = ?4",
             params![summary, next_step, source, id],
         )?;
-        let sid = id.to_string();
-        if old_summary.as_deref() != Some(summary) {
-            self.event(
-                "session",
-                &sid,
-                "update",
-                Some("summary"),
-                old_summary.as_deref(),
-                Some(summary),
-            )?;
-        }
-        if old_next.as_deref() != Some(next_step) {
-            self.event(
-                "session",
-                &sid,
-                "update",
-                Some("next_step"),
-                old_next.as_deref(),
-                Some(next_step),
-            )?;
-        }
+        self.handoff_changed(
+            id,
+            (old_summary.as_deref(), old_next.as_deref()),
+            (summary, next_step),
+        )?;
         if no_room {
             self.conn.execute(
                 &format!(
@@ -518,7 +502,7 @@ impl Writer<'_> {
             // does not make it pending again (`branch::plan`).
             self.event(
                 "session",
-                &sid,
+                &id.to_string(),
                 "update",
                 Some("taken_over"),
                 None,
@@ -531,12 +515,7 @@ impl Writer<'_> {
         // what the session wrote, committed or changed after the draft
         // (resumed meanwhile) is still after its handoff.
         if source == "draft" {
-            self.conn.execute(
-                "UPDATE sessions SET handoff_event = (SELECT max(id) FROM events),
-                        handoff_commit = commit_hash, handoff_files = files
-                  WHERE id = ?1",
-                [id],
-            )?;
+            self.handoff_covers(id, None)?;
         }
         Ok(true)
     }

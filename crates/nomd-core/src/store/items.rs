@@ -484,31 +484,16 @@ impl Store {
 
     /// Events about the item and its links, refs and tags, oldest first.
     pub fn item_events(&self, id: i64) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, target_type, target_id, action, field, old_value, new_value,
-                    session_id, branch, at, reverted_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {EVENT_COLUMNS}
                FROM events
               WHERE (target_type = 'item' AND target_id = ?1)
                  OR (target_type IN ('ref','tag') AND target_id LIKE ?1 || ':%')
                  OR (target_type = 'link'
                      AND (target_id LIKE ?1 || ':%' OR target_id LIKE '%:' || ?1 || ':%'))
-              ORDER BY id",
-        )?;
-        let rows = stmt.query_map([id.to_string()], |r| {
-            Ok(Event {
-                id: r.get(0)?,
-                target_type: r.get(1)?,
-                target_id: r.get(2)?,
-                action: r.get(3)?,
-                field: r.get(4)?,
-                old_value: r.get(5)?,
-                new_value: r.get(6)?,
-                session_id: r.get(7)?,
-                branch: r.get(8)?,
-                at: r.get(9)?,
-                reverted_at: r.get(10)?,
-            })
-        })?;
+              ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([id.to_string()], event_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -781,6 +766,29 @@ pub(crate) fn get_item(conn: &Connection, id: i64) -> Result<Item> {
     )
     .optional()?
     .ok_or(Error::NotFound(id))
+}
+
+/// The columns [`event_from_row`] reads.
+pub(crate) const EVENT_COLUMNS: &str = "id, target_type, target_id, action, field, old_value, \
+     new_value, session_id, branch, at, reverted_at";
+/// The number of columns in [`EVENT_COLUMNS`]: the index of a column added
+/// after them.
+pub(crate) const EVENT_COLUMN_COUNT: usize = 11;
+
+pub(crate) fn event_from_row(r: &Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        id: r.get(0)?,
+        target_type: r.get(1)?,
+        target_id: r.get(2)?,
+        action: r.get(3)?,
+        field: r.get(4)?,
+        old_value: r.get(5)?,
+        new_value: r.get(6)?,
+        session_id: r.get(7)?,
+        branch: r.get(8)?,
+        at: r.get(9)?,
+        reverted_at: r.get(10)?,
+    })
 }
 
 pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
