@@ -109,7 +109,6 @@ pub struct Activity<'a> {
 /// What a session did, as the hooks and its events tell it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
-    pub session: i64,
     /// When it was last seen: its last hook or its last call, whichever
     /// came later (`SEEN`, in `verify`). A client of the MCP server
     /// with no hooks leaves only calls (#530).
@@ -345,55 +344,12 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
             ))
         },
     )?;
-    let files = own_files(start_files.as_deref(), files.as_deref());
-
-    let mut created = BTreeSet::new();
-    let mut changed = BTreeSet::new();
-    let mut closed = BTreeSet::new();
-    let mut other_writes = 0;
-    let mut stmt = conn.prepare(
-        "SELECT target_type, target_id, action, field, new_value FROM events
-          WHERE session_id = ?1 AND target_type <> 'session' ORDER BY id",
-    )?;
-    let rows = stmt.query_map([id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-        ))
-    })?;
-    for row in rows {
-        let (target, tid, action, field, new) = row?;
-        let item = match target.as_str() {
-            "item" | "tag" | "ref" | "link" => tid.split(':').next().and_then(|n| n.parse().ok()),
-            _ => None,
-        };
-        let Some(item) = item else {
-            other_writes += 1;
-            continue;
-        };
-        if target == "item" && action == "create" {
-            created.insert(item);
-        } else if target == "item"
-            && field.as_deref() == Some("status")
-            && matches!(new.as_deref(), Some("done" | "discarded"))
-        {
-            closed.insert(item);
-        } else if target == "item" && field.as_deref() == Some("status") && new.is_some() {
-            // Reopened: no longer closed by this session.
-            closed.remove(&item);
-            changed.insert(item);
-        } else {
-            changed.insert(item);
-        }
-    }
-    let changed: Vec<i64> = changed
-        .into_iter()
-        .filter(|i| !created.contains(i) && !closed.contains(i))
-        .collect();
-    let closed: Vec<i64> = closed.into_iter().collect();
+    let Touched {
+        created,
+        changed,
+        closed,
+        other_writes,
+    } = Touched::read(conn, id)?;
     let claimed: Vec<i64> = conn
         .prepare(
             "SELECT id FROM items WHERE claimed_by = ?1 OR claimed_by LIKE ?1 || '/%' ORDER BY id",
@@ -412,23 +368,80 @@ pub(crate) fn load(conn: &Connection, id: i64) -> Result<Draft> {
             .query_map(rusqlite::params![id, status], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
-    let in_review = left("review")?;
-    let asked = left("awaiting_owner")?;
     Ok(Draft {
         seen,
-        session: id,
         last_prompt,
+        in_review: left("review")?,
+        asked: left("awaiting_owner")?,
+        changed: changed
+            .into_iter()
+            .filter(|i| !created.contains(i) && !closed.contains(i))
+            .collect(),
         created: created.into_iter().collect(),
-        changed,
-        closed,
+        closed: closed.into_iter().collect(),
         claimed,
-        in_review,
-        asked,
         other_writes,
-        files,
+        files: own_files(start_files.as_deref(), files.as_deref()),
         start_commit,
         commit,
     })
+}
+
+/// What a session wrote, as its events say: the items it created, changed
+/// and closed, and how many writes were not about items.
+#[derive(Default)]
+struct Touched {
+    created: BTreeSet<i64>,
+    changed: BTreeSet<i64>,
+    closed: BTreeSet<i64>,
+    other_writes: usize,
+}
+
+impl Touched {
+    fn read(conn: &Connection, session: i64) -> Result<Self> {
+        let mut touched = Self::default();
+        let mut stmt = conn.prepare(
+            "SELECT target_type, target_id, action, field, new_value FROM events
+              WHERE session_id = ?1 AND target_type <> 'session' ORDER BY id",
+        )?;
+        let rows = stmt.query_map([session], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (target, tid, action, field, new) = row?;
+            let item = match target.as_str() {
+                "item" | "tag" | "ref" | "link" => {
+                    tid.split(':').next().and_then(|n| n.parse().ok())
+                }
+                _ => None,
+            };
+            let Some(item) = item else {
+                touched.other_writes += 1;
+                continue;
+            };
+            if target == "item" && action == "create" {
+                touched.created.insert(item);
+            } else if target == "item"
+                && field.as_deref() == Some("status")
+                && matches!(new.as_deref(), Some("done" | "discarded"))
+            {
+                touched.closed.insert(item);
+            } else {
+                if target == "item" && field.as_deref() == Some("status") && new.is_some() {
+                    // Reopened: no longer closed by this session.
+                    touched.closed.remove(&item);
+                }
+                touched.changed.insert(item);
+            }
+        }
+        Ok(touched)
+    }
 }
 
 impl Writer<'_> {
@@ -691,16 +704,29 @@ fn worked_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
 /// replaces.
 #[derive(Debug, Clone)]
 pub struct SummaryJob {
-    pub session: i64,
     pub transcript: String,
     pub draft: String,
 }
 
-/// `at` in milliseconds since the epoch (`sessions.turn_opened_at`,
+/// `at` as Unix time, in milliseconds (`sessions.turn_opened_at`,
 /// `sessions.missed_start_at`).
-pub(crate) fn epoch_ms(at: SystemTime) -> i64 {
+pub(crate) fn unix_ms(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The user's message as kept (`sessions.last_prompt`), which nomd cannot
+/// refuse: its secrets masked, then cut to [`PROMPT_CHARS`]. `None` when it
+/// says nothing.
+fn kept_prompt(prompt: Option<&str>) -> Option<String> {
+    prompt
+        .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
+        .filter(|p| !p.is_empty())
+}
+
+/// `text` trimmed; `None` when nothing is left.
+fn filled(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|t| !t.is_empty())
 }
 
 impl Store {
@@ -719,15 +745,9 @@ impl Store {
     /// set: once the check undid it, no baseline was set and the files of
     /// that baseline were counted as the session's.
     pub fn note_activity(&mut self, a: &Activity<'_>) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
-        // The user's message, which nomd cannot refuse: its secrets masked.
-        let prompt = a
-            .prompt
-            .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
-            .filter(|p| !p.is_empty());
         let now = file_list(a.files);
         let base: Option<String> = self
             .connection()
@@ -752,8 +772,6 @@ impl Store {
             }
         };
         let start = base.is_none().then(|| now.join("\n"));
-        let head = a.head.map(str::trim).filter(|h| !h.is_empty());
-        let transcript = a.transcript.map(str::trim).filter(|t| !t.is_empty());
         let worktree = self.actor().worktree.clone();
         self.connection().execute(
             &format!(
@@ -770,7 +788,16 @@ impl Store {
                         transcript = coalesce(?4, transcript)
                   WHERE id = ?5"
             ),
-            params![prompt, start, head, transcript, id, worktree, a.branch, own],
+            params![
+                kept_prompt(a.prompt),
+                start,
+                filled(a.head),
+                filled(a.transcript),
+                id,
+                worktree,
+                a.branch,
+                own
+            ],
         )?;
         Ok(())
     }
@@ -785,14 +812,10 @@ impl Store {
         prompt: Option<&str>,
         transcript: Option<&str>,
     ) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
-        let prompt = prompt
-            .map(|p| cut(&crate::secrets::mask(p), PROMPT_CHARS))
-            .filter(|p| !p.is_empty());
-        let transcript = transcript.map(str::trim).filter(|t| !t.is_empty());
+
         self.connection().execute(
             &format!(
                 "UPDATE sessions SET activity_at = {NOW},
@@ -800,7 +823,7 @@ impl Store {
                         transcript = coalesce(?2, transcript)
                   WHERE id = ?3"
             ),
-            params![prompt, transcript, id],
+            params![kept_prompt(prompt), filled(transcript), id],
         )?;
         Ok(())
     }
@@ -810,10 +833,9 @@ impl Store {
     /// of them, it names `head` now (#190). The commit was rewritten, not
     /// added: the Stop hook does not ask for the handoff again for it.
     pub fn note_amend(&mut self, head: &str, amended: &[String]) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
         for old in amended {
             self.connection().execute(
                 "UPDATE sessions SET handoff_commit = ?1 WHERE id = ?2 AND handoff_commit = ?3",
@@ -839,10 +861,9 @@ impl Store {
     /// in the middle of it (#263). It asks `Store::check_atomic` before it
     /// reads the session, as [`Store::note_activity`] does.
     pub fn note_idle(&mut self, a: &Activity<'_>) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
         type Row = (bool, Option<String>, Option<String>, Option<String>);
         let row: Option<Row> = self
             .connection()
@@ -857,7 +878,7 @@ impl Store {
         let Some((false, Some(start_files), last_files, named)) = row else {
             return Ok(());
         };
-        if let Some(head) = a.head.map(str::trim).filter(|h| !h.is_empty()) {
+        if let Some(head) = filled(a.head) {
             self.connection().execute(
                 "UPDATE sessions
                     SET handoff_commit = CASE WHEN handoff_commit = commit_hash THEN ?1
@@ -912,16 +933,15 @@ impl Store {
     /// [`Store::close_turn_before`]), for [`Store::note_idle`]. Telemetry,
     /// not an audited write.
     pub fn set_turn_open(&mut self, open: bool) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
         self.connection().execute(
             "UPDATE sessions
                 SET turn_open = ?1,
                     turn_opened_at = CASE WHEN ?1 THEN ?3 ELSE turn_opened_at END
               WHERE id = ?2",
-            params![open, id, epoch_ms(SystemTime::now())],
+            params![open, id, unix_ms(SystemTime::now())],
         )?;
         Ok(())
     }
@@ -933,15 +953,14 @@ impl Store {
     /// left it. Read and written in one statement, so never against a turn
     /// opened in between.
     pub fn close_turn_before(&mut self, began: SystemTime) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
         self.connection().execute(
             "UPDATE sessions SET turn_open = 0
               WHERE id = ?1 AND turn_open = 1
                 AND (turn_opened_at IS NULL OR turn_opened_at < ?2)",
-            params![id, epoch_ms(began)],
+            params![id, unix_ms(began)],
         )?;
         Ok(())
     }
@@ -1031,7 +1050,6 @@ impl Store {
                 [id],
                 |r| {
                     Ok(SummaryJob {
-                        session: id,
                         transcript: r.get(0)?,
                         draft: format!(
                             "{}\nnext: {}",

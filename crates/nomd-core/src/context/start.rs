@@ -106,7 +106,7 @@ use super::rules::push_rule;
 use super::signal::{ALWAYS_RULE, HANDOFF, Score, Signal};
 use super::titles::{START_TITLES_MIN_PERCENT, TitleLine, TitleSection, titles_cut_note};
 use super::{Context, Piece};
-use crate::draft::epoch_ms;
+use crate::draft::unix_ms;
 use crate::model::Item;
 use crate::{Result, Store, render};
 
@@ -236,7 +236,7 @@ impl Store {
         self.record_text("prompt", Piece::MissedStart, None, text, counter)?;
         self.connection().execute(
             "UPDATE sessions SET missed_start_at = ?1, missed_start_written = 0 WHERE id = ?2",
-            params![epoch_ms(SystemTime::now()), id],
+            params![unix_ms(SystemTime::now()), id],
         )?;
         Ok(())
     }
@@ -244,10 +244,9 @@ impl Store {
     /// The hook that recorded the notice ([`Store::tell_missed_start`])
     /// wrote its output: no message tells it again.
     pub fn missed_start_written(&mut self) -> Result<()> {
-        let Some(id) = self.actor().session_id else {
+        let Some(id) = self.session_to_write()? else {
             return Ok(());
         };
-        self.check_atomic()?;
         self.connection().execute(
             "UPDATE sessions SET missed_start_written = 1 WHERE id = ?1",
             [id],
@@ -276,7 +275,7 @@ impl Store {
         Ok(self.text_given(Piece::MissedStart)?
             && self.connection().query_row(
                 "SELECT coalesce(missed_start_at >= ?2, 0) FROM sessions WHERE id IS ?1",
-                params![self.actor().session_id, epoch_ms(began)],
+                params![self.actor().session_id, unix_ms(began)],
                 |r| r.get(0),
             )?)
     }

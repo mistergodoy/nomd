@@ -210,14 +210,6 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub fn at(&self) -> &str {
-        match self {
-            Entry::Call(c) => &c.at,
-            Entry::Change(c) => &c.event.at,
-            Entry::Context(j) => &j.at,
-        }
-    }
-
     /// The subagent whose entry it is; `None` for the main conversation.
     pub fn agent(&self) -> Option<&str> {
         match self {

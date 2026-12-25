@@ -746,6 +746,18 @@ impl Store {
         })
     }
 
+    /// The actor's session, for a write about it around the Store's; `None`
+    /// without one. It asks `Store::check_atomic` before the caller reads
+    /// anything (review of 55f359a): what a transaction left stranded wrote
+    /// would be read as if it stayed.
+    pub(crate) fn session_to_write(&mut self) -> Result<Option<i64>> {
+        let session = self.actor.session_id;
+        if session.is_some() {
+            self.check_atomic()?;
+        }
+        Ok(session)
+    }
+
     pub fn get_session(&self, id: i64) -> Result<Option<Session>> {
         Ok(self
             .conn
@@ -764,10 +776,9 @@ impl Store {
     /// (`Store::check_atomic`, review of 55f359a): read before, it
     /// counted events that the check then undid.
     pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str) -> Result<()> {
-        if self.actor.session_id.is_none() {
+        if self.session_to_write()?.is_none() {
             return Ok(());
         }
-        self.check_atomic()?;
         let mark = self.event_mark()?;
         self.record_pull_seen(item_id, via, text, mark)
     }
