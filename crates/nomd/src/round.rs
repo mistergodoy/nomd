@@ -777,11 +777,7 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
             made += 1;
             continue;
         }
-        let ask = similar::New {
-            kind: item.kind,
-            title: &item.title,
-            body: item.body.as_deref(),
-        };
+        let ask = similar::New::of(&item);
         // A search that fails is this candidate's check failing, not the
         // promote's (review of abed461: it stopped the whole promote,
         // where before the check of each one failed and the candidates

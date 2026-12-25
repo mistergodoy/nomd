@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
-use nomd_core::{Store, render};
+use nomd_core::{RuleTrigger, Store, render};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 
 use super::{Nomd, ToolResult, flex};
+use crate::changes::triggers_line;
 use crate::similar::Via;
 
 impl Nomd {
@@ -15,12 +16,7 @@ impl Nomd {
     /// the hook on shell commands and it was not installed in `root`, the
     /// worktree the call comes from ([`Self::root_for`]): added now, or how
     /// to (#256, #708, [`crate::hook::ensure_shell_hook`]).
-    fn with_hook_note(
-        &self,
-        text: String,
-        root: &Path,
-        triggers: &[nomd_core::RuleTrigger],
-    ) -> String {
+    fn with_hook_note(&self, text: String, root: &Path, triggers: &[RuleTrigger]) -> String {
         match crate::hook::ensure_shell_hook(root, &self.db, triggers) {
             Some(note) => format!("{text}\n{note}"),
             None => text,
@@ -97,19 +93,6 @@ fn with_words_note(s: &Store, id: i64, text: String) -> nomd_core::Result<String
     })
 }
 
-/// The triggers of `when` (words) and `when_command` (commands) (#202).
-fn rule_triggers(when: &[String], when_command: &[String]) -> Vec<nomd_core::RuleTrigger> {
-    use nomd_core::RuleTrigger;
-    when.iter()
-        .map(|w| RuleTrigger::Words(w.trim().to_owned()))
-        .chain(
-            when_command
-                .iter()
-                .map(|c| RuleTrigger::Command(c.trim().to_owned())),
-        )
-        .collect()
-}
-
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetRuleActive {
@@ -140,7 +123,7 @@ impl Nomd {
     )]
     fn create_rule(&self, Parameters(p): Parameters<CreateRule>) -> ToolResult {
         let scope = p.scope.unwrap_or_else(|| "project".to_owned());
-        let triggers = rule_triggers(&p.when, &p.when_command);
+        let triggers = RuleTrigger::list(&p.when, &p.when_command);
         // Asked what it contradicts before it is written (#515), its text
         // checked first: a secret is refused before it leaves the machine.
         let judge = crate::similar::from_env();
@@ -203,16 +186,10 @@ impl Nomd {
         )
     )]
     fn set_rule_triggers(&self, Parameters(p): Parameters<SetRuleTriggers>) -> ToolResult {
-        let triggers = rule_triggers(&p.when, &p.when_command);
-        let text = if triggers.is_empty() {
-            format!("R{}: no triggers, it comes by search only", p.id)
-        } else {
-            let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
-            format!("R{} comes with: {}", p.id, list.join(", "))
-        };
+        let triggers = RuleTrigger::list(&p.when, &p.when_command);
         let (text, root, firing) = self.with(true, |s| {
             s.set_rule_triggers(p.id, &triggers)?;
-            let text = with_words_note(s, p.id, text)?;
+            let text = with_words_note(s, p.id, triggers_line(p.id, &triggers))?;
             Ok((text, self.root_for(s), s.active_triggers(p.id)?))
         })?;
         Ok(self.with_hook_note(text, &root, &firing))

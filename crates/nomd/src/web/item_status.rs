@@ -229,7 +229,7 @@ pub(super) fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::
                     })
                 })
                 .collect::<nomd_core::Result<Vec<_>>>()?;
-            let kept = crate::mcp::kept(notes, form.get("no_notes").map(str::to_owned))?;
+            let kept = crate::changes::kept(notes, form.get("no_notes").map(str::to_owned))?;
             w.finish_item(id, form.get("summary"), kept.as_ref())
         }
         // The priority of what is left is the owner's pick (#691): one of

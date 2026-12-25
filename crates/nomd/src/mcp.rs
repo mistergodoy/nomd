@@ -11,9 +11,9 @@
 //!
 //! The tools are in a file per subject (`items`, `work`, `reading`, `rules`,
 //! `topics`, `project`, `archive`), each with the parameters it takes. How a call
-//! is served is in `call`, the session it works in in `session`, what comes
-//! related to an item in `related`, and what the server and the CLI both say of
-//! a change in `answers`.
+//! is served is in `call`, the session it works in in `session`, and what comes
+//! related to an item in `related`. What a change does and says as the CLI's is
+//! in `changes.rs`.
 //!
 //! The tools' annotations (#661) speak only of what a call writes in the
 //! project, by the owner's decision (#805). `open_world_hint` is false in
@@ -39,7 +39,6 @@ use rmcp::{ServerHandler, ServiceExt, tool_handler};
 use crate::harness::Harness;
 use crate::owners::Owners;
 
-mod answers;
 mod archive;
 mod call;
 mod items;
@@ -51,10 +50,6 @@ mod session;
 mod topics;
 mod work;
 
-pub use answers::{
-    answered_line, before_text, given, kept, owner_answer, priority_line, returned_line,
-    returned_start_line, update,
-};
 pub use reading::{SEARCH_LIMIT, SEARCH_MAX};
 
 use session::Own;
@@ -170,6 +165,8 @@ mod flex {
     use serde::de::Error;
     use serde::{Deserialize, Deserializer};
 
+    use crate::changes::choice_from_line;
+
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Raw {
@@ -260,7 +257,7 @@ mod flex {
 
     fn choice<E: Error>(raw: serde_json::Value) -> Result<nomd_core::Choice, E> {
         if let serde_json::Value::String(line) = &raw {
-            return Ok(crate::choice_from_line(line));
+            return Ok(choice_from_line(line));
         }
         let RawChoice { label, text, wait } =
             serde_json::from_value(raw).map_err(|e| E::custom(format!("in choices: {e}")))?;
@@ -283,7 +280,7 @@ mod flex {
             Some(RawChoices::Many(v)) => v.into_iter().map(choice).collect(),
             Some(RawChoices::Text(t)) => match serde_json::from_str::<Vec<serde_json::Value>>(&t) {
                 Ok(v) => v.into_iter().map(choice).collect(),
-                Err(_) => Ok(vec![crate::choice_from_line(&t)]),
+                Err(_) => Ok(vec![choice_from_line(&t)]),
             },
         }
     }

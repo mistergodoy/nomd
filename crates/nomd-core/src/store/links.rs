@@ -78,14 +78,8 @@ impl Store {
         let mut seen = std::collections::HashSet::new();
         for id in ids {
             let item = self.get_item(id)?;
-            let text = format!(
-                "{}\n{}\n{}",
-                item.title,
-                item.body.as_deref().unwrap_or(""),
-                item.resolution.as_deref().unwrap_or("")
-            );
             let cited: Vec<Item> = self
-                .unlinked_citations(id, &text, "")?
+                .unlinked_citations(id, &item.whole_text(), "")?
                 .into_iter()
                 .filter(|c| seen.insert((id.min(c.id), id.max(c.id))))
                 .collect();

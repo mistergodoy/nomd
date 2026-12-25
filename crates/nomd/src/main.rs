@@ -12,6 +12,7 @@
 
 mod admin;
 mod calibrate;
+mod changes;
 mod cli;
 mod codex;
 mod commands;
@@ -49,7 +50,6 @@ use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{Actor, Store, git, location, render};
 use output::outln;
 
-pub(crate) use cli::choice_from_line;
 pub(crate) use commands::text_file;
 
 use cli::{Cli, Command, DB_ENV, parse, refused};

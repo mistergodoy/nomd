@@ -1065,8 +1065,6 @@ pub(super) enum TopicCommand {
     Merge { from: String, into: String },
 }
 
-/// A count of 1 or more (#380), with a message clap's open range would
-/// write as `1..18446744073709551615`.
 #[derive(Subcommand)]
 pub(super) enum ReviewCommand {
     /// Require review before done for these kinds (default: task, bug and
@@ -1091,18 +1089,8 @@ fn work_kind(s: &str) -> Result<Kind, String> {
     }
 }
 
-/// One alternative for the owner from `label: what it means` (#554): the
-/// label is what comes before the first `: `, or the whole line.
-pub(crate) fn choice_from_line(line: &str) -> nomd_core::Choice {
-    let line = line.trim();
-    match line.split_once(": ") {
-        Some((label, text)) if !label.trim().is_empty() && !text.trim().is_empty() => {
-            nomd_core::Choice::new(label.trim(), Some(text.trim().to_owned()))
-        }
-        _ => nomd_core::Choice::new(line.trim_end_matches(':').trim(), None),
-    }
-}
-
+/// A count of 1 or more (#380), with a message clap's open range would
+/// write as `1..18446744073709551615`.
 fn at_least_one(s: &str) -> Result<usize, String> {
     match s.parse() {
         Ok(0) => Err("give 1 or more".to_owned()),

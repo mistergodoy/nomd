@@ -5,20 +5,17 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use nomd_core::import::file_ref;
 use nomd_core::{
-    ItemFilter, ItemPatch, Kind, NewItem, RefKind, Status, Store, git, location, mdarchive, mdrefs,
-    render,
+    ItemFilter, ItemPatch, Kind, NewItem, RefKind, RuleTrigger, Status, Store, git, location,
+    mdarchive, mdrefs, render,
 };
 
+use super::changes::{self, file_refs, given};
 use super::cli::{
     BranchCommand, Command, MdCommand, ReviewCommand, RuleCommand, TopicCommand, UpdateArgs,
-    choice_from_line,
 };
 use super::output::{out, outln};
 use super::similar::{self, Via};
-use super::{
-    admin, codex, eval, harness, hook, judge, kind_judge, mcp, priority_judge, relevance, round,
-    summary, upkeep, watch,
-};
+use super::{admin, codex, eval, harness, hook, judge, relevance, round, summary, upkeep, watch};
 
 /// The alternatives of `nomd status awaiting_owner`, those whose letters
 /// `--wait` gives marked as deferring the item (#595).
@@ -53,7 +50,7 @@ fn answer_owner(
     release: bool,
     start: bool,
 ) -> Result<()> {
-    let (choice, text) = (mcp::given(choice), mcp::given(text));
+    let (choice, text) = (given(choice), given(text));
     let Some(id) = id else {
         let waiting = store.awaiting_owner()?;
         let told = store.owner_waits()?;
@@ -72,16 +69,9 @@ fn answer_owner(
     let given = if release {
         nomd_core::OwnerAnswer::Release(text)
     } else {
-        mcp::owner_answer(choice.as_deref(), text)?
+        changes::owner_answer(choice.as_deref(), text)?
     };
-    // In an agent's conversation the owner answered in its chat.
-    let via = if store.actor().session_id.is_some() {
-        "chat"
-    } else {
-        nomd_core::Event::AT_TERMINAL
-    };
-    let r = store.answer_owner(id, &given, via, start)?;
-    outln!("{}", mcp::answered_line(id, &given, &r));
+    outln!("{}", changes::answer(store, id, &given, start)?);
     Ok(())
 }
 
@@ -163,20 +153,14 @@ pub(super) fn start(
             Some(id) => store.start_review(id, &holder)?,
             None => store.start_next_review(&holder, tags, all_tags)?,
         };
-        let by = store
-            .review_submitter(id)?
-            .unwrap_or_else(|| "the owner".to_owned());
-        outln!("#{id} in review (submitted by {by}), taken by {holder} to review it\n");
+        outln!("{}\n", changes::review_taken_line(store, id)?);
         id
     } else {
         let id = match id {
             Some(id) => store.start_item(id, &holder)?,
             None => store.start_next(&holder, tags, all_tags, all_topics)?,
         };
-        // Work returned from review: its priority, Jev's pick or to
-        // reassess (#659, #691).
-        let returned = mcp::returned_start_line(store, id, Via::Cli)?;
-        outln!("#{id} -> in_progress, claimed by {holder}\n{returned}");
+        outln!("{}", changes::started_line(store, id, Via::Cli)?);
         id
     };
     let mark = store.event_mark()?;
@@ -188,7 +172,7 @@ pub(super) fn start(
 
 /// `nomd update` (#378): the patch the MCP tool update_item would make of
 /// the same fields, applied and answered as that tool does
-/// ([`mcp::update`]). Out of `run`, whose frame is already large.
+/// ([`changes::update_item`]). Out of `run`, whose frame is already large.
 fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<()> {
     let text = match (a.body, a.body_file) {
         // An empty --body would clear the body by mistake (an empty
@@ -236,50 +220,25 @@ fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<(
         },
         every: a.every.map(|n| Some(n).filter(|n| *n != 0)),
         reviewed: a.reviewed,
-        remove_refs: a
-            .remove_files
-            .into_iter()
-            .map(|f| (RefKind::File, f))
-            .collect(),
-        add_refs: a
-            .add_files
-            .into_iter()
-            .map(|f| (RefKind::File, f))
-            .collect(),
+        remove_refs: file_refs(a.remove_files),
+        add_refs: file_refs(a.add_files),
         remove_tags: a.remove_tags,
         add_tags: a.add_tags,
     };
     if patch.is_empty() {
         bail!("give what changes: `nomd update --help` lists the options");
     }
-    store.place_files(a.id, &mut patch, root, Some(cwd))?;
-    // An item made a decision is checked against the objective as a new
-    // one is (#668, review of aff91a9), with the agent's reading.
     let own = a.objective.map(|reading| similar::AgentReading {
         reading,
         version: a.objective_version,
         item: a.item_version,
     });
-    let judge = similar::from_env();
-    let (retyped, edited) = similar::before_update(store, a.id, &patch, judge.is_some())?;
-    let check = retyped
-        .map(|r| similar::retype_check(judge.as_deref(), r))
-        .transpose()
-        .map_err(anyhow::Error::msg)?;
-    // An edited decision is asked what it contradicts (#515).
-    let edit = edited.map(|e| e.read(judge.as_deref()));
-    outln!(
-        "{}",
-        mcp::update(
-            store,
-            a.id,
-            patch,
-            check.as_ref(),
-            edit.as_ref(),
-            own.as_ref(),
-            Via::Cli
-        )?
-    );
+    let placed = |s: &Store| {
+        s.place_files(a.id, &mut patch, root, Some(cwd))?;
+        Ok(patch)
+    };
+    let done = changes::update_item(store, a.id, placed, own.as_ref(), Via::Cli)?;
+    outln!("{done}");
     Ok(())
 }
 
@@ -576,101 +535,20 @@ pub(super) fn dispatch(
                 .map(|f| (RefKind::File, file_ref(&root, Some(cwd), f)))
                 .collect();
             new.tags = tags;
-            // Checked before the judges get the title and the body (#245):
-            // a secret is refused before it leaves the machine.
-            store.check_new_item(&new)?;
-            let (title, body) = (new.title.clone(), new.body.clone());
-            // Already recorded? (#237) And a second opinion on the kind and
-            // the topic (#231, #238): both judges at once, before the item
-            // exists, as `create_item` asks them (#314).
-            let ask = similar::New {
-                kind,
-                title: &title,
-                body: body.as_deref(),
-            };
-            let topics = kind_judge::topics(store)?;
-            let reading_ask = kind_judge::Ask {
-                kind,
-                title: &title,
-                body: body.as_deref(),
-                topics: &topics,
-            };
-            let second = kind_judge::from_env();
-            let same = similar::from_env();
-            let candidates = same
-                .as_ref()
-                .map(|_| similar::candidates(&*store, &ask, None))
-                .transpose()?;
-            let mut read = candidates.as_ref().and_then(|c| c.objective_given(kind));
-            let judged = |c| {
-                same.as_deref()
-                    .zip(c)
-                    .map(|(judge, c)| similar::judge(judge, &ask, c))
-            };
-            let (mut checked, reading) =
-                kind_judge::alongside(second.as_deref(), &reading_ask, || judged(candidates));
-            let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-            let mut readings = 1;
-            let (created, found, warn) = loop {
-                let mut warn = String::new();
-                let mut found = similar::Found::default();
-                match checked {
-                    Some(Ok(f)) => {
-                        if let Some(no) = f.refusal(&not_same_as, Via::Cli) {
-                            anyhow::bail!("{no}");
-                        }
-                        found = f;
-                    }
-                    // A decision that diverges from the objective is the
-                    // owner's to settle (#668): one the judge could not read
-                    // against it is not recorded.
-                    Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                        anyhow::bail!("{}", similar::objective_not_run(&e, similar::Act::Create));
-                    }
-                    Some(Err(e)) => warn = similar::not_run(kind, &e),
-                    None => warn = similar::unknown_judge(kind),
-                }
-                // A decision that diverges from the objective goes to the owner
-                // in the same write (#668); with no judge, the agent's reading
-                // decides.
-                let written = similar::create_checked(
-                    store,
-                    new.clone(),
-                    &found,
-                    read.as_ref().map(|r| r.as_deref()),
-                    own.as_ref(),
-                    Via::Cli,
-                )?;
-                match written {
-                    similar::Checked::Created(created) => break (created, found, warn),
-                    similar::Checked::Missed(items) if readings == similar::READINGS => {
-                        anyhow::bail!("{}", similar::missed_each_time(&items));
-                    }
-                    // Recorded by another process while the judge read this
-                    // one (#617): read again, with it.
-                    similar::Checked::Missed(_) => {
-                        let c = similar::candidates(&*store, &ask, None)?;
-                        read = c.objective_given(kind);
-                        checked = judged(Some(c));
-                        readings += 1;
-                    }
-                }
-            };
-            let id = created.id;
+            let text = new.text();
+            let created = changes::create_item(
+                &mut *store,
+                |_| new,
+                own.as_ref(),
+                &not_same_as,
+                Via::Cli,
+                |_, _| Ok(()),
+            )?;
+            let id = created.id();
             outln!("created #{id}");
             let cited = store.unlinked_citations(id, &text, "")?;
             let tags = store.show(id)?.tags;
-            // The question to the owner first (#668), then what a decision
-            // contradicts (#494), then what it bears on, then what the
-            // second opinion read.
-            out!(
-                "{warn}{}{}{}{}{}",
-                created.objective_note(Via::Cli),
-                found.conflicts(id, Via::Cli),
-                found.links(id, Via::Cli),
-                similar::citation_note(id, &cited, &found.suggested(), Via::Cli),
-                kind_judge::second_opinion(&reading, id, kind, &tags, Via::Cli)
-            );
+            out!("{}", created.notes(&tags, &cited, Via::Cli));
         }
         Command::Citations { id, limit } => {
             let found = store.citations_without_links(id)?;
@@ -972,8 +850,8 @@ pub(super) fn dispatch(
         }
         Command::File { id, add, remove } => {
             let mut patch = ItemPatch {
-                remove_refs: remove.into_iter().map(|f| (RefKind::File, f)).collect(),
-                add_refs: add.into_iter().map(|f| (RefKind::File, f)).collect(),
+                remove_refs: file_refs(remove),
+                add_refs: file_refs(add),
                 ..Default::default()
             };
             store.place_files(id, &mut patch, &root(), Some(cwd))?;
@@ -996,18 +874,10 @@ pub(super) fn dispatch(
         } => {
             // An option left empty is not given, and one given with a
             // status it does not go with is refused by name (#315).
-            let (reason, summary) = (mcp::given(reason), mcp::given(summary));
-            let no_notes = mcp::given(no_notes);
-            if reason.is_some()
-                && !matches!(
-                    status,
-                    Status::Blocked
-                        | Status::AwaitingOwner
-                        | Status::Discarded
-                        | Status::InProgress
-                        | Status::Open
-                )
-            {
+            let (reason, summary) = (given(reason), given(summary));
+            let no_notes = given(no_notes);
+            let closing = matches!(status, Status::Done | Status::Review);
+            if reason.is_some() && closing {
                 anyhow::bail!(
                     "--reason is only accepted with blocked, awaiting_owner or discarded (or \
                      in_progress or open, returning work from review), not {status}"
@@ -1026,71 +896,29 @@ pub(super) fn dispatch(
                      --priority N"
                 );
             }
-            // Whoever closes a piece of work says what was done (#215);
-            // the database refuses it without that since v18 (#225). And
-            // what it leaves to remember (#236).
-            let mut note = String::new();
             let before = store.get_item(id)?;
-            let mut done = format!("#{id} -> {status}");
-            if matches!(status, Status::Done | Status::Review) {
-                let kept = mcp::kept(notes, no_notes)?;
-                if status == Status::Done {
-                    store.finish_item(id, summary.as_deref(), kept.as_ref())?;
-                    if before.status == Status::Review {
-                        done = format!("#{id} -> done: approved");
-                        if store.actor().session_id.is_none() {
-                            done.push_str(" by the owner (");
-                            done.push_str(nomd_core::Event::AT_TERMINAL);
-                            done.push(')');
-                        }
-                    }
-                } else {
-                    store.submit_review(id, summary.as_deref(), kept.as_ref())?;
-                    done = format!(
-                        "#{id} -> review: another conversation approves it (nomd start --review), \
-                         or the owner"
-                    );
-                }
-                let cited = store.unlinked_citations(
-                    id,
-                    summary.as_deref().unwrap_or(""),
-                    &mcp::before_text(&before),
-                )?;
-                note = similar::citation_note(id, &cited, &[], Via::Cli);
+            let (reason, summary) = (reason.as_deref(), summary.as_deref());
+            if closing {
+                let kept = changes::kept(notes, no_notes)?;
+                let (done, note) =
+                    changes::close(store, &before, status, summary, kept.as_ref(), Via::Cli)?;
+                outln!("{done}");
+                out!("{note}");
             } else if summary.is_some() || !notes.is_empty() || no_notes.is_some() {
                 anyhow::bail!(
                     "--summary, --note and --no-notes are only accepted with done or review"
                 );
             } else if status == Status::AwaitingOwner {
-                let choices = with_waits(choices.iter().map(|c| choice_from_line(c)), &waits)?;
-                store.ask_owner(id, reason.as_deref().unwrap_or(""), &choices)?;
-            } else if let Some(given) = priority {
-                // Only out of review (#659): the store refuses it for an
-                // item that is not there.
-                let how = nomd_core::ReturnPriority::Given(given);
-                let r = store.return_review(id, status, reason.as_deref(), how)?;
-                done = mcp::returned_line(store, id, status)?;
-                done.push_str(&mcp::priority_line(&r, id, Via::Cli));
-            } else if let Some(check) = store.return_check(id, status, reason.as_deref())? {
-                // Work returned from review with no priority given: Jev
-                // picks that of what is left (#691), the return checked
-                // first (nothing goes to the judge for one the write would
-                // refuse), and written for the submission checked.
-                let missing = reason.as_deref().unwrap_or_default();
-                let how = priority_judge::decide_from_env(check.item.clone(), missing);
-                let r = store.return_checked(&check, status, reason.as_deref(), how)?;
-                done = mcp::returned_line(store, id, status)?;
-                done.push_str(&mcp::priority_line(&r, id, Via::Cli));
+                let choices = choices.iter().map(|c| changes::choice_from_line(c));
+                let choices = with_waits(choices, &waits)?;
+                store.ask_owner(id, reason.unwrap_or(""), &choices)?;
+                outln!("#{id} -> {status}");
             } else {
-                // Checked as no return (#691): submitted for review since,
-                // it is refused, not returned without Jev.
-                store.set_status_not_returning(id, status, reason.as_deref())?;
-                if before.status == Status::Review {
-                    done = mcp::returned_line(store, id, status)?;
-                }
+                let back = changes::return_of(&mut *store, id, status, priority, reason)?;
+                let back = back.as_ref();
+                let done = changes::moved(store, &before, status, reason, back, Via::Cli)?;
+                outln!("{done}");
             }
-            outln!("{done}");
-            out!("{note}");
         }
         Command::Start {
             id,
@@ -1193,7 +1021,7 @@ pub(super) fn dispatch(
                 when,
                 when_cmd,
             } => {
-                let triggers = rule_triggers(&when, &when_cmd);
+                let triggers = RuleTrigger::list(&when, &when_cmd);
                 // Asked what it contradicts before it is written (#515), its
                 // text checked first (#245).
                 store.check_new_rule(&scope, &text, always, &triggers)?;
@@ -1234,14 +1062,9 @@ pub(super) fn dispatch(
                 words,
                 commands,
             } => {
-                let triggers = rule_triggers(&words, &commands);
+                let triggers = RuleTrigger::list(&words, &commands);
                 store.set_rule_triggers(id, &triggers)?;
-                if triggers.is_empty() {
-                    outln!("R{id}: no triggers, it comes by search only");
-                } else {
-                    let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
-                    outln!("R{id} comes with: {}", list.join(", "));
-                }
+                outln!("{}", changes::triggers_line(id, &triggers));
                 unused_words_note(store, id)?;
                 ensure_shell_hook(&root(), path, &store.active_triggers(id)?);
             }
@@ -1555,20 +1378,6 @@ fn phrase_hint(phrases: &[&str]) -> Option<String> {
     ))
 }
 
-/// The triggers of `--when` (words) and `--when-cmd` (commands) (#202).
-fn rule_triggers(words: &[String], commands: &[String]) -> Vec<nomd_core::RuleTrigger> {
-    use nomd_core::RuleTrigger;
-    words
-        .iter()
-        .map(|w| RuleTrigger::Words(w.trim().to_owned()))
-        .chain(
-            commands
-                .iter()
-                .map(|c| RuleTrigger::Command(c.trim().to_owned())),
-        )
-        .collect()
-}
-
 /// Says that the words of `always` rule `id` change nothing (#604).
 fn unused_words_note(store: &Store, id: i64) -> Result<()> {
     if let Some(note) = store.unused_words_note(id)? {
@@ -1579,7 +1388,7 @@ fn unused_words_note(store: &Store, id: i64) -> Result<()> {
 
 /// A command trigger needs the hook on shell commands: added where nomd's
 /// hooks are, and the note about it ([`hook::ensure_shell_hook`]).
-fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[nomd_core::RuleTrigger]) {
+fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[RuleTrigger]) {
     if let Some(note) = hook::ensure_shell_hook(root, db, triggers) {
         outln!("{note}");
     }

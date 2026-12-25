@@ -1,17 +1,17 @@
 //! Writing items: created, changed, moved from one status to another, linked.
 
 use nomd_core::context::Piece;
-use nomd_core::{ItemPatch, Kind, LinkKind, NewItem, RefKind, ReturnPriority, Status};
+use nomd_core::import::file_ref;
+use nomd_core::{
+    Choice, Error, Item, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, RefKind, Status, Store,
+};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 
-use super::answers::{
-    OWNER_NEXT, answered_line, before_text, given, kept, owner_answer, priority_line,
-    returned_line, update,
-};
 use super::{Nomd, ToolResult, flex, parse};
-use crate::similar::{Checked, Via};
+use crate::changes::{self, file_refs, given};
+use crate::similar::{AgentReading, OwnReading, Via};
 
 /// One alternative for the owner (#554), as the schema shows it.
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -37,21 +37,26 @@ pub(super) struct ChoiceParam {
 /// that makes an item a decision, the version of the item's text it read
 /// (`item`, review of abed461). Empty values are none given.
 fn agent_reading(
-    objective: Option<&str>,
+    objective: Option<String>,
     version: Option<String>,
     item: Option<String>,
-) -> Result<Option<crate::similar::AgentReading>, String> {
-    let given = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
-    Ok(objective
-        .filter(|o| !o.trim().is_empty())
-        .map(str::parse::<crate::similar::OwnReading>)
-        .transpose()?
-        .map(|reading| crate::similar::AgentReading {
-            reading,
-            version: given(version),
-            item: given(item),
-        }))
+) -> Result<Option<AgentReading>, String> {
+    let Some(reading) = given(objective) else {
+        return Ok(None);
+    };
+    Ok(Some(AgentReading {
+        reading: reading.parse::<OwnReading>()?,
+        version: given(version),
+        item: given(item),
+    }))
 }
+
+/// What `set_status` awaiting_owner says to do next (#554).
+const OWNER_NEXT: &str = "Show the owner the question and the alternatives (in Claude Code, \
+AskUserQuestion, with one option per alternative), then record the answer: set_status in_progress \
+(or open) with choice, the letter they picked, and answer for what they added; answer alone for \
+something else. One marked wait leaves the item blocked until their go-ahead (answer alone). They \
+may also answer on nomd web, or with nomd answer.";
 
 /// The refusal of an update_item with no field to change (#379), naming
 /// the ones it takes: the CLI's `nomd update` refuses the same call.
@@ -258,7 +263,7 @@ pub(super) struct SetStatus {
     /// list.
     #[serde(default, deserialize_with = "flex::choices")]
     #[schemars(with = "Vec<ChoiceParam>")]
-    choices: Vec<nomd_core::Choice>,
+    choices: Vec<Choice>,
     /// Recording the owner's answer to an item awaiting_owner, with status
     /// in_progress (this conversation takes the work) or open (back to the
     /// to-do list): the letter of the alternative they picked (a, b, ...).
@@ -273,6 +278,89 @@ pub(super) struct SetStatus {
     /// it back to work.
     #[serde(default)]
     answer: Option<String>,
+}
+
+impl SetStatus {
+    /// The status asked for, each option checked to go with it: a refusal
+    /// names the one out of place (#315). The reason goes with blocked,
+    /// awaiting_owner, discarded (#711) or a return from review; the priority
+    /// with a return; the summary, notes and no_notes with done or review; the
+    /// choices with awaiting_owner; the owner's answer with leaving it. A text
+    /// left empty is not given.
+    fn check(&mut self) -> Result<Status, String> {
+        let to = parse::<Status>(&self.status)?;
+        for text in [
+            &mut self.reason,
+            &mut self.summary,
+            &mut self.no_notes,
+            &mut self.choice,
+            &mut self.answer,
+        ] {
+            *text = given(text.take());
+        }
+        let closing = matches!(to, Status::Done | Status::Review);
+        let back_to_work = matches!(to, Status::InProgress | Status::Open);
+        if self.reason.is_some() && closing {
+            return Err(format!(
+                "reason is only accepted with status blocked, awaiting_owner or discarded (or \
+                 in_progress or open, returning work from review), not {to}"
+            ));
+        }
+        if !self.choices.is_empty() && to != Status::AwaitingOwner {
+            return Err(format!(
+                "choices are only accepted with status awaiting_owner, not {to}"
+            ));
+        }
+        if self.priority.is_some() && !back_to_work {
+            return Err(format!(
+                "priority is only accepted returning work from review (in_progress or open, with \
+                 what is missing in reason), not {to}; to change it otherwise, update_item"
+            ));
+        }
+        if self.priority.is_some() && self.answers() {
+            return Err(
+                "priority goes with returning work from review, choice and answer with the \
+                 owner's answer to an item awaiting_owner: not together"
+                    .into(),
+            );
+        }
+        if self.answers() && !back_to_work {
+            return Err(format!(
+                "choice and answer record the owner's answer to an item awaiting_owner, with \
+                 status in_progress (this conversation takes the work) or open, not {to}"
+            ));
+        }
+        if !closing && (self.summary.is_some() || !self.notes.is_empty() || self.no_notes.is_some())
+        {
+            return Err(
+                "summary, notes and no_notes are only accepted with status done or review".into(),
+            );
+        }
+        Ok(to)
+    }
+
+    /// Whether it records the owner's answer.
+    fn answers(&self) -> bool {
+        self.choice.is_some() || self.answer.is_some()
+    }
+
+    /// The owner's answer it records on item `before`: to its question, or,
+    /// for one they told to wait (#664), their go-ahead, in words alone (a pick
+    /// there, with nothing left to pick, the store refuses).
+    fn owner_answer(&self, before: &Item) -> nomd_core::Result<OwnerAnswer> {
+        let released = before.waits_for_owner_release();
+        match self.choice.as_deref() {
+            None if released => Ok(OwnerAnswer::Release(self.answer.clone())),
+            choice if released || before.status == Status::AwaitingOwner => {
+                changes::owner_answer(choice, self.answer.clone())
+            }
+            _ => Err(Error::Invalid(format!(
+                "#{} is {}: choice and answer record the owner's answer to an item \
+                 awaiting_owner; answer alone, their go-ahead on an item they told to wait",
+                self.id, before.status
+            ))),
+        }
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -305,99 +393,31 @@ impl Nomd {
             Some(k) => parse::<Kind>(k)?,
             None => Kind::Task,
         };
-        let own = agent_reading(p.objective.as_deref(), p.objective_version, None)?;
+        let own = agent_reading(p.objective, p.objective_version, None)?;
         let mut new = NewItem::new(kind, p.title);
         new.body = p.body;
         new.priority = p.priority.unwrap_or(2);
         new.parent_id = p.parent_id;
         new.permanent = p.permanent;
         new.tags = p.tags;
-        new.due = p.due.filter(|d| !d.trim().is_empty());
+        new.due = given(p.due);
         new.every = p.every;
-        let (title, body) = (new.title.clone(), new.body.clone());
-        // Already recorded? (#237) And a second opinion on the kind and the
-        // topic (#231, #238). What they need under the lock, the judges
-        // outside it. The item is checked first (#245): the judges get the
-        // title and the body, and a secret in them is refused before it
-        // leaves the machine, as invalid input is before a call.
-        let ask = crate::similar::New {
-            kind,
-            title: &title,
-            body: body.as_deref(),
-        };
-        let judge = crate::similar::from_env();
-        let (candidates, topics) = self.with(false, |s| {
-            let root = self.root_for(s);
-            new.refs = p
-                .files
-                .iter()
-                .map(|f| (RefKind::File, nomd_core::import::file_ref(&root, None, f)))
-                .collect();
-            s.check_new_item(&new)?;
-            let candidates = judge
-                .as_ref()
-                .map(|_| crate::similar::candidates(s, &ask, None))
-                .transpose()?;
-            Ok((candidates, crate::kind_judge::topics(s)?))
-        })?;
-        let mut read = candidates.as_ref().and_then(|c| c.objective_given(kind));
-        // Both judges at once, before the item exists (#314, the owner's
-        // answer of 14/12/2026): a call cancelled while they read creates
-        // nothing, and the creation waits for the slower, not for both.
-        let second = crate::kind_judge::from_env();
-        let reading_ask = crate::kind_judge::Ask {
-            kind,
-            title: &title,
-            body: body.as_deref(),
-            topics: &topics,
-        };
-        let judged = |c| {
-            judge
-                .as_deref()
-                .zip(c)
-                .map(|(judge, c)| crate::similar::judge(judge, &ask, c))
-        };
-        let (mut checked, reading) =
-            crate::kind_judge::alongside(second.as_deref(), &reading_ask, || judged(candidates));
-        let text = format!("{title}\n{}", body.as_deref().unwrap_or(""));
-        let mut readings = 1;
-        let ((created, tags, cited, rounds), found, warn) = loop {
-            let mut warn = String::new();
-            let mut found = crate::similar::Found::default();
-            match checked {
-                Some(Ok(f)) => {
-                    if let Some(no) = f.refusal(&p.not_same_as, Via::Mcp) {
-                        return Err(no);
-                    }
-                    found = f;
-                }
-                // A decision that diverges from the objective is the owner's to
-                // settle (#668): one the judge could not read against it is not
-                // recorded.
-                Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                    return Err(crate::similar::objective_not_run(
-                        &e,
-                        crate::similar::Act::Create,
-                    ));
-                }
-                Some(Err(e)) => warn = crate::similar::not_run(kind, &e),
-                None => warn = crate::similar::unknown_judge(kind),
-            }
-            let written = self.with(true, |s| {
-                // A decision that diverges from the objective goes to the
-                // owner in the same write (#668).
-                let created = match crate::similar::create_checked(
-                    s,
-                    new.clone(),
-                    &found,
-                    read.as_ref().map(|r| r.as_deref()),
-                    own.as_ref(),
-                    Via::Mcp,
-                )? {
-                    Checked::Created(created) => created,
-                    Checked::Missed(items) => return Ok(Err(items)),
-                };
-                let id = created.id;
+        let text = new.text();
+        let created = changes::create_item(
+            self,
+            |s| {
+                let root = self.root_for(s);
+                new.refs = p
+                    .files
+                    .iter()
+                    .map(|f| (RefKind::File, file_ref(&root, None, f)))
+                    .collect();
+                new
+            },
+            own.as_ref(),
+            &p.not_same_as,
+            Via::Mcp,
+            |s, id| {
                 // A subagent while a review round is open (#431): if this is a
                 // finding of the round, it belongs there.
                 let rounds = if s.actor().agent.is_some() {
@@ -405,29 +425,12 @@ impl Nomd {
                 } else {
                     Vec::new()
                 };
-                Ok(Ok((
-                    created,
-                    s.show(id)?.tags,
-                    s.unlinked_citations(id, &text, "")?,
-                    rounds,
-                )))
-            })?;
-            match written {
-                Ok(w) => break (w, found, warn),
-                Err(items) if readings == crate::similar::READINGS => {
-                    return Err(crate::similar::missed_each_time(&items));
-                }
-                // Recorded while the judge read this one, by another call or
-                // another process (#617): read again, with it.
-                Err(_) => {
-                    let c = self.with(false, |s| crate::similar::candidates(s, &ask, None))?;
-                    read = c.objective_given(kind);
-                    checked = judged(Some(c));
-                    readings += 1;
-                }
-            }
-        };
-        let id = created.id;
+                let tags = s.show(id)?.tags;
+                Ok((rounds, tags, s.unlinked_citations(id, &text, "")?))
+            },
+        )?;
+        let id = created.id();
+        let (rounds, tags, cited) = &created.read;
         let rounds: String = rounds
             .iter()
             .map(|r| {
@@ -439,17 +442,8 @@ impl Nomd {
                 )
             })
             .collect();
-        // The question to the owner first (#668), then what a decision
-        // contradicts (#494), then what it bears on.
-        let links = format!(
-            "{}{}{}{}",
-            created.objective_note(Via::Mcp),
-            found.conflicts(id, Via::Mcp),
-            found.links(id, Via::Mcp),
-            crate::similar::citation_note(id, &cited, &found.suggested(), Via::Mcp)
-        );
-        let note = crate::kind_judge::second_opinion(&reading, id, kind, &tags, Via::Mcp);
-        Ok(format!("created #{id}\n{warn}{links}{note}{rounds}")
+        let notes = created.notes(tags, cited, Via::Mcp);
+        Ok(format!("created #{id}\n{notes}{rounds}")
             .trim_end()
             .to_owned())
     }
@@ -463,7 +457,7 @@ impl Nomd {
         )
     )]
     fn update_item(&self, Parameters(p): Parameters<UpdateItem>) -> ToolResult {
-        let own = agent_reading(p.objective.as_deref(), p.objective_version, p.item_version)?;
+        let own = agent_reading(p.objective, p.objective_version, p.item_version)?;
         let kind = p.kind.as_deref().map(parse::<Kind>).transpose()?;
         let parent_id = match (p.clear_parent, p.parent_id) {
             (true, Some(_)) => return Err("use either parent_id or clear_parent".into()),
@@ -473,25 +467,17 @@ impl Nomd {
         let mut patch = ItemPatch {
             kind,
             title: p.title,
-            body: p.body.map(|b| Some(b).filter(|b| !b.trim().is_empty())),
+            body: p.body.map(|b| given(Some(b))),
             priority: p.priority,
             parent_id,
             permanent: p.permanent,
-            due: p.due.map(|d| Some(d).filter(|d| !d.trim().is_empty())),
+            due: p.due.map(|d| given(Some(d))),
             every: p.every.map(|n| Some(n).filter(|n| *n != 0)),
             // With the other fields, in the same write (#316): what the
             // review found is not dropped.
             reviewed: p.reviewed,
-            remove_refs: p
-                .remove_files
-                .into_iter()
-                .map(|f| (RefKind::File, f))
-                .collect(),
-            add_refs: p
-                .add_files
-                .into_iter()
-                .map(|f| (RefKind::File, f))
-                .collect(),
+            remove_refs: file_refs(p.remove_files),
+            add_refs: file_refs(p.add_files),
             remove_tags: p.remove_tags,
             add_tags: p.add_tags,
         };
@@ -500,30 +486,11 @@ impl Nomd {
         if patch.is_empty() {
             return Err(NOTHING_TO_CHANGE.into());
         }
-        // An item made a decision is checked against the objective as a
-        // new one is (#668, review of aff91a9): what the check reads under
-        // the lock, the judge outside it.
-        // And an edited decision is asked what it contradicts (#515).
-        let judge = crate::similar::from_env();
-        let (retyped, edited) = self.with(false, |s| {
+        let placed = |s: &Store| {
             s.place_files(p.id, &mut patch, &self.root_for(s), None)?;
-            crate::similar::before_update(s, p.id, &patch, judge.is_some())
-        })?;
-        let check = retyped
-            .map(|r| crate::similar::retype_check(judge.as_deref(), r))
-            .transpose()?;
-        let edit = edited.map(|e| e.read(judge.as_deref()));
-        self.with(true, |s| {
-            update(
-                s,
-                p.id,
-                patch,
-                check.as_ref(),
-                edit.as_ref(),
-                own.as_ref(),
-                Via::Mcp,
-            )
-        })
+            Ok(patch)
+        };
+        changes::update_item(self, p.id, placed, own.as_ref(), Via::Mcp)
     }
 
     #[tool(
@@ -534,178 +501,42 @@ impl Nomd {
             open_world_hint = false
         )
     )]
-    fn set_status(&self, Parameters(p): Parameters<SetStatus>) -> ToolResult {
-        let status = parse::<Status>(&p.status)?;
-        let (reason, summary) = (given(p.reason), given(p.summary));
-        let no_notes = given(p.no_notes);
-        let (choice, answer) = (given(p.choice), given(p.answer));
-        // Each option goes with one status, and a refusal names the one
-        // out of place (#315): the reason with blocked, awaiting_owner,
-        // discarded (#711) or a return from review; the summary, notes and no_notes with done
-        // or review; the choices with awaiting_owner; the owner's answer
-        // when leaving it.
-        if reason.is_some()
-            && !matches!(
-                status,
-                Status::Blocked
-                    | Status::AwaitingOwner
-                    | Status::Discarded
-                    | Status::InProgress
-                    | Status::Open
-            )
-        {
-            return Err(format!(
-                "reason is only accepted with status blocked, awaiting_owner or discarded (or \
-                 in_progress or open, returning work from review), not {status}"
-            ));
-        }
-        if !p.choices.is_empty() && status != Status::AwaitingOwner {
-            return Err(format!(
-                "choices are only accepted with status awaiting_owner, not {status}"
-            ));
-        }
-        if p.priority.is_some() && !matches!(status, Status::InProgress | Status::Open) {
-            return Err(format!(
-                "priority is only accepted returning work from review (in_progress or open, with \
-                 what is missing in reason), not {status}; to change it otherwise, update_item"
-            ));
-        }
-        if p.priority.is_some() && (choice.is_some() || answer.is_some()) {
-            return Err(
-                "priority goes with returning work from review, choice and answer with the \
-                 owner's answer to an item awaiting_owner: not together"
-                    .into(),
-            );
-        }
-        if (choice.is_some() || answer.is_some())
-            && !matches!(status, Status::InProgress | Status::Open)
-        {
-            return Err(format!(
-                "choice and answer record the owner's answer to an item awaiting_owner, with \
-                 status in_progress (this conversation takes the work) or open, not {status}"
-            ));
-        }
-        let closing = matches!(status, Status::Done | Status::Review);
-        if !closing && (summary.is_some() || !p.notes.is_empty() || no_notes.is_some()) {
-            return Err(
-                "summary, notes and no_notes are only accepted with status done or review".into(),
-            );
-        }
-        // Work returned from review with no priority given: Jev picks that
-        // of what is left (#691), the return checked under the lock first
-        // (nothing goes to the judge for one the write would refuse), the
-        // judge outside it. The write is of the submission checked.
-        let judged = match (p.priority, &choice, &answer) {
-            (None, None, None) if matches!(status, Status::InProgress | Status::Open) => self
-                .with(false, |s| s.return_check(p.id, status, reason.as_deref()))?
-                .map(|check| {
-                    let how = crate::priority_judge::decide_from_env(
-                        check.item.clone(),
-                        reason.as_deref().unwrap_or_default(),
-                    );
-                    (check, how)
-                }),
-            _ => None,
+    fn set_status(&self, Parameters(mut p): Parameters<SetStatus>) -> ToolResult {
+        let to = p.check()?;
+        let (id, reason) = (p.id, p.reason.as_deref());
+        // The owner's answer returns nothing from review.
+        let back = if p.answers() {
+            None
+        } else {
+            changes::return_of(self, id, to, p.priority, reason)?
         };
         let (done, ask) = self.with(true, |s| {
-            let before = s.get_item(p.id)?;
-            let mut note = String::new();
-            let mut done = format!("#{} -> {status}", p.id);
-            match status {
+            let before = s.get_item(id)?;
+            let done = match to {
                 Status::Done | Status::Review => {
-                    let kept = kept(p.notes.clone(), no_notes.clone())?;
-                    if status == Status::Done {
-                        // Done says what was done (#215): required on work.
-                        s.finish_item(p.id, summary.as_deref(), kept.as_ref())?;
-                        if before.status == Status::Review {
-                            done = format!("#{} -> done: approved", p.id);
-                        }
-                    } else {
-                        s.submit_review(p.id, summary.as_deref(), kept.as_ref())?;
-                        done = format!(
-                            "#{} -> review: another conversation approves it (start with \
-                             review; a reviewer subagent counts), or the owner",
-                            p.id
-                        );
-                    }
-                    note = crate::similar::citation_note(
-                        p.id,
-                        &s.unlinked_citations(
-                            p.id,
-                            summary.as_deref().unwrap_or(""),
-                            &before_text(&before),
-                        )?,
-                        &[],
-                        Via::Mcp,
-                    );
+                    let kept = changes::kept(p.notes.clone(), p.no_notes.clone())?;
+                    let (kept, summary) = (kept.as_ref(), p.summary.as_deref());
+                    let (done, note) = changes::close(s, &before, to, summary, kept, Via::Mcp)?;
+                    format!("{done}\n{note}").trim_end().to_owned()
                 }
                 Status::AwaitingOwner => {
-                    s.ask_owner(p.id, reason.as_deref().unwrap_or(""), &p.choices)?;
-                    done = format!("#{} -> awaiting_owner\n{}", p.id, OWNER_NEXT);
+                    s.ask_owner(id, reason.unwrap_or(""), &p.choices)?;
+                    format!("#{id} -> awaiting_owner\n{OWNER_NEXT}")
                 }
-                // Only out of review (#659): the store refuses it for an
-                // item that is not there, under its write lock. The
-                // priority given, or else Jev's pick (#691), of the
-                // submission checked.
-                _ if p.priority.is_some() || judged.is_some() => {
-                    let r = match (p.priority, &judged) {
-                        (Some(given), _) => s.return_review(
-                            p.id,
-                            status,
-                            reason.as_deref(),
-                            ReturnPriority::Given(given),
-                        )?,
-                        (None, Some((check, how))) => {
-                            s.return_checked(check, status, reason.as_deref(), how.clone())?
-                        }
-                        (None, None) => unreachable!("guarded: a priority given or Jev's pick"),
-                    };
-                    done = returned_line(s, p.id, status)?;
-                    done.push_str(&priority_line(&r, p.id, Via::Mcp));
+                _ if p.answers() => {
+                    let given = p.owner_answer(&before)?;
+                    changes::answer(s, id, &given, to == Status::InProgress)?
                 }
-                _ if before.status == Status::AwaitingOwner
-                    && (choice.is_some() || answer.is_some()) =>
-                {
-                    let given = owner_answer(choice.as_deref(), answer.clone())?;
-                    let r = s.answer_owner(p.id, &given, "chat", status == Status::InProgress)?;
-                    done = answered_line(p.id, &given, &r);
-                }
-                // The owner's go-ahead on what they told to wait (#664): a
-                // pick, with nothing left to pick, the store refuses.
-                _ if before.waits_for_owner_release() && (choice.is_some() || answer.is_some()) => {
-                    let given = match choice {
-                        None => nomd_core::OwnerAnswer::Release(answer.clone()),
-                        Some(_) => owner_answer(choice.as_deref(), answer.clone())?,
-                    };
-                    let r = s.answer_owner(p.id, &given, "chat", status == Status::InProgress)?;
-                    done = answered_line(p.id, &given, &r);
-                }
-                _ if choice.is_some() || answer.is_some() => {
-                    return Err(nomd_core::Error::Invalid(format!(
-                        "#{} is {}: choice and answer record the owner's answer to an item \
-                         awaiting_owner; answer alone, their go-ahead on an item they told to \
-                         wait",
-                        p.id, before.status
-                    )));
-                }
-                // Checked as no return (#691): submitted for review since,
-                // it is refused, not returned without Jev.
-                _ => {
-                    s.set_status_not_returning(p.id, status, reason.as_deref())?;
-                    if before.status == Status::Review {
-                        done = returned_line(s, p.id, status)?;
-                    }
-                }
-            }
-            let done = format!("{done}\n{note}").trim_end().to_owned();
+                _ => changes::moved(s, &before, to, reason, back.as_ref(), Via::Mcp)?,
+            };
             // Starting work on a free item claims it (the store does, #225),
             // with what a claim brings (#175): work need not go through
             // claim.
-            if status != Status::InProgress
+            if to != Status::InProgress
                 || before.claimed_by.is_some()
                 || !before.kind.is_work()
                 || before.status == Status::Review
-                || s.get_item(p.id)?.status != Status::InProgress
+                || s.get_item(id)?.status != Status::InProgress
             {
                 return Ok((done, None));
             }
@@ -714,7 +545,7 @@ impl Nomd {
             } else {
                 format!("{done}, claimed by {}", Self::holder(s))
             };
-            Ok((claimed, Some(s.related_ask(p.id))))
+            Ok((claimed, Some(s.related_ask(id))))
         })?;
         let Some(ask) = ask else {
             return Ok(done);

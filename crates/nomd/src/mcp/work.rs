@@ -6,8 +6,8 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 
-use super::answers::returned_start_line;
 use super::{Nomd, ToolResult, flex};
+use crate::changes;
 use crate::similar::Via;
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -93,10 +93,7 @@ impl Nomd {
             // comes as what changed since (the start's own claim included),
             // not whole a second time (#493).
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
-            // Work returned from review: its priority, Jev's pick or to
-            // reassess (#659, #691).
-            let returned = returned_start_line(s, id, Via::Mcp)?;
-            let head = format!("#{id} -> in_progress, claimed by {holder}\n{returned}\n{text}");
+            let head = format!("{}\n{text}", changes::started_line(s, id, Via::Mcp)?);
             Ok((id, head, text, mark, s.related_ask(id)))
         })?;
         Ok(self.after_claim(head, ask, |s, head, read| {
@@ -139,12 +136,7 @@ impl Nomd {
             };
             let mark = s.event_mark()?;
             let text = s.show_text(id, render::History::from_flags(false, false), false)?;
-            let by = s
-                .review_submitter(id)?
-                .unwrap_or_else(|| "the owner".to_owned());
-            let head = format!(
-                "#{id} in review (submitted by {by}), taken by {holder} to review it\n\n{text}"
-            );
+            let head = format!("{}\n\n{text}", changes::review_taken_line(s, id)?);
             Ok((id, head, text, mark, s.related_ask(id)))
         })?;
         Ok(self.after_claim(head, ask, |s, head, read| {

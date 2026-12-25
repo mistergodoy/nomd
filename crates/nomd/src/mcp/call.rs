@@ -52,6 +52,7 @@ use nomd_core::{Interrupt, Store};
 use super::items::misplaced;
 use super::session::{Own, Way};
 use super::{Nomd, State};
+use crate::changes::OnStore;
 
 tokio::task_local! {
     /// The tool call being served.
@@ -257,6 +258,24 @@ impl Nomd {
         let out = f(store);
         store.set_interrupt(None);
         out.map_err(err)
+    }
+}
+
+/// A change made through the server takes the store for each of its steps, and
+/// leaves it while a judge reads.
+impl OnStore for &Nomd {
+    type Error = String;
+
+    fn on<T>(
+        &mut self,
+        write: bool,
+        step: impl FnOnce(&mut Store) -> nomd_core::Result<T>,
+    ) -> Result<T, String> {
+        self.with(write, step)
+    }
+
+    fn refused(why: String) -> String {
+        why
     }
 }
 

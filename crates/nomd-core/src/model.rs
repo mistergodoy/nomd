@@ -329,6 +329,17 @@ impl Item {
     pub fn waits_for_owner_release(&self) -> bool {
         self.status == Status::Blocked && self.owner_wait
     }
+
+    /// Its title and its body: what cites others as `#N` (#239).
+    pub fn text(&self) -> String {
+        format!("{}\n{}", self.title, self.body.as_deref().unwrap_or(""))
+    }
+
+    /// [`Item::text`], and its resolution.
+    pub fn whole_text(&self) -> String {
+        let resolution = self.resolution.as_deref().unwrap_or("");
+        format!("{}\n{resolution}", self.text())
+    }
 }
 
 /// Input for [`crate::Store::create_item`].
@@ -362,6 +373,11 @@ impl NewItem {
             due: None,
             every: None,
         }
+    }
+
+    /// [`Item::text`] of the item it makes.
+    pub fn text(&self) -> String {
+        format!("{}\n{}", self.title, self.body.as_deref().unwrap_or(""))
     }
 }
 
@@ -653,6 +669,18 @@ pub enum RuleTrigger {
 impl RuleTrigger {
     /// The prefix of a command trigger in `rules.triggers`.
     pub const COMMAND_PREFIX: &'static str = "cmd:";
+
+    /// The triggers of `words` (of the owner's message) and `commands`
+    /// (patterns of the shell command), as given.
+    pub fn list(words: &[String], commands: &[String]) -> Vec<RuleTrigger> {
+        let words = words
+            .iter()
+            .map(|w| RuleTrigger::Words(w.trim().to_owned()));
+        let commands = commands
+            .iter()
+            .map(|c| RuleTrigger::Command(c.trim().to_owned()));
+        words.chain(commands).collect()
+    }
 
     /// One stored line; `None` for a blank one.
     pub fn parse(line: &str) -> Option<RuleTrigger> {

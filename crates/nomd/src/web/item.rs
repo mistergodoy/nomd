@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use nomd_core::{Error, Item, Kind, LinkKind, RefKind, Status, Store, images, render, secrets};
+use nomd_core::{Error, Kind, LinkKind, RefKind, Status, Store, images, render, secrets};
 
 use super::Res;
 use super::form::{Refused, form_token};
@@ -385,8 +385,7 @@ pub(super) fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Re
                 return Ok("done=edit".to_owned());
             }
             // What the new text cites with no link (#239).
-            let said = |i: &Item| format!("{}\n{}", i.title, i.body.as_deref().unwrap_or(""));
-            let cited = w.unlinked_citations(id, &said(&w.get_item(id)?), &said(&d.item))?;
+            let cited = w.unlinked_citations(id, &w.get_item(id)?.text(), &d.item.text())?;
             Ok(if cited.is_empty() {
                 "done=edit".to_owned()
             } else {

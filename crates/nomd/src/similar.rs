@@ -157,6 +157,17 @@ pub struct New<'a> {
     pub body: Option<&'a str>,
 }
 
+impl<'a> New<'a> {
+    /// What the judge reads of `item`.
+    pub fn of(item: &'a nomd_core::NewItem) -> Self {
+        Self {
+            kind: item.kind,
+            title: &item.title,
+            body: item.body.as_deref(),
+        }
+    }
+}
+
 /// What the judge read, by item id.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Reading {
