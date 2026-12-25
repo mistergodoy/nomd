@@ -574,6 +574,57 @@ impl Writer<'_> {
             _ => Ok((Status::Open, claim)),
         }
     }
+
+    /// Records what a return from review did to the priority (#659): the one
+    /// it found, the one it left, and who decided it (#691), with Jev's
+    /// probability or why no one did. Kept with the event of the return's
+    /// status, the last row written: the history cannot tell the return's
+    /// own change of the priority from one the same actor makes right after
+    /// it, and [`Store::returned_priority`] reads it here.
+    pub(super) fn record_return(&self, before: u8, after: u8, by: &PriorityBy) -> Result<()> {
+        let (decided_by, probability, why) = match by {
+            PriorityBy::Given => ("given", None, None),
+            PriorityBy::Jev(p) => ("jev", Some(*p), None),
+            PriorityBy::Kept(why) => ("kept", None, why.as_deref()),
+        };
+        self.conn.execute(
+            "INSERT INTO review_returns(event, priority_before, priority_given, decided_by,
+                                        probability, why)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                self.conn.last_insert_rowid(),
+                before,
+                after,
+                decided_by,
+                probability,
+                why
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+/// The priority a change of status leaves `cur` with, and who decided it
+/// (#691): given with the return, Jev's pick of the item as it is now, or
+/// kept.
+pub(super) fn priority_after(cur: &Item, given: Option<ReturnPriority>) -> (u8, PriorityBy) {
+    match given {
+        Some(ReturnPriority::Given(p)) => (p, PriorityBy::Given),
+        Some(ReturnPriority::Judged(j)) if j.read_as(cur) => {
+            (j.priority, PriorityBy::Jev(j.probability))
+        }
+        Some(ReturnPriority::Judged(_)) => (
+            cur.priority,
+            PriorityBy::Kept(Some(CHANGED_WHILE_READ.to_owned())),
+        ),
+        // Why, as the history keeps it: one line, its secrets masked (it may
+        // quote a judge's error, and the judge's answer).
+        Some(ReturnPriority::Kept(why)) => (
+            cur.priority,
+            PriorityBy::Kept(why.as_deref().and_then(priority_kept_why)),
+        ),
+        None => (cur.priority, PriorityBy::Kept(None)),
+    }
 }
 
 /// The message refusing a return from review without what is missing.
@@ -689,7 +740,7 @@ const PRIORITY_KEPT_WHY_CHARS: usize = 500;
 /// or an error with a key in it), cut, and only its start read (the
 /// review of 7c6645a: masking a text of any size takes longer than the
 /// text); `None` when nothing is left.
-pub(super) fn priority_kept_why(why: &str) -> Option<String> {
+fn priority_kept_why(why: &str) -> Option<String> {
     let why = secrets::mask_cut(why, PRIORITY_KEPT_WHY_CHARS);
     (!why.is_empty()).then_some(why)
 }

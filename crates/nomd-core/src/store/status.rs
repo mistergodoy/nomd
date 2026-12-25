@@ -1,14 +1,12 @@
 //! An item's status: what each change refuses and what goes with it, what
 //! keeps an item waiting, and closing work with what was done.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, ToSql};
 
 use super::claims::{refuse_ended_holder, refuse_held_elsewhere};
-use super::items::{check_priority, clean_opt, get_item};
+use super::items::{clean_opt, get_item};
 use super::links::{links_between, refuse_reopening_replaced, replacing_links};
-use super::review::{
-    CHANGED_WHILE_READ, ReturnPriority, priority_kept_why, return_without_reason, review_kinds,
-};
+use super::review::{ReturnPriority, priority_after, return_without_reason, review_kinds};
 use super::{NOW, Store, Writer, flag};
 use crate::model::{Choice, Item, Kind, LinkKind, PriorityBy, ReturnedPriority, Status};
 use crate::search::search_body;
@@ -388,10 +386,9 @@ impl Writer<'_> {
         status: Status,
         ch: StatusChange<'_>,
     ) -> Result<(Status, ReturnedPriority)> {
-        let w = self;
         let reason = clean_opt(ch.reason);
         secrets::refuse_opt("the reason", reason)?;
-        let cur = get_item(w.conn, id)?;
+        let cur = get_item(self.conn, id)?;
         // Out of review, back to the work: the reason is what the
         // review found missing (#553), kept apart from a wait's.
         let returning =
@@ -403,10 +400,9 @@ impl Writer<'_> {
         } else {
             None
         };
-        let stored_choices = Choice::stored(&cur.choices);
         if cur.status == status
             && cur.blocked_reason.as_deref() == wait
-            && stored_choices == choices
+            && Choice::stored(&cur.choices) == choices
             && ch.body.is_none()
             && (status != Status::Discarded
                 || reason.is_none()
@@ -422,206 +418,218 @@ impl Writer<'_> {
             (status, ch.claim)
         };
         if status == Status::InProgress && cur.status != Status::InProgress {
-            refuse_waiting(w.conn, id)?;
+            refuse_waiting(self.conn, id)?;
         }
         if !ch.over_claim {
-            refuse_held_elsewhere(w.actor, &cur)?;
+            refuse_held_elsewhere(self.actor, &cur)?;
         }
-        let closed_at = closed_at_after(cur.status, status);
-        // A claim is held on started work only: in progress, waiting,
-        // in review (the reviewer's) or waiting on the owner.
-        let holds = cur.kind.is_work() && status.holds_claim();
-        let (release, take) = match &claim {
-            ClaimTo::Default => (
-                cur.claimed_by.is_some() && !holds,
-                // Work in progress has someone working on it (#225):
-                // whoever moves it there, when no one holds it.
-                (status == Status::InProgress && cur.kind.is_work() && cur.claimed_by.is_none())
-                    .then(|| w.actor.holder()),
-            ),
-            ClaimTo::Release => (cur.claimed_by.is_some(), None),
-            ClaimTo::To(h) if cur.claimed_by.as_deref() == Some(h.as_str()) => (false, None),
-            ClaimTo::To(h) => (cur.claimed_by.is_some(), Some(h.clone())),
-        };
-        if let Some(h) = &take {
-            refuse_ended_holder(w.conn, id, h)?;
-        }
-        let claimed_by = match (&take, release) {
-            (Some(h), _) => Some(h.clone()),
-            (None, true) => None,
-            (None, false) => cur.claimed_by.clone(),
-        };
-        let claimed_at = match (&take, &claimed_by) {
-            (Some(_), _) => NOW,
-            (None, None) => "NULL",
-            (None, Some(_)) => "claimed_at",
-        };
-        let unarchive = !status.is_closed() && cur.archived;
-        let resolution = ch.resolution.or(cur.resolution.as_deref());
-        // What the review found missing stays until the work is
-        // submitted again, or closed. Why an item was discarded (#711)
-        // stays, in the same field, until it is something else; discarded
-        // again with no reason keeps it.
-        let review_note = if returning || (status == Status::Discarded && reason.is_some()) {
-            reason
-        } else if status != cur.status
-            && (cur.status == Status::Discarded
-                || matches!(status, Status::Review | Status::Done | Status::Discarded))
-        {
-            None
-        } else {
-            cur.review_note.as_deref()
-        };
+        let (claimed_by, claimed_at) = self.claim_after(&cur, status, claim)?;
+        let (priority, by) = priority_after(&cur, ch.priority);
         let body = ch.body.as_deref().or(cur.body.as_deref());
-        // The priority of what is left, and who decided it (#691): given
-        // with the return, Jev's pick of the item as it is now, or kept.
-        let (priority, by) = match ch.priority {
-            Some(ReturnPriority::Given(p)) => (p, PriorityBy::Given),
-            Some(ReturnPriority::Judged(j)) if j.read_as(&cur) => {
-                (j.priority, PriorityBy::Jev(j.probability))
-            }
-            Some(ReturnPriority::Judged(_)) => (
-                cur.priority,
-                PriorityBy::Kept(Some(CHANGED_WHILE_READ.to_owned())),
-            ),
-            // Why, as the history keeps it: one line, its secrets masked
-            // (it may quote a judge's error, and the judge's answer).
-            Some(ReturnPriority::Kept(why)) => (
-                cur.priority,
-                PriorityBy::Kept(why.as_deref().and_then(priority_kept_why)),
-            ),
-            None => (cur.priority, PriorityBy::Kept(None)),
+        let resolution = ch.resolution.or(cur.resolution.as_deref());
+        let next = Next {
+            status,
+            wait,
+            choices,
+            claimed_by,
+            claimed_at,
+            closed_at: closed_at_after(cur.status, status),
+            archived: cur.archived && status.is_closed(),
+            resolution,
+            review_note: review_note_after(&cur, status, reason, returning),
+            body,
+            priority,
+            by: returning.then_some(by),
+            // The mark of the owner's wait (#664) goes with the wait the
+            // answer leaves, and off with any other change.
+            owner_wait: ch.owner_wait && status == Status::Blocked,
+            // The resolution is searched with the body (#288).
+            indexed: (ch.body.is_some() || ch.resolution.is_some())
+                .then(|| search_body(body, resolution)),
         };
-        check_priority(priority)?;
-        // The mark of the owner's wait (#664) goes with the wait the
-        // answer leaves, and off with any other change.
-        let owner_wait = ch.owner_wait && status == Status::Blocked;
-        // The resolution is searched with the body (#288).
-        let indexed =
-            (ch.body.is_some() || ch.resolution.is_some()).then(|| search_body(body, resolution));
         // Done without the review its kind requires: an import closing
         // what a file checks as done is not work done now.
         if ch.unreviewed {
-            db::set_meta(w.conn, "unreviewed", Some("1"))?;
+            db::set_meta(self.conn, "unreviewed", Some("1"))?;
         }
-        let indexed_sql = if indexed.is_some() {
-            ", search_body = ?11"
+        self.write_status(id, &next)?;
+        if ch.unreviewed {
+            db::set_meta(self.conn, "unreviewed", None)?;
+        }
+        self.record_status(&cur, &next)?;
+        Ok((
+            next.status,
+            ReturnedPriority {
+                before: cur.priority,
+                after: next.priority,
+                by: next.by,
+            },
+        ))
+    }
+
+    /// Who holds `cur` once it is left in `status`, its claim going to
+    /// `claim`, and what `claimed_at` becomes, in SQL. Refused for a holder
+    /// whose session is over.
+    fn claim_after(
+        &self,
+        cur: &Item,
+        status: Status,
+        claim: ClaimTo,
+    ) -> Result<(Option<String>, &'static str)> {
+        let holder = match claim {
+            ClaimTo::To(holder) => Some(holder),
+            ClaimTo::Release => None,
+            // A claim is held on started work only: in progress, waiting,
+            // in review (the reviewer's) or waiting on the owner.
+            ClaimTo::Default if !cur.kind.is_work() || !status.holds_claim() => None,
+            // Work in progress has someone working on it (#225): whoever
+            // moves it there, when no one holds it.
+            ClaimTo::Default if status == Status::InProgress && cur.claimed_by.is_none() => {
+                Some(self.actor.holder())
+            }
+            ClaimTo::Default => cur.claimed_by.clone(),
+        };
+        let claimed_at = match &holder {
+            None => "NULL",
+            Some(_) if holder == cur.claimed_by => "claimed_at",
+            Some(holder) => {
+                refuse_ended_holder(self.conn, cur.id, holder)?;
+                NOW
+            }
+        };
+        Ok((holder, claimed_at))
+    }
+
+    /// Writes what item `id` becomes.
+    fn write_status(&self, id: i64, next: &Next<'_>) -> Result<()> {
+        // Named in the SET, a column is indexed again for the search, even
+        // with the text it had (the trigger `items_fts_au`): only with a
+        // new one.
+        let indexed = if next.indexed.is_some() {
+            ", search_body = ?12"
         } else {
             ""
         };
         let sql = format!(
-            "UPDATE items SET status = ?1, blocked_reason = ?2, closed_at = {closed_at}, \
-             updated_at = {NOW}, claimed_by = ?3, claimed_at = {claimed_at}, archived = ?4, \
+            "UPDATE items SET status = ?1, blocked_reason = ?2, closed_at = {}, \
+             updated_at = {NOW}, claimed_by = ?3, claimed_at = {}, archived = ?4, \
              resolution = ?5, review_note = ?6, choices = ?7, body = ?8, \
-             priority = ?9, owner_wait = {}{indexed_sql} WHERE id = ?10",
-            u8::from(owner_wait)
+             priority = ?9, owner_wait = ?10{indexed} WHERE id = ?11",
+            next.closed_at, next.claimed_at
         );
-        let archived = cur.archived && !unarchive;
-        match &indexed {
-            Some(b) => w.conn.execute(
-                &sql,
-                params![
-                    status,
-                    wait,
-                    claimed_by,
-                    archived,
-                    resolution,
-                    review_note,
-                    choices,
-                    body,
-                    priority,
-                    id,
-                    b
-                ],
-            )?,
-            None => w.conn.execute(
-                &sql,
-                params![
-                    status,
-                    wait,
-                    claimed_by,
-                    archived,
-                    resolution,
-                    review_note,
-                    choices,
-                    body,
-                    priority,
-                    id
-                ],
-            )?,
-        };
-        if ch.unreviewed {
-            db::set_meta(w.conn, "unreviewed", None)?;
+        let mut values: Vec<&dyn ToSql> = vec![
+            &next.status,
+            &next.wait,
+            &next.claimed_by,
+            &next.archived,
+            &next.resolution,
+            &next.review_note,
+            &next.choices,
+            &next.body,
+            &next.priority,
+            &next.owner_wait,
+            &id,
+        ];
+        if let Some(text) = &next.indexed {
+            values.push(text);
         }
+        self.conn.execute(&sql, &values[..])?;
+        Ok(())
+    }
 
+    /// Records what changed from `cur` to `next`, an event for each value,
+    /// the status first.
+    fn record_status(&self, cur: &Item, next: &Next<'_>) -> Result<()> {
         let field = |name: &str, old: Option<&str>, new: Option<&str>| -> Result<()> {
             if old != new {
-                w.changed("item", id, name, old, new)?;
+                self.changed("item", cur.id, name, old, new)?;
             }
             Ok(())
         };
-        field("status", Some(cur.status.as_str()), Some(status.as_str()))?;
-        // What a return did to the priority (#659), the one it found and
-        // the one it left, recorded by the return itself under its status
-        // event (a return always changes the status, from review): the
-        // history cannot tell its own change of the priority from one the
-        // same actor makes right after it, and `returned_priority` reads
-        // it here.
-        // Who decided it too (#691), with Jev's probability or why no one
-        // did.
-        if returning {
-            let (decided_by, probability, why) = match &by {
-                PriorityBy::Given => ("given", None, None),
-                PriorityBy::Jev(p) => ("jev", Some(*p), None),
-                PriorityBy::Kept(why) => ("kept", None, why.as_deref()),
-            };
-            w.conn.execute(
-                "INSERT INTO review_returns(event, priority_before, priority_given, decided_by,
-                                            probability, why)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    w.conn.last_insert_rowid(),
-                    cur.priority,
-                    priority,
-                    decided_by,
-                    probability,
-                    why
-                ],
-            )?;
+        field(
+            "status",
+            Some(cur.status.as_str()),
+            Some(next.status.as_str()),
+        )?;
+        // Right after the event of the status, which it is kept with (a
+        // return always changes the status).
+        if let Some(by) = &next.by {
+            self.record_return(cur.priority, next.priority, by)?;
         }
-        // The priority a return gives right after its status, in the
-        // same write.
         field(
             "priority",
             Some(&cur.priority.to_string()),
-            Some(&priority.to_string()),
+            Some(&next.priority.to_string()),
         )?;
-        field("blocked_reason", cur.blocked_reason.as_deref(), wait)?;
-        field("choices", stored_choices.as_deref(), choices.as_deref())?;
+        field("blocked_reason", cur.blocked_reason.as_deref(), next.wait)?;
+        field(
+            "choices",
+            Choice::stored(&cur.choices).as_deref(),
+            next.choices.as_deref(),
+        )?;
         field(
             "owner_wait",
             Some(flag(cur.owner_wait)),
-            Some(flag(owner_wait)),
+            Some(flag(next.owner_wait)),
         )?;
         field(
             "claimed_by",
             cur.claimed_by.as_deref(),
-            claimed_by.as_deref(),
+            next.claimed_by.as_deref(),
         )?;
-        if unarchive {
-            field("archived", Some("1"), Some("0"))?;
-        }
-        field("resolution", cur.resolution.as_deref(), resolution)?;
-        field("review_note", cur.review_note.as_deref(), review_note)?;
-        field("body", cur.body.as_deref(), body)?;
-        Ok((
-            status,
-            ReturnedPriority {
-                before: cur.priority,
-                after: priority,
-                by: returning.then_some(by),
-            },
-        ))
+        field(
+            "archived",
+            Some(flag(cur.archived)),
+            Some(flag(next.archived)),
+        )?;
+        field("resolution", cur.resolution.as_deref(), next.resolution)?;
+        field("review_note", cur.review_note.as_deref(), next.review_note)?;
+        field("body", cur.body.as_deref(), next.body)
+    }
+}
+
+/// What an item becomes with a change of status, once nothing refuses it.
+struct Next<'a> {
+    status: Status,
+    /// `blocked_reason`.
+    wait: Option<&'a str>,
+    choices: Option<String>,
+    claimed_by: Option<String>,
+    /// In SQL, as `closed_at` is.
+    claimed_at: &'static str,
+    closed_at: &'static str,
+    archived: bool,
+    resolution: Option<&'a str>,
+    review_note: Option<&'a str>,
+    body: Option<&'a str>,
+    priority: u8,
+    /// Who decided the priority; `None` for a change that is not a return
+    /// from review.
+    by: Option<PriorityBy>,
+    owner_wait: bool,
+    /// `search_body`, when the body or the resolution is a new one.
+    indexed: Option<Option<String>>,
+}
+
+/// The item's `review_note` once it is left in `status`. What the review
+/// found missing stays until the work is submitted again, or closed. Why an
+/// item was discarded (#711) stays, in the same field, until it is something
+/// else; discarded again with no reason keeps it.
+fn review_note_after<'a>(
+    cur: &'a Item,
+    status: Status,
+    reason: Option<&'a str>,
+    returning: bool,
+) -> Option<&'a str> {
+    if returning || (status == Status::Discarded && reason.is_some()) {
+        reason
+    } else if status != cur.status
+        && (cur.status == Status::Discarded
+            || matches!(status, Status::Review | Status::Done | Status::Discarded))
+    {
+        None
+    } else {
+        cur.review_note.as_deref()
     }
 }
 
