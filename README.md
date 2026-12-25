@@ -1395,7 +1395,7 @@ The main ones:
   its own before finishing, US$ 0.007, one extra turn.
 - **Fixed cost**: the MCP tool list (names, descriptions and argument
   schemas) is ~32 KB per session with its 26 tools (24/12/2026): ~11k tokens
-  at the 2.81 characters per token of the English README, ~14k at the 2.2 of
+  at the 2.84 characters per token of the English README, ~16k at the 2.0 of
   nomd's estimate (both below). It was ~11 KB with 19 tools. The brief and the pending handoffs are held to 3,500 tokens when written, each
   message gets up to 2,000, and an unrelated message injects nothing.
 - **Against the same memory in markdown** (this repository, 07/12/2026, real
@@ -1451,11 +1451,13 @@ The main ones:
 - **Pending**: hit / noise / miss rates from a month of real use. They will
   be published here.
 
-Token counts are estimated as characters / 2.2 behind a trait. Calibrated
-against Claude's real count (the same with Haiku, Sonnet and Opus): the
-Portuguese context nomd injects came to 2.24–2.41 characters per token, the
-English README to 2.81, so the estimate errs on the high side. The earlier
-characters / 3 counted about 20% too few. `nomd calibrate` measures it again.
+Token counts are estimated as characters / 2.0 behind a trait. Calibrated on
+25/12/2026 against Claude's real count (the same with Haiku 5.5, Sonnet 5.6
+and Opus 5.6): the Portuguese context nomd injects came to 2.08–2.51
+characters per token, handoffs the lowest, the English README to 2.84, so the
+estimate errs on the high side. It was characters / 2.2 from 07/12/2026: the
+token numbers above from before 25/12 that are estimates use it. `nomd
+calibrate` measures it again.
 
 ## Building
 

@@ -1424,8 +1424,8 @@ módulo. As principais:
   terminar, US$ 0,007, um turno a mais.
 - **Custo fixo**: a lista de ferramentas MCP (nomes, descrições e esquemas dos
   argumentos) tem ~32 KB por sessão com as 26 ferramentas (24/12/2026): ~11 mil
-  tokens pelos 2,81 caracteres por token do README em inglês, ~14 mil pelos
-  2,2 da estimativa do nomd (os dois abaixo). Tinha ~11 KB com 19 ferramentas.
+  tokens pelos 2,84 caracteres por token do README em inglês, ~16 mil pelos
+  2,0 da estimativa do nomd (os dois abaixo). Tinha ~11 KB com 19 ferramentas.
   O brief e os handoffs pendentes são limitados a 3.500 tokens na
   gravação, cada mensagem recebe até 2.000, e uma mensagem sem relação com
   nada não injeta nada.
@@ -1484,12 +1484,13 @@ módulo. As principais:
 - **Pendente**: as taxas de hit / ruído / miss de um mês de uso real. Serão
   publicadas aqui.
 
-As contagens de tokens são estimadas como caracteres / 2,2, atrás de um
-trait. Calibrada contra a contagem real do Claude (a mesma com Haiku, Sonnet
-e Opus): o contexto em português que o nomd injeta deu 2,24–2,41 caracteres
-por token, o README em inglês 2,81, então a estimativa erra para mais. A
-anterior, caracteres / 3, contava cerca de 20% a menos. `nomd calibrate` a
-mede de novo.
+As contagens de tokens são estimadas como caracteres / 2,0, atrás de um
+trait. Calibrada em 25/12/2026 contra a contagem real do Claude (a mesma com
+Haiku 5.5, Sonnet 5.6 e Opus 5.6): o contexto em português que o nomd injeta
+deu 2,08–2,51 caracteres por token, os handoffs com o menor valor, e o README
+em inglês 2,84, então a estimativa erra para mais. Era caracteres / 2,2 desde
+07/12/2026: os números de tokens acima, de antes de 25/12, que são estimativa
+usam essa razão. `nomd calibrate` a mede de novo.
 
 ## Compilando
 

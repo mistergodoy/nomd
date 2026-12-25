@@ -370,15 +370,17 @@ impl TokenCounter for CharRatio {
     }
 }
 
-/// 2.2 characters per token, calibrated on 07/12/2026 against Claude's
-/// real count (Haiku, Sonnet and Opus gave the same numbers): the start
-/// context, two message contexts and an item came to 2.24 to 2.41
-/// characters per token, Rust code 2.40, the English README 2.81; 2.44
-/// over all. Portuguese tokenizes worse than English, and going over the
-/// budget is worse than staying under, so the ratio sits just under the
-/// lowest sample. The old 3.0 counted about 20% fewer tokens than real.
+/// 2.0 characters per token, calibrated on 25/12/2026 with
+/// `claude-opus-5-6` (Haiku 5.5 and Sonnet 5.6 gave the same numbers) on
+/// what nomd injected in this repository, about 6,000 characters a sample
+/// (#785): handoffs came to 2.08 to 2.22 characters per token, items 2.20
+/// to 2.46, the brief, the rules and the title lines 2.28 to 2.51, nomd's
+/// own English 2.56 and up; Rust code 2.73, the English README 2.84.
+/// Portuguese full of names, ids and paths tokenizes worst, and going over
+/// the budget is worse than staying under, so the ratio sits just under
+/// the lowest sample. It was 2.2 from 07/12/2026, and 3.0 before.
 /// `nomd calibrate` measures it again (see the module doc).
-pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.2);
+pub const DEFAULT_COUNTER: CharRatio = CharRatio(2.0);
 /// The brief with the objective (#668) and the pending handoffs together,
 /// as the start of a session shows them: checked when they are written,
 /// never cut when read (#172). A guide, not a ceiling on a branch's

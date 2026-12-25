@@ -265,7 +265,7 @@ fn title_lines_that_do_not_fit_are_counted_per_section_with_where_to_list_them()
         .collect();
     item(&mut s, Kind::Task, "The only task", None, &[]);
     s.start_session(Some("a")).unwrap();
-    let t = s.context_start(400, &DEFAULT_COUNTER).unwrap().text;
+    let t = s.context_start(440, &DEFAULT_COUNTER).unwrap().text;
     let shown = rules
         .iter()
         .filter(|id| t.contains(&format!("R{id} (project): ")))
@@ -2493,7 +2493,7 @@ fn a_rule_that_does_not_fit_is_named_by_its_start() {
     let text = |n: u8| {
         format!(
             "Tag rule {n}: {}",
-            "check the version and the notes first. ".repeat(25)
+            "check the version and the notes first. ".repeat(22)
         )
         .trim()
         .to_owned()

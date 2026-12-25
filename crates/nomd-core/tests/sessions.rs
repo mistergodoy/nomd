@@ -2643,7 +2643,7 @@ fn a_handoff_past_the_start_budget_is_refused_when_written() {
     // their budget is checked when they are written.
     let mut s = store();
     start(&mut s, "a");
-    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(120);
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(109);
     let a = s.record_session(&long, "Go on with the parser").unwrap();
     // A session that did not get it (in parallel): it stays pending.
     s.start_session(Some("b")).unwrap();
@@ -2735,7 +2735,7 @@ fn an_automatic_handoff_is_cut_to_the_room_left() {
     // #172: written when a session ends, it cannot be refused.
     let mut s = store();
     start(&mut s, "a");
-    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(120);
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(109);
     s.record_session(&long, "Go on with the parser").unwrap();
     let sid = s.start_session(Some("claude-m")).unwrap();
     s.note_activity(&nomd_core::draft::Activity {
@@ -2803,7 +2803,7 @@ fn automatic_handoffs_never_take_the_start_past_its_budget() {
     use nomd_core::context::START_BUDGET;
     let mut s = store();
     start(&mut s, "a");
-    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(100);
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(91);
     let a = s.record_session(&long, "Go on with the parser").unwrap();
 
     let mut sessions = Vec::new();
