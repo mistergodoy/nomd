@@ -698,7 +698,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
         }
 
         // By signal: an item brought by two signals counts under both.
-        let mut by_signal: std::collections::BTreeMap<_, nomd_core::metrics::Outcome> =
+        let mut by_signal: std::collections::BTreeMap<_, nomd_core::metrics::SignalCounts> =
             Default::default();
         for s in &sessions {
             for (signal, o) in &s.by_signal {

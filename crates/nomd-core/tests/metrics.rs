@@ -1,7 +1,7 @@
 use nomd_core::context::{
     DEFAULT_COUNTER, PROMPT_BUDGET, Piece, RelevanceAsk, RelevanceJudge, START_BUDGET, Signal,
 };
-use nomd_core::metrics::{ItemOutcome, Outcome};
+use nomd_core::metrics::{ItemOutcome, SignalCounts};
 use nomd_core::topics::{NewTopic, NoJudge};
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
@@ -67,7 +67,7 @@ fn hits_reads_noise_and_misses() {
     assert!(!st.missed.contains(&listed), "{st:?}");
     assert_eq!(
         st.by_signal.get(&Some(Signal::Cited)),
-        Some(&Outcome {
+        Some(&SignalCounts {
             given: 3,
             hits: 1,
             read: 1,
@@ -335,7 +335,7 @@ fn a_show_before_the_delivery_is_not_a_read() {
     assert_eq!(st.outcomes.get(&close), Some(&ItemOutcome::Noise));
     assert_eq!(
         st.by_signal.get(&Some(Signal::Cited)),
-        Some(&Outcome {
+        Some(&SignalCounts {
             given: 2,
             hits: 0,
             read: 0,

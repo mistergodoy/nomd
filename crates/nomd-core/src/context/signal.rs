@@ -113,6 +113,11 @@ impl Signal {
         s.parse().ok()
     }
 
+    /// The signals of an entry, as [`Signal::join`] stored them.
+    pub(crate) fn split(signals: &str) -> Vec<Signal> {
+        signals.split(',').filter_map(Signal::parse).collect()
+    }
+
     /// Comma-separated, as stored.
     pub(super) fn join(signals: &BTreeSet<Signal>) -> String {
         signals

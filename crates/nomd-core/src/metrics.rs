@@ -95,9 +95,9 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, Store};
 
-/// What became of the items one signal brought.
+/// How many items one signal brought, and what became of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Outcome {
+pub struct SignalCounts {
     pub given: i64,
     pub hits: i64,
     pub read: i64,
@@ -175,7 +175,7 @@ pub struct SessionStats {
     pub noise: i64,
     pub misses: i64,
     /// Given items by signal.
-    pub by_signal: BTreeMap<Option<Signal>, Outcome>,
+    pub by_signal: BTreeMap<Option<Signal>, SignalCounts>,
     /// What became of each given item.
     pub outcomes: BTreeMap<i64, ItemOutcome>,
     /// The missed items, by id.
@@ -258,40 +258,41 @@ impl Store {
     /// Everything injected into session `id`, in order: the context
     /// history the web page shows.
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
-        let mut stmt = self.connection().prepare(
-            "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
-                    via, message, text, title_only, piece, agent, seen_event
-               FROM injections WHERE session_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt
-            .query_map([id], |r| {
-                Ok(Injection {
-                    id: r.get(0)?,
-                    origin: r.get(1)?,
-                    target_type: r.get(2)?,
-                    target_id: r.get(3)?,
-                    score: r.get(4)?,
-                    tokens: entry_tokens(r.get(5)?, r.get::<_, Option<String>>(11)?.as_deref()),
-                    at: r.get(6)?,
-                    epoch: r.get(7)?,
-                    signals: r
-                        .get::<_, Option<String>>(8)?
-                        .unwrap_or_default()
-                        .split(',')
-                        .filter_map(Signal::parse)
-                        .collect(),
-                    via: r.get(9)?,
-                    message: r.get(10)?,
-                    text: r.get(11)?,
-                    title_only: r.get(12)?,
-                    piece: r.get(13)?,
-                    agent: r.get(14)?,
-                    seen_event: r.get(15)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        injections_of(self.connection(), id)
     }
+}
+
+/// The entries of `injections` of session `sid`, in the order they were
+/// recorded.
+fn injections_of(conn: &Connection, sid: i64) -> Result<Vec<Injection>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
+                via, message, text, title_only, piece, agent, seen_event
+           FROM injections WHERE session_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map([sid], |r| {
+            Ok(Injection {
+                id: r.get(0)?,
+                origin: r.get(1)?,
+                target_type: r.get(2)?,
+                target_id: r.get(3)?,
+                score: r.get(4)?,
+                tokens: entry_tokens(r.get(5)?, r.get::<_, Option<String>>(11)?.as_deref()),
+                at: r.get(6)?,
+                epoch: r.get(7)?,
+                signals: Signal::split(&r.get::<_, Option<String>>(8)?.unwrap_or_default()),
+                via: r.get(9)?,
+                message: r.get(10)?,
+                text: r.get(11)?,
+                title_only: r.get(12)?,
+                piece: r.get(13)?,
+                agent: r.get(14)?,
+                seen_event: r.get(15)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 /// The tokens of an entry: as recorded, or, for one recorded without them
@@ -387,21 +388,6 @@ pub enum MissEntry {
     Change(i64),
 }
 
-/// One entry of `injections`, as the stats read it.
-struct Row {
-    id: i64,
-    origin: String,
-    kind: String,
-    target: i64,
-    tokens: i64,
-    at: String,
-    signals: Option<String>,
-    title_only: bool,
-    piece: Option<String>,
-    via: Option<String>,
-    seen_event: Option<i64>,
-}
-
 /// Where an entry of `injections` stands among the session's entries and
 /// events (#441, see the module doc).
 #[derive(Debug)]
@@ -441,8 +427,8 @@ enum Message {
 }
 
 /// One event of a session that changes an item, or that ends a topic merge.
-struct Change {
-    event: i64,
+struct ItemEvent {
+    id: i64,
     target_type: String,
     /// The item's id, alone or before what the tag or reference is
     /// (`id:name`, `id:kind:value`); the topic's name for a merge.
@@ -457,7 +443,7 @@ struct Change {
     agent: Option<String>,
 }
 
-impl Change {
+impl ItemEvent {
     /// The item it changes.
     fn item(&self) -> Option<i64> {
         self.target.split(':').next()?.parse().ok()
@@ -477,7 +463,7 @@ impl Change {
 /// says where they begin. One recorded before it said so goes by the shape
 /// of the events before it, where the same change made by hand right before
 /// the merge cannot be told from the merge's (#756).
-fn without_merges(changes: Vec<Change>) -> Vec<Change> {
+fn without_merges(changes: Vec<ItemEvent>) -> Vec<ItemEvent> {
     let mut keep = vec![true; changes.len()];
     for (m, merge) in changes.iter().enumerate() {
         if merge.target_type != "topic" {
@@ -486,14 +472,14 @@ fn without_merges(changes: Vec<Change>) -> Vec<Change> {
         keep[m] = false;
         let first: Option<i64> = merge.old_value.as_deref().and_then(|v| v.parse().ok());
         if let Some(first) = first {
-            let begin = changes[..m].partition_point(|c| c.event < first);
+            let begin = changes[..m].partition_point(|c| c.id < first);
             keep[begin..m].fill(false);
             continue;
         }
         let from = merge.target.as_str();
         let into = merge.new_value.as_deref().unwrap_or_default();
         // Whether `i` is the merge's, its next one being so.
-        let follows = |i: usize| changes[i].event + 1 == changes[i + 1].event;
+        let follows = |i: usize| changes[i].id + 1 == changes[i + 1].id;
         let mut end = m;
         while end > 0 && follows(end - 1) {
             let last = end - 1;
@@ -519,6 +505,8 @@ fn without_merges(changes: Vec<Change>) -> Vec<Change> {
         .collect()
 }
 
+/// Stats of session `sid`: what its conversations were given and pulled,
+/// what they changed, and what became of each item.
 fn stats_of(
     conn: &Connection,
     sid: i64,
@@ -531,279 +519,310 @@ fn stats_of(
         branch,
         ..SessionStats::default()
     };
-    // Tokens and counts by origin.
-    let mut stmt = conn.prepare(
-        "SELECT id, origin, target_type, target_id, tokens, at, signals, title_only, agent, text,
-                piece, via, seen_event
-           FROM injections WHERE session_id = ?1 ORDER BY id",
-    )?;
-    let all = stmt
-        .query_map([sid], |r| {
-            Ok((
-                Row {
-                    id: r.get(0)?,
-                    origin: r.get(1)?,
-                    kind: r.get(2)?,
-                    target: r.get(3)?,
-                    tokens: entry_tokens(r.get(4)?, r.get::<_, Option<String>>(9)?.as_deref())
-                        .unwrap_or(0),
-                    at: r.get(5)?,
-                    signals: r.get(6)?,
-                    title_only: r.get(7)?,
-                    piece: r.get(10)?,
-                    via: r.get(11)?,
-                    seen_event: r.get(12)?,
-                },
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut agents: BTreeSet<String> = BTreeSet::new();
-    // The items each subagent pulled whole (#306): a title line is no
-    // pull, and a second `show` of one item is still one item.
-    let mut subagent_pulled: BTreeSet<(String, i64)> = BTreeSet::new();
-    let mut rows = Vec::new();
-    for (row, agent) in all {
-        match agent {
-            Some(a) => {
-                s.subagent_tokens += row.tokens;
-                if row.origin == "pulled" && row.kind == "item" && !row.title_only {
-                    subagent_pulled.insert((a.clone(), row.target));
-                }
-                agents.insert(a);
-            }
-            None => rows.push(row),
-        }
-    }
-    s.subagent_pulls = subagent_pulled.len() as i64;
-    // The message hook's calls in the session's log (#305), in order, with
-    // the last injection each saw when it started. One message's hook ends
-    // before the next one's starts, so what they saw only grows.
-    let logged: Vec<(i64, i64, Option<JudgeRun>)> = conn
-        .prepare(
-            "SELECT id, seen_injection, judge, judge_asked, judge_kept, judge_dropped, judge_ms,
-                    judge_error
-               FROM calls
-              WHERE session_id = ?1 AND via = 'hook' AND name = 'UserPromptSubmit'
-                AND agent IS NULL
-              ORDER BY id",
-        )?
-        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, judge_run(r, 2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for run in logged.iter().filter_map(|(_, _, run)| run.as_ref()) {
-        s.judge.add(run);
-    }
-    let calls: Vec<(i64, i64)> = logged.iter().map(|(id, seen, _)| (*id, *seen)).collect();
-    // The message an entry answered: the last call that started before it
-    // was recorded, else (an entry from before the log) its second.
-    let message = |row: &Row| match calls.partition_point(|&(_, seen)| seen < row.id) {
-        0 => Message::Second(row.at.clone()),
-        n => Message::Call(calls[n - 1].0),
-    };
-    // Every time each item was given in full (at start, by a message), in
-    // the order recorded, and the signals that first brought it; the first
-    // time it was pulled. Every delivery counts, not only the first
-    // recorded: that one may have read a later event (see the module doc).
-    let mut given: BTreeMap<i64, Vec<Mark>> = BTreeMap::new();
-    let mut why: BTreeMap<i64, Vec<Option<Signal>>> = BTreeMap::new();
-    let mut pulled: BTreeMap<i64, Mark> = BTreeMap::new();
-    // Items pulled after they were first given: a read (#301). The rows
-    // come in the order they were recorded, so "after" holds even within
-    // one second, where comparing the times would not tell.
-    let mut pulled_after_given: BTreeSet<i64> = BTreeSet::new();
-    // Every time each item came as a title line only.
-    let mut listed: BTreeMap<i64, Vec<Mark>> = BTreeMap::new();
-    let mut prompts: BTreeSet<Message> = BTreeSet::new();
-    let mut failed_prompts: BTreeSet<Message> = BTreeSet::new();
-    for row in rows {
-        // A shell command's rules are no message (#305).
-        if row.origin == "prompt" && row.via.as_deref() != Some("PreToolUse") {
-            let m = message(&row);
-            let failed = row.piece.as_deref() == Some(Piece::JudgeFailed.as_str())
-                || row
-                    .signals
-                    .as_deref()
-                    .is_some_and(|l| l.split(',').any(|x| x == Signal::JudgeFailed.as_str()));
-            if failed {
-                failed_prompts.insert(m.clone());
-            }
-            prompts.insert(m);
-        }
-        let Row {
-            id: row_id,
-            origin,
-            kind,
-            target: id,
-            tokens,
-            at,
-            signals,
-            title_only,
-            seen_event,
-            ..
-        } = row;
-        match origin.as_str() {
-            "start" => s.start_tokens += tokens,
-            "prompt" => s.prompt_tokens += tokens,
-            "pulled" => s.pulled_tokens += tokens,
-            _ => s.other_tokens += tokens,
-        }
-        if kind == "rule" && origin != "pulled" && !title_only {
-            s.rules += 1;
-        }
-        if kind != "item" {
-            continue;
-        }
-        let mark = Mark {
-            row: row_id,
-            at,
-            seen: seen_event,
-        };
-        if title_only {
-            listed.entry(id).or_default().push(mark);
-        } else if origin == "pulled" {
-            if given.contains_key(&id) {
-                pulled_after_given.insert(id);
-            }
-            pulled.entry(id).or_insert(mark);
-        } else {
-            why.entry(id).or_insert_with(|| {
-                let parsed: Vec<Option<Signal>> = signals
-                    .as_deref()
-                    .unwrap_or("")
-                    .split(',')
-                    .filter_map(Signal::parse)
-                    .map(Some)
-                    .collect();
-                if parsed.is_empty() {
-                    vec![None]
-                } else {
-                    parsed
-                }
-            });
-            given.entry(id).or_default().push(mark);
-        }
-    }
-    s.prompts_with_context = prompts.len() as i64;
-    s.prompts_judge_failed = failed_prompts.len() as i64;
-
-    // Items the session changed, and created. The last change by any
-    // conversation decides a hit (any change since the delivery, #248); the
-    // first change by the main one, a miss (did it work on the item before
-    // it was given?). Each as the event's id and time (#441): the last
-    // change keeps the last id and the latest time, for the entries
-    // without `seen_event`.
-    let mut last_changed: BTreeMap<i64, (i64, String)> = BTreeMap::new();
-    let mut changed_here: BTreeMap<i64, (i64, String)> = BTreeMap::new();
-    let mut created: BTreeSet<i64> = BTreeSet::new();
-    let mut stmt = conn.prepare(
-        "SELECT id, target_type, target_id, action, old_value, new_value, at, agent FROM events
-          WHERE session_id = ?1
-            AND (target_type IN ('item', 'tag', 'ref')
-                 OR (target_type = 'topic' AND field = 'merged_into'))
-          ORDER BY id",
-    )?;
-    let changes = stmt
-        .query_map([sid], |r| {
-            Ok(Change {
-                event: r.get(0)?,
-                target_type: r.get(1)?,
-                target: r.get(2)?,
-                action: r.get(3)?,
-                old_value: r.get(4)?,
-                new_value: r.get(5)?,
-                at: r.get(6)?,
-                agent: r.get(7)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for change in without_merges(changes) {
-        let Some(id) = change.item() else { continue };
-        // A new tag or reference is a `create` too, but not the item's.
-        if change.target_type == "item" && change.action == "create" {
-            created.insert(id);
-        }
-        let Change {
-            event, at, agent, ..
-        } = change;
-        match agent {
-            Some(a) => {
-                agents.insert(a);
-            }
-            None => {
-                changed_here
-                    .entry(id)
-                    .or_insert_with(|| (event, at.clone()));
-            }
-        }
-        let last = last_changed.entry(id).or_default();
-        last.0 = event;
-        if at > last.1 {
-            last.1 = at;
-        }
-    }
+    let entries = s.count_subagents(injections_of(conn, sid)?, &mut agents);
+    let calls = MessageCalls::read(conn, sid, &mut s.judge)?;
+    s.count_messages(&entries, &calls);
+    s.count_tokens(&entries);
+    let got = Deliveries::read(entries);
+    let changes = Changes::read(conn, sid, &mut agents)?;
     s.subagents = agents.len() as i64;
-
-    s.injected = given.len() as i64;
-    for (id, deliveries) in &given {
-        // A change after a delivery: its last one came after one of them.
-        let changed_since = last_changed
-            .get(id)
-            .is_some_and(|(event, at)| deliveries.iter().any(|d| d.before_event(*event, at)));
-        let (kind, outcome): (ItemOutcome, fn(&mut Outcome) -> &mut i64) = if changed_since {
-            s.hits += 1;
-            (ItemOutcome::Hit, |o| &mut o.hits)
-        } else if pulled_after_given.contains(id) {
-            s.read += 1;
-            (ItemOutcome::Read, |o| &mut o.read)
-        } else {
-            s.noise += 1;
-            (ItemOutcome::Noise, |o| &mut o.noise)
-        };
-        s.outcomes.insert(*id, kind);
-        for signal in &why[id] {
-            let o = s.by_signal.entry(*signal).or_default();
-            o.given += 1;
-            *outcome(o) += 1;
-        }
-    }
-    let looked_up: BTreeSet<i64> = pulled
-        .keys()
-        .chain(changed_here.keys())
-        .copied()
-        .filter(|id| !created.contains(id))
-        .collect();
-    for id in looked_up {
-        // Given, or listed by its title, before the session first went for
-        // it: some delivery or title line before its first pull (by the
-        // order of the entries) and before its first change (by the event
-        // the entry saw), whichever it has.
-        let pull = pulled.get(&id);
-        let change = changed_here.get(&id);
-        let ahead = |m: &Mark| {
-            pull.is_none_or(|p| m.before(p))
-                && change.is_none_or(|(event, at)| m.before_event(*event, at))
-        };
-        if given
-            .get(&id)
-            .into_iter()
-            .chain(listed.get(&id))
-            .flatten()
-            .any(ahead)
-        {
-            continue;
-        }
-        // The miss is the pull, unless the change came before it.
-        let entry = match (pull, change) {
-            (Some(p), Some((event, at))) if !p.before_event(*event, at) => {
-                MissEntry::Change(*event)
-            }
-            (Some(p), _) => MissEntry::Pull(p.row),
-            (None, Some((event, _))) => MissEntry::Change(*event),
-            (None, None) => continue,
-        };
-        s.misses += 1;
-        s.missed.push(id);
-        s.miss_entries.insert(id, entry);
-    }
+    s.count_given(&got, &changes);
+    s.count_misses(&got, &changes);
     Ok(s)
+}
+
+/// The message hook's calls in the session's log (#305), in order: each with
+/// the last injection it saw when it started. One message's hook ends before
+/// the next one's starts, so what they saw only grows.
+struct MessageCalls(Vec<(i64, i64)>);
+
+impl MessageCalls {
+    /// Those of session `sid`; what the judge did on each goes to `judge`.
+    fn read(conn: &Connection, sid: i64, judge: &mut JudgeStats) -> Result<Self> {
+        let logged: Vec<(i64, i64, Option<JudgeRun>)> = conn
+            .prepare(
+                "SELECT id, seen_injection, judge, judge_asked, judge_kept, judge_dropped, judge_ms,
+                        judge_error
+                   FROM calls
+                  WHERE session_id = ?1 AND via = 'hook' AND name = 'UserPromptSubmit'
+                    AND agent IS NULL
+                  ORDER BY id",
+            )?
+            .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, judge_run(r, 2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for run in logged.iter().filter_map(|(_, _, run)| run.as_ref()) {
+            judge.add(run);
+        }
+        Ok(Self(
+            logged.iter().map(|(id, seen, _)| (*id, *seen)).collect(),
+        ))
+    }
+
+    /// The message entry `e` answered: the last call that started before it
+    /// was recorded, else (an entry from before the log) its second.
+    fn message(&self, e: &Injection) -> Message {
+        match self.0.partition_point(|&(_, seen)| seen < e.id) {
+            0 => Message::Second(e.at.clone()),
+            n => Message::Call(self.0[n - 1].0),
+        }
+    }
+}
+
+/// How the main conversation got its items, and when. Every delivery counts,
+/// not only the first recorded: that one may have read a later event (see the
+/// module doc).
+#[derive(Default)]
+struct Deliveries {
+    /// Every time each item was given in full (at start, by a message), in
+    /// the order recorded.
+    given: BTreeMap<i64, Vec<Mark>>,
+    /// The signals that first brought each (`None`: recorded before signals
+    /// were).
+    why: BTreeMap<i64, Vec<Option<Signal>>>,
+    /// The first time each item was pulled.
+    pulled: BTreeMap<i64, Mark>,
+    /// Items pulled after they were first given: a read (#301). The entries
+    /// come in the order they were recorded, so "after" holds even within
+    /// one second, where comparing the times would not tell.
+    pulled_after_given: BTreeSet<i64>,
+    /// Every time each item came as a title line only.
+    listed: BTreeMap<i64, Vec<Mark>>,
+}
+
+impl Deliveries {
+    /// Of `entries`, those of the items.
+    fn read(entries: Vec<Injection>) -> Self {
+        let mut got = Self::default();
+        for e in entries.into_iter().filter(|e| e.target_type == "item") {
+            let id = e.target_id;
+            let mark = Mark {
+                row: e.id,
+                at: e.at,
+                seen: e.seen_event,
+            };
+            if e.title_only {
+                got.listed.entry(id).or_default().push(mark);
+            } else if e.origin == "pulled" {
+                if got.given.contains_key(&id) {
+                    got.pulled_after_given.insert(id);
+                }
+                got.pulled.entry(id).or_insert(mark);
+            } else {
+                got.why.entry(id).or_insert_with(|| {
+                    if e.signals.is_empty() {
+                        vec![None]
+                    } else {
+                        e.signals.into_iter().map(Some).collect()
+                    }
+                });
+                got.given.entry(id).or_default().push(mark);
+            }
+        }
+        got
+    }
+}
+
+/// The items the session changed, each change as its event's id and time
+/// (#441), and those it created.
+#[derive(Default)]
+struct Changes {
+    /// The last change of each by any conversation: it decides a hit (any
+    /// change since the delivery, #248). It keeps the last id and the latest
+    /// time, for the entries without `seen_event`.
+    last: BTreeMap<i64, (i64, String)>,
+    /// The first change of each by the main conversation: it decides a miss
+    /// (did it work on the item before it was given?).
+    first_here: BTreeMap<i64, (i64, String)>,
+    created: BTreeSet<i64>,
+}
+
+impl Changes {
+    /// Those of session `sid`; the subagents that made one go to `agents`.
+    fn read(conn: &Connection, sid: i64, agents: &mut BTreeSet<String>) -> Result<Self> {
+        let events = conn
+            .prepare(
+                "SELECT id, target_type, target_id, action, old_value, new_value, at, agent
+                   FROM events
+                  WHERE session_id = ?1
+                    AND (target_type IN ('item', 'tag', 'ref')
+                         OR (target_type = 'topic' AND field = 'merged_into'))
+                  ORDER BY id",
+            )?
+            .query_map([sid], |r| {
+                Ok(ItemEvent {
+                    id: r.get(0)?,
+                    target_type: r.get(1)?,
+                    target: r.get(2)?,
+                    action: r.get(3)?,
+                    old_value: r.get(4)?,
+                    new_value: r.get(5)?,
+                    at: r.get(6)?,
+                    agent: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut changes = Self::default();
+        for e in without_merges(events) {
+            let Some(item) = e.item() else { continue };
+            // A new tag or reference is a `create` too, but not the item's.
+            if e.target_type == "item" && e.action == "create" {
+                changes.created.insert(item);
+            }
+            if let Some(agent) = e.agent {
+                agents.insert(agent);
+            } else {
+                changes
+                    .first_here
+                    .entry(item)
+                    .or_insert_with(|| (e.id, e.at.clone()));
+            }
+            let last = changes.last.entry(item).or_default();
+            last.0 = e.id;
+            if e.at > last.1 {
+                last.1 = e.at;
+            }
+        }
+        Ok(changes)
+    }
+}
+
+impl SessionStats {
+    /// Counts the share of the subagents, which go to `agents`, and gives
+    /// back the entries of the main conversation (#150).
+    fn count_subagents(
+        &mut self,
+        entries: Vec<Injection>,
+        agents: &mut BTreeSet<String>,
+    ) -> Vec<Injection> {
+        // The items each subagent pulled whole (#306): a title line is no
+        // pull, and a second `show` of one item is still one item.
+        let mut pulled: BTreeSet<(String, i64)> = BTreeSet::new();
+        let mut main = Vec::new();
+        for e in entries {
+            let Some(agent) = &e.agent else {
+                main.push(e);
+                continue;
+            };
+            self.subagent_tokens += e.tokens.unwrap_or(0);
+            if e.origin == "pulled" && e.target_type == "item" && !e.title_only {
+                pulled.insert((agent.clone(), e.target_id));
+            }
+            agents.insert(agent.clone());
+        }
+        self.subagent_pulls = pulled.len() as i64;
+        main
+    }
+
+    /// Counts the messages that got any context, and those of them the judge
+    /// failed on.
+    fn count_messages(&mut self, entries: &[Injection], calls: &MessageCalls) {
+        let mut all: BTreeSet<Message> = BTreeSet::new();
+        let mut failed: BTreeSet<Message> = BTreeSet::new();
+        for e in entries {
+            // A shell command's rules are no message (#305).
+            if e.origin != "prompt" || e.via.as_deref() == Some("PreToolUse") {
+                continue;
+            }
+            let m = calls.message(e);
+            if e.piece.as_deref() == Some(Piece::JudgeFailed.as_str())
+                || e.signals.contains(&Signal::JudgeFailed)
+            {
+                failed.insert(m.clone());
+            }
+            all.insert(m);
+        }
+        self.prompts_with_context = all.len() as i64;
+        self.prompts_judge_failed = failed.len() as i64;
+    }
+
+    /// Counts the tokens by what brought them, and the rules given.
+    fn count_tokens(&mut self, entries: &[Injection]) {
+        for e in entries {
+            *match e.origin.as_str() {
+                "start" => &mut self.start_tokens,
+                "prompt" => &mut self.prompt_tokens,
+                "pulled" => &mut self.pulled_tokens,
+                _ => &mut self.other_tokens,
+            } += e.tokens.unwrap_or(0);
+            if e.target_type == "rule" && e.origin != "pulled" && !e.title_only {
+                self.rules += 1;
+            }
+        }
+    }
+
+    /// Counts what became of each item given: a hit, a read or noise, for
+    /// the session and for each signal that brought it.
+    fn count_given(&mut self, got: &Deliveries, changes: &Changes) {
+        self.injected = got.given.len() as i64;
+        for (id, deliveries) in &got.given {
+            // A change after a delivery: its last one came after one of them.
+            let changed_since = changes
+                .last
+                .get(id)
+                .is_some_and(|(event, at)| deliveries.iter().any(|d| d.before_event(*event, at)));
+            let outcome = if changed_since {
+                ItemOutcome::Hit
+            } else if got.pulled_after_given.contains(id) {
+                ItemOutcome::Read
+            } else {
+                ItemOutcome::Noise
+            };
+            *match outcome {
+                ItemOutcome::Hit => &mut self.hits,
+                ItemOutcome::Read => &mut self.read,
+                ItemOutcome::Noise => &mut self.noise,
+            } += 1;
+            self.outcomes.insert(*id, outcome);
+            for signal in &got.why[id] {
+                let counts = self.by_signal.entry(*signal).or_default();
+                counts.given += 1;
+                *match outcome {
+                    ItemOutcome::Hit => &mut counts.hits,
+                    ItemOutcome::Read => &mut counts.read,
+                    ItemOutcome::Noise => &mut counts.noise,
+                } += 1;
+            }
+        }
+    }
+
+    /// Counts the misses: the items the main conversation pulled or changed
+    /// before it was given them, but those the session created.
+    fn count_misses(&mut self, got: &Deliveries, changes: &Changes) {
+        let looked_up: BTreeSet<i64> = got
+            .pulled
+            .keys()
+            .chain(changes.first_here.keys())
+            .copied()
+            .filter(|id| !changes.created.contains(id))
+            .collect();
+        for id in looked_up {
+            // Given, or listed by its title, before the session first went
+            // for it: some delivery or title line before its first pull (by
+            // the order of the entries) and before its first change (by the
+            // event the entry saw), whichever it has.
+            let pull = got.pulled.get(&id);
+            let change = changes.first_here.get(&id);
+            let ahead = |m: &Mark| {
+                pull.is_none_or(|p| m.before(p))
+                    && change.is_none_or(|(event, at)| m.before_event(*event, at))
+            };
+            let mut came = got.given.get(&id).into_iter().chain(got.listed.get(&id));
+            if came.any(|marks| marks.iter().any(ahead)) {
+                continue;
+            }
+            // The miss is the pull, unless the change came before it.
+            let entry = match (pull, change) {
+                (Some(p), Some((event, at))) if !p.before_event(*event, at) => {
+                    MissEntry::Change(*event)
+                }
+                (Some(p), _) => MissEntry::Pull(p.row),
+                (None, Some((event, _))) => MissEntry::Change(*event),
+                (None, None) => continue,
+            };
+            self.misses += 1;
+            self.missed.push(id);
+            self.miss_entries.insert(id, entry);
+        }
+    }
 }
