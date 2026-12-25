@@ -44,9 +44,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
-use crate::harness::Harness;
+use crate::config_file::{self, JsonFile, Server};
+use crate::harness::{self, Harness};
 use crate::hook::{Event, PROGRAM, TIMEOUT};
-use crate::json_file::{self, JsonFile, Server};
 use crate::output::outln;
 
 /// The project's file, relative to the worktree's root.
@@ -195,12 +195,12 @@ struct Merged {
 /// ([`user_config`]), only read: what is turned off there is not added here.
 fn merge(value: &mut Value, shell: bool, user: Option<&Value>) -> Result<Merged> {
     let root = value.as_object_mut().context("it is not an object")?;
-    let hooks = json_file::object(root, "hooks")?;
+    let hooks = config_file::object(root, "hooks")?;
     let enabled = hooks.get("enabled").cloned();
     if enabled.is_none() {
         hooks.insert("enabled".to_owned(), json!(true));
     }
-    let events = json_file::object(hooks, "events")?;
+    let events = config_file::object(hooks, "events")?;
     let others = events
         .values()
         .any(|g| g.as_array().is_some_and(|g| !g.is_empty()));
@@ -255,8 +255,8 @@ fn merge(value: &mut Value, shell: bool, user: Option<&Value>) -> Result<Merged>
         groups.push(Value::Object(group));
         added += 1;
     }
-    let servers = json_file::object(json_file::object(root, "mcp")?, "servers")?;
-    let server = json_file::add_server(
+    let servers = config_file::object(config_file::object(root, "mcp")?, "servers")?;
+    let server = config_file::add_server(
         servers,
         json!({"type": "stdio", "command": PROGRAM, "args": ["mcp", "--harness", "zcode"]}),
     );
@@ -285,7 +285,7 @@ impl Setup {
     /// when nomd cannot.
     pub fn read(cwd: &Path) -> Result<Setup> {
         let refused = "ZCode was not set up, and nothing was changed";
-        let root = nomd_core::git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+        let root = nomd_core::location::root(cwd, None);
         let config = JsonFile::read(root.join(CONFIG)).context(refused)?;
         let user = user_config().and_then(|path| JsonFile::read(path).ok());
         merge(
@@ -344,7 +344,7 @@ impl Setup {
                  it is true, and the hooks that were there run too, once trusted"
             );
         }
-        json_file::say_server(Harness::ZCode, done.server, &config.path);
+        config_file::say_server(Harness::ZCode, done.server, &config.path);
         // ZCode reads the first file of a scope that has servers.
         let agents = root.join(".agents").join("mcp.json");
         if no_server
@@ -369,14 +369,7 @@ impl Setup {
 
 /// The user's own file, for every project: `~/.zcode/cli/config.json`.
 fn user_config() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".zcode")
-                .join("cli")
-                .join("config.json")
-        })
+    harness::home().map(|h| h.join(".zcode").join("cli").join("config.json"))
 }
 
 /// The files ZCode reads hooks from for the worktree at `root`: its
@@ -439,11 +432,11 @@ pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
     if !top.contains_key("hooks") {
         top.insert("hooks".to_owned(), json!({"enabled": true}));
     }
-    let hooks = json_file::object(top, "hooks")?;
+    let hooks = config_file::object(top, "hooks")?;
     if hooks.get("enabled") != Some(&json!(true)) {
         bail!("hooks.enabled is not true in {}", config.path.display());
     }
-    json_file::object(hooks, "events")?
+    config_file::object(hooks, "events")?
         .entry(event.name())
         .or_insert_with(|| json!([]))
         .as_array_mut()

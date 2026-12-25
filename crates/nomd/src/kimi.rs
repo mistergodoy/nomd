@@ -43,9 +43,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
-use crate::harness::Harness;
+use crate::config_file::{self, JsonFile, Server};
+use crate::harness::{self, Harness};
 use crate::hook::{Event, PROGRAM, TIMEOUT};
-use crate::json_file::{self, JsonFile, Server};
 use crate::output::outln;
 
 /// The project's MCP servers, relative to the worktree's root.
@@ -103,8 +103,8 @@ fn plugin_dir() -> Option<PathBuf> {
 /// nomd's server merged into the `mcp.json` in `value`.
 fn merge(value: &mut Value) -> Result<Server> {
     let root = value.as_object_mut().context("it is not an object")?;
-    Ok(json_file::add_server(
-        json_file::object(root, "mcpServers")?,
+    Ok(config_file::add_server(
+        config_file::object(root, "mcpServers")?,
         json!({"command": PROGRAM, "args": ["mcp", "--harness", "kimi"], "deferred": false}),
     ))
 }
@@ -121,7 +121,7 @@ impl Setup {
     /// nomd cannot merge into is refused, with nothing made or changed.
     pub fn read(cwd: &Path) -> Result<Setup> {
         let refused = "Kimi Code was not set up, and nothing was changed";
-        let root = nomd_core::git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+        let root = nomd_core::location::root(cwd, None);
         let mcp = JsonFile::read(root.join(MCP_FILE)).context(refused)?;
         merge(&mut mcp.value.clone())
             .with_context(|| mcp.path.display().to_string())
@@ -146,11 +146,11 @@ impl Setup {
         } = self;
         let server = merge(&mut mcp.value)?;
         mcp.write(server == Server::Added)?;
-        json_file::say_server(Harness::Kimi, server, &mcp.path);
+        config_file::say_server(Harness::Kimi, server, &mcp.path);
         crate::codex::say_excluded(&root, MCP_FILE)?;
 
         let manifest = manifest();
-        json_file::write(&plugin.join(MANIFEST), &manifest)?;
+        config_file::write_json(&plugin.join(MANIFEST), &manifest)?;
         if home().is_some_and(|h| installed_manifests(&h).contains(&manifest)) {
             outln!("Kimi Code plugin with nomd's hooks already installed");
         } else {
@@ -179,9 +179,7 @@ fn home() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("KIMI_CODE_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(home));
     }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|h| PathBuf::from(h).join(".kimi-code"))
+    harness::home().map(|h| h.join(".kimi-code"))
 }
 
 /// The manifests of the plugins installed and enabled in Kimi Code's folder
@@ -297,11 +295,11 @@ mod tests {
         let home = dir.path();
         assert!(!start_hook_in(home));
         let copy = home.join("plugins").join("managed").join("nomd");
-        json_file::write(&copy.join(MANIFEST), &manifest()).unwrap();
+        config_file::write_json(&copy.join(MANIFEST), &manifest()).unwrap();
         let record = |enabled: bool| {
             let file = json!({"version": 1,
                               "plugins": [{"id": "nomd", "root": copy, "enabled": enabled}]});
-            json_file::write(&home.join("plugins").join("installed.json"), &file).unwrap();
+            config_file::write_json(&home.join("plugins").join("installed.json"), &file).unwrap();
         };
         assert!(!start_hook_in(home), "copied, not installed");
         record(false);

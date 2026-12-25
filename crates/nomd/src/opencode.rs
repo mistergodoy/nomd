@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::config_file;
 use crate::output::outln;
 
 /// The plugin, as written with no command trigger ([`plugin`]).
@@ -125,7 +126,7 @@ impl Setup {
     /// nothing made, when a file nomd did not write is where the plugin
     /// goes.
     pub fn read(cwd: &Path) -> Result<Setup> {
-        let root = nomd_core::git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+        let root = nomd_core::location::root(cwd, None);
         let path = file(&root);
         if path.exists() && installed(&root).is_none() {
             bail!(
@@ -147,11 +148,7 @@ impl Setup {
         if installed(&self.root).as_deref() == Some(&text) {
             outln!("OpenCode plugin already installed: {}", path.display());
         } else {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
-            }
-            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+            config_file::write_text(&path, &text)?;
             outln!(
                 "OpenCode plugin installed (nomd's hooks and its MCP server): {}",
                 path.display()

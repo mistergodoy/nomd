@@ -19,7 +19,8 @@ use serde_json::json;
 
 use super::Event;
 use super::place::same_file;
-use crate::harness::Harness;
+use crate::config_file;
+use crate::harness::{self, Harness};
 
 /// The PreToolUse matcher: the tools of the MCP server registered as
 /// `nomd` (what `init` registers), for Claude Code and Codex.
@@ -310,9 +311,9 @@ pub fn ensure_shell_hook(
 /// it returns, keeps its byte order mark (#576).
 fn add_shell_hook(root: &Path) -> Result<PathBuf> {
     let path = root.join(".claude").join("settings.local.json");
-    let raw = crate::codex::read_or_empty(&path)?;
-    let mut settings =
-        parse_settings(&raw).with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let raw = config_file::read_or_empty(&path)?;
+    let mut settings = config_file::parse(&raw)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
     let event = Event::PreToolUse;
     let groups = event_groups(settings_hooks(&mut settings)?, event)?;
     for &tool in Harness::ClaudeCode.shell_tools() {
@@ -320,49 +321,29 @@ fn add_shell_hook(root: &Path) -> Result<PathBuf> {
             groups.push(group(event, Some(tool)));
         }
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
     let bom = if raw.starts_with('\u{feff}') {
         "\u{feff}"
     } else {
         ""
     };
     let text = format!("{bom}{}\n", serde_json::to_string_pretty(&settings)?);
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    config_file::write_text(&path, &text)?;
     Ok(path)
 }
 
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
     let files = [
         Some(root.join(".claude").join("settings.local.json")),
         Some(root.join(".claude").join("settings.json")),
-        home.map(|h| h.join(".claude").join("settings.json")),
+        harness::home().map(|h| h.join(".claude").join("settings.json")),
     ];
     files.into_iter().flatten().any(|f| {
         std::fs::read_to_string(&f)
             .ok()
-            .and_then(|raw| parse_settings(&raw).ok())
+            .and_then(|raw| config_file::parse(&raw).ok())
             .and_then(|v| v["hooks"][event.name()].as_array().cloned())
             .is_some_and(|groups| has_command(&groups, event, matcher))
     })
-}
-
-/// A Claude Code settings file's text as JSON, read as Claude Code reads
-/// it (#375, #576): without the byte order mark an editor may put at its
-/// start (U+FEFF: `Set-Content -Encoding UTF8` in PowerShell 5.1), which
-/// is not whitespace to the parser; and empty, or only whitespace (a file
-/// made by `touch` or `New-Item`), as a file with no settings, an empty
-/// object.
-pub fn parse_settings(raw: &str) -> serde_json::Result<serde_json::Value> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    if text.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    serde_json::from_str(text)
 }
 
 /// What [`install`] changed in the settings.
@@ -445,30 +426,4 @@ pub fn install(settings: &mut serde_json::Value) -> Result<Installed> {
         }
     }
     Ok(done)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #375: a settings file with a byte order mark, empty or only
-    /// whitespace is read as Claude Code reads it; anything else that is
-    /// not JSON is still refused.
-    #[test]
-    fn a_settings_file_is_read_with_its_bom_and_empty() {
-        let hooks = json!({"hooks": {"Stop": []}});
-        for raw in [
-            "{\"hooks\":{\"Stop\":[]}}",
-            "\u{feff}{\"hooks\":{\"Stop\":[]}}",
-            "\u{feff}\r\n  {\"hooks\":{\"Stop\":[]}}\r\n",
-        ] {
-            assert_eq!(parse_settings(raw).unwrap(), hooks, "{raw:?}");
-        }
-        for raw in ["", "\u{feff}", " \r\n\t", "\u{feff}\n"] {
-            assert_eq!(parse_settings(raw).unwrap(), json!({}), "{raw:?}");
-        }
-        for raw in ["{", "\u{feff}{\"hooks\":", "\u{feff}\u{feff}{}", "x"] {
-            assert!(parse_settings(raw).is_err(), "{raw:?}");
-        }
-    }
 }

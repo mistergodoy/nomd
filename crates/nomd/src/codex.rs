@@ -94,9 +94,9 @@ use regex_syntax::hir::{Class, ClassUnicodeRange, Hir, HirKind, Look};
 use serde_json::json;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
-use crate::harness::Harness;
+use crate::config_file::{self, JsonFile, read_or_empty};
+use crate::harness::{self, Harness};
 use crate::hook::{self, Event, PROGRAM};
-use crate::json_file::{self, JsonFile};
 use crate::output::outln;
 
 /// The project's folder for Codex, at the worktree's root.
@@ -921,12 +921,12 @@ impl Setup {
     /// read, is not JSON (TOML), or has another shape is refused, with
     /// nothing made or changed. A missing file is an empty one.
     pub fn read(cwd: &Path) -> Result<Setup> {
-        let root = nomd_core::git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+        let root = nomd_core::location::root(cwd, None);
         let dir = root.join(DIR);
         let refused = "Codex was not set up, and nothing was changed";
         let hooks_path = dir.join(HOOKS_FILE);
         let raw = read_or_empty(&hooks_path).context(refused)?;
-        let hooks = hook::parse_settings(&raw)
+        let hooks = config_file::parse(&raw)
             .with_context(|| format!("{} is not valid JSON", hooks_path.display()))
             .context(refused)?;
         install_hooks(&mut hooks.clone(), true)
@@ -964,11 +964,7 @@ impl Setup {
         let done = install_hooks(&mut hooks, shell)
             .with_context(|| format!("updating {}", hooks_path.display()))?;
         if done.added > 0 || bom {
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let mut text = serde_json::to_string_pretty(&hooks)?;
-            text.push('\n');
-            std::fs::write(&hooks_path, text)
-                .with_context(|| format!("writing {}", hooks_path.display()))?;
+            config_file::write_json(&hooks_path, &hooks)?;
         }
         if done.added > 0 {
             outln!("Codex hooks installed: {}", hooks_path.display());
@@ -992,9 +988,7 @@ impl Setup {
         let server = add_server(&mut config)
             .with_context(|| format!("updating {}", config_path.display()))?;
         if matches!(server, Server::Added | Server::Completed(_)) {
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            std::fs::write(&config_path, config.to_string())
-                .with_context(|| format!("writing {}", config_path.display()))?;
+            config_file::write_text(&config_path, &config.to_string())?;
         }
         match server {
             Server::Added => {
@@ -1031,14 +1025,6 @@ impl Setup {
         outln!("{TRUST}");
         Ok(())
     }
-}
-
-/// The file's text, or none if it does not exist.
-pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
-    if !path.is_file() {
-        return Ok(String::new());
-    }
-    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
 /// [`exclude`] of `entry` of the worktree at `root`, saying what it did.
@@ -1123,16 +1109,13 @@ pub fn exclude(root: &Path, entry: &str) -> Result<Excluded> {
     let text = read_or_empty(&file)?;
     let added = !excludes(&text, entry, nomd_core::git::ignore_case(root));
     if added {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
         let mut out = text;
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         out.push_str(entry);
         out.push('\n');
-        std::fs::write(&file, out).with_context(|| format!("writing {}", file.display()))?;
+        config_file::write_text(&file, &out)?;
     }
     Ok(
         match (nomd_core::git::ignored(root, entry) == Some(false), added) {
@@ -1202,9 +1185,7 @@ fn codex_home() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(home));
     }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|h| PathBuf::from(h).join(DIR))
+    harness::home().map(|h| h.join(DIR))
 }
 
 /// Whether Codex runs nomd's SessionStart hook for the worktree at `root`,
@@ -1233,7 +1214,7 @@ pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
     let mut file = JsonFile::read(root.join(DIR).join(HOOKS_FILE))?;
     let top = file.value.as_object_mut().context("it is not an object")?;
     let event = Event::PreToolUse;
-    let groups = json_file::object(top, "hooks")?
+    let groups = config_file::object(top, "hooks")?
         .entry(event.name())
         .or_insert_with(|| json!([]))
         .as_array_mut()
@@ -1253,7 +1234,7 @@ fn hook_installed(root: &Path, event: Event, need: &Need) -> bool {
         .into_iter()
         .flatten()
         .filter_map(|dir| std::fs::read_to_string(dir.join(HOOKS_FILE)).ok())
-        .filter_map(|raw| hook::parse_settings(&raw).ok())
+        .filter_map(|raw| config_file::parse(&raw).ok())
         .filter_map(|v| v["hooks"][event.name()].as_array().cloned())
         .flatten()
         .collect();

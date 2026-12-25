@@ -208,9 +208,7 @@ pub(crate) use notes::{attention, maintenance};
 pub(crate) use outcome::NoDatabase;
 pub use place::DB_WAIT;
 pub(crate) use place::{Place, locate, real_path, same_file};
-pub use settings::{
-    Installed, TIMEOUT, ensure_shell_hook, install, parse_settings, start_hook_installed,
-};
+pub use settings::{Installed, TIMEOUT, ensure_shell_hook, install, start_hook_installed};
 pub(crate) use settings::{NOMD_TOOLS, PROGRAM};
 pub(crate) use starts::{START_TAIL, START_WAIT, gate};
 

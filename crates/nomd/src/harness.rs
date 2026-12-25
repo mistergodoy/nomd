@@ -128,7 +128,7 @@
 //! no session to go by, the MCP server of a harness guesses only among the
 //! sessions its harness's hooks opened (#644).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -512,6 +512,14 @@ impl Harness {
     pub fn left_to_do(self) -> Option<String> {
         (self == Harness::Dsh).then(|| DSH_LEFT.to_owned())
     }
+}
+
+/// The user's folder, where a harness keeps what serves every project of
+/// theirs: `USERPROFILE` (Windows), or `HOME`.
+pub(crate) fn home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
 }
 
 /// What `init --harness dsh` leaves to the user (#656): the MCP server's row

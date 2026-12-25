@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use nomd_core::{Actor, Store, git, location};
 
 use super::output::outln;
-use super::{hook, skill};
+use super::{config_file, hook, skill};
 
 /// `nomd init` never makes a second database beside the one every command
 /// run in `cwd` finds ([`location::find`]): it would split the memory in
@@ -112,7 +112,7 @@ pub(super) struct LocalSettings {
     pub(super) root: PathBuf,
     path: PathBuf,
     /// What is in it; an empty object when there is no file, or nothing
-    /// in it ([`hook::parse_settings`]).
+    /// in it ([`config_file::parse`]).
     pub(super) value: serde_json::Value,
     /// The file began with a byte order mark: written back with it, as
     /// Claude Code writes it back (#576).
@@ -124,7 +124,7 @@ impl LocalSettings {
     /// into it: a file that cannot be read, is not JSON, or is JSON of
     /// another shape (what [`hook::install`] refuses, tried on a copy).
     pub(super) fn read(cwd: &Path) -> Result<Self> {
-        let root = git::info(cwd).map_or_else(|| cwd.to_path_buf(), |g| g.toplevel);
+        let root = location::root(cwd, None);
         let path = root.join(".claude").join("settings.local.json");
         let (value, bom) =
             Self::parse(&path).context("the hooks were not installed, and nothing was changed")?;
@@ -137,12 +137,8 @@ impl LocalSettings {
     }
 
     fn parse(path: &Path) -> Result<(serde_json::Value, bool)> {
-        if !path.is_file() {
-            return Ok((serde_json::json!({}), false));
-        }
-        let raw =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let value = hook::parse_settings(&raw)
+        let raw = config_file::read_or_empty(path)?;
+        let value = config_file::parse(&raw)
             .with_context(|| format!("{} is not valid JSON", path.display()))?;
         hook::install(&mut value.clone()).with_context(|| path.display().to_string())?;
         Ok((value, raw.starts_with('\u{feff}')))
@@ -174,13 +170,9 @@ pub(super) fn install_hooks(settings: LocalSettings, no_auto_memory: bool) -> Re
         outln!("hooks already installed: {}", path.display());
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let mut text = if bom { "\u{feff}" } else { "" }.to_owned();
-    text.push_str(&serde_json::to_string_pretty(&settings)?);
-    text.push('\n');
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    let bom = if bom { "\u{feff}" } else { "" };
+    let text = format!("{bom}{}\n", serde_json::to_string_pretty(&settings)?);
+    config_file::write_text(&path, &text)?;
     if added > 0 {
         outln!("hooks installed: {}", path.display());
     }
