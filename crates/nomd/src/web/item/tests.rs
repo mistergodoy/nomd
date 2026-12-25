@@ -305,7 +305,7 @@ fn an_items_page_writes_only_over_what_it_saw() {
     // page that says so, it moves on from there.
     let p = page(3);
     assert!(p.contains("name=\"reviewed\""), "{p}");
-    let agents = w.reviewed(3).unwrap();
+    let agents = w.recurring_reviewed(3).unwrap();
     let r = send(3, &browser_form(&p, "edit", 0, &[("reviewed", "1")]));
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(

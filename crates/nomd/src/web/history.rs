@@ -82,12 +82,12 @@ pub(super) fn event_table(
 /// status: `ReturnedPriority::said`, in the page's language; why no one
 /// decided stays as the return recorded it.
 fn return_said(r: &ReturnedPriority) -> String {
-    let change = if r.before == r.given {
-        tf("priority of what is left: P{} kept", &[&r.given])
+    let change = if r.before == r.after {
+        tf("priority of what is left: P{} kept", &[&r.after])
     } else {
         tf(
             "priority of what is left: P{} -> P{}",
-            &[&r.before, &r.given],
+            &[&r.before, &r.after],
         )
     };
     let by = match &r.by {

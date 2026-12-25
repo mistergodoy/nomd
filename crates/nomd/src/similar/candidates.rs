@@ -38,7 +38,7 @@ pub fn candidates(
     let decision = new.kind == Kind::Decision;
     // Before the searches: an item created between is looked at twice,
     // never missed (#617).
-    let last = store.last_item()?;
+    let last = store.last_item_id()?;
     Ok(Candidates {
         same: hits(store.similar_items(new.kind, new.title, new.body, exclude, CANDIDATES)?),
         related: hits(store.related_items(new.title, new.body, exclude, RELATED_CANDIDATES)?),
@@ -86,7 +86,7 @@ pub struct Candidates {
     /// The project's objective, which a new decision may diverge from
     /// (#668).
     pub objective: Option<String>,
-    /// The newest item when they were read (`Store::last_item`, #617);
+    /// The newest item when they were read (`Store::last_item_id`, #617);
     /// `None` when no item was searched for.
     pub last: Option<i64>,
 }

@@ -518,7 +518,7 @@ fn items_recorded_at_every_reading_stop_the_creation() {
     // The first two, and one per request: none of the command's.
     let s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
     assert_eq!(
-        s.last_item().unwrap(),
+        s.last_item_id().unwrap(),
         2 + i64::try_from(asked.len()).unwrap()
     );
 }

@@ -3,12 +3,12 @@
 
 use rusqlite::{Connection, params};
 
-use super::claims::{held_elsewhere, refuse_ended_holder};
+use super::claims::{refuse_ended_holder, refuse_held_elsewhere};
 use super::items::{check_priority, clean_opt, get_item};
-use super::links::{links_between, replacing_links, stays_replaced};
+use super::links::{links_between, refuse_reopening_replaced, replacing_links};
 use super::review::{
-    CHANGED_WHILE_READ, ReturnPriority, kept_why, return_without_reason, returned_to, review_kinds,
-    submission, submitter,
+    CHANGED_WHILE_READ, ReturnPriority, priority_kept_why, return_without_reason, returned_to,
+    review_kinds, submission, submitter,
 };
 use super::{NOW, Store, Writer, flag};
 use crate::model::{Choice, Kind, LinkKind, PriorityBy, ReturnedPriority, Status};
@@ -310,7 +310,7 @@ pub(crate) fn waiting_reason(conn: &Connection, id: i64) -> Result<Option<String
 
 /// Refuses to start work that waits on another item (audit of
 /// 10/12/2026): the same test as the to-do list.
-pub(super) fn waiting_error(conn: &Connection, id: i64) -> Result<()> {
+pub(super) fn refuse_waiting(conn: &Connection, id: i64) -> Result<()> {
     match waiting_reason(conn, id)? {
         None => Ok(()),
         Some(why) => Err(Error::invalid(format!(
@@ -467,7 +467,7 @@ impl Writer<'_> {
             )));
         }
         if cur.status.is_closed() && !status.is_closed() {
-            stays_replaced(id, &replacing_links(w.conn, id)?)?;
+            refuse_reopening_replaced(id, &replacing_links(w.conn, id)?)?;
         }
         // Out of review: approved, returned, put to the owner or
         // discarded (#553).
@@ -507,10 +507,10 @@ impl Writer<'_> {
             }
         }
         if status == Status::InProgress && cur.status != Status::InProgress {
-            waiting_error(w.conn, id)?;
+            refuse_waiting(w.conn, id)?;
         }
         if !ch.over_claim {
-            held_elsewhere(w.actor, &cur)?;
+            refuse_held_elsewhere(w.actor, &cur)?;
         }
         let closed_at = closed_at_after(cur.status, status);
         // A claim is held on started work only: in progress, waiting,
@@ -573,7 +573,7 @@ impl Writer<'_> {
             // (it may quote a judge's error, and the judge's answer).
             Some(ReturnPriority::Kept(why)) => (
                 cur.priority,
-                PriorityBy::Kept(why.as_deref().and_then(kept_why)),
+                PriorityBy::Kept(why.as_deref().and_then(priority_kept_why)),
             ),
             None => (cur.priority, PriorityBy::Kept(None)),
         };
@@ -703,7 +703,7 @@ impl Writer<'_> {
             status,
             ReturnedPriority {
                 before: cur.priority,
-                given: priority,
+                after: priority,
                 by: returning.then_some(by),
             },
         ))

@@ -289,8 +289,8 @@ use crate::model::{Choice, Item, Kind, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{
     NOW, Writer, blocks_cycle, check_reparent, closed_at_after, flag, get_item, link_exists,
-    link_id, mirrored, not_mirrored, replaced_by_link, replaced_is_closed, replacing_links,
-    stays_replaced,
+    link_id, mirrored, refuse_mirrored, refuse_open_replaced, refuse_reopening_replaced,
+    replaced_by_link, replacing_links,
 };
 use crate::{Actor, Error, Result, Store, db, git, secrets};
 
@@ -715,7 +715,7 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 p.noop_events.extend(ids);
                 continue;
             }
-            if !own && let Err(e) = not_mirrored(conn, src, kind, dst) {
+            if !own && let Err(e) = refuse_mirrored(conn, src, kind, dst) {
                 p.conflicts
                     .push(format!("link #{src} {kind} #{dst}: not restored: {e}"));
                 continue;
@@ -725,7 +725,7 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
         // too, and is the one to tell when the branch touched the item.
         if change.recreate
             && replaced_by_link(src, kind, dst).is_some_and(|r| !by_item.contains_key(&r))
-            && let Err(e) = replaced_is_closed(conn, src, kind, dst)
+            && let Err(e) = refuse_open_replaced(conn, src, kind, dst)
         {
             p.conflicts
                 .push(format!("link #{src} {kind} #{dst}: not restored: {e}"));
@@ -919,7 +919,7 @@ fn reopened_while_replaced(
     }
     let mut links = replacing_links(conn, cur.id)?;
     links.retain(|&(src, kind, dst)| counts(&crate::store::link_id(src, kind, dst)));
-    stays_replaced(cur.id, &links)
+    refuse_reopening_replaced(cur.id, &links)
 }
 
 /// Writes the restored fields of one item in a single UPDATE, keeping
@@ -1042,10 +1042,10 @@ fn restore_link(w: &Writer<'_>, l: &LinkChange) -> Result<()> {
         if l.kind == LinkKind::Blocks && blocks_cycle(w.conn, l.src, l.dst)? {
             return Err(Error::invalid("would close a blocks cycle"));
         }
-        not_mirrored(w.conn, l.src, l.kind, l.dst)?;
+        refuse_mirrored(w.conn, l.src, l.kind, l.dst)?;
         // The replaced item may have been reopened since, once the branch
         // took the link off (#322).
-        replaced_is_closed(w.conn, l.src, l.kind, l.dst)?;
+        refuse_open_replaced(w.conn, l.src, l.kind, l.dst)?;
         w.conn.execute(
             "INSERT INTO links(src_id, dst_id, kind) VALUES (?1, ?2, ?3)",
             params![l.src, l.dst, l.kind],

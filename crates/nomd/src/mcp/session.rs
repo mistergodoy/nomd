@@ -101,7 +101,7 @@
 
 use std::path::Path;
 
-use nomd_core::{OpenedBy, SessionKey, SessionSeen, Store};
+use nomd_core::{SessionBy, SessionKey, SessionSeen, Store};
 
 use super::{Nomd, State};
 use crate::harness::Harness;
@@ -235,7 +235,7 @@ impl State {
             store.set_session(Some(id));
             Ok(Some(id))
         };
-        let by_server = |s: &SessionSeen| s.opened_by == Some(OpenedBy::Mcp);
+        let by_server = |s: &SessionSeen| s.opened_by == Some(SessionBy::Mcp);
         // Without the owners' lock: what no server's end changes.
         let seen = see(store).map_err(err)?;
         match (way, &seen) {
@@ -277,7 +277,7 @@ impl State {
             (
                 _,
                 Some(SessionSeen {
-                    ended_by: Some(OpenedBy::Mcp),
+                    ended_by: Some(SessionBy::Mcp),
                     external_id: Some(ext),
                     ..
                 }),
@@ -393,7 +393,7 @@ impl Nomd {
             // keeps it, with its claims (#644).
             let ended = store
                 .check_version()
-                .and_then(|()| store.close_session_opened_by(id, head.as_deref(), OpenedBy::Mcp));
+                .and_then(|()| store.close_session_opened_by(id, head.as_deref(), SessionBy::Mcp));
             if let Err(e) = ended {
                 eprintln!("nomd: ending session {id}, which this server opened: {e}");
             }
@@ -432,13 +432,13 @@ mod tests {
 
     /// Session `id` of `db`: whether it is open, what opened it and what
     /// ended it.
-    fn seen(db: &Path, id: i64) -> (bool, Option<OpenedBy>, Option<OpenedBy>) {
+    fn seen(db: &Path, id: i64) -> (bool, Option<SessionBy>, Option<SessionBy>) {
         let s = Store::open(db, Actor::default()).unwrap();
         let seen = s.see_session(SessionKey::Id(id)).unwrap().unwrap();
         (seen.open, seen.opened_by, seen.ended_by)
     }
 
-    const MCP: Option<OpenedBy> = Some(OpenedBy::Mcp);
+    const MCP: Option<SessionBy> = Some(SessionBy::Mcp);
 
     /// Who holds each of the items `ids` of `db`.
     fn holders(db: &Path, ids: &[i64]) -> Vec<Option<String>> {
@@ -481,7 +481,7 @@ mod tests {
                 let owners = Owners::of(&path).unwrap();
                 let held = owners.lock().unwrap();
                 assert!(!owners.give_up(&held, id, None).unwrap());
-                assert!(a.close_session_opened_by(id, None, OpenedBy::Mcp).unwrap());
+                assert!(a.close_session_opened_by(id, None, SessionBy::Mcp).unwrap());
             });
             let way = match by {
                 "env" => Way::Env("ses_a"),
@@ -574,7 +574,7 @@ mod tests {
                     "meta" => Way::Meta("ses_a"),
                     _ => Way::Found(id),
                 };
-                let ended_by = (end == "hook").then_some(OpenedBy::Hook);
+                let ended_by = (end == "hook").then_some(SessionBy::Hook);
                 let case = format!("ended by {end}, by {by}");
                 let b = server(&db);
                 let mut state = b.state.lock().unwrap();

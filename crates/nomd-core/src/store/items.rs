@@ -233,7 +233,7 @@ impl Store {
             // Reviewed with the other fields (#316): the date moves in this
             // write, and a refusal anywhere leaves it where it was.
             if patch.reviewed {
-                w.review(id, &cur)?;
+                w.move_due(id, &cur)?;
                 changed = true;
             }
 
@@ -348,10 +348,10 @@ impl Store {
     /// until it is after today (local date), so a late review keeps the
     /// schedule (#122). Returns the new due date. With other fields in
     /// the same write: [`ItemPatch::reviewed`].
-    pub fn reviewed(&mut self, id: i64) -> Result<String> {
+    pub fn recurring_reviewed(&mut self, id: i64) -> Result<String> {
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
-            let next = w.review(id, &cur)?;
+            let next = w.move_due(id, &cur)?;
             w.touch(id)?;
             Ok(next)
         })
@@ -490,7 +490,7 @@ impl Store {
 
     /// The id of the newest item, 0 when there is none: an item with a
     /// higher one was created since (#617; items are never deleted).
-    pub fn last_item(&self) -> Result<i64> {
+    pub fn last_item_id(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("SELECT coalesce(max(id), 0) FROM items", [], |r| r.get(0))?)
@@ -557,7 +557,7 @@ impl Writer<'_> {
     /// period until it is after today (local date): a late review keeps
     /// the schedule (#122). Returns the new date; `updated_at` is the
     /// caller's.
-    fn review(&self, id: i64, cur: &Item) -> Result<String> {
+    fn move_due(&self, id: i64, cur: &Item) -> Result<String> {
         let (Some(due), Some(every)) = (cur.due.as_deref(), cur.every) else {
             return Err(Error::invalid(format!(
                 "#{id} is not recurring (no due date with a period): \

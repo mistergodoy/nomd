@@ -360,22 +360,22 @@ fn mcp_process_joins_the_hook_session_of_its_worktree() {
 /// takes it over, and whoever reopens one that ended becomes who opened it.
 #[test]
 fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
-    use nomd_core::{OpenedBy, Opener};
+    use nomd_core::{Opener, SessionBy};
     let mut s = store();
     let hook = |harness| Opener {
         harness,
-        by: OpenedBy::Hook,
+        by: SessionBy::Hook,
     };
     let mcp = |harness| Opener {
         harness,
-        by: OpenedBy::Mcp,
+        by: SessionBy::Mcp,
     };
     let claude = s.open_session(Some("cc-1"), hook("claude")).unwrap();
     let codex = s.open_session(Some("cx-1"), hook("codex")).unwrap();
     let meta = s.open_session(Some("ses_1"), mcp("opencode")).unwrap();
     let meta_claude = s.open_session(Some("other"), mcp("claude")).unwrap();
-    assert_eq!(s.opened_by(claude).unwrap(), Some(OpenedBy::Hook));
-    assert_eq!(s.opened_by(meta).unwrap(), Some(OpenedBy::Mcp));
+    assert_eq!(s.opened_by(claude).unwrap(), Some(SessionBy::Hook));
+    assert_eq!(s.opened_by(meta).unwrap(), Some(SessionBy::Mcp));
     assert_eq!(s.opened_by(999).unwrap(), None);
 
     assert_eq!(s.newest_open_session(Some("claude")).unwrap(), Some(claude));
@@ -387,7 +387,7 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
     s.set_session(None);
     let (own, started) = s.join_or_start_session("opencode").unwrap();
     assert!(started);
-    assert_eq!(s.opened_by(own).unwrap(), Some(OpenedBy::Mcp));
+    assert_eq!(s.opened_by(own).unwrap(), Some(SessionBy::Mcp));
     assert!(![claude, codex, meta, meta_claude].contains(&own));
 
     // A hook goes on with the session an MCP server opened: its hooks end
@@ -396,15 +396,15 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
         s.open_session(Some("ses_1"), hook("opencode")).unwrap(),
         meta
     );
-    assert_eq!(s.opened_by(meta).unwrap(), Some(OpenedBy::Hook));
+    assert_eq!(s.opened_by(meta).unwrap(), Some(SessionBy::Hook));
     assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(meta));
     // An MCP server joining a hook's leaves it the hook's.
     s.open_session(Some("ses_1"), mcp("opencode")).unwrap();
-    assert_eq!(s.opened_by(meta).unwrap(), Some(OpenedBy::Hook));
+    assert_eq!(s.opened_by(meta).unwrap(), Some(SessionBy::Hook));
     // Ended, then reopened by an MCP server: the server's.
     s.close_session(claude, None).unwrap();
     s.open_session(Some("cc-1"), mcp("claude")).unwrap();
-    assert_eq!(s.opened_by(claude).unwrap(), Some(OpenedBy::Mcp));
+    assert_eq!(s.opened_by(claude).unwrap(), Some(SessionBy::Mcp));
     assert_eq!(s.newest_open_session(Some("claude")).unwrap(), None);
 }
 
@@ -414,14 +414,14 @@ fn a_session_keeps_who_opened_it_and_the_guess_goes_by_it() {
 /// its claims released. Each says whether it ended it.
 #[test]
 fn a_server_ends_only_a_session_a_server_opened() {
-    use nomd_core::{OpenedBy, Opener, SessionKey};
+    use nomd_core::{Opener, SessionBy, SessionKey};
     let mut s = store();
     let mcp = Opener {
         harness: "opencode",
-        by: OpenedBy::Mcp,
+        by: SessionBy::Mcp,
     };
     let hook = Opener {
-        by: OpenedBy::Hook,
+        by: SessionBy::Hook,
         ..mcp
     };
     let held = |s: &Store, id| s.get_item(id).unwrap().claimed_by;
@@ -434,21 +434,27 @@ fn a_server_ends_only_a_session_a_server_opened() {
     s.claim(a, &nomd_core::session_holder(taken)).unwrap();
     s.open_session(Some("ses_a"), hook).unwrap();
     assert!(
-        !s.close_session_opened_by(taken, None, OpenedBy::Mcp)
+        !s.close_session_opened_by(taken, None, SessionBy::Mcp)
             .unwrap()
     );
-    assert_eq!(seen(&s, taken), (true, Some(OpenedBy::Hook)));
+    assert_eq!(seen(&s, taken), (true, Some(SessionBy::Hook)));
     assert_eq!(held(&s, a), Some(nomd_core::session_holder(taken)));
 
     let own = s.open_session(Some("ses_b"), mcp).unwrap();
     let b = s.create_item(NewItem::new(Kind::Task, "b")).unwrap();
     s.claim(b, &nomd_core::session_holder(own)).unwrap();
-    assert_eq!(seen(&s, own), (true, Some(OpenedBy::Mcp)));
-    assert!(s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
-    assert_eq!(seen(&s, own), (false, Some(OpenedBy::Mcp)));
+    assert_eq!(seen(&s, own), (true, Some(SessionBy::Mcp)));
+    assert!(
+        s.close_session_opened_by(own, None, SessionBy::Mcp)
+            .unwrap()
+    );
+    assert_eq!(seen(&s, own), (false, Some(SessionBy::Mcp)));
     assert_eq!(held(&s, b), None);
     // Ended already: nothing to end.
-    assert!(!s.close_session_opened_by(own, None, OpenedBy::Mcp).unwrap());
+    assert!(
+        !s.close_session_opened_by(own, None, SessionBy::Mcp)
+            .unwrap()
+    );
 }
 
 /// #644 (review of 650dd97): a session keeps who ended it, read with
@@ -460,11 +466,11 @@ fn a_server_ends_only_a_session_a_server_opened() {
 /// server reopens only a session its last server ended (`nomd mcp`).
 #[test]
 fn a_session_keeps_who_ended_it() {
-    use nomd_core::{OpenedBy, Opener, SessionKey};
+    use nomd_core::{Opener, SessionBy, SessionKey};
     let mut s = store();
     let mcp = Opener {
         harness: "opencode",
-        by: OpenedBy::Mcp,
+        by: SessionBy::Mcp,
     };
     let ended_by = |s: &Store, id| {
         let seen = s.see_session(SessionKey::Id(id)).unwrap().unwrap();
@@ -475,23 +481,23 @@ fn a_session_keeps_who_ended_it() {
     s.claim(held, &nomd_core::session_holder(by_hook)).unwrap();
     assert_eq!(ended_by(&s, by_hook), (true, None));
     s.end_session_by_hook(None).unwrap();
-    assert_eq!(ended_by(&s, by_hook), (false, Some(OpenedBy::Hook)));
+    assert_eq!(ended_by(&s, by_hook), (false, Some(SessionBy::Hook)));
     assert_eq!(s.get_item(held).unwrap().claimed_by, None);
     assert!(
-        !s.close_session_opened_by(by_hook, None, OpenedBy::Mcp)
+        !s.close_session_opened_by(by_hook, None, SessionBy::Mcp)
             .unwrap()
     );
-    assert_eq!(ended_by(&s, by_hook), (false, Some(OpenedBy::Hook)));
+    assert_eq!(ended_by(&s, by_hook), (false, Some(SessionBy::Hook)));
 
     let by_server = s.open_session(Some("ses_b"), mcp).unwrap();
     assert!(
-        s.close_session_opened_by(by_server, None, OpenedBy::Mcp)
+        s.close_session_opened_by(by_server, None, SessionBy::Mcp)
             .unwrap()
     );
-    assert_eq!(ended_by(&s, by_server), (false, Some(OpenedBy::Mcp)));
+    assert_eq!(ended_by(&s, by_server), (false, Some(SessionBy::Mcp)));
     // A hook's end of an ended session ends nothing.
     s.end_session_by_hook(None).unwrap();
-    assert_eq!(ended_by(&s, by_server), (false, Some(OpenedBy::Mcp)));
+    assert_eq!(ended_by(&s, by_server), (false, Some(SessionBy::Mcp)));
     s.open_session(Some("ses_b"), mcp).unwrap();
     assert_eq!(ended_by(&s, by_server), (true, None));
 
@@ -501,7 +507,7 @@ fn a_session_keeps_who_ended_it() {
     s.start_session(Some("ses_c")).unwrap();
     assert_eq!(ended_by(&s, quiet), (true, None));
     s.end_session_by_hook(None).unwrap();
-    assert_eq!(ended_by(&s, quiet), (false, Some(OpenedBy::Hook)));
+    assert_eq!(ended_by(&s, quiet), (false, Some(SessionBy::Hook)));
 
     let apart = s.record_handoff_apart(None, "did", "next").unwrap();
     assert_eq!(ended_by(&s, apart), (false, None));
@@ -565,11 +571,11 @@ fn a_claim_for_a_session_that_ended_is_refused() {
 /// server would end.
 #[test]
 fn a_session_whose_opening_is_refused_is_not_opened() {
-    use nomd_core::{OpenedBy, Opener, SessionKey};
+    use nomd_core::{Opener, SessionBy, SessionKey};
     let mut s = store();
     let mcp = Opener {
         harness: "opencode",
-        by: OpenedBy::Mcp,
+        by: SessionBy::Mcp,
     };
     let no = |_| -> nomd_core::Result<()> { Err(Error::Io(std::io::Error::other("no owner"))) };
     let e = s.open_session_then(Some("ses_new"), mcp, no).unwrap_err();

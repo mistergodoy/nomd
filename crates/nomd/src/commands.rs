@@ -868,7 +868,7 @@ pub(super) fn dispatch(
             reviewed,
         } => {
             if reviewed {
-                let next = store.reviewed(id)?;
+                let next = store.recurring_reviewed(id)?;
                 outln!("#{id}: reviewed, next due {next}");
             } else {
                 if !clear && date.is_none() && every.is_none() {

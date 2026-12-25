@@ -383,7 +383,7 @@ pub struct ItemPatch {
     /// `Some(None)`: no longer recurring.
     pub every: Option<Option<i64>>,
     /// A recurring item was reviewed: its due date moves on by its period,
-    /// as [`crate::Store::reviewed`] does, in the same write as the other
+    /// as [`crate::Store::recurring_reviewed`] does, in the same write as the other
     /// fields, so what the review found goes with it (#316). Not with
     /// `due` or `every`.
     pub reviewed: bool,
@@ -541,7 +541,7 @@ pub struct ReturnedPriority {
     pub before: u8,
     /// The one the return left it with, that of what is left: `before`
     /// when the review kept it.
-    pub given: u8,
+    pub after: u8,
     /// Who decided it (#691); `None` for a return recorded before schema
     /// 36, which did not say.
     pub by: Option<PriorityBy>,
@@ -569,10 +569,10 @@ impl ReturnedPriority {
     /// return`, `priority of what is left: P2 kept: no judge picked it
     /// (...)`.
     pub fn said(&self) -> String {
-        let change = if self.before == self.given {
-            format!("P{} kept", self.given)
+        let change = if self.before == self.after {
+            format!("P{} kept", self.after)
         } else {
-            format!("P{} -> P{}", self.before, self.given)
+            format!("P{} -> P{}", self.before, self.after)
         };
         let by = match &self.by {
             None | Some(PriorityBy::Kept(None)) => String::new(),

@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use super::claims::{conversation_holder, session_holder};
 use super::items::clean_opt;
 use super::{NOW, Store, Writer};
-use crate::model::Session;
+use crate::model::{Session, str_enum};
 use crate::{Result, secrets};
 
 /// Where a nomd tool call comes from, as the PreToolUse hook recorded it
@@ -32,47 +32,32 @@ pub struct Opener<'a> {
     /// The harness, as `nomd hook --harness` and `nomd mcp --harness` name
     /// it: `claude`, `codex`, `kimi`, `opencode`, `zcode`.
     pub harness: &'a str,
-    pub by: OpenedBy,
+    pub by: SessionBy,
 }
 
 impl Opener<'static> {
     /// Claude Code's hooks: what opens a session without `--harness`.
     pub const CLAUDE_HOOK: Opener<'static> = Opener {
         harness: "claude",
-        by: OpenedBy::Hook,
+        by: SessionBy::Hook,
     };
 }
 
-/// What opened a session ([`Opener`]), or ended it
-/// ([`SessionSeen::ended_by`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenedBy {
-    /// The harness's hooks, which end it (SessionEnd), or `verify --fix`
-    /// once it is quiet. Only such a session is joined by a process that
-    /// does not know its conversation's ([`Store::join_or_start_session`]).
-    Hook,
-    /// An MCP server, under the id a tool call's `_meta` named or with none
-    /// (its own): the servers that work in it end it, the last of them to
-    /// stop (`nomd mcp`, #317, #644).
-    Mcp,
-}
-
-impl OpenedBy {
-    fn as_str(self) -> &'static str {
-        match self {
-            OpenedBy::Hook => "hook",
-            OpenedBy::Mcp => "mcp",
-        }
+str_enum!(
+    /// What opened a session ([`Opener`]), or ended it
+    /// ([`SessionSeen::ended_by`]).
+    SessionBy {
+        /// The harness's hooks, which end it (SessionEnd), or `verify --fix`
+        /// once it is quiet. Only such a session is joined by a process that
+        /// does not know its conversation's
+        /// ([`Store::join_or_start_session`]).
+        Hook => "hook",
+        /// An MCP server, under the id a tool call's `_meta` named or with
+        /// none (its own): the servers that work in it end it, the last of
+        /// them to stop (`nomd mcp`, #317, #644).
+        Mcp => "mcp",
     }
-
-    fn from_db(s: &str) -> Option<Self> {
-        match s {
-            "hook" => Some(OpenedBy::Hook),
-            "mcp" => Some(OpenedBy::Mcp),
-            _ => None,
-        }
-    }
-}
+);
 
 /// A session as one read finds it ([`Store::see_session`]): whether it is
 /// open, what opened it and what ended it, read together (#644). Two reads,
@@ -83,15 +68,15 @@ pub struct SessionSeen {
     pub id: i64,
     pub external_id: Option<String>,
     pub open: bool,
-    pub opened_by: Option<OpenedBy>,
+    pub opened_by: Option<SessionBy>,
     /// What ended it (`sessions.ended_by`, schema v30, review of 650dd97):
-    /// [`OpenedBy::Hook`], its harness's SessionEnd hook
+    /// [`SessionBy::Hook`], its harness's SessionEnd hook
     /// ([`Store::end_session_by_hook`]), whatever opened it;
-    /// [`OpenedBy::Mcp`], the last MCP server that worked in it
+    /// [`SessionBy::Mcp`], the last MCP server that worked in it
     /// ([`Store::close_session_opened_by`]). `None` while it is open, and
     /// when anything else ended it: `verify --fix`, a handoff recorded
     /// apart, a session ended before v30.
-    pub ended_by: Option<OpenedBy>,
+    pub ended_by: Option<SessionBy>,
 }
 
 /// Which session [`Store::see_session`] reads.
@@ -106,7 +91,7 @@ struct Found {
     id: i64,
     ended: Option<String>,
     harness: Option<String>,
-    by: Option<OpenedBy>,
+    by: Option<SessionBy>,
 }
 
 impl Found {
@@ -121,10 +106,7 @@ impl Found {
                         id: r.get(0)?,
                         ended: r.get(1)?,
                         harness: r.get(2)?,
-                        by: r
-                            .get::<_, Option<String>>(3)?
-                            .as_deref()
-                            .and_then(OpenedBy::from_db),
+                        by: r.get(3)?,
                     })
                 },
             )
@@ -136,8 +118,8 @@ impl Found {
     /// open (taken over).
     fn taken_by(&self, opener: Opener<'_>) -> bool {
         self.ended.is_some()
-            || (opener.by == OpenedBy::Hook
-                && (self.by != Some(OpenedBy::Hook)
+            || (opener.by == SessionBy::Hook
+                && (self.by != Some(SessionBy::Hook)
                     || self.harness.as_deref() != Some(opener.harness)))
     }
 }
@@ -328,7 +310,7 @@ impl Writer<'_> {
         // Bookkeeping of who ends it, as `turn_open`: no event.
         self.conn.execute(
             "UPDATE sessions SET harness = ?1, opened_by = ?2 WHERE id = ?3",
-            params![opener.harness, opener.by.as_str(), id],
+            params![opener.harness, opener.by, id],
         )?;
         Ok(id)
     }
@@ -349,7 +331,7 @@ impl Writer<'_> {
                 self.actor.branch,
                 self.actor.worktree,
                 opener.map(|o| o.harness),
-                opener.map(|o| o.by.as_str()),
+                opener.map(|o| o.by),
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -357,18 +339,18 @@ impl Writer<'_> {
         Ok(id)
     }
 
-    /// Ends session `id` (see [`Store::end_session`]), only if `opener`
+    /// Ends session `id` (see [`Store::end_session`]), only if `opened_by`
     /// opened it when given; says whether it ended it. Who opened it is
     /// read by the update itself, in the transaction that ends it: nothing
     /// else that it does (its claims released, its draft made a handoff)
     /// happens to a session another opener took over (#644). Who ends it,
-    /// `by`, is kept with the end (`SessionSeen::ended_by`).
+    /// `ended_by`, is kept with the end (`SessionSeen::ended_by`).
     pub(super) fn close_session(
         &self,
         id: i64,
         commit: Option<&str>,
-        opener: Option<OpenedBy>,
-        by: Option<OpenedBy>,
+        opened_by: Option<SessionBy>,
+        ended_by: Option<SessionBy>,
     ) -> Result<bool> {
         let n = self.conn.execute(
             &format!(
@@ -376,12 +358,7 @@ impl Writer<'_> {
                     SET ended_at = {NOW}, ended_by = ?4, commit_hash = coalesce(?1, commit_hash)
                   WHERE id = ?2 AND ended_at IS NULL AND (?3 IS NULL OR opened_by = ?3)"
             ),
-            params![
-                commit,
-                id,
-                opener.map(OpenedBy::as_str),
-                by.map(OpenedBy::as_str)
-            ],
+            params![commit, id, opened_by, ended_by],
         )?;
         if n == 0 {
             return Ok(false);
@@ -458,14 +435,14 @@ impl Store {
 
     /// What opened session `id` ([`Opener`]); `None` when nothing did (a
     /// handoff recorded apart) or there is no such session.
-    pub fn opened_by(&self, id: i64) -> Result<Option<OpenedBy>> {
-        let by: Option<Option<String>> = self
+    pub fn opened_by(&self, id: i64) -> Result<Option<SessionBy>> {
+        let by: Option<Option<SessionBy>> = self
             .conn
             .query_row("SELECT opened_by FROM sessions WHERE id = ?1", [id], |r| {
                 r.get(0)
             })
             .optional()?;
-        Ok(by.flatten().as_deref().and_then(OpenedBy::from_db))
+        Ok(by.flatten())
     }
 
     /// Makes the session with `external_id` the actor's, without creating
@@ -553,7 +530,7 @@ impl Store {
             None => {
                 let opener = Opener {
                     harness,
-                    by: OpenedBy::Mcp,
+                    by: SessionBy::Mcp,
                 };
                 Ok((self.open_session(None, opener)?, true))
             }
@@ -596,7 +573,7 @@ impl Store {
         let Some(id) = self.actor.session_id else {
             return Ok(());
         };
-        self.write(|w| w.close_session(id, commit, None, Some(OpenedBy::Hook)))
+        self.write(|w| w.close_session(id, commit, None, Some(SessionBy::Hook)))
             .map(drop)
     }
 
@@ -619,7 +596,7 @@ impl Store {
         &mut self,
         id: i64,
         commit: Option<&str>,
-        by: OpenedBy,
+        by: SessionBy,
     ) -> Result<bool> {
         self.write(|w| w.close_session(id, commit, Some(by), Some(by)))
     }
@@ -632,14 +609,8 @@ impl Store {
                 id: r.get(0)?,
                 external_id: r.get(1)?,
                 open: r.get(2)?,
-                opened_by: r
-                    .get::<_, Option<String>>(3)?
-                    .as_deref()
-                    .and_then(OpenedBy::from_db),
-                ended_by: r
-                    .get::<_, Option<String>>(4)?
-                    .as_deref()
-                    .and_then(OpenedBy::from_db),
+                opened_by: r.get(3)?,
+                ended_by: r.get(4)?,
             })
         };
         const SEEN: &str =

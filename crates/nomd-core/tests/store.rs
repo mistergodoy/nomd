@@ -953,7 +953,7 @@ fn due_dates_recur_and_the_start_warns_of_them() {
     n.due = Some(day(&s, 1));
     n.every = Some(0);
     assert!(invalid(s.create_item(n)).contains("1 or more"));
-    assert!(invalid(s.reviewed(renew)).contains("not recurring"));
+    assert!(invalid(s.recurring_reviewed(renew)).contains("not recurring"));
 
     // Overdue and within 3 days, soonest first; not the one 10 days out.
     let soon: Vec<(i64, i64)> = s
@@ -981,7 +981,7 @@ fn due_dates_recur_and_the_start_warns_of_them() {
     );
 
     // Reviewed a day late: the schedule holds (due + 7, not today + 7).
-    assert_eq!(s.reviewed(review).unwrap(), day(&s, 6));
+    assert_eq!(s.recurring_reviewed(review).unwrap(), day(&s, 6));
     let show = nomd_core::render::detail(&s.show(review).unwrap());
     assert!(
         show.contains(&format!("due: {} (every 7 days)", day(&s, 6))),
@@ -1036,7 +1036,7 @@ fn a_period_has_a_limit_and_reviewed_refuses_a_date_that_does_not_exist() {
     s.connection()
         .execute("UPDATE items SET every = 20261231 WHERE id = ?1", [id])
         .unwrap();
-    let e = invalid(s.reviewed(id));
+    let e = invalid(s.recurring_reviewed(id));
     assert!(
         e.contains("every 20261231 days") && e.contains("past the year 9999"),
         "{e}"
@@ -1047,7 +1047,7 @@ fn a_period_has_a_limit_and_reviewed_refuses_a_date_that_does_not_exist() {
     };
     assert!(s.update_item(id, title).unwrap());
     assert!(s.update_item(id, every(7)).unwrap());
-    s.reviewed(id).unwrap();
+    s.recurring_reviewed(id).unwrap();
 
     // The last days there are, with a period within the limit.
     let last = ItemPatch {
@@ -1055,7 +1055,7 @@ fn a_period_has_a_limit_and_reviewed_refuses_a_date_that_does_not_exist() {
         ..Default::default()
     };
     s.update_item(id, last).unwrap();
-    assert!(invalid(s.reviewed(id)).contains("past the year 9999"));
+    assert!(invalid(s.recurring_reviewed(id)).contains("past the year 9999"));
     assert_eq!(s.get_item(id).unwrap().due.as_deref(), Some("9999-12-31"));
 }
 

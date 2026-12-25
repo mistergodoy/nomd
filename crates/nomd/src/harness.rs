@@ -130,7 +130,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use nomd_core::context::{HookLimit, Shell};
-use nomd_core::{OpenedBy, Opener};
+use nomd_core::{Opener, SessionBy};
 
 use crate::hook::Event;
 
@@ -440,7 +440,7 @@ impl Harness {
     pub fn hook_opener(self) -> Opener<'static> {
         Opener {
             harness: self.name(),
-            by: OpenedBy::Hook,
+            by: SessionBy::Hook,
         }
     }
 
@@ -450,7 +450,7 @@ impl Harness {
     pub fn mcp_opener(self) -> Opener<'static> {
         Opener {
             harness: self.name(),
-            by: OpenedBy::Mcp,
+            by: SessionBy::Mcp,
         }
     }
 

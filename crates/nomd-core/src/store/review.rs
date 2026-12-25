@@ -4,7 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::claims::{
-    conversation_holder, held_elsewhere, holder_session, refuse_ended_holder, session_holder,
+    conversation_holder, holder_session, refuse_ended_holder, refuse_held_elsewhere, session_holder,
 };
 use super::items::{ITEM_COLUMNS, check_priority, clean_opt, get_item, item_from_row};
 use super::lists::{ORDER, in_topics, with_topics};
@@ -140,7 +140,7 @@ impl Store {
             Some(r) => check_reason(r)?,
             None => return Err(return_without_reason(id)),
         }
-        held_elsewhere(&self.actor, &cur)?;
+        refuse_held_elsewhere(&self.actor, &cur)?;
         Ok(Some(ReturnCheck {
             submission,
             item: cur,
@@ -203,7 +203,7 @@ impl Store {
         };
         Ok(Some(ReturnedPriority {
             before,
-            given: before,
+            after: before,
             by: None,
         }))
     }
@@ -560,7 +560,7 @@ const RETURN_COLUMNS: &str =
 /// JOIN` that found no row). Who decided it is `None` in a row recorded
 /// before schema 36.
 fn returned_from_row(r: &Row<'_>) -> rusqlite::Result<Option<ReturnedPriority>> {
-    let (Some(before), Some(given)) = (r.get::<_, Option<u8>>(0)?, r.get::<_, Option<u8>>(1)?)
+    let (Some(before), Some(after)) = (r.get::<_, Option<u8>>(0)?, r.get::<_, Option<u8>>(1)?)
     else {
         return Ok(None);
     };
@@ -571,7 +571,7 @@ fn returned_from_row(r: &Row<'_>) -> rusqlite::Result<Option<ReturnedPriority>> 
         Some("kept") => Some(PriorityBy::Kept(r.get(4)?)),
         _ => None,
     };
-    Ok(Some(ReturnedPriority { before, given, by }))
+    Ok(Some(ReturnedPriority { before, after, by }))
 }
 
 /// Why a return keeps the priority Jev picked: the item it read changed
@@ -592,16 +592,16 @@ pub(super) fn submission(conn: &Connection, id: i64) -> Result<i64> {
     )?)
 }
 
-/// The most characters [`kept_why`] keeps.
-const KEPT_WHY_CHARS: usize = 500;
+/// The most characters [`priority_kept_why`] keeps.
+const PRIORITY_KEPT_WHY_CHARS: usize = 500;
 
 /// Why a return kept the priority, as the record keeps it (#691): one
 /// line, with its secrets masked (it may quote what the judge answered,
 /// or an error with a key in it), cut, and only its start read (the
 /// review of 7c6645a: masking a text of any size takes longer than the
 /// text); `None` when nothing is left.
-pub(super) fn kept_why(why: &str) -> Option<String> {
-    let why = secrets::mask_cut(why, KEPT_WHY_CHARS);
+pub(super) fn priority_kept_why(why: &str) -> Option<String> {
+    let why = secrets::mask_cut(why, PRIORITY_KEPT_WHY_CHARS);
     (!why.is_empty()).then_some(why)
 }
 

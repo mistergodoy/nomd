@@ -153,7 +153,7 @@ pub(crate) fn replaced_by_link(src: i64, kind: LinkKind, dst: i64) -> Option<i64
 }
 
 /// Refuses a link whose replaced item is still open (rule 5 of #228).
-pub(crate) fn replaced_is_closed(
+pub(crate) fn refuse_open_replaced(
     conn: &Connection,
     src: i64,
     kind: LinkKind,
@@ -192,7 +192,7 @@ pub(crate) fn mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) ->
 /// Refuses a link already there the other way round (#331): `related` has no
 /// direction, so it would be the same link twice, and two items cannot each
 /// replace the other. For `blocks` it is a cycle, which [`blocks_cycle`] finds.
-pub(crate) fn not_mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
+pub(crate) fn refuse_mirrored(conn: &Connection, src: i64, kind: LinkKind, dst: i64) -> Result<()> {
     if kind == LinkKind::Blocks || !mirrored(conn, src, kind, dst)? {
         return Ok(());
     }
@@ -224,7 +224,7 @@ pub(crate) fn replacing_links(conn: &Connection, id: i64) -> Result<Vec<(i64, Li
 
 /// The refusal to reopen item `id` while `links` say it is replaced (#322).
 /// The trigger `items_replaced_stays_closed` holds it in the database.
-pub(crate) fn stays_replaced(id: i64, links: &[(i64, LinkKind, i64)]) -> Result<()> {
+pub(crate) fn refuse_reopening_replaced(id: i64, links: &[(i64, LinkKind, i64)]) -> Result<()> {
     if links.is_empty() {
         return Ok(());
     }
@@ -259,9 +259,9 @@ impl Writer<'_> {
                 from.kind
             )));
         }
-        not_mirrored(w.conn, src, kind, dst)?;
+        refuse_mirrored(w.conn, src, kind, dst)?;
         // What is replaced is closed first (audit of 10/12/2026).
-        replaced_is_closed(w.conn, src, kind, dst)?;
+        refuse_open_replaced(w.conn, src, kind, dst)?;
         if kind == LinkKind::Blocks && blocks_cycle(w.conn, src, dst)? {
             return Err(Error::invalid(format!(
                 "{dst} already blocks {src} (directly or transitively): cycle"

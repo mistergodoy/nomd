@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use super::items::get_item;
 use super::lists::{TodoView, in_topics, todo_view_of};
 use super::sessions::session_open;
-use super::status::waiting_error;
+use super::status::refuse_waiting;
 use super::{Actor, NOW, Store, Writer};
 use crate::model::{Item, Kind, Status};
 use crate::{Error, Result, db};
@@ -70,7 +70,7 @@ impl Store {
                 )));
             }
             Status::InProgress => {}
-            _ => waiting_error(&self.conn, id)?,
+            _ => refuse_waiting(&self.conn, id)?,
         }
         self.claim(id, by)?;
         if self.get_item(id)?.status != Status::InProgress {
@@ -271,7 +271,7 @@ impl Writer<'_> {
         // A claim is held on started work only (audit of 10/12/2026):
         // claiming what is open starts it, unless it waits on another.
         if before.status == Status::Open && before.claimed_by.is_none() {
-            waiting_error(self.conn, id)?;
+            refuse_waiting(self.conn, id)?;
         }
         refuse_ended_holder(self.conn, id, by)?;
         let n = self.conn.execute(
@@ -315,7 +315,7 @@ impl Writer<'_> {
 /// Refused when another session is working on `cur` (#224): its status is
 /// not changed from here. A subagent goes with its session; a person (no
 /// session) may. The owner's answer is the owner's, and does not ask.
-pub(super) fn held_elsewhere(actor: &Actor, cur: &Item) -> Result<()> {
+pub(super) fn refuse_held_elsewhere(actor: &Actor, cur: &Item) -> Result<()> {
     if let (Some(sid), Some(holder)) = (actor.session_id, cur.claimed_by.as_deref())
         && main_holder(holder) != session_holder(sid)
     {

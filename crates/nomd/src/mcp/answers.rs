@@ -208,12 +208,12 @@ pub fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String
 /// it. From the values the return wrote, `p`: read again, the item may
 /// have a priority another write gave it since.
 pub fn priority_line(p: &ReturnedPriority, id: i64, via: Via) -> String {
-    let said = if p.before == p.given {
-        format!("\npriority P{} kept for what is left", p.given)
+    let said = if p.before == p.after {
+        format!("\npriority P{} kept for what is left", p.after)
     } else {
         format!(
             "\npriority P{} -> P{}, that of what is left",
-            p.before, p.given
+            p.before, p.after
         )
     };
     match &p.by {
@@ -252,39 +252,39 @@ pub fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<St
     let now = i.priority;
     let p = s.returned_priority(id)?.unwrap_or(ReturnedPriority {
         before: now,
-        given: now,
+        after: now,
         by: None,
     });
-    let given = p.given;
-    let since = if now == given {
+    let after = p.after;
+    let since = if now == after {
         String::new()
     } else {
         format!(", P{now} now")
     };
     if let Some(PriorityBy::Jev(probability)) = p.by {
-        let before = if p.before == given {
+        let before = if p.before == after {
             "its priority before the review".to_owned()
         } else {
             format!("P{} before the review", p.before)
         };
         return Ok(format!(
-            "returned from review at P{given}, Jev's pick for what is left ({probability:.2}), \
+            "returned from review at P{after}, Jev's pick for what is left ({probability:.2}), \
              {before}{since}\n"
         ));
     }
-    if p.before == given && now == given {
+    if p.before == after && now == after {
         return Ok(format!(
-            "returned from review at P{given}, its priority before the review: what was urgent \
+            "returned from review at P{after}, its priority before the review: what was urgent \
              may be what was fixed, and what is left worth less. Reassess it ({set})\n"
         ));
     }
-    let before = if p.before == given {
+    let before = if p.before == after {
         "its priority before the review".to_owned()
     } else {
         format!("P{} before the review", p.before)
     };
     Ok(format!(
-        "returned from review at P{given}, {before}{since}: reassess it if what is left calls \
+        "returned from review at P{after}, {before}{since}: reassess it if what is left calls \
          for another ({set})\n"
     ))
 }

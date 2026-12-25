@@ -385,7 +385,7 @@ fn a_return_from_review_reassesses_the_priority() {
         .unwrap();
     let three_from_one = ReturnedPriority {
         before: 1,
-        given: 3,
+        after: 3,
         by: Some(PriorityBy::Given),
     };
     assert_eq!(given, three_from_one);
@@ -451,7 +451,7 @@ fn a_return_from_review_reassesses_the_priority() {
     s.start_review(Some(a), &session_holder(two)).unwrap();
     let kept = ReturnedPriority {
         before: 2,
-        given: 2,
+        after: 2,
         by: Some(PriorityBy::Given),
     };
     assert_eq!(
@@ -526,12 +526,12 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
         .unwrap();
     let kept = ReturnedPriority {
         before: 2,
-        given: 2,
+        after: 2,
         by: Some(PriorityBy::Given),
     };
     let three_from_two = ReturnedPriority {
         before: 2,
-        given: 3,
+        after: 3,
         by: Some(PriorityBy::Given),
     };
     assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
@@ -582,7 +582,7 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
         s.returned_priority(b).unwrap(),
         Some(ReturnedPriority {
             before: 3,
-            given: 1,
+            after: 1,
             by: Some(PriorityBy::Given),
         })
     );
@@ -607,7 +607,7 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
     .unwrap();
     let one_from_three = ReturnedPriority {
         before: 3,
-        given: 1,
+        after: 1,
         by: Some(PriorityBy::Given),
     };
     let four = s.start_session(Some("four")).unwrap();
@@ -699,7 +699,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         s.returned_priority(a).unwrap(),
         Some(ReturnedPriority {
             before: 2,
-            given: 2,
+            after: 2,
             by: Some(PriorityBy::Given),
         })
     );
@@ -707,7 +707,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         s.returned_priority(b).unwrap(),
         Some(ReturnedPriority {
             before: 1,
-            given: 3,
+            after: 3,
             by: Some(PriorityBy::Given),
         })
     );
@@ -775,7 +775,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
     // Recorded before schema 36: who decided it is not said.
     let kept = Some(ReturnedPriority {
         before: 1,
-        given: 1,
+        after: 1,
         by: None,
     });
     assert_eq!(recorded(&mut s, None), kept);
@@ -784,7 +784,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         recorded(&mut s, Some((1, 3))),
         Some(ReturnedPriority {
             before: 1,
-            given: 3,
+            after: 3,
             by: None,
         })
     );
@@ -866,7 +866,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
         .unwrap();
     let jev = ReturnedPriority {
         before: 1,
-        given: 3,
+        after: 3,
         by: Some(PriorityBy::Jev(0.72)),
     };
     assert_eq!(r, jev);
@@ -897,7 +897,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
         .unwrap();
     let changed = ReturnedPriority {
         before: 1,
-        given: 1,
+        after: 1,
         by: Some(PriorityBy::Kept(Some(CHANGED_WHILE_READ.into()))),
     };
     assert_eq!(r, changed);
@@ -915,7 +915,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
     let r = s
         .return_review(docs, Status::Open, Some("no index"), p)
         .unwrap();
-    assert_eq!((r.before, r.given), (2, 2));
+    assert_eq!((r.before, r.after), (2, 2));
     assert_eq!(s.get_item(docs).unwrap().priority, 2);
     assert_eq!(
         s.returned_priority(docs).unwrap().unwrap().by,
@@ -951,7 +951,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
         s.returned_priority(bench).unwrap(),
         Some(ReturnedPriority {
             before: 1,
-            given: 1,
+            after: 1,
             by: Some(PriorityBy::Kept(None)),
         })
     );

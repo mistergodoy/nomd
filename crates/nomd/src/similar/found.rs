@@ -140,7 +140,7 @@ impl Found {
         let Some(last) = self.last else {
             return Ok(Vec::new());
         };
-        if store.last_item()? <= last {
+        if store.last_item_id()? <= last {
             return Ok(Vec::new());
         }
         let (title, body) = (&new.title, new.body.as_deref());

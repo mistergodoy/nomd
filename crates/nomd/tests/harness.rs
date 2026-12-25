@@ -2051,7 +2051,7 @@ fn a_hook_reopens_the_session_its_last_server_ended_as_the_hook_took_it_over() {
     let db = project(d, &["A"]);
     let opener = nomd_core::Opener {
         harness: "opencode",
-        by: nomd_core::OpenedBy::Mcp,
+        by: nomd_core::SessionBy::Mcp,
     };
     let mut server = Store::open(&db, Actor::default()).unwrap();
     server.open_session(Some("ses_a"), opener).unwrap();

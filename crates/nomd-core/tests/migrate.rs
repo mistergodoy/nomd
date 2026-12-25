@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nomd_core::verify::VerifyOptions;
-use nomd_core::{Actor, ItemPatch, Kind, OpenedBy, Status, Store, db};
+use nomd_core::{Actor, ItemPatch, Kind, SessionBy, Status, Store, db};
 use rusqlite::{Connection, OptionalExtension};
 
 /// A database left at `version` by an older binary, in WAL mode like the
@@ -887,7 +887,7 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
         })
         .unwrap();
     assert_eq!(ended_by, None);
-    assert_eq!(s.opened_by(1).unwrap(), Some(OpenedBy::Hook));
+    assert_eq!(s.opened_by(1).unwrap(), Some(SessionBy::Hook));
     assert_eq!(s.ensure_session().unwrap(), 1);
     assert_eq!(s.newest_open_session(Some("opencode")).unwrap(), Some(6));
 }
