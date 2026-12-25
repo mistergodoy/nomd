@@ -1609,6 +1609,22 @@ impl Store {
         })
     }
 
+    /// What [`Store::update_item`] refuses, with nothing changed: the
+    /// patch is applied and undone, so that no refusal of the write is left
+    /// out. Run it before the text goes to a judge (#809), as
+    /// [`Store::check_new_item`] is for a new item. It takes the write lock
+    /// for that long.
+    pub fn check_update(&mut self, id: i64, patch: &ItemPatch) -> Result<()> {
+        let mut taken = false;
+        let undone: Result<()> = self.atomically(|s| {
+            s.update_item(id, patch.clone())?;
+            taken = true;
+            // An error is what undoes it.
+            Err(Error::invalid("checked, not written"))
+        });
+        if taken { Ok(()) } else { undone }
+    }
+
     /// A recurring item was reviewed: its due date moves by its period
     /// until it is after today (local date), so a late review keeps the
     /// schedule (#122). Returns the new due date. With other fields in
@@ -3591,31 +3607,12 @@ impl Writer<'_> {
     /// command it would only ever come as its index line (#251). `what`
     /// names the rule in the error.
     pub(crate) fn rule_fits_command(&self, id: i64, what: &str) -> Result<()> {
-        use crate::context::{COMMAND_BUDGET, DEFAULT_COUNTER, command_cost};
         let r = self.conn.query_row(
             &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
             [id],
             rule_from_row,
         )?;
-        if !r
-            .triggers
-            .iter()
-            .any(|t| matches!(t, RuleTrigger::Command(_)))
-        {
-            return Ok(());
-        }
-        let cost = command_cost(&r, &DEFAULT_COUNTER);
-        if cost <= COMMAND_BUDGET {
-            return Ok(());
-        }
-        let over = cost - COMMAND_BUDGET;
-        Err(Error::invalid(format!(
-            "{what} would take {cost} tokens before a command, past the {COMMAND_BUDGET} the \
-             rules a command brings may take: it would never come whole before the command. \
-             Shorten its text by about {over} tokens (~{} characters) or split it, or bring \
-             it by its words (when) only: a message has more room",
-            (over as f64 * DEFAULT_COUNTER.0).ceil() as usize
-        )))
+        fits_command(&r, what)
     }
 
     /// Inserts item `new` with its creation event, references and tags:
@@ -5681,6 +5678,31 @@ fn check_scope(scope: &str) -> Result<()> {
 /// command pattern that never matches (#332,
 /// [`command_pattern_problem`](crate::context::command_pattern_problem)):
 /// it would be listed with the rule and never bring it.
+/// What [`Writer::rule_fits_command`] refuses, of a rule not written yet too
+/// ([`Store::check_new_rule`]).
+fn fits_command(r: &Rule, what: &str) -> Result<()> {
+    use crate::context::{COMMAND_BUDGET, DEFAULT_COUNTER, command_cost};
+    if !r
+        .triggers
+        .iter()
+        .any(|t| matches!(t, RuleTrigger::Command(_)))
+    {
+        return Ok(());
+    }
+    let cost = command_cost(r, &DEFAULT_COUNTER);
+    if cost <= COMMAND_BUDGET {
+        return Ok(());
+    }
+    let over = cost - COMMAND_BUDGET;
+    Err(Error::invalid(format!(
+        "{what} would take {cost} tokens before a command, past the {COMMAND_BUDGET} the \
+         rules a command brings may take: it would never come whole before the command. \
+         Shorten its text by about {over} tokens (~{} characters) or split it, or bring \
+         it by its words (when) only: a message has more room",
+        (over as f64 * DEFAULT_COUNTER.0).ceil() as usize
+    )))
+}
+
 fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
     let mut lines: Vec<String> = Vec::new();
     for t in triggers {
@@ -6795,11 +6817,17 @@ impl Store {
 
     /// What [`Store::create_rule_with`] refuses, checked without writing: an
     /// empty scope or text, a secret in either, a scope that is not a valid
-    /// glob, a trigger not taken. Run it before the text goes to a judge
-    /// (#515), as [`Store::check_new_item`] is: a secret is refused before
-    /// it leaves the machine. A rule too long for its command trigger is
-    /// refused by the write only.
-    pub fn check_new_rule(&self, scope: &str, text: &str, triggers: &[RuleTrigger]) -> Result<()> {
+    /// glob, a trigger not taken, a rule too long for its command trigger
+    /// (#809). Run it before the text goes to a judge (#515), as
+    /// [`Store::check_new_item`] is: a secret is refused before it leaves
+    /// the machine.
+    pub fn check_new_rule(
+        &self,
+        scope: &str,
+        text: &str,
+        always: bool,
+        triggers: &[RuleTrigger],
+    ) -> Result<()> {
         let scope = scope.trim();
         let text = text.trim();
         if scope.is_empty() || text.is_empty() {
@@ -6808,7 +6836,25 @@ impl Store {
         secrets::refuse("the rule", text)?;
         secrets::refuse("the rule's scope", scope)?;
         check_scope(scope)?;
-        triggers_text(triggers).map(|_| ())
+        triggers_text(triggers)?;
+        // The id it would get: its line, which is what is measured, has it.
+        let id = self
+            .conn
+            .query_row("SELECT coalesce(max(id), 0) + 1 FROM rules", [], |r| {
+                r.get(0)
+            })?;
+        let rule = Rule {
+            id,
+            scope: scope.to_owned(),
+            text: text.to_owned(),
+            active: true,
+            always,
+            triggers: triggers.to_vec(),
+            origin_branch: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        fits_command(&rule, "the rule")
     }
 
     /// [`Store::create_rule`] with what brings the rule at the right
@@ -6823,7 +6869,7 @@ impl Store {
         always: bool,
         triggers: &[RuleTrigger],
     ) -> Result<i64> {
-        self.check_new_rule(scope, text, triggers)?;
+        self.check_new_rule(scope, text, always, triggers)?;
         let scope = scope.trim();
         let text = text.trim();
         let stored = triggers_text(triggers)?;

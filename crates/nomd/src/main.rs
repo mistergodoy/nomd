@@ -175,7 +175,8 @@ enum Command {
     /// project objective (#668): what the creation checks. `nomd similar
     /// 12`, or `nomd similar --kind bug --title "..."`. With `--rule`, the
     /// decisions and rules a new rule diverges from or contradicts; with an
-    /// id and `--title` or `--body`, what a decision edited so does.
+    /// id and `--title` or `--body`, what a decision edited so does. With
+    /// no judge, those close in words.
     Similar {
         /// An item already recorded (it is left out of the candidates).
         id: Option<i64>,
@@ -1497,12 +1498,13 @@ fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<(
         item: a.item_version,
     });
     let judge = similar::from_env();
-    let check = similar::retyped(store, a.id, &patch)?
+    let (retyped, edited) = similar::before_update(store, a.id, &patch, judge.is_some())?;
+    let check = retyped
         .map(|r| similar::retype_check(judge.as_deref(), r))
         .transpose()
         .map_err(anyhow::Error::msg)?;
     // An edited decision is asked what it contradicts (#515).
-    let edit = similar::edited(store, a.id, &patch)?.map(|e| e.read(judge.as_deref()));
+    let edit = edited.map(|e| e.read(judge.as_deref()));
     outln!(
         "{}",
         mcp::update(
@@ -1519,10 +1521,25 @@ fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<(
 }
 
 /// `nomd similar` of a new rule or an edited decision: what it diverges
-/// from or contradicts, as `rule add` and `update` ask (#515).
-fn similar_contradicted(check: similar::Contradictions) -> Result<()> {
-    let judge = similar::from_env();
-    match check.read(judge.as_deref()).found {
+/// from or contradicts, as `rule add` and `update` ask (#515); with no
+/// judge, what is close to it in words, as for an item (#809).
+fn similar_contradicted(
+    check: similar::Contradictions,
+    judge: Option<&dyn similar::SimilarJudge>,
+) -> Result<()> {
+    if judge.is_none() {
+        let (c, note) = check
+            .close()
+            .map_err(|e| anyhow::anyhow!("the search did not run: {e}"))?;
+        if c.conflict.is_empty() && c.rules.is_empty() {
+            outln!("(nothing alike)");
+        }
+        close_in_words(&c);
+        out!("{note}");
+        outln!("(no judge: close in words only)");
+        return Ok(());
+    }
+    match check.read(judge).found {
         Ok(found) => {
             if found.conflict.is_empty() && found.rule_conflict.is_empty() {
                 outln!("(nothing alike)");
@@ -1537,6 +1554,17 @@ fn similar_contradicted(check: similar::Contradictions) -> Result<()> {
             "the check did not run: {}",
             why.unwrap_or_else(|| "no judge".to_owned())
         ),
+    }
+}
+
+/// The lines of what may be contradicted, with no judge to say, for `nomd
+/// similar`.
+fn close_in_words(c: &similar::Candidates) {
+    for i in &c.conflict {
+        outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
+    }
+    for r in &c.rules {
+        outln!("R{} rule: {}", r.id, similar::rule_start(&r.text));
     }
 }
 
@@ -2265,8 +2293,12 @@ fn dispatch(
             rule,
         } => {
             if let Some(text) = rule {
-                store.check_new_rule("project", &text, &[])?;
-                return similar_contradicted(similar::new_rule(store, &text)?);
+                store.check_new_rule("project", &text, false, &[])?;
+                let judge = similar::from_env();
+                return similar_contradicted(
+                    similar::new_rule(store, &text, true),
+                    judge.as_deref(),
+                );
             }
             if let (Some(id), true) = (id, title.is_some() || body.is_some()) {
                 let patch = ItemPatch {
@@ -2274,13 +2306,17 @@ fn dispatch(
                     body: body.map(Some),
                     ..Default::default()
                 };
-                let Some(check) = similar::edited(store, id, &patch)? else {
+                let Some(check) = similar::edited(store, id, &patch, true)? else {
                     bail!(
                         "an id takes --title or --body only for a live decision, with a text \
                          other than the one it has"
                     );
                 };
-                return similar_contradicted(check);
+                let judge = similar::from_env();
+                if judge.is_some() {
+                    store.check_update(id, &patch)?;
+                }
+                return similar_contradicted(check, judge.as_deref());
             }
             let (kind, title, body) = match id {
                 Some(id) => {
@@ -2372,12 +2408,7 @@ fn dispatch(
                             "diverging from it (a decision or a note), decisions, notes and rules:"
                         );
                     }
-                    for i in &c.conflict {
-                        outln!("#{} {}: {}", i.id, i.kind, render::one_line(&i.title));
-                    }
-                    for r in &c.rules {
-                        outln!("R{} rule: {}", r.id, similar::rule_start(&r.text));
-                    }
+                    close_in_words(&c);
                     if c.objective.is_some() {
                         outln!("the project objective");
                     }
@@ -2735,8 +2766,9 @@ fn dispatch(
                 let triggers = rule_triggers(&when, &when_cmd);
                 // Asked what it contradicts before it is written (#515), its
                 // text checked first (#245).
-                store.check_new_rule(&scope, &text, &triggers)?;
-                let read = similar::new_rule(store, &text)?.read(similar::from_env().as_deref());
+                store.check_new_rule(&scope, &text, always, &triggers)?;
+                let judge = similar::from_env();
+                let read = similar::new_rule(store, &text, judge.is_some()).read(judge.as_deref());
                 let id = store.create_rule_with(&scope, &text, always, &triggers)?;
                 outln!("created rule R{id}");
                 out!("{}", read.notes(id, (&text, None), Via::Cli));

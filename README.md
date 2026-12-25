@@ -590,8 +590,8 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
   same in the request of its creation; an edited title or body of a
   decision (`nomd update`, `update_item`) and a new rule (`nomd rule add`,
   `create_rule`, against decisions and up to 6 rules) in a request of their
-  own. They are written all the same, and so they are when Jev fails, which
-  the answer says. Of 12 notes and 12 rules written to contradict something
+  own, after what nomd would refuse is refused. They are written all the
+  same, and so they are when Jev fails, which the answer says. Of 12 notes and 12 rules written to contradict something
   recorded, 11 of each named it; 24 written to agree never passed 0.27. Of
   10 edits that contradict another item, 9 named it when the body was
   rewritten, and 6 or 7 when the change only went on top of the old body.

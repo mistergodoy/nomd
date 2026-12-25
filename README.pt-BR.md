@@ -609,8 +609,8 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
   pergunta o mesmo, na requisição da criação; de um título ou corpo editado
   de uma decisão (`nomd update`, `update_item`) e de uma regra nova (`nomd
   rule add`, `create_rule`, contra decisões e até 6 regras), numa requisição
-  própria. São gravados assim mesmo, também quando o Jev falha, o que a
-  resposta diz. De 12 notas e 12 regras escritas para contradizer algo já
+  própria, depois de recusado o que o nomd recusaria. São gravados assim
+  mesmo, também quando o Jev falha, o que a resposta diz. De 12 notas e 12 regras escritas para contradizer algo já
   gravado, 11 de cada o nomearam; 24 escritas para concordar nunca passaram
   de 0,27. De 10 edições que contradizem outro item, 9 o nomearam com o corpo
   reescrito, e 6 ou 7 com a mudança só posta em cima do corpo antigo.

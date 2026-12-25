@@ -2148,14 +2148,11 @@ impl Nomd {
         // new one is (#668, review of aff91a9): what the check reads under
         // the lock, the judge outside it.
         // And an edited decision is asked what it contradicts (#515).
+        let judge = crate::similar::from_env();
         let (retyped, edited) = self.with(false, |s| {
             s.place_files(p.id, &mut patch, &self.root_for(s), None)?;
-            Ok((
-                crate::similar::retyped(s, p.id, &patch)?,
-                crate::similar::edited(s, p.id, &patch)?,
-            ))
+            crate::similar::before_update(s, p.id, &patch, judge.is_some())
         })?;
-        let judge = crate::similar::from_env();
         let check = retyped
             .map(|r| crate::similar::retype_check(judge.as_deref(), r))
             .transpose()?;
@@ -2941,11 +2938,12 @@ impl Nomd {
         let triggers = rule_triggers(&p.when, &p.when_command);
         // Asked what it contradicts before it is written (#515), its text
         // checked first: a secret is refused before it leaves the machine.
+        let judge = crate::similar::from_env();
         let asked = self.with(false, |s| {
-            s.check_new_rule(&scope, &p.text, &triggers)?;
-            crate::similar::new_rule(s, &p.text)
+            s.check_new_rule(&scope, &p.text, p.always, &triggers)?;
+            Ok(crate::similar::new_rule(s, &p.text, judge.is_some()))
         })?;
-        let read = asked.read(crate::similar::from_env().as_deref());
+        let read = asked.read(judge.as_deref());
         let (text, root) = self.with(true, |s| {
             let id = s.create_rule_with(&scope, &p.text, p.always, &triggers)?;
             let notes = read.notes(id, (&p.text, None), Via::Mcp);

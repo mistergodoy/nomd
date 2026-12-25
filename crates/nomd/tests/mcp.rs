@@ -2305,6 +2305,24 @@ fn an_edited_decision_a_note_and_a_rule_are_asked_what_they_contradict() {
     );
     assert!(!err.contains("hunter22"), "{err}");
     assert!(asked().is_empty());
+    // What the write refuses is refused before the text goes out (#809).
+    let long = "Uploads never retry 503 errors. ".repeat(80);
+    let err = c.refused(
+        "create_rule",
+        json!({"text": long, "when_command": ["git push*"]}),
+    );
+    assert!(err.contains("before a command"), "{err}");
+    for (field, value, why) in [
+        ("priority", json!(9), "out of range"),
+        ("add_tags", json!(["nope"]), "'nope' is not a topic"),
+        ("parent_id", json!(99), "99"),
+    ] {
+        let mut args = json!({"id": 2, "body": "Uploads hide 503 errors."});
+        args[field] = value;
+        let err = c.refused("update_item", args);
+        assert!(err.contains(why), "{err}");
+    }
+    assert!(asked().is_empty());
     let out = c.ok(
         "create_rule",
         json!({"text": "Uploads never retry 503 errors"}),

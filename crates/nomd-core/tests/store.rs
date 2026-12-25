@@ -195,6 +195,47 @@ fn a_new_item_is_checked_before_it_is_written() {
     assert_eq!(s.show(id).unwrap().tags.len(), 3);
 }
 
+/// #809: what `update_item` refuses, `check_update` refuses with the same
+/// words; what it takes, it takes with nothing written.
+#[test]
+fn an_update_is_checked_before_it_is_written() {
+    let mut s = store();
+    let id = task(&mut s, "Deploy the release");
+    let state = |s: &Store| -> (i64, String) {
+        let events = s
+            .connection()
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        (events, format!("{:?}", s.show(id).unwrap()))
+    };
+    let before = state(&s);
+    let good = nomd_core::ItemPatch {
+        title: Some("Deploy the next release".into()),
+        body: Some(Some("In two steps.".into())),
+        ..Default::default()
+    };
+    s.check_update(id, &good).unwrap();
+    for bad in [
+        nomd_core::ItemPatch {
+            priority: Some(9),
+            ..good.clone()
+        },
+        nomd_core::ItemPatch {
+            add_tags: vec!["nope".into()],
+            ..good.clone()
+        },
+        nomd_core::ItemPatch {
+            parent_id: Some(Some(id)),
+            ..good.clone()
+        },
+    ] {
+        let err = invalid(s.check_update(id, &bad));
+        assert_eq!(invalid(s.update_item(id, bad)), err);
+    }
+    assert_eq!(state(&s), before, "nothing written");
+    assert!(s.update_item(id, good).unwrap());
+}
+
 #[test]
 fn blocked_requires_reason_in_core_and_in_database() {
     let mut s = store();

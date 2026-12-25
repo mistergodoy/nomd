@@ -1227,6 +1227,18 @@ fn an_edited_decision_and_a_rule_name_what_they_contradict() {
         similar.contains("#1 0.95 decision: Uploads retry 503 errors three times  contradicts"),
         "{similar}"
     );
+    // With no judge, what is close in words (#809).
+    let close = "#1 decision: Uploads retry 503 errors three times";
+    for args in [
+        &["similar", "2", "--body", text][..],
+        &["similar", "--rule", text][..],
+    ] {
+        let out = ok(d, &db, args);
+        assert!(
+            out.contains(close) && out.contains("(no judge: close in words only)"),
+            "{out}"
+        );
+    }
     let out = run(&url, &edit);
     assert!(
         out.contains("note: Jev reads decision #2 as diverging from or contradicting #1 (0.95)")

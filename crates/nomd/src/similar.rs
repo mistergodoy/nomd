@@ -155,7 +155,8 @@
 //! and rules only; for a new rule, its text with up to
 //! [`CONFLICT_CANDIDATES`] decisions and [`RULE_CANDIDATES_OF_RULE`] rules.
 //! The new item is checked before (#245): one the creation would refuse, a
-//! secret in it above all, is refused without asking.
+//! secret in it above all, is refused without asking; and so are an update
+//! ([`before_update`]) and a rule the write would refuse (#809).
 
 use std::time::Duration;
 
@@ -1592,6 +1593,28 @@ pub fn retyped(
     }))
 }
 
+/// What an update has the judge read before it is written: the item it makes
+/// a decision ([`retyped`]) or the edit of one ([`edited`]). With a judge
+/// (`judged`) and something to ask it, a patch the write would refuse is
+/// refused here, before its text goes out (#809).
+pub fn before_update(
+    store: &mut Store,
+    id: i64,
+    patch: &nomd_core::ItemPatch,
+    judged: bool,
+) -> nomd_core::Result<(Option<Retyped>, Option<Contradictions>)> {
+    let retyped = retyped(store, id, patch)?;
+    let edited = edited(store, id, patch, judged)?;
+    let asks = edited.is_some()
+        || retyped
+            .as_ref()
+            .is_some_and(|r| !r.discarded && r.objective.is_some());
+    if judged && asks {
+        store.check_update(id, patch)?;
+    }
+    Ok((retyped, edited))
+}
+
 /// What [`retype_check`] made of an item an update makes a decision.
 pub struct Retype {
     /// The item as the update leaves it.
@@ -2072,16 +2095,21 @@ pub struct Contradictions {
     /// them, or a rule's text.
     title: String,
     body: Option<String>,
-    candidates: Candidates,
+    /// What it is asked about, or why the search failed: a check that did
+    /// not run, which stops no write (#809). `None`: not searched for,
+    /// there being no judge to ask.
+    candidates: Option<Result<Candidates, String>>,
 }
 
 /// The check of the text `patch` leaves decision `id` with; `None` when the
 /// update is no edit of a live decision's title or body (an item it makes a
-/// decision is [`retyped`]'s).
+/// decision is [`retyped`]'s). What it may contradict is looked for only
+/// with `search`: a write with no judge has no use for it (#809).
 pub fn edited(
     store: &Store,
     id: i64,
     patch: &nomd_core::ItemPatch,
+    search: bool,
 ) -> nomd_core::Result<Option<Contradictions>> {
     if patch.kind.is_some() || (patch.title.is_none() && patch.body.is_none()) {
         return Ok(None);
@@ -2096,7 +2124,10 @@ pub fn edited(
     if nomd_core::item_version(&title, body.as_deref()) == before {
         return Ok(None);
     }
-    let candidates = contradicted(store, Subject::Decision, &title, body.as_deref(), Some(id))?;
+    let candidates = search.then(|| {
+        contradicted(store, Subject::Decision, &title, body.as_deref(), Some(id))
+            .map_err(|e| e.to_string())
+    });
     Ok(Some(Contradictions {
         subject: Subject::Decision,
         title,
@@ -2105,14 +2136,25 @@ pub fn edited(
     }))
 }
 
-/// The check of a new rule, `text`, that [`Store::check_new_rule`] took.
-pub fn new_rule(store: &Store, text: &str) -> nomd_core::Result<Contradictions> {
-    Ok(Contradictions {
+/// The check of a new rule, `text`, that [`Store::check_new_rule`] took;
+/// `search` as in [`edited`].
+pub fn new_rule(store: &Store, text: &str, search: bool) -> Contradictions {
+    Contradictions {
         subject: Subject::Rule,
         title: text.trim().to_owned(),
         body: None,
-        candidates: contradicted(store, Subject::Rule, text, None, None)?,
-    })
+        candidates: search.then(|| {
+            contradicted(store, Subject::Rule, text, None, None).map_err(|e| e.to_string())
+        }),
+    }
+}
+
+/// The note that the check of what `subject` contradicts did not run.
+fn contradictions_not_run(subject: Subject, why: &str) -> String {
+    format!(
+        "note: the check for what the {} diverges from or contradicts did not run: {why}\n",
+        subject.as_str()
+    )
 }
 
 /// What [`Contradictions::read`] made of a check.
@@ -2126,6 +2168,17 @@ pub struct Contradicted {
 }
 
 impl Contradictions {
+    /// What is close to it in words, for `nomd similar` with no judge, with
+    /// the note that there is none because `NOMD_KIND_JUDGE` has an unknown
+    /// value, or an empty one.
+    pub fn close(self) -> Result<(Candidates, String), String> {
+        let note = picked_from_env()
+            .err()
+            .map(|why| contradictions_not_run(self.subject, &why))
+            .unwrap_or_default();
+        Ok((self.candidates.unwrap_or(Ok(Candidates::default()))?, note))
+    }
+
     /// Asks the judge, if there is one and anything to ask about.
     pub fn read(self, judge: Option<&dyn SimilarJudge>) -> Contradicted {
         let Contradictions {
@@ -2135,13 +2188,15 @@ impl Contradictions {
             candidates,
         } = self;
         let body = body.as_deref();
-        let found = match judge {
-            None => Err(picked_from_env().err()),
-            Some(judge) if subject == Subject::Rule => {
+        let found = match (judge, candidates) {
+            (None, _) => Err(picked_from_env().err()),
+            (Some(_), None) => Err(Some("nothing was looked for to ask about".to_owned())),
+            (Some(_), Some(Err(why))) => Err(Some(why)),
+            (Some(judge), Some(Ok(candidates))) if subject == Subject::Rule => {
                 self::judge_with(&title, None, candidates, |c| judge.read_rule(&title, c))
                     .map_err(Some)
             }
-            Some(judge) => {
+            (Some(judge), Some(Ok(candidates))) => {
                 let new = New {
                     kind: Kind::Decision,
                     title: &title,
@@ -2164,13 +2219,7 @@ impl Contradicted {
     /// write left, title and body: another one than the check read (another
     /// write changed it meanwhile) was not checked.
     pub fn notes(&self, id: i64, now: (&str, Option<&str>), via: Via) -> String {
-        let not_run = |why: &str| {
-            format!(
-                "note: the check for what the {} diverges from or contradicts did not run: \
-                 {why}\n",
-                self.subject.as_str()
-            )
-        };
+        let not_run = |why: &str| contradictions_not_run(self.subject, why);
         match &self.found {
             Err(None) => String::new(),
             Err(Some(why)) => not_run(why),
@@ -3639,6 +3688,15 @@ mod tests {
         // the version the reading names (review of abed461).
         let skip = "Uploads skip the queue when it is full";
         let n = note(&mut s, skip);
+        // What the write refuses is refused before a judge is asked (#809).
+        let bad = nomd_core::ItemPatch {
+            priority: Some(9),
+            ..to_decision()
+        };
+        assert!(before_update(&mut s, n, &bad, true).is_err());
+        assert!(before_update(&mut s, n, &bad, false).is_ok());
+        assert!(before_update(&mut s, n, &to_decision(), true).is_ok());
+        assert_eq!(kind(&s, n), Kind::Note);
         let item = nomd_core::item_version(skip, None);
         let shown = format!(
             "The objective, version {version}:\n{objective}\n\nThe item as the update leaves it, \
