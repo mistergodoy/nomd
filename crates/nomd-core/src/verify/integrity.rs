@@ -1,0 +1,98 @@
+//! The database itself: what SQLite's own checks and the search index say.
+
+use crate::search::{StaleRows, search_body, search_text};
+use crate::{Result, Store};
+
+impl Store {
+    /// What SQLite's own check `pragma` found, if anything.
+    pub(super) fn integrity_message(&self, pragma: &str) -> Result<Option<String>> {
+        let problems: Vec<String> = self
+            .connection()
+            .prepare(&format!("PRAGMA {pragma}"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((problems != ["ok"]).then(|| {
+            format!(
+                "{pragma}: {}; restore a backup (nomd backup --list)",
+                problems.join("; ")
+            )
+        }))
+    }
+
+    pub(super) fn foreign_keys_message(&self) -> Result<Option<String>> {
+        let fk: i64 = self.connection().query_row(
+            "SELECT count(*) FROM pragma_foreign_key_check",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((fk > 0).then(|| format!("{fk} row(s) point to rows that do not exist")))
+    }
+
+    /// What is wrong with the search index, if anything.
+    pub(super) fn search_problem(&self) -> Result<Option<SearchProblem>> {
+        let mut broken = Vec::new();
+        for table in ["items_fts", "rules_fts"] {
+            let r = self.connection().execute(
+                &format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"),
+                [],
+            );
+            if r.is_err() {
+                broken.push(table);
+            }
+        }
+        let stale = self.stale_search_rows()?;
+        Ok((!broken.is_empty() || stale.len() > 0).then_some(SearchProblem { broken, stale }))
+    }
+
+    /// Rows whose `search_*` columns differ from what the current
+    /// normalization gives (an item's body with its resolution, #288).
+    fn stale_search_rows(&self) -> Result<StaleRows> {
+        let conn = self.connection();
+        let mut stale = StaleRows::default();
+        let mut stmt = conn
+            .prepare("SELECT title, body, resolution, search_title, search_body, id FROM items")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (title, body, resolution): (String, Option<String>, Option<String>) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            let (st, sb): (String, Option<String>) = (r.get(3)?, r.get(4)?);
+            if st != search_text(&title)
+                || sb != search_body(body.as_deref(), resolution.as_deref())
+            {
+                stale.items.push((r.get(5)?, title, body, resolution));
+            }
+        }
+        let mut stmt = conn.prepare("SELECT text, search_text, id FROM rules")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (text, st): (String, String) = (r.get(0)?, r.get(1)?);
+            if st != search_text(&text) {
+                stale.rules.push((r.get(2)?, text));
+            }
+        }
+        Ok(stale)
+    }
+}
+
+/// What [`Store::search_problem`] found.
+pub(crate) struct SearchProblem {
+    /// The indexes that do not match their tables.
+    pub(crate) broken: Vec<&'static str>,
+    pub(crate) stale: StaleRows,
+}
+
+impl SearchProblem {
+    pub(super) fn message(&self) -> String {
+        let mut what = Vec::new();
+        if !self.broken.is_empty() {
+            what.push(format!("{} out of sync", self.broken.join(" and ")));
+        }
+        if self.stale.len() > 0 {
+            what.push(format!(
+                "{} row(s) with outdated search columns",
+                self.stale.len()
+            ));
+        }
+        format!("{}; nomd reindex rebuilds it", what.join(", "))
+    }
+}
