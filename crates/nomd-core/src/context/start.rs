@@ -8,24 +8,25 @@
 //! project brief with the objective below it (#668, `Store::project_text`:
 //! one piece, which `Store::brief_given` tells as given), the
 //! `always` rules, the pending handoffs (newest first, each with its age),
-//! one line per other
-//! open session without a handoff, then one title line per item in
-//! progress, waiting on something outside (`blocked`) and to do. The first
-//! two say since when and how long (`since 2026-12-06, 2 days`, from the
-//! last status change); the to-do list ends with one line for the items
-//! waiting on another item, which the list leaves out (#120:
-//! `Store::waiting_on_items`). Dates cost a few tokens a line, so the
-//! to-do lines and the per-prompt items go without, except decisions and
-//! notes, which say when they were recorded. The to-do
-//! list brings at least `START_TODO_MIN` items (every P0/P1 one if there
-//! are more), most urgent first, then oldest (the order of `Store::todo`),
-//! under a heading that says how many of how many (#95); `nomd web` shows
-//! the same list on its Start tab (`Store::start_todo`, #98). A worktree
-//! with a focus (`Store::focus`, #167) lists only the items of its topics,
-//! names the focus in the heading and says how many it left out; rules,
-//! the brief and the handoffs have no topic and always come. The focus is
-//! chosen by whoever sets up the worktree, never inferred from a message
-//! (#75 still holds for the per-prompt injection).
+//! one line naming the automatic handoffs that had no room (#489), one line
+//! per other open session without a handoff, then one title line per rule
+//! that is not `always` (#170), per item in progress, awaiting review,
+//! waiting on the owner and waiting on something outside (`blocked`), and
+//! per item to do. The items in one of those four statuses say since when
+//! and how long (`since 2026-12-06, 2 days`, from the last status change);
+//! the to-do list ends with one line for the items waiting on another item,
+//! which the list leaves out (#120: `Store::waiting_on_items`). Dates cost a
+//! few tokens a line, so the to-do lines and the per-prompt items go
+//! without, except decisions and notes, which say when they were recorded.
+//! The to-do list brings at least `START_TODO_MIN` items (every P0/P1 one if
+//! there are more), most urgent first, then oldest (the order of
+//! `Store::todo`), under a heading that says how many of how many (#95);
+//! `nomd web` shows the same list on its Start tab (`Store::start_todo`,
+//! #98). A worktree with a focus (`Store::focus`, #167) lists only the items
+//! of its topics, names the focus in the heading and says how many it left
+//! out; rules, the brief and the handoffs have no topic and always come. The
+//! focus is chosen by whoever sets up the worktree, never inferred from a
+//! message (#75 still holds for the per-prompt injection).
 //!
 //! What was recorded is read whole (#172): the guide, the time, the brief,
 //! the `always` rules, the pending handoffs and the open sessions are
@@ -40,19 +41,20 @@
 //! held where someone chooses what to write, and what the start cannot fit
 //! under the harness's limit is left out whole and named (see below).
 //! Only the title lines, a listing and not a record, have a room of their
-//! own: what the budget has left, and at least `START_TITLES_MAX` percent
+//! own: what the budget has left, and at least `START_TITLES_MIN_PERCENT`
 //! of it. The closing lines say, per section, how many did not fit and
 //! where they are listed (#310): `list_rules` for the rules, `list_items`
-//! by status for the items in progress or waiting on something outside,
-//! `todo` for the to-do items; a line about several items (what waits on
-//! another, how many are outside the focus) is named, not counted as an
-//! item. Those items come
-//! as titles only (#92): the agent calls `show` for one it needs, and a
-//! message about one still brings its body. The title lines are recorded
-//! as `title_only` (see below). A resume in the same epoch (`Store::context_resume`)
-//! brings only the rules and handoffs not given yet, or changed since
-//! (a handoff rewritten after it was given, #309, but for a model's
-//! rewrite of a draft, #333): the conversation still has the rest.
+//! by status for the items in progress, awaiting review, waiting on the
+//! owner or on something outside, `todo` for the to-do items; a line about
+//! several items (what waits on another, how many are outside the focus) is
+//! named, not counted as an item. Those items come as titles only (#92): the
+//! agent calls `show` for one it needs, and a message about one still brings
+//! its body. The title lines are recorded as `title_only`
+//! ([`builder`](super::builder)). A resume in the same epoch
+//! (`Store::context_start_within` with `resume`) brings only the `always`
+//! rules and the handoffs not given yet, or changed since (a handoff
+//! rewritten after it was given, #309, but for a model's rewrite of a draft,
+//! #333): the conversation still has the rest.
 //! The MCP tool `todo` does not send again what this put in the
 //! conversation (`Store::brief_given`, `Store::handoff_given`), and sends
 //! what it did not, recorded as given: the brief, the handoffs and, when
@@ -102,7 +104,7 @@ use super::builder::{Builder, Target};
 use super::guide::GUIDE;
 use super::rules::push_rule;
 use super::signal::{ALWAYS_RULE, HANDOFF, Score, Signal};
-use super::titles::{START_TITLES_MAX, TitleLine, TitleSection, titles_cut_note};
+use super::titles::{START_TITLES_MIN_PERCENT, TitleLine, TitleSection, titles_cut_note};
 use super::{Context, Piece};
 use crate::draft::epoch_ms;
 use crate::model::Item;
@@ -127,8 +129,8 @@ const DUE_WINDOW_DAYS: i64 = 3;
 
 const RESUME_PREAMBLE: &str = "nomd: new in the project database since this conversation's start:";
 
-/// What the start of a session left out, whole, to stay under the limit of
-/// the harness's (#244, #649, `limit`), for its closing lines.
+/// What the start of a session left out, whole, to stay under the harness's
+/// limit (`limit`, #244, #649), for its closing lines.
 #[derive(Default)]
 struct LeftOut {
     limit: HookLimit,
@@ -279,8 +281,9 @@ impl Store {
             )?)
     }
 
-    /// Open items due within `days` days of today (local date) or overdue,
-    /// soonest first, each with its days from today (negative: overdue).
+    /// Items neither closed nor archived due within `days` days of today
+    /// (local date) or overdue, soonest first, each with its days from today
+    /// (negative: overdue).
     pub fn due_soon(&self, days: i64) -> Result<Vec<(Item, i64)>> {
         let mut stmt = self.connection().prepare(&format!(
             "SELECT {}, CAST(julianday(i.due) - julianday(date('now', 'localtime')) AS INTEGER)
@@ -392,10 +395,10 @@ impl Store {
         }
 
         // The title lines come after it all: they give way first. Their
-        // room is what the budget has left, and at least `START_TITLES_MAX`
+        // room is what the budget has left, and at least `START_TITLES_MIN_PERCENT`
         // percent of it (#98), under the harness's limit less the room the
         // closing lines take.
-        b.budget = budget.max(b.used + budget * START_TITLES_MAX / 100);
+        b.budget = budget.max(b.used + budget * START_TITLES_MIN_PERCENT / 100);
         b.len_max = len_max.saturating_sub(left.room(&all_cut));
         let cut = give_titles(&mut b, &titles);
 
@@ -428,7 +431,8 @@ impl Store {
         {
             left.lines.push("the markdown files to convert");
         }
-        // The objective comes below the brief, in the same piece (#668).
+        // The brief with the objective below it, one piece (#668):
+        // `Store::brief_given` tells by it whether `todo` has to bring it.
         if let Some(project) = self.project_text()? {
             b.section("project");
             left.brief = !b.push_text(&project, Piece::Project);
@@ -477,8 +481,9 @@ impl Store {
         if !crowded.is_empty() && !b.push_text(&crowded_out_line(&crowded), Piece::Note) {
             left.lines.push("the automatic handoffs with no room");
         }
-        // Sessions running in parallel (or dead before SessionEnd): one
-        // line each; their work is not handed over yet.
+        // Sessions running in parallel (or dead before SessionEnd): one line
+        // each, text and not a handoff given: their work is not handed over
+        // yet.
         b.section("other open sessions");
         for s in self.open_sessions()? {
             let d = self.draft(s.id)?;
@@ -490,11 +495,11 @@ impl Store {
     }
 }
 
-/// Work in progress, waiting and to do: one title line each (#92). The
-/// agent calls show for an item it needs; a message about one still brings
-/// its body. Recorded as `title_only`. Returns the closing lines on what did
-/// not fit, counted per section, as entries of its own kind, with where it
-/// is listed (#310).
+/// The rules that are not `always`, the work that is started or waits and
+/// what is to do: one title line each (#92, #170, #591). The agent calls show
+/// for an item it needs; a message about one still brings its body. Recorded
+/// as `title_only`. Returns the closing lines on what did not fit, counted per
+/// section, as entries of its own kind, with where it is listed (#310).
 fn give_titles(b: &mut Builder<'_>, titles: &[TitleSection]) -> Vec<String> {
     let mut cut = Vec::new();
     for section in titles {

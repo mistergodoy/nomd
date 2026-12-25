@@ -318,8 +318,9 @@ pub struct InjectedText {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Injection {
     pub id: i64,
-    /// `start`, `prompt`, `pulled` (the agent asked for it) or `stop`
-    /// (the Stop hook's request).
+    /// `start`, `prompt`, `pulled` (the agent asked for it), `stop` (the
+    /// Stop hook's request) or `compact` (the PreCompact hook's
+    /// instructions).
     pub origin: String,
     /// `item`, `rule`, `session` (a handoff) or `text`: a piece of the
     /// context about no entry, named by `piece`.

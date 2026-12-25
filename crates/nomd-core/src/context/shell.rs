@@ -1,10 +1,10 @@
 //! The commands a shell line runs, as Bash or PowerShell chains them, and the
 //! patterns of a rule's command trigger against them.
 
-/// The shell a command is written for (#458): Bash (Claude Code's Bash and
-/// Monitor tools) or PowerShell (its PowerShell tool). They escape, and
-/// quote text that is not a command, differently: `\` and here-documents
-/// (`<<EOF`) in Bash, `` ` `` and here-strings (`@'`…`'@`) in PowerShell.
+/// The shell a command is written for (#458), as its harness and its tool say
+/// (`Harness::command_shell`, in the `nomd` crate). They escape, and quote
+/// text that is not a command, differently: `\` and here-documents (`<<EOF`)
+/// in Bash, `` ` `` and here-strings (`@'`…`'@`) in PowerShell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
     Bash,

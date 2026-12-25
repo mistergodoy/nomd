@@ -1,6 +1,6 @@
 //! Context selection: what the hooks inject into the agent's conversation.
-//! `nomd context [--prompt TEXT]` prints what would be injected, without
-//! recording anything.
+//! `nomd context [--prompt TEXT | --claim ID]` prints what would be injected,
+//! without recording anything.
 //!
 //! Each part says how it works in its own documentation:
 //!
@@ -56,7 +56,8 @@ pub struct Context {
     pub tokens: usize,
     /// Entries injected in full (recorded in `injections`).
     pub injected: usize,
-    /// Entries that did not fit and went to the title index.
+    /// Entries that did not fit: those of the title index, and those only
+    /// counted in its "... and N more".
     pub indexed: usize,
     /// Entries sent to the relevance judge (`#12`, `R3`).
     pub judged: Vec<String>,
@@ -72,8 +73,8 @@ pub struct Context {
     /// The judge was not asked, having too little time left
     /// ([`RelevanceJudge::declines`]): the selection went as without one.
     pub judge_declined: Option<String>,
-    /// How long a message's judge took to answer, or to fail; `None` when
-    /// it was not asked (#503).
+    /// How long the judge took to answer, or to fail; `None` when it was
+    /// not asked (#503).
     pub judge_took: Option<std::time::Duration>,
 }
 
@@ -94,7 +95,7 @@ crate::model::str_enum!(
         Preamble => "preamble",
         /// A section's heading, or the index's.
         Heading => "heading",
-        /// A line of the index about no entry, or its "... and N more".
+        /// The index's last line, "... and N more".
         Index => "index",
         /// The current time, at the start.
         Now => "now",
@@ -103,14 +104,17 @@ crate::model::str_enum!(
         /// The markdown files archived for conversion still waiting, at
         /// the start (#133).
         Md => "md",
-        /// The project brief: the start's, or `todo`'s.
+        /// The project brief with the objective below it (#668): the
+        /// start's, or `todo`'s.
         Project => "project",
         /// A session running in parallel, at the start.
         OpenSession => "open session",
-        /// A summary line of the start's title lists: how many wait on
-        /// another item.
+        /// A summary line of the start's to-do list: how many items are
+        /// outside the focus (#167), or those waiting on another item
+        /// (#120).
         Waiting => "waiting",
-        /// The start's closing lines: what was left out and where it is.
+        /// The start's closing lines (what was left out and where it is),
+        /// and its line on the automatic handoffs with no room (#489).
         Note => "note",
         /// The start's `nomd verify` notes.
         Verify => "verify",

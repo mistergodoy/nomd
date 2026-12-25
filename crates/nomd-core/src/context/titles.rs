@@ -1,5 +1,5 @@
-//! The title lines of the start of a session: the items in progress, waiting
-//! and to do.
+//! The title lines of the start of a session: the rules that are not
+//! `always`, the work that is started or waits and what is to do.
 
 use rusqlite::params;
 
@@ -12,7 +12,7 @@ use crate::{ItemFilter, Result, Store, TodoView, render};
 const START_TODO_MIN: usize = 5;
 /// The title lines of the start of a session get at least this percent of
 /// its budget, past it if need be (#98).
-pub(super) const START_TITLES_MAX: usize = 25;
+pub(super) const START_TITLES_MIN_PERCENT: usize = 25;
 
 /// A title line of the start of a session.
 pub(super) enum TitleLine {
@@ -24,10 +24,10 @@ pub(super) enum TitleLine {
     Summary(String, &'static str),
 }
 
-/// A section of title lines of the start of a session, and where the
-/// entries that did not fit are listed (#310): `todo` lists only what can
-/// start now, not the rules nor the items in progress or waiting on
-/// something outside. Its closing line reads `- 3 {what}: {list}`.
+/// A section of title lines of the start of a session, and where the entries
+/// that did not fit are listed (#310): `list_rules` for the rules,
+/// `list_items` by status for the work that is started or waits, `todo` for
+/// the to-do items. Its closing line reads `- 3 {what}: {list}`.
 pub(super) struct TitleSection {
     pub(super) heading: String,
     lines: Vec<TitleLine>,
@@ -95,11 +95,12 @@ impl Store {
         Ok((view, total))
     }
 
-    /// The title sections of the start of a session, with their headings
-    /// and lines: the rules that are not `always`, then in progress and
-    /// waiting on something outside, each line with how long it has been
-    /// so (#119), then `start_todo`, then one line for the items waiting on
-    /// another item (#120).
+    /// The title sections of the start of a session, with their headings and
+    /// lines: the rules that are not `always` (#170); the items in progress,
+    /// awaiting review, waiting on the owner and waiting on something outside
+    /// (#591), each line with how long it has been so (#119); then
+    /// `start_todo`, one line on how many items the focus leaves out (#167)
+    /// and one on those waiting on another item (#120).
     pub(super) fn start_titles(&self) -> Result<Vec<TitleSection>> {
         let by_status = |status: Status| -> Result<Vec<TitleLine>> {
             self.list_items(&ItemFilter {

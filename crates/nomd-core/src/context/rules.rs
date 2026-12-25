@@ -1,8 +1,8 @@
 //! The rules a message or a shell command brings.
 //!
 //! Rules per prompt: `always` rules not yet given, path-scoped rules whose
-//! glob matches a path in the prompt (8) or in the diff (4), and
-//! `global`/`project` rules found by the search under the same criterion.
+//! glob matches a path in the prompt (8) or in the diff (4), and any rule,
+//! whatever its scope, found by the search under the same criterion.
 //! For rules, the diff includes the files of the commits not pushed yet
 //! (`git::unpushed_files`, #170): the work a rule is about does not end at
 //! the commit. The start lists every rule that is not `always` in one line
@@ -23,13 +23,14 @@
 //! quoted text, a comment or a here-document. So a pattern with one of
 //! these separators (`curl * | sh`) or a keyword in front never matches,
 //! and `create_rule` and `set_rule_triggers` refuse it
-//! (`command_pattern_problem`, #332). That hook runs
-//! before every shell command, so outside Claude Code (where it also says
-//! whose each nomd in the command is, #688) it is installed only when a
-//! rule has a command trigger. It finds the database without git, and costs a process
-//! and a read of the rules (measured on Windows in December 2026, release
-//! build, the real database: 24 ms median, 26 ms p90, against 16 ms for
-//! the bare process; each git call would add about 40 ms).
+//! (`command_pattern_problem`, #332). That hook runs before every shell
+//! command, so outside Claude Code (where it also says whose each nomd in
+//! the command is, #688) it is installed only when a rule has a command
+//! trigger. It finds the database from the `.git` entries (with git only
+//! when they lead to none, or git's environment sets the repository), and
+//! costs a process and a read of the rules (measured on Windows in December
+//! 2026, release build, the real database: 24 ms median, 26 ms p90, against
+//! 16 ms for the bare process; each git call would add about 40 ms).
 
 use std::path::Path;
 
@@ -44,7 +45,9 @@ use super::signal::{ALWAYS_RULE, Score, Scores, Signal, TRIGGER};
 use crate::model::{Rule, RuleTrigger};
 use crate::{Result, Store, render};
 
-/// Characters of a rule that is not `always` in the start's index (#170).
+/// Characters of a rule's text where it is only named
+/// ([`rule_index_line`]): the start's list (#170) and the index of what did
+/// not fit (#251).
 const RULE_INDEX_CHARS: usize = 100;
 
 /// Opens the rules a command brings (#202).

@@ -1,21 +1,20 @@
 //! The decisions and notes that claiming an item, or showing it, brings
-//! (`Store::context_claim`, `CLAIM_BUDGET`).
+//! (`Store::context_related`), within `RELATED_BUDGET`.
 //!
 //! The MCP tool `claim` answers with the decisions and notes the work on
 //! the item needs (#97), one title line each, under a heading, after its
 //! confirmation. Candidates: linked either way (`CITED`, never judged),
-//! sharing a file reference (`CLAIM_SAME_FILE`) or a topic
-//! (`CLAIM_SAME_TOPIC` each), and the full-text match of the item's title
-//! and start of body, among decisions and notes only, neither discarded nor
-//! archived, as for a prompt.
-//! Those reaching `THRESHOLD` and not given to the session in this epoch
-//! (in full or as a title) go, but the linked ones, to the relevance judge
-//! as "Work on #N: title. body"; what it does not keep stays out, and if it
-//! fails the mechanical ranking stands. At most `CLAIM_MAX` lines. They
-//! are recorded as pulled title lines (`via` `MCP claim`): in the session's
-//! history, neither hit nor noise. A claim that brings none says so, and
-//! that line is recorded too (piece `claim`), so the history tells an
-//! empty claim from one never made.
+//! sharing a file reference (`SAME_FILE`) or a topic (`SAME_TOPIC` each),
+//! and the full-text match of the item's title and start of body, among
+//! decisions and notes only, neither discarded nor archived, as for a
+//! prompt. Those reaching `THRESHOLD` and not given to the session in this
+//! epoch (in full or as a title) go, but the linked ones, to the relevance
+//! judge as "Work on #N (kind): title. start of the body"; what it does not
+//! keep stays out, and if it fails the mechanical ranking stands. At most
+//! `RELATED_MAX` lines. They are recorded as pulled title lines (`via`
+//! `MCP claim`): in the session's history, neither hit nor noise. A claim
+//! that brings none says so, and that line is recorded too (piece `claim`),
+//! so the history tells an empty claim from one never made.
 //!
 //! What a claim is for (#46, #214): it keeps one session on a piece of
 //! work, atomically, so parallel sessions do not take the same task; the
@@ -30,9 +29,10 @@
 //! debt in a context epoch (`Store::show_brings_related`) brings the same
 //! list after the item (`via` `MCP show`), unless this conversation holds
 //! the claim; and `set_status in_progress` on an item no one holds claims
-//! it and brings the list (`via` `MCP set_status`). The same candidates
-//! and deduplication apply (`Store::context_related`): whatever the claim
-//! or an earlier show already listed is not listed again.
+//! it and brings the list (`via` `MCP set_status`). `start`, of work or of a
+//! review, brings it as well (`via` `MCP start`). The same candidates and
+//! deduplication apply (`Store::context_related`): whatever the claim or an
+//! earlier show already listed is not listed again.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -46,13 +46,13 @@ use super::signal::{CITED, THRESHOLD};
 use crate::model::{Item, Kind};
 use crate::{Result, Store, render};
 
-/// Claiming an item (#97): a decision or note sharing a file reference, or
-/// one topic, with it (a link counts `CITED`, text as for a prompt).
-const CLAIM_SAME_FILE: f64 = 4.0;
-const CLAIM_SAME_TOPIC: f64 = 0.75;
-/// Title lines a claim brings, at most, and their budget.
-const CLAIM_MAX: usize = 8;
-const CLAIM_BUDGET: usize = 600;
+/// A decision or note sharing a file reference, or one topic, with the item
+/// (#97; a link counts `CITED`, text as for a prompt).
+const SAME_FILE: f64 = 4.0;
+const SAME_TOPIC: f64 = 0.75;
+/// Title lines that come related to an item, at most, and their budget.
+const RELATED_MAX: usize = 8;
+const RELATED_BUDGET: usize = 600;
 
 /// The decisions and notes that may be related to an item, and what the
 /// judge is asked about them: [`Store::context_related`] in steps, for a
@@ -172,12 +172,12 @@ impl Store {
             "SELECT o.item_id FROM refs r
                JOIN refs o ON o.kind = 'file' AND o.value = r.value AND o.item_id <> r.item_id
               WHERE r.item_id = ?1 AND r.kind = 'file'",
-            CLAIM_SAME_FILE,
+            SAME_FILE,
         )?;
         add(
             "SELECT o.item_id FROM tags t JOIN tags o ON o.name = t.name AND o.item_id <> t.item_id
               WHERE t.item_id = ?1",
-            CLAIM_SAME_TOPIC,
+            SAME_TOPIC,
         )?;
         let text = format!("{} {}", about.title, about.text);
         for (other, points) in text_items(conn, &text, Some(id))? {
@@ -245,14 +245,14 @@ impl Store {
             stays
         });
 
-        let mut b = Builder::new(self, counter, "pulled", CLAIM_BUDGET, mark, "")?;
+        let mut b = Builder::new(self, counter, "pulled", RELATED_BUDGET, mark, "")?;
         b.via = Some(via.to_owned());
         b.section(format!(
             "decisions and notes related to #{id} (titles only: call show for details)"
         ));
         let mut listed = 0;
         for other in ranked {
-            if listed == CLAIM_MAX {
+            if listed == RELATED_MAX {
                 break;
             }
             let i = self.get_item(other)?;

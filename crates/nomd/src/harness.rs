@@ -199,8 +199,8 @@ impl Harness {
     /// triggers (#202); before any other tool it records the call
     /// (`hook::record_call`). One exact name each, as the PreToolUse input
     /// names the tool; a tool missing on a platform never matches. The
-    /// command is read as Bash writes it, but for Claude Code's PowerShell
-    /// (`hook::command_rules`, #458).
+    /// command is read as the shell that runs it writes it
+    /// ([`Harness::command_shell`], #458).
     pub fn shell_tools(self) -> &'static [&'static str] {
         match self {
             // PowerShell is the main shell on Windows, Bash the other one

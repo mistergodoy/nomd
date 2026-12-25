@@ -87,11 +87,13 @@ str_enum!(
         Blocker => "blocker",
         /// Parent of a relevant item.
         Parent => "parent",
-        /// At start: `always` rule.
+        /// `always` rule: at the start, or with a message when the
+        /// conversation was not given it.
         AlwaysRule => "always_rule",
-        /// At start: last handoff.
+        /// At start: pending handoff.
         Handoff => "handoff",
-        /// At start: item in progress.
+        /// At start, before #92: item in progress. Only in entries recorded
+        /// then; it is a title line since, with no signal.
         InProgress => "in_progress",
         /// A rule's trigger (#202): its words in the owner's message, or its
         /// pattern in the command the agent is about to run.
@@ -106,6 +108,7 @@ str_enum!(
 );
 
 impl Signal {
+    /// `None` for a name of another version of nomd.
     pub fn parse(s: &str) -> Option<Signal> {
         s.parse().ok()
     }

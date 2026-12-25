@@ -196,7 +196,8 @@ pub struct Call {
     pub tokens: Option<i64>,
     pub commits: Option<String>,
     /// For a message: what the relevance judge did. `None` for any other
-    /// call, a message given no context, and one from before v43.
+    /// call, a message no context was built for (one the harness wrote by
+    /// itself, or whose hook failed before) and one from before v43.
     pub judge: Option<JudgeRun>,
     /// The subagent that made it; `None` for the main conversation.
     pub agent: Option<String>,
@@ -271,8 +272,9 @@ pub(crate) fn judge_run(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Op
 }
 
 impl Store {
-    /// The time and the last event now: taken when a call starts, before
-    /// its work, and given to [`Store::log_call`] when it is over.
+    /// The time, the last event and the last injection now: taken when a call
+    /// starts, before its work, and given to [`Store::log_call`] when it is
+    /// over.
     pub fn call_mark(&self) -> Result<CallMark> {
         Ok(self.connection().query_row(
             &format!(

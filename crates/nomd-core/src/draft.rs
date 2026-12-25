@@ -1000,10 +1000,10 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Those of [`Store::handoffs_without_room`] that ended after the oldest
-    /// handoff still pending, oldest first: the pending ones took the room.
-    /// With these closed or taken over it is of the past, and there is none
-    /// (#489).
+    /// Those of [`Store::handoffs_without_room`] whose session opened after
+    /// that of the oldest handoff still pending, oldest first: the pending
+    /// ones took the room. With these closed or taken over it is of the past,
+    /// and there is none (#489).
     pub fn handoffs_crowded_out(&self) -> Result<Vec<i64>> {
         let Some(oldest) = self.pending_handoffs()?.last().map(|s| s.id) else {
             return Ok(Vec::new());

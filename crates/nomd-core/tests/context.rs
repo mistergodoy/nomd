@@ -239,7 +239,7 @@ fn a_long_handoff_does_not_push_out_the_to_do_titles() {
     assert!(t.contains("## todo (titles of all 1)"), "{t}");
     assert!(t.contains("Small thing to do"), "{t}");
 
-    // Past `START_TITLES_MAX`: the cut is said.
+    // Past `START_TITLES_MIN_PERCENT`: the cut is said.
     for n in 0..30 {
         with_priority(&mut s, &format!("Urgent with a rather long title {n}"), 1);
     }

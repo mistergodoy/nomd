@@ -22,9 +22,10 @@
 //! session or outside any: a change this session made itself (an update,
 //! a claim, a tag) is already in its conversation. What the agent pulled
 //! with `show` counts as seen. An item the session itself created in the
-//! current epoch, or a rule it created or switched on or off there, with
-//! no change from another session since, is not injected into it; a later
-//! compaction (`sessions.context_reset_at`) brings it back.
+//! current epoch, or a rule it wrote there (created, edited, switched on or
+//! off, or its triggers set), with no change from another session since, is
+//! not injected into it; a later compaction (`sessions.context_reset_at`)
+//! brings it back.
 //!
 //! "Since" goes by event id, not by time: times have one-second
 //! resolution, and a change in the same second as a delivery could not be
@@ -132,13 +133,13 @@ impl Conversation<'_> {
         Ok(given || self.wrote(target)?)
     }
 
-    /// An item it created in this epoch, or a rule it created or switched on
-    /// or off there (a rule changes no other way), changed since only by it
-    /// (an item's tags and references count, as in [`Conversation::has`],
-    /// #430): the agent wrote it, so it is in the conversation already
-    /// (#87). A compaction after the write puts it back in play: a write
-    /// after the reset's last event, or, for a reset recorded before that
-    /// column, strictly after its time (timestamps have 1 s resolution).
+    /// An item it created in this epoch, or a rule it wrote there (created,
+    /// edited, switched on or off, or its triggers set), changed since only by
+    /// it (an item's tags and references count, as in [`Conversation::has`],
+    /// #430): the agent wrote it, so it is in the conversation already (#87).
+    /// A compaction after the write puts it back in play: a write after the
+    /// reset's last event, or, for a reset recorded before that column,
+    /// strictly after its time (timestamps have 1 s resolution).
     fn wrote(&self, target: Target) -> Result<bool> {
         let (kind, id) = target.parts();
         Ok(self.conn.query_row(
@@ -318,8 +319,8 @@ impl Store {
     /// when the history or the full item is asked for, without a session,
     /// when this conversation has not got it since its last compaction or
     /// `/clear`, or when it may be another conversation's
-    /// ([`Store::set_whole_items`], #720). Otherwise it still has it, so only what changed since
-    /// ([`render::changes`]), or one line that nothing did.
+    /// ([`Store::set_whole_items`], #720). Otherwise it still has it, so only
+    /// what changed since ([`render::changes`]), or one line that nothing did.
     pub fn show_text(&self, id: i64, history: render::History, full: bool) -> Result<String> {
         let d = self.show(id)?;
         if full || self.whole_items || history != render::History::Hidden {

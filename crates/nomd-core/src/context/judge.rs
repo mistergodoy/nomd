@@ -5,15 +5,15 @@
 //! Words are a weak signal: a one-word message like "continuar" matches
 //! every item that says "continua", and two common words of the project
 //! match half the database. Entries brought only by a text match or a
-//! changed file (`weak`), that would enter and the session was not given
-//! yet, go to a judge with the message and the newest handoff (up to
+//! changed file (`Score::weak`), that would enter and the session was not
+//! given yet, go to a judge with the message and the newest handoff (up to
 //! `JUDGE_MAX` items and as many rules, strongest first). The message is
 //! masked first ([`crate::secrets::mask`], #389), whoever calls: a key in
 //! it goes to the judge as `[secret: <kind>]`, and the selection is made
 //! from the masked text, as the message hook, which masks before it
-//! records, makes it. When it answers,
-//! every weak entry it did not keep stays out, those past the cap included;
-//! blockers and parents then come only for what is left. An item it left
+//! records, makes it. When it answers, every weak entry it did not keep
+//! stays out, those past the cap included; blockers and parents then come
+//! only for what is left. An item it left
 //! out that is the blocker or parent of one that stays comes back by that
 //! signal alone, recorded without the match the judge refused, and is not
 //! listed as left out (`Context::dropped`, #303). A weak entry the session
@@ -27,7 +27,10 @@
 //! to decide on go in with the `judge_failed` signal: the metrics tell
 //! them from entries no judge was asked about (#291). The binary picks the
 //! judge (`relevance.rs` in the `nomd` crate), and the message hook tells
-//! the conversation once that it failed ([`Piece::JudgeFailed`](super::Piece::JudgeFailed)).
+//! the conversation once that it failed
+//! ([`Piece::JudgeFailed`](super::Piece::JudgeFailed)).
+//!
+//! What comes related to an item goes to it the same way ([`related`](super::related)).
 
 use std::time::{Duration, Instant};
 
@@ -86,8 +89,9 @@ pub(super) fn rule_key(id: i64) -> String {
     format!("R{id}")
 }
 
-/// What the judge reads: the user's message, the newest handoff (what the
-/// conversation is probably continuing) and the candidates.
+/// What the judge reads: the user's message (or, for what is related to an
+/// item, the work on it: `Work on #12 (task): ..`), the newest handoff (what
+/// the conversation is probably continuing) and the candidates.
 #[derive(Debug, Clone, Copy)]
 pub struct RelevanceAsk<'a> {
     pub message: &'a str,
@@ -95,8 +99,9 @@ pub struct RelevanceAsk<'a> {
     pub candidates: &'a [Candidate],
 }
 
-/// Decides which candidates the agent needs for a message. The core only
-/// defines the contract; the binary answers it with a language model.
+/// Decides which candidates the agent needs, for a message or for the work on
+/// an item. The core only defines the contract; the binary answers it with a
+/// language model.
 pub trait RelevanceJudge {
     /// The keys of the candidates to keep. An error keeps them all.
     fn relevant(&self, ask: &RelevanceAsk<'_>) -> std::result::Result<Vec<String>, String>;
@@ -104,7 +109,7 @@ pub trait RelevanceJudge {
     /// Why the judge will not answer now, asked right before it would be
     /// (#700): the hook it runs in has too little of its time left. The
     /// selection then goes as without a judge, unfiltered, and
-    /// [`Context::judge_declined`](super::Context::judge_declined) says why. `None` by default: it answers.
+    /// [`Context::judge_declined`] says why. `None` by default: it answers.
     fn declines(&self) -> Option<String> {
         None
     }

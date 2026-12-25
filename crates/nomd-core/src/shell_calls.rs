@@ -12,9 +12,10 @@
 //! shell command has no id to look it up by.
 //!
 //! So the hook before each shell command (PreToolUse, always installed in
-//! Claude Code, #688; in Codex, when a rule has a command trigger, #202), which Claude Code tells the subagent
-//! that makes the call (`agent_id`), records each command of the line
-//! whose program is nomd ([`Store::record_shell_call`]): a row of
+//! Claude Code, #688; in the other harnesses that have it, once a rule has a
+//! command trigger, #202), which Claude Code tells the subagent that makes
+//! the call (`agent_id`), records each command of the line whose program is
+//! nomd ([`Store::record_shell_call`]): a row of
 //! `shell_calls` with its words, written again as the shell that reads it
 //! quotes them, for the main conversation too. A word that holds a secret
 //! (a token in `--body`) is not kept: `$x` goes in its place, a value that

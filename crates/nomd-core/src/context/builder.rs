@@ -33,11 +33,13 @@
 //! rule or handoff names it; any other piece (the guide, a heading, the
 //! brief, an open session, a note) is `target_type = 'text'`, named by
 //! `injections.piece` (every name in [`Piece`]). Text said outside a
-//! context (the start's `nomd verify` notes, the Stop hook's request, the
-//! MCP server's instructions) goes in through `Store::record_text`. Such pieces count as tokens in
-//! `nomd stats`, never as hit or noise, and never as given. A title line (the start's item lists, an index line) is recorded
-//! with `title_only`: it does not count as given, so it neither blocks a
-//! later full injection nor counts as hit or noise (`metrics.rs`).
+//! context (the hooks' notes, notices and requests, the guide a subagent
+//! gets, the MCP server's instructions and hints, what `todo` brings) goes
+//! in through `Store::record_text`. Such pieces count as tokens in `nomd
+//! stats`, never as hit or noise, and never as given. A title line (the
+//! start's item lists, an index line) is recorded with `title_only`: it does
+//! not count as given, so it neither blocks a later full injection nor
+//! counts as hit or noise (`metrics.rs`).
 
 use rusqlite::{Connection, params};
 
@@ -76,8 +78,8 @@ pub(super) struct Builder<'a> {
     origin: &'static str,
     /// What brings this context ([`Store::set_context_via`]).
     pub(super) via: Option<String>,
-    /// The start of the message, for a prompt: its secrets masked
-    /// ([`message_start`]).
+    /// The start of the message, or of the command (`$ ..`), that brings
+    /// this context: its secrets masked ([`message_start`]).
     pub(super) message: Option<String>,
     /// Whom it is for; without a session nothing is recorded, nor known as
     /// given.
@@ -487,11 +489,11 @@ impl Store {
     }
 
     /// Records text that reaches the conversation outside a context built
-    /// here: the start's `nomd verify` notes, the Stop hook's request, the
-    /// MCP server's instructions, the PreCompact hook's (#103). `origin` is
-    /// `start`, `prompt`, `pulled`, `stop` or `compact`; `piece` says what it is; `via` what brought it
-    /// (else the one set by [`Store::set_context_via`]). No-op without a
-    /// session.
+    /// here (#103), as one [`Piece`]: the hooks' notes, notices and requests,
+    /// the guide a subagent gets, the MCP server's instructions and hints,
+    /// what `todo` brings. `origin` is `start`, `prompt`, `pulled`, `stop` or
+    /// `compact`; `via` is what brought it (else the one set by
+    /// [`Store::set_context_via`]). No-op without a session.
     ///
     /// A write around the Store's: it asks `Store::check_atomic` before it
     /// reads the epoch and the last event it records the text with (review
