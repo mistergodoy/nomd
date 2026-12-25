@@ -1,0 +1,677 @@
+//! Text as HTML: item bodies from their Markdown, and other texts as they are,
+//! with `#N` as links.
+
+use std::fmt::Write as _;
+
+use nomd_core::images;
+use nomd_core::markdown::{Fenced, Fences};
+
+use super::layout::esc;
+
+/// Free text (bodies, summaries, rules): escaped, with `#N` linking to
+/// the item. Line breaks are kept by the stylesheet.
+pub(super) fn text(s: &str) -> String {
+    let escaped = esc(s);
+    let mut out = String::with_capacity(escaped.len());
+    let mut rest = escaped.as_str();
+    let mut prev: Option<char> = None;
+    while let Some(pos) = rest.find('#') {
+        let (before, after) = rest.split_at(pos);
+        out.push_str(before);
+        prev = before.chars().last().or(prev);
+        let digits: String = after[1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        // `&#39;` is an escaped quote, and `a#1` is not a reference.
+        let standalone = prev.is_none_or(|c| !(c.is_alphanumeric() || c == '&'));
+        if !digits.is_empty() && standalone {
+            let _ = write!(out, "<a href=\"/item/{digits}\">#{digits}</a>");
+            rest = &after[1 + digits.len()..];
+            prev = digits.chars().last();
+        } else {
+            out.push('#');
+            rest = &after[1..];
+            prev = Some('#');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Text already escaped by [`text`], with each pair of backticks turned
+/// into `<code>`. An unpaired backtick stays as it is.
+pub(super) fn inline_code(html: &str) -> String {
+    let parts: Vec<&str> = html.split('`').collect();
+    let mut out = String::with_capacity(html.len());
+    for (i, part) in parts.iter().enumerate() {
+        let closed = i + 1 < parts.len();
+        match (i % 2, closed) {
+            (1, true) => {
+                let _ = write!(out, "<code>{part}</code>");
+            }
+            (1, false) => {
+                out.push('`');
+                out.push_str(part);
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
+/// Item bodies as HTML: the Markdown agents and people already write in
+/// them, a small subset, everything escaped. Paragraphs keep their line
+/// breaks; `- `, `* ` and `1. ` lists (an indented line continues the
+/// item); code fences of backticks or tildes, as CommonMark reads them
+/// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a
+/// heading; GitHub-style tables ([`table_start`]); and [`inline`] inside.
+/// Anything else is plain text.
+pub(super) fn markdown(src: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let fenced: Vec<Fenced> = {
+        let mut fences = Fences::default();
+        lines.iter().map(|l| fences.read(l).fenced).collect()
+    };
+    let mut out = String::new();
+    let mut para: Vec<&str> = Vec::new();
+    let flush = |para: &mut Vec<&str>, out: &mut String| {
+        if !para.is_empty() {
+            let _ = write!(out, "<p>{}</p>", inline_lines(&para.join("\n")));
+            para.clear();
+        }
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if fenced[i] == Fenced::Open {
+            flush(&mut para, &mut out);
+            let mut code = Vec::new();
+            i += 1;
+            while i < lines.len() && fenced[i] == Fenced::Inside {
+                code.push(lines[i]);
+                i += 1;
+            }
+            // Past the closing fence, if there is one.
+            i += 1;
+            let _ = write!(out, "<pre><code>{}</code></pre>", esc(&code.join("\n")));
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut para, &mut out);
+            i += 1;
+            continue;
+        }
+        if let Some(aligns) = lines.get(i + 1).and_then(|next| table_start(line, next)) {
+            flush(&mut para, &mut out);
+            let mut rows = vec![table_cells(line)];
+            i += 2;
+            while i < lines.len() && !lines[i].trim().is_empty() && lines[i].contains('|') {
+                rows.push(table_cells(lines[i]));
+                i += 1;
+            }
+            out.push_str(&table_html(&rows, &aligns));
+            continue;
+        }
+        if let Some(h) = heading(line) {
+            flush(&mut para, &mut out);
+            let _ = write!(out, "<h4>{}</h4>", inline(h));
+            i += 1;
+            continue;
+        }
+        if let Some((ordered, first)) = list_item(line) {
+            flush(&mut para, &mut out);
+            let mut entries = vec![first.to_owned()];
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                match list_item(next) {
+                    Some((o, text)) if o == ordered => entries.push(text.to_owned()),
+                    Some(_) => break,
+                    None if next.starts_with([' ', '\t']) && !next.trim().is_empty() => {
+                        let last = entries.last_mut().expect("one entry at least");
+                        last.push('\n');
+                        last.push_str(next.trim());
+                    }
+                    None => break,
+                }
+                i += 1;
+            }
+            let tag = if ordered { "ol" } else { "ul" };
+            let _ = write!(out, "<{tag}>");
+            for e in entries {
+                let _ = write!(out, "<li>{}</li>", inline_lines(&e));
+            }
+            let _ = write!(out, "</{tag}>");
+            continue;
+        }
+        para.push(line);
+        i += 1;
+    }
+    flush(&mut para, &mut out);
+    out
+}
+
+/// Column alignment of a table, from its delimiter row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A GitHub-style table starts with a header line holding a `|` and, right
+/// under it, a delimiter row with as many cells (`---`, `:--`, `--:`,
+/// `:-:`): the alignment of each column. Without that row, lines with `|`
+/// are plain text.
+fn table_start(header: &str, delimiter: &str) -> Option<Vec<Align>> {
+    if !header.contains('|') || !delimiter.contains('-') {
+        return None;
+    }
+    let aligns = table_cells(delimiter)
+        .iter()
+        .map(|c| {
+            let dashes = c.trim_start_matches(':').trim_end_matches(':');
+            if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+                return None;
+            }
+            Some(match (c.starts_with(':'), c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (aligns.len() == table_cells(header).len()).then_some(aligns)
+}
+
+/// The cells of a table line: split on `|` outside backticks (`\|` is a
+/// literal bar), outer bars optional, each cell trimmed.
+fn table_cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = match line.strip_suffix('|') {
+        Some(l) if !l.ends_with('\\') => l,
+        _ => line,
+    };
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut in_code = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '`' => {
+                in_code = !in_code;
+                cell.push(c);
+            }
+            '|' if !in_code => cells.push(std::mem::take(&mut cell).trim().to_owned()),
+            _ => cell.push(c),
+        }
+    }
+    cells.push(cell.trim().to_owned());
+    cells
+}
+
+/// The table: the first row as the header, every row cut or padded to the
+/// header's width, cells through [`inline`].
+fn table_html(rows: &[Vec<String>], aligns: &[Align]) -> String {
+    let mut out = String::from("<div class=\"md-table\"><table><thead><tr>");
+    let cell = |out: &mut String, tag: &str, text: &str, align: Align| {
+        let class = match align {
+            Align::Left => "",
+            Align::Center => " class=\"al-c\"",
+            Align::Right => " class=\"al-r\"",
+        };
+        let _ = write!(out, "<{tag}{class}>{}</{tag}>", inline(text));
+    };
+    for (j, &a) in aligns.iter().enumerate() {
+        cell(&mut out, "th", &rows[0][j], a);
+    }
+    out.push_str("</tr></thead><tbody>");
+    for row in &rows[1..] {
+        out.push_str("<tr>");
+        for (j, &a) in aligns.iter().enumerate() {
+            cell(&mut out, "td", row.get(j).map_or("", String::as_str), a);
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table></div>");
+    out
+}
+
+/// A heading line's text: `#` to `###` and a space (`#12` is a reference).
+pub(super) fn heading(line: &str) -> Option<&str> {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    let rest = line[hashes..].strip_prefix(' ')?;
+    ((1..=3).contains(&hashes) && !rest.trim().is_empty()).then(|| rest.trim())
+}
+
+/// A list line at the margin: whether it is numbered, and its text.
+fn list_item(line: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        return Some((false, rest));
+    }
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let rest = line[digits..].strip_prefix(". ")?;
+    (digits > 0).then_some((true, rest))
+}
+
+fn inline_lines(text: &str) -> String {
+    text.split('\n')
+        .map(inline)
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// One line of a body: escaped, with `` `code` ``, `**bold**`,
+/// `[text](https://…)`, `![alt](name)` for an image attached to an item
+/// (`nomd attach`), and `#N` linking to the item. A link goes only to
+/// http(s) and an image only to `/files/`; anything else stays as text.
+fn inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut prev: Option<char> = None;
+    let mut scan = LineScan::default();
+    while let Some(c) = rest.chars().next() {
+        let at = s.len() - rest.len();
+        if c == '`'
+            && let Some(end) = rest[1..].find('`')
+            && end > 0
+        {
+            let _ = write!(out, "<code>{}</code>", esc(&rest[1..1 + end]));
+            rest = &rest[end + 2..];
+            prev = Some('`');
+            continue;
+        }
+        if c == '!'
+            && let Some(image) = link_parts(s, at + 1, &mut scan)
+        {
+            // Not an attached image (an outside address, a path): text.
+            if images::is_stored_name(image.target) {
+                let _ = write!(
+                    out,
+                    "<img src=\"/files/{}\" alt=\"{}\">",
+                    esc(image.target),
+                    esc(image.label)
+                );
+            } else {
+                out.push_str(&esc(&rest[..1 + image.len]));
+            }
+            rest = &rest[1 + image.len..];
+            prev = Some(')');
+            continue;
+        }
+        if c == '['
+            && let Some(link) = link_parts(s, at, &mut scan)
+            && (link.target.starts_with("https://") || link.target.starts_with("http://"))
+            && !link.spaced
+        {
+            let _ = write!(
+                out,
+                "<a href=\"{}\" rel=\"noreferrer noopener\">{}</a>",
+                esc(link.target),
+                inline(link.label)
+            );
+            rest = &rest[link.len..];
+            prev = Some(')');
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            let _ = write!(out, "<strong>{}</strong>", inline(&after[..end]));
+            rest = &after[end + 2..];
+            prev = Some('*');
+            continue;
+        }
+        if c == '#' && prev.is_none_or(|p| !p.is_alphanumeric()) {
+            let digits: String = rest[1..].chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() {
+                let _ = write!(out, "<a href=\"/item/{digits}\">#{digits}</a>");
+                rest = &rest[1 + digits.len()..];
+                prev = Some('0');
+                continue;
+            }
+        }
+        out.push_str(&esc(&rest[..c.len_utf8()]));
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// A `[label](target)` of a line, as [`link_parts`] reads it.
+struct LinkParts<'a> {
+    /// Between the brackets: a link's text, an image's alt.
+    label: &'a str,
+    /// Between the parentheses: an address, an attached image's name.
+    target: &'a str,
+    /// Whether the target holds whitespace: a link to it stays text.
+    spaced: bool,
+    /// The bytes taken, from the `[` to the `)`.
+    len: usize,
+}
+
+/// `[label](target)` at byte `at` of the line `s`. A label holds no
+/// bracket, so it ends at the first one after the `[`, which must open
+/// `](`: a line of `[` without `](` (minified JSON) is read once, not to its
+/// end at each `[` (#412). The target ends at the next `)`, and whether it
+/// holds whitespace comes from the next whitespace, both remembered in
+/// `scan` between the links of the line.
+fn link_parts<'a>(s: &'a str, at: usize, scan: &mut LineScan) -> Option<LinkParts<'a>> {
+    let s2 = s[at..].strip_prefix('[')?;
+    let close = s2.find(['[', ']'])?;
+    if !s2[close..].starts_with("](") {
+        return None;
+    }
+    let label = &s2[..close];
+    let from = at + 1 + close + 2;
+    let end = scan.paren.find(s, from)?;
+    let target = &s[from..end];
+    if label.is_empty() || target.is_empty() {
+        return None;
+    }
+    // The target holds whitespace when the first one after `](` comes
+    // before its `)`: read from the cache, not the whole target at each
+    // `[` (a line of `[a](http://x` ending in ` )`, #412).
+    let spaced = scan.space.find(s, from).is_some_and(|w| w < end);
+    Some(LinkParts {
+        label,
+        target,
+        spaced,
+        len: end + 1 - at,
+    })
+}
+
+/// The searches [`link_parts`] makes along one line. The targets of a
+/// line are looked for in order, so each search answers until the match it
+/// found is passed and the line is read a bounded number of times, not to
+/// its end at each `](` (#412).
+struct LineScan {
+    /// The next `)`: where a target ends.
+    paren: NextMatch,
+    /// The next whitespace: a target holding one is no link.
+    space: NextMatch,
+}
+
+impl Default for LineScan {
+    fn default() -> Self {
+        Self {
+            paren: NextMatch::new(|t| t.find(')')),
+            space: NextMatch::new(|t| t.find(char::is_whitespace)),
+        }
+    }
+}
+
+/// The next match of one search in a line from a byte on. It keeps the
+/// last search, which still answers for any later byte up to the match it
+/// found (or for any byte, when it found none).
+struct NextMatch {
+    /// The search: the byte of the first match in the text given.
+    search: fn(&str) -> Option<usize>,
+    /// Where the last search started and the match it found, if any.
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl NextMatch {
+    fn new(search: fn(&str) -> Option<usize>) -> Self {
+        Self { search, last: None }
+    }
+
+    /// The byte of the first match in `s` at or after `from`.
+    fn find(&mut self, s: &str, from: usize) -> Option<usize> {
+        if let Some((start, found)) = self.last
+            && start <= from
+            && found.is_none_or(|f| f >= from)
+        {
+            return found;
+        }
+        let found = (self.search)(&s[from..]).map(|i| from + i);
+        self.last = Some((from, found));
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn markdown_subset() {
+        let html = markdown(
+            "Intro line\nsecond line\n\n- one `a<b`\n- two **bold**\n  continued\n\n\
+             1. first\n2. see #12\n\n## Why\n\n```\nlet x = \"<y>\";\n```\nend",
+        );
+        assert_eq!(
+            html,
+            "<p>Intro line<br>second line</p>\
+             <ul><li>one <code>a&lt;b</code></li><li>two <strong>bold</strong><br>continued</li></ul>\
+             <ol><li>first</li><li>see <a href=\"/item/12\">#12</a></li></ol>\
+             <h4>Why</h4>\
+             <pre><code>let x = &quot;&lt;y&gt;&quot;;</code></pre>\
+             <p>end</p>"
+        );
+    }
+
+    /// #353: a fence of tildes, or one longer than a fence inside it,
+    /// holds its example whole.
+    #[test]
+    fn markdown_fences_of_tildes_and_longer_runs() {
+        assert_eq!(
+            markdown("~~~md\n# not a heading\n- [ ] x\n~~~\nend"),
+            "<pre><code># not a heading\n- [ ] x</code></pre><p>end</p>"
+        );
+        assert_eq!(
+            markdown("````\n```\nx\n````\n## After"),
+            "<pre><code>```\nx</code></pre><h4>After</h4>"
+        );
+    }
+
+    #[test]
+    fn markdown_tables() {
+        // The table of #106: empty first header cell, aligned columns.
+        let html = markdown(
+            "Resultado\n\n| | Jev | Haiku |\n|---|:--:|--:|\n| needed | 3 of 3 | 3 of 3 |\n\
+             | `a|b` and a\\|b | **29** |\nafter",
+        );
+        assert_eq!(
+            html,
+            "<p>Resultado</p>\
+             <div class=\"md-table\"><table><thead><tr><th></th><th class=\"al-c\">Jev</th>\
+             <th class=\"al-r\">Haiku</th></tr></thead><tbody>\
+             <tr><td>needed</td><td class=\"al-c\">3 of 3</td><td class=\"al-r\">3 of 3</td></tr>\
+             <tr><td><code>a|b</code> and a|b</td><td class=\"al-c\"><strong>29</strong></td>\
+             <td class=\"al-r\"></td></tr>\
+             </tbody></table></div><p>after</p>",
+            "a short row is padded; a bar in code or escaped is text; a line without | ends it"
+        );
+        // Without outer bars, too.
+        assert!(markdown("a | b\n--- | ---\n1 | 2").starts_with("<div class=\"md-table\">"));
+        // No delimiter row, or one with another width: plain text.
+        assert_eq!(markdown("a | b\nc | d"), "<p>a | b<br>c | d</p>");
+        assert_eq!(markdown("a | b\n---"), "<p>a | b<br>---</p>");
+        assert!(markdown("<b> | x\n-|-").contains("<th>&lt;b&gt;</th>"));
+    }
+
+    #[test]
+    fn markdown_links_and_images_stay_safe() {
+        assert_eq!(
+            inline("[site](https://example.com/a?b=1&c=2)"),
+            "<a href=\"https://example.com/a?b=1&amp;c=2\" rel=\"noreferrer noopener\">site</a>"
+        );
+        // Only http(s) links; anything else stays text.
+        assert_eq!(
+            inline("[x](javascript:alert(1))"),
+            "[x](javascript:alert(1))"
+        );
+        assert_eq!(
+            inline("![tela](00ff00ff00ff00ff-tela.png)"),
+            "<img src=\"/files/00ff00ff00ff00ff-tela.png\" alt=\"tela\">"
+        );
+        // An image only from files/: a path or an outside address is text.
+        assert_eq!(inline("![x](../state.db)"), "![x](../state.db)");
+        assert_eq!(
+            inline("![x](https://evil.example/a.png)"),
+            "![x](https://evil.example/a.png)"
+        );
+        // A label holds no bracket; a target may (#412 kept both).
+        assert_eq!(
+            inline("[[a](https://x) [b]](https://y) [c](https://z/[d])"),
+            "[<a href=\"https://x\" rel=\"noreferrer noopener\">a</a> [b]](https://y) \
+             <a href=\"https://z/[d]\" rel=\"noreferrer noopener\">c</a>"
+        );
+        // A target runs to the next `)`: here the first one has a space.
+        assert_eq!(
+            inline("[a](x [b](https://y)"),
+            "[a](x <a href=\"https://y\" rel=\"noreferrer noopener\">b</a>"
+        );
+        assert_eq!(
+            inline("[a](https://x [b](https://y)"),
+            "[a](https://x <a href=\"https://y\" rel=\"noreferrer noopener\">b</a>"
+        );
+        // Whitespace in a target, of any kind and anywhere before its `)`,
+        // leaves the link as text; after the `)` it does not count. The
+        // second link reuses the space the first one found after its `)`.
+        assert_eq!(inline("[a](https://x y)"), "[a](https://x y)");
+        assert_eq!(inline("[a](https://x )"), "[a](https://x )");
+        assert_eq!(inline("[a](https://x\ty)"), "[a](https://x\ty)");
+        assert_eq!(inline("[a](https://x\u{a0}y)"), "[a](https://x\u{a0}y)");
+        assert_eq!(
+            inline("[a](https://x)[b](https://y) [c](https://z w) [d](https://v)"),
+            "<a href=\"https://x\" rel=\"noreferrer noopener\">a</a>\
+             <a href=\"https://y\" rel=\"noreferrer noopener\">b</a> \
+             [c](https://z w) <a href=\"https://v\" rel=\"noreferrer noopener\">d</a>"
+        );
+        // An image's target is not refused for whitespace: it is text whole.
+        assert_eq!(
+            inline("![x](a b) #1"),
+            "![x](a b) <a href=\"/item/1\">#1</a>"
+        );
+        assert_eq!(inline("<script>"), "&lt;script&gt;");
+        assert_eq!(inline("a#1 and #2"), "a#1 and <a href=\"/item/2\">#2</a>");
+        assert_eq!(inline("**"), "**");
+        assert_eq!(inline("# not a heading"), "# not a heading");
+        assert_eq!(heading("#12 is a reference"), None);
+        assert_eq!(heading("### Title"), Some("Title"));
+    }
+
+    /// #412 (review): a quote in a link's target or an image's alt cannot
+    /// close the attribute it goes in (`href`, `alt`) and open another, of
+    /// either kind; `<`, `>` and `&` are escaped there too. An image's
+    /// target with a quote is no attached image: the whole of it is text.
+    #[test]
+    fn markdown_link_and_image_attributes_escape_quotes() {
+        const LINK: &str = "\" rel=\"noreferrer noopener\">";
+        // Double quote in href.
+        assert_eq!(
+            inline("[a](https://x/\"onmouseover=\"y)"),
+            format!("<a href=\"https://x/&quot;onmouseover=&quot;y{LINK}a</a>")
+        );
+        // Single quote in href.
+        assert_eq!(
+            inline("[a](https://x/'onmouseover='y)"),
+            format!("<a href=\"https://x/&#39;onmouseover=&#39;y{LINK}a</a>")
+        );
+        // `<`, `>` and `&` in href.
+        assert_eq!(
+            inline("[a](https://x/<b>&c)"),
+            format!("<a href=\"https://x/&lt;b&gt;&amp;c{LINK}a</a>")
+        );
+        // Quotes in a link's text: escaped as text, not attribute.
+        assert_eq!(
+            inline("[\"a' b](https://x)"),
+            format!("<a href=\"https://x{LINK}&quot;a&#39; b</a>")
+        );
+        const IMG: &str = "<img src=\"/files/00ff00ff00ff00ff-tela.png\" alt=\"";
+        // Double quote in alt.
+        assert_eq!(
+            inline("![a\"onerror=\"alert(1)](00ff00ff00ff00ff-tela.png)"),
+            format!("{IMG}a&quot;onerror=&quot;alert(1)\">")
+        );
+        // Single quote in alt.
+        assert_eq!(
+            inline("![a'onerror='alert(1)](00ff00ff00ff00ff-tela.png)"),
+            format!("{IMG}a&#39;onerror=&#39;alert(1)\">")
+        );
+        // `<`, `>` and `&` in alt.
+        assert_eq!(
+            inline("![<b>&c](00ff00ff00ff00ff-tela.png)"),
+            format!("{IMG}&lt;b&gt;&amp;c\">")
+        );
+        // A quote in an image's target: not an attached image, text whole.
+        assert_eq!(
+            inline("![x](00ff\"onerror=\"y.png)"),
+            "![x](00ff&quot;onerror=&quot;y.png)"
+        );
+        assert_eq!(
+            inline("![x](00ff'onerror='y.png)"),
+            "![x](00ff&#39;onerror=&#39;y.png)"
+        );
+        // The same through the body's Markdown, as the item page draws it.
+        assert_eq!(
+            markdown("[a](https://x/\"y) ![b'c](00ff00ff00ff00ff-tela.png)"),
+            format!("<p><a href=\"https://x/&quot;y{LINK}a</a> {IMG}b&#39;c\"></p>")
+        );
+    }
+
+    /// #412: a line of 1 MiB with a `[` at every few bytes and no `](`
+    /// (minified JSON), a `](` at every few and no `)`, or `[a](http://x`
+    /// repeated up to one ` )` (every target sharing that `)` and that
+    /// space), was read to its end at each one: minutes for the item page,
+    /// and, then, every other tab waiting. Now each line is read a bounded
+    /// number of times. Timed against itself, not a clock (#743: 5 s were
+    /// passed on a busy machine): a line at once against eight of an eighth
+    /// of it, half before and half after, which take as long when the time
+    /// is linear and an eighth as long when it is quadratic; a round over
+    /// the limit is measured again, the fastest of each side kept.
+    #[test]
+    fn long_lines_of_brackets_render_in_linear_time() {
+        for (unit, end) in [
+            ("[1,2],", ""),
+            ("[](", ""),
+            ("![a](x ", ""),
+            ("[a](http://x", " )"),
+            ("![a](x", " )"),
+        ] {
+            let run = |size: usize| {
+                let line = unit.repeat(size / unit.len()) + end;
+                let start = Instant::now();
+                let html = markdown(&line);
+                let took = start.elapsed();
+                assert_eq!(html, format!("<p>{line}</p>"), "{unit}");
+                took
+            };
+            let size = 1 << 18;
+            let (mut shorts, mut long) = (Duration::MAX, Duration::MAX);
+            let linear = (0..6).any(|_| {
+                let four = || (0..4).map(|_| run(size / 8)).sum::<Duration>();
+                let before = four();
+                long = long.min(run(size));
+                shorts = shorts.min(before + four());
+                long.as_secs_f64() < 1.75 * shorts.as_secs_f64()
+            });
+            assert!(linear, "{unit}: {long:?}, against {shorts:?} in eight");
+        }
+    }
+
+    #[test]
+    fn inline_code_pairs_backticks() {
+        assert_eq!(inline_code("a `b` c"), "a <code>b</code> c");
+        assert_eq!(inline_code("`x` and `y"), "<code>x</code> and `y");
+        assert_eq!(inline_code("none"), "none");
+    }
+
+    #[test]
+    fn text_links_item_references_only() {
+        assert_eq!(text("see #12."), "see <a href=\"/item/12\">#12</a>.");
+        assert_eq!(text("it's a#1 #x"), "it&#39;s a#1 #x");
+        assert_eq!(text("<b>"), "&lt;b&gt;");
+    }
+}

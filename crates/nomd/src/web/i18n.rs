@@ -723,8 +723,15 @@ mod tests {
 
     #[test]
     fn every_text_of_the_page_has_portuguese() {
-        let mut all = keys(include_str!("../web.rs"));
-        all.extend(keys(include_str!("docs.rs")));
+        // Every file of the page, this one apart.
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut all = keys(&std::fs::read_to_string(format!("{src}/web.rs")).unwrap());
+        for entry in std::fs::read_dir(format!("{src}/web")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() && path.file_name().unwrap() != "i18n.rs" {
+                all.extend(keys(&std::fs::read_to_string(path).unwrap()));
+            }
+        }
         assert!(all.len() > 150, "{}", all.len());
         // Texts that reach `t` from a list, not as a literal.
         for k in [

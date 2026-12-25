@@ -23,7 +23,10 @@ use nomd_core::Store;
 use serde_json::Value;
 
 use super::i18n::{self, Lang};
-use super::{Query, Res, esc, inline_code, layout, t, tf};
+use super::layout::{esc, layout};
+use super::markdown::inline_code;
+use super::query::Query;
+use super::{Res, t, tf};
 use crate::usage::{self, Entry};
 
 pub(super) fn docs(store: &Store, q: &Query) -> Res {

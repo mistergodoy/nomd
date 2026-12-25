@@ -1,0 +1,325 @@
+use super::*;
+use nomd_core::{Actor, Choice, ItemPatch, Kept, NewItem, OwnerAnswer};
+
+use crate::web::form::post;
+use crate::web::tests::{browser_form, form_db, form_headers, get, store};
+
+#[test]
+fn item_page_shows_body_tags_and_history() {
+    let s = store();
+    let p = get(&s, "/item/1");
+    assert_eq!(p.status, 200);
+    assert!(p.body.contains("Write the &lt;parser&gt;"), "title escaped");
+    assert!(!p.body.contains("<parser>"));
+    assert!(p.body.contains("Needs <a href=\"/item/2\">#2</a> first."));
+    assert!(p.body.contains("href=\"/items?tag=parser\""));
+    assert!(p.body.contains("item create"));
+    assert_eq!(get(&s, "/item/99").status, 404);
+    assert_eq!(get(&s, "/nowhere").status, 404);
+}
+
+/// The resolution's heading says how the item stands (#405): done,
+/// reopened since, or discarded after it was done or submitted, which
+/// is not reopened.
+#[test]
+fn the_resolution_heading_follows_the_status() {
+    let mut s = store();
+    let holder = s.actor().holder();
+    let kept = Kept::Nothing("nothing to keep".into());
+    let finished = |s: &mut Store, title: &str| {
+        let id = s.create_item(NewItem::new(Kind::Task, title)).unwrap();
+        s.start_item(Some(id), &holder).unwrap();
+        s.finish_item(id, Some("Fixed in abc123"), Some(&kept))
+            .unwrap();
+        id
+    };
+    let done = finished(&mut s, "Done one");
+    let reopened = finished(&mut s, "Reopened one");
+    s.set_status(reopened, Status::Open, None).unwrap();
+    let discarded = finished(&mut s, "Discarded one");
+    s.set_status(discarded, Status::Discarded, None).unwrap();
+    let heading = |s: &Store, target: &str| {
+        let p = get(s, target);
+        assert!(p.body.contains("Fixed in abc123"), "{target}");
+        p.body
+            .split("<h2>")
+            .filter_map(|h| h.split_once("</h2>"))
+            .map(|(h, _)| h.to_owned())
+            .find(|h| {
+                h.contains("ended")
+                    || h.contains("done")
+                    || h.contains("feito")
+                    || h.contains("approved")
+                    || h.contains("aprovado")
+            })
+            .unwrap()
+    };
+    assert_eq!(heading(&s, &format!("/item/{done}")), "How it ended");
+    assert_eq!(
+        heading(&s, &format!("/item/{reopened}")),
+        "How it ended (before it was reopened)"
+    );
+    assert_eq!(
+        heading(&s, &format!("/item/{discarded}")),
+        "What was done (before it was discarded)"
+    );
+    assert_eq!(
+        heading(&s, &format!("/pt/item/{discarded}")),
+        "O que foi feito (antes de ser descartado)"
+    );
+    // Submitted for review and discarded: not reopened either.
+    let submitted = s
+        .create_item(NewItem::new(Kind::Task, "Submitted one"))
+        .unwrap();
+    s.start_item(Some(submitted), &holder).unwrap();
+    s.submit_review(submitted, Some("Fixed in abc123"), Some(&kept))
+        .unwrap();
+    s.set_status(submitted, Status::Discarded, None).unwrap();
+    assert_eq!(
+        heading(&s, &format!("/item/{submitted}")),
+        "What was done (before it was discarded)"
+    );
+    // Returned from review: never ended, nor reopened (#619).
+    let returned = s
+        .create_item(NewItem::new(Kind::Task, "Returned one"))
+        .unwrap();
+    s.start_item(Some(returned), &holder).unwrap();
+    s.submit_review(returned, Some("Fixed in abc123"), Some(&kept))
+        .unwrap();
+    s.set_status(returned, Status::Open, Some("no test"))
+        .unwrap();
+    assert_eq!(
+        heading(&s, &format!("/item/{returned}")),
+        "Submitted for review (not approved)"
+    );
+    assert_eq!(
+        heading(&s, &format!("/pt/item/{returned}")),
+        "Enviado para revisão (não aprovado)"
+    );
+}
+
+/// A linked item reads `#N Kind: title` (#543), in the links and as
+/// the parent, the kind translated in Portuguese.
+#[test]
+fn linked_items_say_their_kind() {
+    let mut s = store();
+    s.link(2, LinkKind::Related, 1).unwrap();
+    let debt = s
+        .create_item(NewItem::new(Kind::Debt, "Old reader"))
+        .unwrap();
+    s.link(debt, LinkKind::Blocks, 1).unwrap();
+    let mut child = NewItem::new(Kind::Bug, "Crash on an empty file");
+    child.parent_id = Some(1);
+    let child = s.create_item(child).unwrap();
+
+    let p = get(&s, "/item/1");
+    assert!(
+        p.body.contains(
+            "<li>related to <a href=\"/item/2\">#2 Decision: Use SQLite for state</a> \
+             <span class=\"badge st-open\">open</span> <form method=\"post\" \
+             action=\"/item/1\" class=\"inline\">"
+        ),
+        "{}",
+        p.body
+    );
+    assert!(p.body.contains(&format!(
+        "<li>blocked by <a href=\"/item/{debt}\">#{debt} Debt: Old reader</a>"
+    )));
+    // The other side, and the parent.
+    assert!(
+        get(&s, "/item/2")
+            .body
+            .contains("<li>related to <a href=\"/item/1\">#1 Task: Write the &lt;parser&gt;</a>")
+    );
+    let p = get(&s, &format!("/item/{child}"));
+    assert!(p.body.contains(
+        "<dt>Parent</dt><dd><a href=\"/item/1\">#1 Task: Write the &lt;parser&gt;</a></dd>"
+    ));
+
+    let p = get(&s, "/pt/item/1");
+    assert!(
+        p.body.contains("#2 Decisão: Use SQLite for state</a>"),
+        "{}",
+        p.body
+    );
+    assert!(p.body.contains(&format!("#{debt} Dívida: Old reader</a>")));
+    assert!(
+        get(&s, &format!("/pt/item/{child}"))
+            .body
+            .contains("#1 Tarefa: Write the &lt;parser&gt;</a>")
+    );
+}
+
+/// An item's page adds and removes its links (#667), in either
+/// language.
+#[test]
+fn an_items_page_links_and_unlinks() {
+    let (_dir, path) = form_db(&["Build on it", "Pick a storage"]);
+    let read = Store::open_read_only(&path).unwrap();
+    let send = |target: &str, body: &str| {
+        post(
+            &format!("POST {target} HTTP/1.1"),
+            &form_headers(),
+            body,
+            7700,
+            || Ok(&read),
+            || Store::open(&path, Actor::default()),
+        )
+    };
+    let p = get(&read, "/pt/item/1").body;
+    assert!(p.contains("<summary>Adicionar um link</summary>"), "{p}");
+    assert!(p.contains("action=\"/pt/item/1\""), "{p}");
+    let body = browser_form(&p, "link", 0, &[("rel", "blocked_by"), ("other", "#2")]);
+    let r = send("/pt/item/1", &body);
+    assert_eq!(
+        r.location.as_deref(),
+        Some("/pt/item/1?done=link#links"),
+        "{}",
+        r.body
+    );
+    let links = read.show(1).unwrap().links;
+    assert_eq!(
+        (
+            links.len(),
+            links[0].kind,
+            links[0].outgoing,
+            links[0].other_id
+        ),
+        (1, LinkKind::Blocks, false, 2)
+    );
+    // Again: the store's refusal, on the page.
+    let r = send("/pt/item/1", &body);
+    assert_eq!(r.status, 400);
+    assert!(r.body.contains("Não foi alterado:"), "{}", r.body);
+
+    let p = get(&read, "/item/1").body;
+    let r = send("/item/1", &browser_form(&p, "unlink", 0, &[]));
+    assert_eq!(
+        r.location.as_deref(),
+        Some("/item/1?done=unlink#links"),
+        "{}",
+        r.body
+    );
+    assert!(read.show(1).unwrap().links.is_empty());
+    // A link of other items is not this page's to remove.
+    let other = browser_form(&p, "unlink", 0, &[("src", "5"), ("dst", "6")]);
+    assert_eq!(send("/item/1", &other).status, 400);
+}
+
+/// A form of an item's page is checked against the item as the write
+/// finds it, in its transaction (#667): the status it saw, said or
+/// refused; only a move the page offers from the status the item is
+/// in, never the go-ahead on what the owner told to wait (`/owner`'s);
+/// the claim of exactly the holder it saw, not a subagent of the same
+/// session that took it since; and Reviewed from the due date it saw.
+#[test]
+fn an_items_page_writes_only_over_what_it_saw() {
+    let (_dir, path) = form_db(&["Publish", "Held", "Every week"]);
+    let mut w = Store::open(&path, Actor::default()).unwrap();
+    w.start_item(Some(1), "cli").unwrap();
+    w.ask_owner(
+        1,
+        "Publish now?",
+        &[
+            Choice::new("publish", None),
+            Choice::new("wait", Some("until you release it".into())).waiting(),
+        ],
+    )
+    .unwrap();
+    w.answer_owner(1, &OwnerAnswer::Choice(1, None), "web", false)
+        .unwrap();
+    w.start_item(Some(2), "session-9").unwrap();
+    w.update_item(
+        3,
+        ItemPatch {
+            due: Some(Some("2026-01-05".into())),
+            every: Some(Some(7)),
+            ..ItemPatch::default()
+        },
+    )
+    .unwrap();
+    let read = Store::open_read_only(&path).unwrap();
+    let send = |id: i64, body: &str| {
+        post(
+            &format!("POST /item/{id} HTTP/1.1"),
+            &form_headers(),
+            body,
+            7700,
+            || Ok(&read),
+            || Store::open(&path, Actor::default()),
+        )
+    };
+    let page = |id: i64| get(&read, &format!("/item/{id}")).body;
+
+    // Told to wait by the owner: released on `/owner` only, its own
+    // page offering the discard alone; a forged unblock is refused.
+    let p = page(1);
+    assert!(!p.contains(">Unblock</button>"), "{p}");
+    assert!(p.contains(">Discard</button>"), "{p}");
+    for to in ["open", "in_progress", "blocked"] {
+        let forged = browser_form(&p, "status", 0, &[("status", to), ("reason", "the vendor")]);
+        let r = send(1, &forged);
+        assert_eq!(r.status, 400, "{to}: {}", r.body);
+        assert!(
+            r.body.contains("release it on Waiting on you"),
+            "{}",
+            r.body
+        );
+    }
+    let i = read.get_item(1).unwrap();
+    assert!(i.waits_for_owner_release(), "{i:?}");
+
+    // A status form that does not say what it saw is refused.
+    let p = page(2);
+    let r = send(2, &browser_form(&p, "status", 0, &[("from", "")]));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("does not say what status"), "{}", r.body);
+    assert_eq!(read.get_item(2).unwrap().status, Status::InProgress);
+
+    // The claim passed from session-9 to one of its subagents since
+    // the page was made: the page's release is refused, and one that
+    // names no holder too.
+    w.release(2, None).unwrap();
+    w.claim(2, "session-9/agent-1").unwrap();
+    let r = send(2, &browser_form(&p, "release", 0, &[]));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body
+            .contains("claimed by session-9/agent-1 now, not session-9"),
+        "{}",
+        r.body
+    );
+    let r = send(2, &browser_form(&p, "release", 0, &[("holder", "")]));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(
+        read.get_item(2).unwrap().claimed_by.as_deref(),
+        Some("session-9/agent-1")
+    );
+    // From the page as it is now: let go.
+    let r = send(2, &browser_form(&page(2), "release", 0, &[]));
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(read.get_item(2).unwrap().claimed_by, None);
+
+    // Reviewed on a page made before an agent reviewed it: refused,
+    // naming the due date, which stays the agent's; sent again from the
+    // page that says so, it moves on from there.
+    let p = page(3);
+    assert!(p.contains("name=\"reviewed\""), "{p}");
+    let agents = w.reviewed(3).unwrap();
+    let r = send(3, &browser_form(&p, "edit", 0, &[("reviewed", "1")]));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.body
+            .contains("someone changed the due of #3 since this page was loaded"),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        read.get_item(3).unwrap().due.as_deref(),
+        Some(agents.as_str())
+    );
+    let r = send(3, &browser_form(&r.body, "edit", 0, &[]));
+    assert_eq!(r.status, 303, "{}", r.body);
+    let due = read.get_item(3).unwrap().due.unwrap();
+    assert!(due > agents, "{due} after {agents}");
+}
