@@ -19,6 +19,7 @@ mod codex;
 mod commands;
 mod config_file;
 mod eval;
+mod exclude;
 mod harness;
 mod hook;
 mod init;

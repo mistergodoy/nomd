@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use crate::config_file;
+use crate::exclude::say_excluded;
 use crate::output::outln;
 
 /// The plugin, as written with no command trigger ([`plugin`]).
@@ -139,7 +140,7 @@ impl Setup {
     }
 
     /// Writes the plugin, when it is not there as this nomd writes it, and
-    /// leaves it out of git (`codex::exclude`), alone: the rest of
+    /// leaves it out of git (`exclude.rs`), alone: the rest of
     /// `.opencode/` is the project's. `shell`: also the hook before
     /// every shell command.
     pub fn install(self, shell: bool) -> Result<()> {
@@ -154,7 +155,7 @@ impl Setup {
                 path.display()
             );
         }
-        crate::codex::say_excluded(&self.root, DIR)?;
+        say_excluded(&self.root, DIR)?;
         outln!(
             "It takes OpenCode 2 (written for 2.6.7) and `nomd` in its PATH. Start a new session \
              in OpenCode; one that was already open gets nomd at its next message."

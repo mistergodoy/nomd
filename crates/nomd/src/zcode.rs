@@ -20,7 +20,7 @@
 //!   `features` and `memory` (`projectConfigFileSchema`), so only the user
 //!   turns it off, and `init` says where (#788).
 //! - `.zcode/config.json` in the repository's `info/exclude`
-//!   (`codex::exclude`): only the file, since a project may version its
+//!   (`exclude.rs`): only the file, since a project may version its
 //!   own `.zcode/` commands and skills.
 //!
 //! The file is merged as Codex's are: what is there is kept, a hook of
@@ -45,6 +45,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::config_file::{self, JsonFile, Server};
+use crate::exclude::{exclude, say_excluded};
 use crate::harness::{self, Harness};
 use crate::hook::{Event, PROGRAM, TIMEOUT};
 use crate::output::outln;
@@ -361,7 +362,7 @@ impl Setup {
                 agents.display()
             );
         }
-        crate::codex::say_excluded(&root, CONFIG)?;
+        say_excluded(&root, CONFIG)?;
         outln!("{TRUST}");
         Ok(())
     }
@@ -442,7 +443,7 @@ pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
         .as_array_mut()
         .with_context(|| format!("its hooks.events.{} is not an array", event.name()))?
         .push(json!({"matcher": names(event).join("|"), "hooks": [handler(event)]}));
-    crate::codex::exclude(root, CONFIG)?;
+    exclude(root, CONFIG)?;
     config.write(true)?;
     Ok(config.path)
 }

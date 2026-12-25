@@ -7,7 +7,7 @@
 //!   false`). Not in the plugin: Kimi Code starts a plugin's servers in the
 //!   plugin's own folder, where nomd would find no project, and names their
 //!   tools after the plugin (`mcp__plugin-nomd_nomd__todo`). The file goes
-//!   in the repository's `info/exclude` (`codex::exclude`), alone: a
+//!   in the repository's `info/exclude` (`exclude.rs`), alone: a
 //!   project may version the rest of `.kimi-code/` (`AGENTS.md`, skills).
 //! - A plugin with nomd's hooks, in nomd's folder of the user
 //!   ([`plugin_dir`]). Kimi Code has no hooks of a project: only the user's
@@ -44,6 +44,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
 use crate::config_file::{self, JsonFile, Server};
+use crate::exclude::say_excluded;
 use crate::harness::{self, Harness};
 use crate::hook::{Event, PROGRAM, TIMEOUT};
 use crate::output::outln;
@@ -147,7 +148,7 @@ impl Setup {
         let server = merge(&mut mcp.value)?;
         mcp.write(server == Server::Added)?;
         config_file::say_server(Harness::Kimi, server, &mcp.path);
-        crate::codex::say_excluded(&root, MCP_FILE)?;
+        say_excluded(&root, MCP_FILE)?;
 
         let manifest = manifest();
         config_file::write_json(&plugin.join(MANIFEST), &manifest)?;
