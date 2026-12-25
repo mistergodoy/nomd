@@ -298,7 +298,7 @@ fn call_args(args: &rmcp::model::JsonObject) -> String {
         match v {
             serde_json::Value::String(s) => {
                 if s.chars().count() > ARG_CHARS {
-                    *s = nomd_core::draft::cut(s, ARG_CHARS);
+                    *s = nomd_core::text::cut(s, ARG_CHARS);
                 }
             }
             serde_json::Value::Array(a) => a.iter_mut().for_each(shorten),

@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod session_log;
 pub mod shell_calls;
 mod store;
+pub mod text;
 pub mod topics;
 pub mod verify;
 

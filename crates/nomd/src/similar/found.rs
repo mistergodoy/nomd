@@ -2,6 +2,7 @@
 //! may bear on, what it diverges from or contradicts.
 
 use nomd_core::render::{is_line_break, one_line};
+use nomd_core::text::{cut, cut_chars};
 use nomd_core::{AskOwner, Item, NewItem, Rule, Store};
 
 use super::Subject;
@@ -380,13 +381,7 @@ impl Found {
 
 /// The start of a rule's text on one line, for a note.
 pub fn rule_start(text: &str) -> String {
-    const MAX: usize = 120;
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = line.chars().take(MAX).collect();
-    if out.len() < line.len() {
-        out.push('…');
-    }
-    out
+    cut(text, 120)
 }
 
 /// The note on the items a text of `id` cites as `#N` with no link
@@ -454,11 +449,7 @@ pub fn recorded(i: &Item, p: f64, via: Via) -> String {
 }
 
 pub(super) fn start(text: &str) -> String {
-    let mut out: String = text.chars().take(BODY_CHARS).collect();
-    if out.len() < text.len() {
-        out.push('…');
-    }
-    out
+    cut_chars(text, BODY_CHARS)
 }
 
 #[cfg(test)]

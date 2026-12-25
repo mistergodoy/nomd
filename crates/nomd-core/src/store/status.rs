@@ -13,7 +13,7 @@ use super::review::{
 use super::{NOW, Store, Writer, flag};
 use crate::model::{Choice, Kind, LinkKind, PriorityBy, ReturnedPriority, Status};
 use crate::search::search_body;
-use crate::{Error, Result, secrets};
+use crate::{Error, Result, secrets, text};
 
 /// What closing a piece of work leaves to remember (#236), for
 /// [`Store::finish_item`].
@@ -320,18 +320,12 @@ pub(crate) fn waiting_reason(conn: &Connection, id: i64) -> Result<Option<String
     if blockers.is_empty() && children.is_empty() {
         return Ok(None);
     }
-    let list = |v: &[i64]| {
-        v.iter()
-            .map(|i| format!("#{i}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let mut parts = Vec::new();
     if !blockers.is_empty() {
-        parts.push(format!("it waits on {}", list(&blockers)));
+        parts.push(format!("it waits on {}", text::ids("#", &blockers)));
     }
     if !children.is_empty() {
-        parts.push(format!("open work under it: {}", list(&children)));
+        parts.push(format!("open work under it: {}", text::ids("#", &children)));
     }
     Ok(Some(parts.join("; ")))
 }
@@ -817,8 +811,7 @@ pub(super) fn kept_resolution(
             if ids.is_empty() {
                 return Err(Error::invalid(KEPT_NEEDED));
             }
-            let list: Vec<String> = ids.iter().map(|n| format!("#{n}")).collect();
-            Ok((format!("{summary}\n\nNotes: {}", list.join(", ")), ids))
+            Ok((format!("{summary}\n\nNotes: {}", text::ids("#", &ids)), ids))
         }
     }
 }

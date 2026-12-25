@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use nomd_core::text::flat;
 use nomd_core::topics::{TopicJudge, Verdict};
 use serde_json::Value;
 
@@ -149,20 +150,16 @@ impl TopicJudge for Claude {
 fn claude_prompt(existing: &[(String, String)], name: &str, description: &str) -> String {
     let pool: String = existing
         .iter()
-        .map(|(n, d)| format!("- {n}: {}\n", one_line(d)))
+        .map(|(n, d)| format!("- {n}: {}\n", flat(d)))
         .collect();
     fill(
         PROMPT,
         &[
             ("pool", pool.trim_end()),
             ("name", name),
-            ("desc", &one_line(description)),
+            ("desc", &flat(description)),
         ],
     )
-}
-
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `template` with each `{key}` of `values` in place of its value, in one

@@ -38,8 +38,8 @@ use rusqlite::OptionalExtension;
 
 use super::Context;
 use super::signal::{Scores, Signal};
-use crate::draft::cut;
 use crate::model::{Item, Rule};
+use crate::text::cut;
 use crate::{Result, Store};
 
 /// At most this many items, and this many rules, go to the judge.

@@ -402,7 +402,7 @@ impl<'a> Builder<'a> {
 /// across the cut loses its shape (and ends in `…`), the detector no longer
 /// sees it, and its start was kept as it came.
 pub(super) fn message_start(text: &str) -> String {
-    crate::draft::cut(&crate::secrets::mask(text), MESSAGE_CHARS)
+    crate::text::cut(&crate::secrets::mask(text), MESSAGE_CHARS)
 }
 
 /// The time now, as the database's `at` columns keep it.

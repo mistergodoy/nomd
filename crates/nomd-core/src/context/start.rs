@@ -211,14 +211,10 @@ fn crowded_out_line(ids: &[i64]) -> String {
 /// many more if there are any (no "and 0 more" when it names them all, the
 /// review of ce390c6 on #345).
 fn id_list(prefix: &str, ids: &[i64]) -> String {
-    let mut out = ids
-        .iter()
-        .take(LEFT_OUT_IDS)
-        .map(|id| format!("{prefix}{id}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if ids.len() > LEFT_OUT_IDS {
-        let _ = write!(out, " and {} more", ids.len() - LEFT_OUT_IDS);
+    let named = ids.len().min(LEFT_OUT_IDS);
+    let mut out = crate::text::ids(prefix, &ids[..named]);
+    if ids.len() > named {
+        let _ = write!(out, " and {} more", ids.len() - named);
     }
     out
 }

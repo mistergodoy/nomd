@@ -1,5 +1,6 @@
 //! What the server and the CLI both do of a change, and say of it.
 
+use nomd_core::text::ids;
 use nomd_core::{ItemPatch, Kept, PriorityBy, ReturnedPriority, Status, Store};
 
 use crate::similar::Via;
@@ -132,10 +133,9 @@ pub fn answered_line(id: i64, given: &nomd_core::OwnerAnswer, r: &nomd_core::Ans
         ),
     };
     if !r.waiting.is_empty() {
-        let ids: Vec<String> = r.waiting.iter().map(|n| format!("#{n}")).collect();
         line.push_str(&format!(
             "\nwaiting on it: {} (they start once #{id} is done)",
-            ids.join(", ")
+            ids("#", &r.waiting)
         ));
     }
     line

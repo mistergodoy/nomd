@@ -13,10 +13,11 @@
 use std::time::{Duration, Instant};
 
 use nomd_core::secrets::mask_cut_with;
+use nomd_core::text::flat;
 use nomd_core::topics::{TopicJudge, Verdict};
 use serde_json::{Map, Value, json};
 
-use super::{Unavailable, one_line};
+use super::Unavailable;
 
 const URL: &str = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_MODEL: &str = "jev-latest";
@@ -87,15 +88,15 @@ impl TopicJudge for Jev {
 fn request(model: &str, existing: &[(String, String)], name: &str, description: &str) -> Value {
     let topics: Vec<Value> = existing
         .iter()
-        .map(|(n, d)| json!({"name": n, "description": one_line(d)}))
+        .map(|(n, d)| json!({"name": n, "description": flat(d)}))
         .collect();
     let state = json!({
         "existing_topics": topics,
-        "proposed_topic": {"name": name, "description": one_line(description)},
+        "proposed_topic": {"name": name, "description": flat(description)},
     });
     let mut options = Map::new();
     for (n, d) in existing {
-        options.insert(n.clone(), Value::String(one_line(d)));
+        options.insert(n.clone(), Value::String(flat(d)));
     }
     options.insert(
         NONE.to_owned(),
@@ -111,7 +112,7 @@ fn request(model: &str, existing: &[(String, String)], name: &str, description: 
             format!("close_{i}"),
             json!({
                 "type": "noul",
-                "instructions": format!("{CLOSE_INSTRUCTIONS}\nExisting topic: {n}: {}", one_line(d)),
+                "instructions": format!("{CLOSE_INSTRUCTIONS}\nExisting topic: {n}: {}", flat(d)),
             }),
         );
     }

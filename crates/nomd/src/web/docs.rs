@@ -477,7 +477,7 @@ fn esc_code(text: &str) -> String {
 /// (wrapped doc comments) become spaces, backticks become `<code>`.
 fn paragraphs(text: &str) -> Vec<String> {
     text.split("\n\n")
-        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(nomd_core::text::flat)
         .filter(|p| !p.is_empty())
         .map(|p| esc_code(&p))
         .collect()

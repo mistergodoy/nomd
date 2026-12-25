@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 use nomd_core::Store;
-use nomd_core::draft::cut;
+use nomd_core::text::cut;
 use serde_json::Value;
 
 const DEFAULT_MODEL: &str = "haiku";

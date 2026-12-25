@@ -22,6 +22,7 @@ use nomd_core::render::one_line;
 use nomd_core::rounds::{
     Batch, Candidate, Confidence, NewCandidate, Next, Severity, Verdict, VerdictGiven,
 };
+use nomd_core::text::ids;
 use nomd_core::{Kind, Store};
 use serde::Deserialize;
 use serde_json::Value;
@@ -613,12 +614,7 @@ fn show(store: &Store, id: i64) -> Result<String> {
     if let Some(u) = &c.unit {
         out.push_str(&format!("unit: {u}\n"));
     }
-    let ids = |prefix: &str, ids: &[i64]| -> String {
-        ids.iter()
-            .map(|i| format!("{prefix}{i}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+
     for (label, value) in [
         ("files", c.files.join(", ")),
         ("topics", c.tags.join(", ")),
@@ -890,8 +886,7 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
                 let linked = if p.linked.is_empty() {
                     String::new()
                 } else {
-                    let l: Vec<String> = p.linked.iter().map(|i| format!("#{i}")).collect();
-                    format!(", related to {}", l.join(", "))
+                    format!(", related to {}", ids("#", &p.linked))
                 };
                 outln!(
                     "C{} -> #{} {kind} P{priority} [{tags}]: {}{linked}",

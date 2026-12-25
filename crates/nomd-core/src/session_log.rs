@@ -48,9 +48,10 @@ use std::borrow::Cow;
 use rusqlite::params;
 
 use crate::context::{Context, DEFAULT_COUNTER, TokenCounter};
-use crate::draft::cut;
+
 use crate::metrics::Injection;
 use crate::store::{EVENT_COLUMN_COUNT, EVENT_COLUMNS, NOW, event_from_row};
+use crate::text::cut;
 use crate::{Event, Result, Store, secrets, session_holder};
 
 /// How much of a call's arguments is kept.

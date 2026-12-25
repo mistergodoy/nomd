@@ -484,7 +484,7 @@ impl Store {
                 CATEGORIES.join(", ")
             )));
         }
-        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let summary = crate::text::flat(summary);
         if summary.is_empty() {
             return Err(Error::invalid("say in a line what the file does"));
         }

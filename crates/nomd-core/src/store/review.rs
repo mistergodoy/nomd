@@ -9,6 +9,7 @@ use super::lists::{ORDER, with_topics_of};
 use super::status::{ClaimTo, Kept, StatusChange, check_reason, checked_notes, kept_resolution};
 use super::{NOW, Store, Writer};
 use crate::model::{Event, Item, Kind, PriorityBy, ReturnedPriority, Status};
+use crate::text::ids;
 use crate::{Error, Result, secrets};
 
 impl Store {
@@ -265,8 +266,7 @@ impl Store {
             let mut resolution = cur.resolution.clone().unwrap_or_default();
             resolution.push_str(&format!("\n\nReviewed by {who}: {summary}"));
             if !notes.is_empty() {
-                let list: Vec<String> = notes.iter().map(|n| format!("#{n}")).collect();
-                resolution.push_str(&format!("\nReview notes: {}", list.join(", ")));
+                resolution.push_str(&format!("\nReview notes: {}", ids("#", &notes)));
             }
             w.change_status(
                 id,

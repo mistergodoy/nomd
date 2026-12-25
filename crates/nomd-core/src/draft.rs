@@ -82,6 +82,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::context::{DEFAULT_COUNTER, START_BUDGET, TokenCounter};
 use crate::model::Session;
 use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row};
+use crate::text::{cut, cut_chars, ids};
 use crate::verify::SEEN;
 use crate::{Result, Store, session_holder};
 
@@ -137,24 +138,6 @@ fn short(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-fn ids(v: &[i64]) -> String {
-    v.iter()
-        .map(|i| format!("#{i}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The first `max` characters of `text` on one line, with "…" if cut.
-pub fn cut(text: &str, max: usize) -> String {
-    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() <= max {
-        return one;
-    }
-    let mut s: String = one.chars().take(max).collect();
-    s.push('…');
-    s
-}
-
 impl Draft {
     /// Whether there is anything to hand over: it wrote to the database,
     /// changed files or committed. A session that only answered questions
@@ -191,19 +174,22 @@ impl Draft {
         }
         let mut items = Vec::new();
         if !self.created.is_empty() {
-            items.push(format!("created {}", ids(&self.created)));
+            items.push(format!("created {}", ids("#", &self.created)));
         }
         if !self.changed.is_empty() {
-            items.push(format!("changed {}", ids(&self.changed)));
+            items.push(format!("changed {}", ids("#", &self.changed)));
         }
         if !self.closed.is_empty() {
-            items.push(format!("closed {}", ids(&self.closed)));
+            items.push(format!("closed {}", ids("#", &self.closed)));
         }
         if !self.in_review.is_empty() {
-            items.push(format!("left in review {}", ids(&self.in_review)));
+            items.push(format!("left in review {}", ids("#", &self.in_review)));
         }
         if !self.asked.is_empty() {
-            items.push(format!("left waiting on the owner {}", ids(&self.asked)));
+            items.push(format!(
+                "left waiting on the owner {}",
+                ids("#", &self.asked)
+            ));
         }
         if !items.is_empty() {
             parts.push(format!("items: {}", items.join("; ")));
@@ -251,19 +237,19 @@ impl Draft {
         if !held.is_empty() {
             steps.push(format!(
                 "continue {} (still claimed when the session ended)",
-                ids(&held)
+                ids("#", &held)
             ));
         }
         if !self.asked.is_empty() {
             steps.push(format!(
                 "the owner answers {} (nomd web, or in chat)",
-                ids(&self.asked)
+                ids("#", &self.asked)
             ));
         }
         if !self.in_review.is_empty() {
             steps.push(format!(
                 "another conversation reviews {} (start with review)",
-                ids(&self.in_review)
+                ids("#", &self.in_review)
             ));
         }
         steps.push("check whether the last request was finished".to_owned());
@@ -276,7 +262,7 @@ impl Draft {
         let mut parts = Vec::new();
         let items = self.items();
         if !items.is_empty() {
-            parts.push(ids(&items));
+            parts.push(ids("#", &items));
         }
         if !self.files.is_empty() {
             parts.push(format!("{} file(s) changed", self.files.len()));
@@ -611,15 +597,6 @@ const FIT_MIN_CHARS: usize = 200;
 /// The `taken_over` value of an automatic handoff recorded closed, with
 /// no room at the start (#286).
 const NO_ROOM: &str = "no room at the start";
-
-fn cut_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut s: String = text.chars().take(max).collect();
-    s.push('…');
-    s
-}
 
 /// Whether session `id` wrote something, or committed, after its last
 /// handoff, its subagents' writes included. The commit is the HEAD the

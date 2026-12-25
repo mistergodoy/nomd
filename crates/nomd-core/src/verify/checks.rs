@@ -2,13 +2,14 @@
 
 use std::path::Path;
 
+use super::VerifyOptions;
 use super::finding::{About, Finding, Repair, Severity};
 use super::open_sessions::{
     GONE_TRANSCRIPT_MINUTES, OPEN_SESSION_DAYS, SEEN, minutes_ago, transcript_deleted,
 };
 use super::stored_secrets::{FIX_MASKS, REWRITE, UNWRITABLE, WRITTEN};
-use super::{VerifyOptions, ids};
 use crate::branch::Verdict;
+use crate::text::ids;
 use crate::{LinkKind, Result, Store, git};
 
 /// Which checks a run makes (#706).
@@ -113,7 +114,7 @@ impl Store {
                 push(
                     Severity::Error,
                     "cycles",
-                    format!("items in a blocks cycle: {}", ids(&blocks)),
+                    format!("items in a blocks cycle: {}", ids("#", &blocks)),
                     Repair::None,
                 );
             }
@@ -133,7 +134,7 @@ impl Store {
                 push(
                     Severity::Error,
                     "cycles",
-                    format!("items that are their own ancestor: {}", ids(&parents)),
+                    format!("items that are their own ancestor: {}", ids("#", &parents)),
                     Repair::None,
                 );
             }
@@ -210,7 +211,7 @@ impl Store {
                     "stale work",
                     format!(
                         "in progress with no change for {STALE_IN_PROGRESS_DAYS}+ days: {}",
-                        ids(&quiet)
+                        ids("#", &quiet)
                     ),
                     Repair::None,
                 );
@@ -232,7 +233,7 @@ impl Store {
                     format!(
                         "in review with no change for {STALE_REVIEW_DAYS}+ days: {}; another \
                      conversation reviews it (start with review), or the owner",
-                        ids(&unreviewed)
+                        ids("#", &unreviewed)
                     ),
                     Repair::None,
                 );
@@ -448,7 +449,7 @@ impl Store {
                     "claims",
                     format!(
                         "claims on items that are not started work: {}",
-                        ids(&misplaced_ids)
+                        ids("#", &misplaced_ids)
                     ),
                     repair,
                 );
@@ -473,7 +474,7 @@ impl Store {
                 push(
                     Severity::Warning,
                     "claims",
-                    format!("claimed by sessions that ended: {}", ids(&list)),
+                    format!("claimed by sessions that ended: {}", ids("#", &list)),
                     repair,
                 );
             }

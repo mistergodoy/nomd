@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use nomd_core::Item;
 use nomd_core::render::one_line;
+use nomd_core::text::cut_chars;
 use serde_json::{Map, Value, json};
 
 use super::candidates::{Candidates, RULE_CHARS};
@@ -226,13 +227,7 @@ fn request(model: &str, key: &str, new: Value, c: &Candidates) -> Value {
         let rules: Map<String, Value> = c
             .rules
             .iter()
-            .map(|r| {
-                let mut text: String = r.text.chars().take(RULE_CHARS).collect();
-                if text.len() < r.text.len() {
-                    text.push('…');
-                }
-                (format!("R{}", r.id), json!(text))
-            })
+            .map(|r| (format!("R{}", r.id), json!(cut_chars(&r.text, RULE_CHARS))))
             .collect();
         state["rules"] = Value::Object(rules);
     }

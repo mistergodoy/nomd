@@ -93,6 +93,7 @@ use rusqlite::OptionalExtension;
 
 use crate::markdown::{Fenced, Fences, Line};
 use crate::model::{ItemPatch, Kind, NewItem, RefKind, Status};
+use crate::text::cut_chars;
 use crate::{AskOwner, Error, Kept, Result, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,9 +840,7 @@ pub fn describe(entries: &[Entry]) -> String {
                 let _ = writeln!(out, "{indent}{kind:<8} {mark} {title}");
             }
             Entry::Rule { text } => {
-                let short: String = text.chars().take(100).collect();
-                let more = if short.len() < text.len() { "…" } else { "" };
-                let _ = writeln!(out, "  rule     always: {short}{more}");
+                let _ = writeln!(out, "  rule     always: {}", cut_chars(text, 100));
             }
             Entry::Handoff { next_step, .. } => {
                 let short: String = next_step
@@ -854,9 +853,8 @@ pub fn describe(entries: &[Entry]) -> String {
                 let _ = writeln!(out, "  handoff  next: {short}");
             }
             Entry::Brief { text } => {
-                let short: String = text.chars().take(80).collect();
-                let more = if short.len() < text.len() { "…" } else { "" };
-                let _ = writeln!(out, "  brief    {}{more}", short.replace('\n', " "));
+                let short = cut_chars(text, 80).replace('\n', " ");
+                let _ = writeln!(out, "  brief    {short}");
             }
         }
     }

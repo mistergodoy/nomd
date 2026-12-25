@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use crate::model::{Event, Item, ItemDetail, Rule, Session, Waiting};
+use crate::text::ids;
 
 static TIME_FORMAT: OnceLock<fn(&str) -> String> = OnceLock::new();
 
@@ -117,7 +118,7 @@ pub fn due_line(items: &[(Item, i64)]) -> String {
             format!(
                 "#{} {}{}, {when}",
                 i.id,
-                crate::draft::cut(&i.title, DUE_TITLE_CHARS),
+                crate::text::cut(&i.title, DUE_TITLE_CHARS),
                 every(i.every)
             )
         })
@@ -132,20 +133,14 @@ pub fn due_line(items: &[(Item, i64)]) -> String {
 
 /// What an item waits on, for a title line: `waits on #3, #4; open child #9`.
 pub fn waits_on(w: &Waiting) -> String {
-    let ids = |v: &[i64]| {
-        v.iter()
-            .map(|i| format!("#{i}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let mut parts = Vec::new();
     if !w.blockers.is_empty() {
-        parts.push(format!("waits on {}", ids(&w.blockers)));
+        parts.push(format!("waits on {}", ids("#", &w.blockers)));
     }
     match w.children.len() {
         0 => {}
-        1 => parts.push(format!("open child {}", ids(&w.children))),
-        _ => parts.push(format!("open children {}", ids(&w.children))),
+        1 => parts.push(format!("open child {}", ids("#", &w.children))),
+        _ => parts.push(format!("open children {}", ids("#", &w.children))),
     }
     parts.join("; ")
 }

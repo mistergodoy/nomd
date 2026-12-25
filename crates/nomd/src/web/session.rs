@@ -676,7 +676,7 @@ fn context_row(
         "rule" => rules.get(&j.target_id).map_or_else(String::new, |r| {
             format!(
                 " <span class=\"muted\">{}</span>",
-                esc(&nomd_core::draft::cut(&r.text, 90))
+                esc(&nomd_core::text::cut(&r.text, 90))
             )
         }),
         _ => String::new(),

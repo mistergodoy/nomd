@@ -93,7 +93,7 @@ pub(super) fn rule_index_line(r: &Rule) -> String {
         "R{} ({}): {}",
         r.id,
         r.scope,
-        crate::draft::cut(&r.text, RULE_INDEX_CHARS)
+        crate::text::cut(&r.text, RULE_INDEX_CHARS)
     )
 }
 

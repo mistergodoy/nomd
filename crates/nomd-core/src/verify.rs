@@ -100,13 +100,6 @@ pub struct VerifyOptions {
     pub fix: bool,
 }
 
-fn ids(v: &[i64]) -> String {
-    v.iter()
-        .map(|i| format!("#{i}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 impl Store {
     /// Runs every check. `repo` is the worktree to read branches from
     /// (`None`: branch checks are skipped). The actor's session is never

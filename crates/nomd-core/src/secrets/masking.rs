@@ -50,7 +50,7 @@ const CUT_MARGIN: usize = 2000;
 const UNREAD: &str = "a word too long to check";
 
 /// The first `max` characters of `text` in one line, with its secrets
-/// masked whole: [`crate::draft::cut`] of [`mask`], reading only 2000
+/// masked whole: [`crate::text::cut`] of [`mask`], reading only 2000
 /// characters past the cut (`CUT_MARGIN`; #691, the review of 7c6645a).
 /// For a text of any size from outside, as a server's error page: the
 /// detector's cost grows faster than the text (with many assignments, each
@@ -108,7 +108,7 @@ pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) ->
         out.push_str(UNREAD);
         out.push(']');
     }
-    crate::draft::cut(&out, max)
+    crate::text::cut(&out, max)
 }
 
 /// Below how many characters [`mask_cut_with`] masks its value only where
