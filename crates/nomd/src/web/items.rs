@@ -455,7 +455,7 @@ mod tests {
         let mut submitted = Vec::new();
         for (kind, title) in [(Kind::Task, "Submitted task"), (Kind::Bug, "Fixed bug")] {
             let id = s.create_item(NewItem::new(kind, title)).unwrap();
-            s.start_item(Some(id), &holder).unwrap();
+            s.start_item(id, &holder).unwrap();
             s.submit_review(id, Some("Fixed in abc123"), Some(&kept))
                 .unwrap();
             submitted.push(id);

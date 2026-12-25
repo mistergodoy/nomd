@@ -67,7 +67,7 @@ fn work_in_review_is_approved_by_another_conversation() {
     let a = task(&mut s, "Parser");
     let one = s.start_session(Some("one")).unwrap();
     let me = session_holder(one);
-    s.start_item(Some(a), &me).unwrap();
+    s.start_item(a, &me).unwrap();
     s.submit_review(a, Some("parser written, commit abc"), Some(&nothing()))
         .unwrap();
     let i = s.get_item(a).unwrap();
@@ -83,9 +83,9 @@ fn work_in_review_is_approved_by_another_conversation() {
     // Out of the to-do list: finished, not to do.
     assert!(s.todo().unwrap().iter().all(|i| i.id != a));
     // Not by the same conversation.
-    let e = invalid(s.start_review(None, &me));
+    let e = invalid(s.start_next_review(&me, &[], false));
     assert!(e.contains("nothing to review"), "{e}");
-    let e = invalid(s.start_review(Some(a), &me));
+    let e = invalid(s.start_review(a, &me));
     assert!(
         e.contains("submitted for review by this conversation"),
         "{e}"
@@ -96,7 +96,7 @@ fn work_in_review_is_approved_by_another_conversation() {
         "{e}"
     );
     // Not started as work, nor claimed as such.
-    let e = invalid(s.start_item(Some(a), &me));
+    let e = invalid(s.start_item(a, &me));
     assert!(e.contains("is in review"), "{e}");
     let e = invalid(s.claim(a, "session-9"));
     assert!(e.contains("start it with review"), "{e}");
@@ -104,13 +104,13 @@ fn work_in_review_is_approved_by_another_conversation() {
     // A reviewer subagent of the same session.
     s.set_agent(Some("reviewer".into()));
     let reviewer = s.actor().holder();
-    assert_eq!(s.start_review(None, &reviewer).unwrap(), a);
+    assert_eq!(s.start_next_review(&reviewer, &[], false).unwrap(), a);
     assert_eq!(
         s.get_item(a).unwrap().claimed_by.as_deref(),
         Some(reviewer.as_str())
     );
     // Taken: another reviewer does not get it.
-    let e = invalid(s.start_review(None, "session-7"));
+    let e = invalid(s.start_next_review("session-7", &[], false));
     assert!(e.contains("nothing to review"), "{e}");
     s.finish_item(a, Some("ran the tests, read the diff"), None)
         .unwrap();
@@ -142,7 +142,7 @@ fn review_is_taken_in_the_order_todo_shows_it() {
     let debt = s.create_item(new(Kind::Debt, "Debt", 2)).unwrap();
     let urgent = s.create_item(new(Kind::Task, "Urgent", 1)).unwrap();
     for id in [task, bug, debt, urgent] {
-        s.start_item(Some(id), "session-9").unwrap();
+        s.start_item(id, "session-9").unwrap();
         s.submit_review(id, Some("done in a test"), Some(&nothing()))
             .unwrap();
     }
@@ -184,12 +184,12 @@ fn returned_work_goes_back_with_what_is_missing() {
     let mut s = store();
     let a = task(&mut s, "Lexer");
     let one = s.start_session(Some("one")).unwrap();
-    s.start_item(Some(a), &session_holder(one)).unwrap();
+    s.start_item(a, &session_holder(one)).unwrap();
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
 
     let two = s.start_session(Some("two")).unwrap();
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.start_review(a, &session_holder(two)).unwrap();
     let e = invalid(s.set_status(a, Status::InProgress, None));
     assert!(e.contains("what the review found missing"), "{e}");
     let e = invalid(s.set_status(a, Status::Blocked, Some("x")));
@@ -236,7 +236,7 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
     s.set_agent(Some("worker".into()));
     let worker = s.actor().holder();
     assert_eq!(worker, format!("{}/worker", session_holder(one)));
-    assert_eq!(s.start_item(None, &worker).unwrap(), a);
+    assert_eq!(s.start_next(&worker, &[], false, false).unwrap(), a);
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
     assert_eq!(
@@ -247,7 +247,7 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
     s.set_agent(None);
     let two = s.start_session(Some("two")).unwrap();
     let reviewer = session_holder(two);
-    s.start_review(Some(a), &reviewer).unwrap();
+    s.start_review(a, &reviewer).unwrap();
     assert!(s.get_item(a).unwrap().claimed_at.is_some());
     s.set_status(a, Status::InProgress, Some("no test for empty input"))
         .unwrap();
@@ -291,7 +291,7 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
     let next = s.actor().holder();
-    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    assert_eq!(s.start_next(&next, &[], false, false).unwrap(), a);
     let i = s.get_item(a).unwrap();
     assert_eq!(
         (i.status, i.claimed_by.as_deref()),
@@ -313,7 +313,7 @@ fn a_subagents_returned_work_goes_to_the_to_do_list() {
         .unwrap();
     s.set_agent(None);
     s.set_session(Some(two));
-    s.start_review(Some(a), &reviewer).unwrap();
+    s.start_review(a, &reviewer).unwrap();
     s.set_status(a, Status::Open, Some("still no docs"))
         .unwrap();
     let i = s.get_item(a).unwrap();
@@ -346,13 +346,13 @@ fn a_return_from_review_reassesses_the_priority() {
     let a = s.create_item(new("Lexer", 1)).unwrap();
     let b = s.create_item(new("Parser", 2)).unwrap();
     let one = s.start_session(Some("one")).unwrap();
-    s.start_item(Some(a), &session_holder(one)).unwrap();
+    s.start_item(a, &session_holder(one)).unwrap();
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
     // Its author is over: returned, it goes to the to-do list.
     s.end_session(None).unwrap();
     let two = s.start_session(Some("two")).unwrap();
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.start_review(a, &session_holder(two)).unwrap();
 
     let e = invalid(s.return_review(a, Status::Done, Some("x"), ReturnPriority::Given(3)));
     assert!(e.contains("to in_progress or open, not done"), "{e}");
@@ -443,12 +443,12 @@ fn a_return_from_review_reassesses_the_priority() {
     // Submitted again and returned with the priority it has: kept, and
     // nothing recorded.
     let three = s.start_session(Some("three")).unwrap();
-    s.start_item(Some(a), &session_holder(three)).unwrap();
+    s.start_item(a, &session_holder(three)).unwrap();
     s.submit_review(a, Some("empty input tested"), Some(&nothing()))
         .unwrap();
     s.end_session(None).unwrap();
     s.set_session(Some(two));
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.start_review(a, &session_holder(two)).unwrap();
     let kept = ReturnedPriority {
         before: 2,
         after: 2,
@@ -475,7 +475,7 @@ fn a_return_from_review_reassesses_the_priority() {
     set(&mut s, 4);
     assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
     let four = s.start_session(Some("four")).unwrap();
-    s.start_item(Some(a), &session_holder(four)).unwrap();
+    s.start_item(a, &session_holder(four)).unwrap();
     set(&mut s, 3);
     assert_eq!(s.returned_priority(a).unwrap(), Some(kept.clone()));
     set(&mut s, 2);
@@ -511,17 +511,17 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
     let b = task(&mut s, "Parser");
     let one = s.start_session(Some("one")).unwrap();
     for id in [a, b] {
-        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.start_item(id, &session_holder(one)).unwrap();
         s.submit_review(id, Some("written"), Some(&nothing()))
             .unwrap();
     }
     s.end_session(None).unwrap();
     let two = s.start_session(Some("two")).unwrap();
     let reviewer = session_holder(two);
-    s.start_review(Some(a), &reviewer).unwrap();
+    s.start_review(a, &reviewer).unwrap();
     s.return_review(a, Status::Open, Some("no docs"), ReturnPriority::Given(2))
         .unwrap();
-    s.start_review(Some(b), &reviewer).unwrap();
+    s.start_review(b, &reviewer).unwrap();
     s.return_review(b, Status::Open, Some("no docs"), ReturnPriority::Given(3))
         .unwrap();
     let kept = ReturnedPriority {
@@ -564,13 +564,13 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
 
     // The return itself on a branch discarded: back in review, P3 again.
     let three = s.start_session(Some("three")).unwrap();
-    s.start_item(Some(b), &session_holder(three)).unwrap();
+    s.start_item(b, &session_holder(three)).unwrap();
     s.submit_review(b, Some("docs written"), Some(&nothing()))
         .unwrap();
     s.end_session(None).unwrap();
     s.set_session(Some(two));
     on(&mut s, "review");
-    s.start_review(Some(b), &reviewer).unwrap();
+    s.start_review(b, &reviewer).unwrap();
     s.return_review(
         b,
         Status::Open,
@@ -611,7 +611,7 @@ fn a_discarded_branch_does_not_change_the_priority_of_a_return() {
         by: Some(PriorityBy::Given),
     };
     let four = s.start_session(Some("four")).unwrap();
-    s.start_item(Some(b), &session_holder(four)).unwrap();
+    s.start_item(b, &session_holder(four)).unwrap();
     on(&mut s, "again");
     s.submit_review(b, Some("docs fixed"), Some(&nothing()))
         .unwrap();
@@ -654,7 +654,7 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
     let b = s.create_item(new("Parser", 1)).unwrap();
     let one = s.start_session(Some("one")).unwrap();
     for id in [a, b] {
-        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.start_item(id, &session_holder(one)).unwrap();
         s.submit_review(id, Some("written"), Some(&nothing()))
             .unwrap();
     }
@@ -671,11 +671,11 @@ fn what_a_return_did_to_the_priority_is_what_it_recorded() {
         )
         .unwrap();
     };
-    s.start_review(Some(a), &reviewer).unwrap();
+    s.start_review(a, &reviewer).unwrap();
     s.return_review(a, Status::Open, Some("no docs"), ReturnPriority::Given(2))
         .unwrap();
     set(&mut s, a, 4);
-    s.start_review(Some(b), &reviewer).unwrap();
+    s.start_review(b, &reviewer).unwrap();
     s.return_review(
         b,
         Status::Open,
@@ -815,7 +815,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
         .collect();
     let one = s.start_session(Some("one")).unwrap();
     for id in &ids {
-        s.start_item(Some(*id), &session_holder(one)).unwrap();
+        s.start_item(*id, &session_holder(one)).unwrap();
         s.submit_review(*id, Some("written"), Some(&nothing()))
             .unwrap();
     }
@@ -838,7 +838,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
             .unwrap()
             .is_none()
     );
-    s.start_review(Some(lexer), &reviewer).unwrap();
+    s.start_review(lexer, &reviewer).unwrap();
     let e = invalid(s.return_check(lexer, Status::Open, Some("  ")));
     assert!(e.contains("what the review found missing"), "{e}");
     let e = invalid(s.return_check(lexer, Status::Open, Some("no\ntest")));
@@ -882,7 +882,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
     );
 
     // Picked while another write changed its body, or its priority: kept.
-    s.start_review(Some(parser), &reviewer).unwrap();
+    s.start_review(parser, &reviewer).unwrap();
     let p = pick(&s, parser, 4);
     s.update_item(
         parser,
@@ -902,7 +902,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
     };
     assert_eq!(r, changed);
     assert_eq!(s.get_item(parser).unwrap().priority, 1);
-    s.start_review(Some(docs), &reviewer).unwrap();
+    s.start_review(docs, &reviewer).unwrap();
     let p = pick(&s, docs, 4);
     s.update_item(
         docs,
@@ -923,7 +923,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
     );
 
     // No judge: kept, and why.
-    s.start_review(Some(tests), &reviewer).unwrap();
+    s.start_review(tests, &reviewer).unwrap();
     let why = "no judge picked it (TYPESAFE_API_KEY is not set)";
     let r = s
         .return_review(
@@ -944,7 +944,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
     );
 
     // set_status: kept, no one said why.
-    s.start_review(Some(bench), &reviewer).unwrap();
+    s.start_review(bench, &reviewer).unwrap();
     s.set_status(bench, Status::Open, Some("no baseline"))
         .unwrap();
     assert_eq!(
@@ -957,7 +957,7 @@ fn jev_picks_the_priority_of_what_is_left_unless_it_is_given() {
     );
 
     // A pick for an item that left review meanwhile: refused.
-    s.start_review(Some(fuzz), &reviewer).unwrap();
+    s.start_review(fuzz, &reviewer).unwrap();
     let p = pick(&s, fuzz, 4);
     s.finish_item(fuzz, Some("read it"), None).unwrap();
     let e = invalid(s.return_review(fuzz, Status::Open, Some("x"), p));
@@ -1064,11 +1064,11 @@ fn a_return_decided_outside_the_lock_is_of_the_submission_it_checked() {
     let (lexer, parser, docs, bench) = (ids[0], ids[1], ids[2], ids[3]);
     let one = s.start_session(Some("one")).unwrap();
     for id in [lexer, parser, bench] {
-        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.start_item(id, &session_holder(one)).unwrap();
         s.submit_review(id, Some("written"), Some(&nothing()))
             .unwrap();
     }
-    s.start_item(Some(docs), &session_holder(one)).unwrap();
+    s.start_item(docs, &session_holder(one)).unwrap();
     let two = s.start_session(Some("two")).unwrap();
     let reviewer = session_holder(two);
     let returns = |s: &Store| -> i64 {
@@ -1094,7 +1094,7 @@ fn a_return_decided_outside_the_lock_is_of_the_submission_it_checked() {
         ),
     ] {
         s.set_session(Some(two));
-        s.start_review(Some(id), &reviewer).unwrap();
+        s.start_review(id, &reviewer).unwrap();
         let check = s
             .return_check(id, Status::Open, Some("no test"))
             .unwrap()
@@ -1103,7 +1103,7 @@ fn a_return_decided_outside_the_lock_is_of_the_submission_it_checked() {
         s.set_session(None);
         s.set_status(id, Status::Open, Some("no docs")).unwrap();
         s.set_session(Some(one));
-        s.start_item(Some(id), &session_holder(one)).unwrap();
+        s.start_item(id, &session_holder(one)).unwrap();
         s.submit_review(id, Some("written"), Some(&nothing()))
             .unwrap();
         let again = s.get_item(id).unwrap();
@@ -1159,7 +1159,7 @@ fn a_return_decided_outside_the_lock_is_of_the_submission_it_checked() {
 
     // Why it stayed: one line, masked.
     s.set_session(Some(two));
-    s.start_review(Some(bench), &reviewer).unwrap();
+    s.start_review(bench, &reviewer).unwrap();
     let check = s
         .return_check(bench, Status::Open, Some("no baseline"))
         .unwrap()
@@ -1215,7 +1215,7 @@ fn why_a_priority_stayed_is_read_only_at_its_start() {
         .collect();
     let one = s.start_session(Some("one")).unwrap();
     for id in &ids {
-        s.start_item(Some(*id), &session_holder(one)).unwrap();
+        s.start_item(*id, &session_holder(one)).unwrap();
         s.submit_review(*id, Some("written"), Some(&nothing()))
             .unwrap();
     }
@@ -1223,7 +1223,7 @@ fn why_a_priority_stayed_is_read_only_at_its_start() {
     let two = s.start_session(Some("two")).unwrap();
     let reviewer = session_holder(two);
 
-    s.start_review(Some(ids[0]), &reviewer).unwrap();
+    s.start_review(ids[0], &reviewer).unwrap();
     let why = format!(
         "Jev did not pick it ({})",
         "password=hunter22 ".repeat(1_000_000)
@@ -1253,7 +1253,7 @@ fn why_a_priority_stayed_is_read_only_at_its_start() {
         "{kept}"
     );
 
-    s.start_review(Some(ids[1]), &reviewer).unwrap();
+    s.start_review(ids[1], &reviewer).unwrap();
     let r = s
         .return_review(
             ids[1],
@@ -1289,11 +1289,11 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     let one = s.start_session(Some("one")).unwrap();
     s.set_agent(Some("worker".into()));
     let worker = s.actor().holder();
-    s.start_item(Some(a), &worker).unwrap();
+    s.start_item(a, &worker).unwrap();
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
     s.set_agent(None);
-    s.start_item(Some(b), &session_holder(one)).unwrap();
+    s.start_item(b, &session_holder(one)).unwrap();
     s.submit_review(b, Some("parser done"), Some(&nothing()))
         .unwrap();
 
@@ -1320,7 +1320,7 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
             format!("it waits on #{tokens}; open work under it: #{recovery}, #{messages}"),
         ),
     ] {
-        s.start_review(Some(id), &session_holder(two)).unwrap();
+        s.start_review(id, &session_holder(two)).unwrap();
         s.set_status(id, Status::InProgress, Some("no test for empty input"))
             .unwrap();
         let i = s.get_item(id).unwrap();
@@ -1342,9 +1342,9 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
     let next = s.actor().holder();
-    let e = invalid(s.start_item(Some(a), &next));
+    let e = invalid(s.start_item(a, &next));
     assert!(e.contains("cannot start"), "{e}");
-    assert_eq!(s.start_item(None, &next).unwrap(), grammar);
+    assert_eq!(s.start_next(&next, &[], false, false).unwrap(), grammar);
     s.finish_item(grammar, Some("grammar written"), Some(&nothing()))
         .unwrap();
     // One of two done: a still waits, out of the list.
@@ -1353,11 +1353,11 @@ fn returned_work_that_waits_stays_out_of_the_to_do_list() {
         Some(format!("it waits on #{tokens}"))
     );
     assert!(s.todo().unwrap().iter().all(|t| t.id != a));
-    let e = invalid(s.start_item(Some(a), &next));
+    let e = invalid(s.start_item(a, &next));
     assert!(e.contains(&format!("it waits on #{tokens}")), "{e}");
     s.set_status(tokens, Status::Discarded, None).unwrap();
     assert_eq!(s.waiting_reason(a).unwrap(), None);
-    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    assert_eq!(s.start_next(&next, &[], false, false).unwrap(), a);
     let i = s.get_item(a).unwrap();
     assert_eq!(
         (i.status, i.claimed_by.as_deref()),
@@ -1387,7 +1387,7 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
     let one = s.start_session(Some("one")).unwrap();
     s.set_agent(Some("worker".into()));
     let worker = s.actor().holder();
-    s.start_item(Some(a), &worker).unwrap();
+    s.start_item(a, &worker).unwrap();
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
     s.set_agent(None);
@@ -1407,7 +1407,7 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
         s.link(b, LinkKind::Blocks, a).unwrap();
     }
     let two = s.start_session(Some("two")).unwrap();
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.start_review(a, &session_holder(two)).unwrap();
     s.set_status(a, Status::InProgress, Some("no test for empty input"))
         .unwrap();
     let in_list = |s: &Store| s.todo().unwrap().iter().any(|t| t.id == a);
@@ -1476,7 +1476,7 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
     let next = s.actor().holder();
-    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    assert_eq!(s.start_next(&next, &[], false, false).unwrap(), a);
     assert_eq!(
         s.get_item(a).unwrap().review_note.as_deref(),
         Some("no test for empty input")
@@ -1494,7 +1494,7 @@ fn an_item_both_blocking_and_under_returned_work_lets_go_relations_intact() {
     let one = s.start_session(Some("one")).unwrap();
     s.set_agent(Some("worker".into()));
     let worker = s.actor().holder();
-    s.start_item(Some(a), &worker).unwrap();
+    s.start_item(a, &worker).unwrap();
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
     s.set_agent(None);
@@ -1512,7 +1512,7 @@ fn an_item_both_blocking_and_under_returned_work_lets_go_relations_intact() {
         unreachable!()
     };
     let two = s.start_session(Some("two")).unwrap();
-    s.start_review(Some(a), &session_holder(two)).unwrap();
+    s.start_review(a, &session_holder(two)).unwrap();
     s.set_status(a, Status::InProgress, Some("no test for empty input"))
         .unwrap();
     let in_list = |s: &Store| s.todo().unwrap().iter().any(|t| t.id == a);
@@ -1529,7 +1529,7 @@ fn an_item_both_blocking_and_under_returned_work_lets_go_relations_intact() {
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
     let next = s.actor().holder();
-    s.start_item(Some(grammar), &next).unwrap();
+    s.start_item(grammar, &next).unwrap();
     s.finish_item(grammar, Some("grammar written"), Some(&nothing()))
         .unwrap();
     s.set_agent(None);
@@ -1578,7 +1578,7 @@ fn an_item_both_blocking_and_under_returned_work_lets_go_relations_intact() {
     // The loop's next subagent takes a again, with what was missing.
     s.set_agent(Some("worker-3".into()));
     let next = s.actor().holder();
-    assert_eq!(s.start_item(None, &next).unwrap(), a);
+    assert_eq!(s.start_next(&next, &[], false, false).unwrap(), a);
     assert_eq!(
         s.get_item(a).unwrap().review_note.as_deref(),
         Some("no test for empty input")
@@ -1595,14 +1595,14 @@ fn a_subagents_work_discarded_in_review_is_not_taken_again() {
     let one = s.start_session(Some("one")).unwrap();
     s.set_agent(Some("worker".into()));
     let worker = s.actor().holder();
-    s.start_item(None, &worker).unwrap();
+    s.start_next(&worker, &[], false, false).unwrap();
     s.submit_review(a, Some("lexer done"), Some(&nothing()))
         .unwrap();
 
     s.set_agent(None);
     let two = s.start_session(Some("two")).unwrap();
     let reviewer = session_holder(two);
-    s.start_review(Some(a), &reviewer).unwrap();
+    s.start_review(a, &reviewer).unwrap();
     s.set_status(a, Status::Discarded, None).unwrap();
     let i = s.get_item(a).unwrap();
     assert_eq!(
@@ -1623,7 +1623,7 @@ fn a_subagents_work_discarded_in_review_is_not_taken_again() {
     s.set_session(Some(one));
     s.set_agent(Some("worker-2".into()));
     let next = s.actor().holder();
-    let e = invalid(s.start_item(None, &next));
+    let e = invalid(s.start_next(&next, &[], false, false));
     assert!(e.contains("nothing to do"), "{e}");
 }
 
@@ -1726,7 +1726,7 @@ fn the_owner_picks_one_of_the_alternatives() {
     let after = task(&mut s, "Build on it");
     s.link(a, LinkKind::Blocks, after).unwrap();
     let one = s.start_session(Some("one")).unwrap();
-    s.start_item(Some(a), &session_holder(one)).unwrap();
+    s.start_item(a, &session_holder(one)).unwrap();
     let e = invalid(s.set_status(a, Status::AwaitingOwner, Some("Which one?")));
     assert!(e.contains("at least two"), "{e}");
     let e = invalid(s.ask_owner(
@@ -1771,7 +1771,7 @@ fn the_owner_picks_one_of_the_alternatives() {
             .collect::<Vec<_>>(),
         [a]
     );
-    let e = invalid(s.start_item(Some(a), &session_holder(one)));
+    let e = invalid(s.start_item(a, &session_holder(one)));
     assert!(e.contains("waits on the owner"), "{e}");
     let e = invalid(s.answer_owner(a, &OwnerAnswer::Choice(2, None), "web", false));
     assert!(e.contains("no alternative c"), "{e}");
@@ -1874,7 +1874,7 @@ fn an_alternative_that_waits_keeps_the_item_out_of_the_to_do_list() {
     let after = task(&mut s, "Announce it");
     s.link(a, LinkKind::Blocks, after).unwrap();
     let one = s.start_session(Some("one")).unwrap();
-    s.start_item(Some(a), &session_holder(one)).unwrap();
+    s.start_item(a, &session_holder(one)).unwrap();
     let e = invalid(s.ask_owner(
         a,
         "Publish now?",
@@ -2263,8 +2263,8 @@ fn the_notes_are_linked_in_the_write_that_closes_the_work() {
         .unwrap();
     let a = task(&mut s, "Parser");
     let b = task(&mut s, "Lexer");
-    s.start_item(Some(a), "cli").unwrap();
-    s.start_item(Some(b), "cli").unwrap();
+    s.start_item(a, "cli").unwrap();
+    s.start_item(b, "cli").unwrap();
     s.submit_review(b, Some("lexer written"), Some(&nothing()))
         .unwrap();
     // Every new link refused, from this connection only.
@@ -2335,8 +2335,8 @@ fn done_and_review_see_the_item_as_their_write_finds_it() {
     let mut other = Store::open(&path, Actor::default()).unwrap();
     let one = other.start_session(Some("one")).unwrap();
     let me = session_holder(one);
-    other.start_item(Some(a), &me).unwrap();
-    other.start_item(Some(b), &me).unwrap();
+    other.start_item(a, &me).unwrap();
+    other.start_item(b, &me).unwrap();
     let other = Arc::new(Mutex::new(other));
 
     // Submitted for review as done is about to write.
@@ -2404,7 +2404,7 @@ fn start_sees_the_item_as_its_write_finds_it() {
         }
         false
     })));
-    let e = invalid(s.start_item(Some(a), "session-1"));
+    let e = invalid(s.start_item(a, "session-1"));
     s.set_interrupt(None);
     assert!(e.contains("waits on the owner: which grammar?"), "{e}");
     let i = s.get_item(a).unwrap();
@@ -2423,7 +2423,7 @@ fn a_submission_not_approved_is_not_done_before() {
     let holder = session_holder(one);
     let submitted = |s: &mut Store, title: &str| {
         let id = task(s, title);
-        s.start_item(Some(id), &holder).unwrap();
+        s.start_item(id, &holder).unwrap();
         s.submit_review(id, Some("written"), Some(&nothing()))
             .unwrap();
         id
@@ -2444,13 +2444,13 @@ fn a_submission_not_approved_is_not_done_before() {
     assert!(shown(&s, discarded).contains(NOT_APPROVED));
 
     let done = task(&mut s, "Done");
-    s.start_item(Some(done), &holder).unwrap();
+    s.start_item(done, &holder).unwrap();
     s.finish_item(done, Some("first"), Some(&nothing()))
         .unwrap();
     s.set_status(done, Status::Open, None).unwrap();
     assert!(shown(&s, done).contains("Done before: first"));
     s.set_location(Some("feat".into()), Some("/wt/feat".into()));
-    s.start_item(Some(done), &holder).unwrap();
+    s.start_item(done, &holder).unwrap();
     s.submit_review(done, Some("written"), Some(&nothing()))
         .unwrap();
     s.set_status(done, Status::Open, Some("no docs")).unwrap();
@@ -2475,7 +2475,7 @@ fn the_label_follows_the_resolution_a_discard_put_back() {
     let one = s.start_session(Some("one")).unwrap();
     let holder = session_holder(one);
     let write = |s: &mut Store, id, text: &str, review: bool| {
-        s.start_item(Some(id), &holder).unwrap();
+        s.start_item(id, &holder).unwrap();
         if review {
             s.submit_review(id, Some(text), Some(&nothing())).unwrap();
             s.set_status(id, Status::Open, Some("no docs")).unwrap();

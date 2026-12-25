@@ -835,7 +835,10 @@ fn a_discarded_or_archived_decision_does_not_set_the_bar_of_a_claim() {
             Some("An upload retry starts from the last chunk the server confirmed."),
             &[],
         );
-        let t = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap().text;
+        let t = s
+            .context_related(task, "MCP claim", &DEFAULT_COUNTER, None)
+            .unwrap()
+            .text;
         assert!(t.contains(&format!("#{old} ")), "{t}");
         assert!(
             !t.contains(&format!("#{note} ")),
@@ -843,7 +846,10 @@ fn a_discarded_or_archived_decision_does_not_set_the_bar_of_a_claim() {
         );
 
         drop(&mut s, old);
-        let t = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap().text;
+        let t = s
+            .context_related(task, "MCP claim", &DEFAULT_COUNTER, None)
+            .unwrap()
+            .text;
         assert!(!t.contains(&format!("#{old} ")), "{t}");
         assert!(
             t.contains(&format!("#{note} ")),
@@ -1484,7 +1490,9 @@ fn claim_lists_related_decisions_and_notes() {
     s.set_status(gone, Status::Discarded, None).unwrap();
 
     // Without a judge: the mechanical ranking, linked first.
-    let c = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap();
+    let c = s
+        .context_related(task, "MCP claim", &DEFAULT_COUNTER, None)
+        .unwrap();
     let t = &c.text;
     assert!(
         t.starts_with(&format!(
@@ -1502,7 +1510,7 @@ fn claim_lists_related_decisions_and_notes() {
     // The judge decides on all but the linked one, asked as "Work on #N".
     let judge = FakeJudge::new(&[format!("#{by_text}")], false);
     let c = s
-        .context_claim(task, &DEFAULT_COUNTER, Some(&judge))
+        .context_related(task, "MCP claim", &DEFAULT_COUNTER, Some(&judge))
         .unwrap();
     let asked = judge.asked.borrow();
     assert!(
@@ -1518,14 +1526,16 @@ fn claim_lists_related_decisions_and_notes() {
     // A failing judge leaves the mechanical ranking.
     let failing = FakeJudge::new(&[], true);
     let c = s
-        .context_claim(task, &DEFAULT_COUNTER, Some(&failing))
+        .context_related(task, "MCP claim", &DEFAULT_COUNTER, Some(&failing))
         .unwrap();
     assert!(c.judge_error.is_some() && c.text.contains(&format!("#{same_file} ")));
 
     // In a session: recorded as pulled title lines via MCP claim, and not
     // listed again in the same epoch.
     s.start_session(Some("a")).unwrap();
-    let first = s.context_claim(task, &DEFAULT_COUNTER, None).unwrap();
+    let first = s
+        .context_related(task, "MCP claim", &DEFAULT_COUNTER, None)
+        .unwrap();
     assert!(!first.text.is_empty());
     let (n, via): (i64, String) = s
         .connection()
@@ -1538,7 +1548,7 @@ fn claim_lists_related_decisions_and_notes() {
         .unwrap();
     assert_eq!((n, via.as_str()), (3, "MCP claim"));
     assert!(
-        s.context_claim(task, &DEFAULT_COUNTER, None)
+        s.context_related(task, "MCP claim", &DEFAULT_COUNTER, None)
             .unwrap()
             .text
             .is_empty()

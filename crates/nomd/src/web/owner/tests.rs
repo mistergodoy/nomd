@@ -22,7 +22,7 @@ fn the_owners_answer_is_the_only_write() {
         Choice::new("Postgres <server>", None),
     ];
     for (id, q) in [(1, "Which storage?"), (2, "Which name?")] {
-        w.start_item(Some(id), "cli").unwrap();
+        w.start_item(id, "cli").unwrap();
         w.ask_owner(id, q, &choices).unwrap();
     }
     drop(w);
@@ -185,7 +185,7 @@ fn an_alternative_that_waits_says_so() {
     let path = dir.path().join("state.db");
     let mut w = Store::open(&path, Actor::default()).unwrap();
     w.create_item(NewItem::new(Kind::Task, "Publish")).unwrap();
-    w.start_item(Some(1), "cli").unwrap();
+    w.start_item(1, "cli").unwrap();
     w.ask_owner(
         1,
         "Publish now?",
@@ -246,7 +246,7 @@ fn what_the_owner_told_to_wait_is_released_on_the_page() {
         .unwrap();
     w.set_status(2, Status::Blocked, Some("the lawyer"))
         .unwrap();
-    w.start_item(Some(1), "cli").unwrap();
+    w.start_item(1, "cli").unwrap();
     w.ask_owner(
         1,
         "Publish now?",

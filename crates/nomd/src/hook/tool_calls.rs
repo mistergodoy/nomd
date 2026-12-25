@@ -54,7 +54,7 @@ pub(super) fn command_rules(
         return Ok(None);
     }
     store.set_agent(input.agent_id.clone());
-    store.set_context_via(Some(Event::PreToolUse.name().to_owned()));
+    store.set_context_via(Event::PreToolUse.name());
     // The command is read as its tool's shell writes it (#458): the
     // Monitor's runs "in the same shell environment as Bash" (its
     // description in Claude Code); Codex's Bash, PowerShell on Windows

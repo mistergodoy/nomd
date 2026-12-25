@@ -222,8 +222,8 @@ impl Store {
     /// Names what brings the context built from now on, recorded with each
     /// injection (`injections.via`): the hook and its source, such as
     /// `SessionStart startup` or `UserPromptSubmit`.
-    pub fn set_context_via(&mut self, via: Option<String>) {
-        self.context_via = via;
+    pub fn set_context_via(&mut self, via: &str) {
+        self.context_via = Some(via.to_owned());
     }
 
     pub(crate) fn context_via(&self) -> Option<&str> {

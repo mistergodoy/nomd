@@ -502,7 +502,7 @@ fn handle(
                 if let Some(s) = input.source.as_deref() {
                     name = format!("SessionStart {s}");
                 }
-                store.set_context_via(Some(name.clone()));
+                store.set_context_via(&name);
                 // This compaction's window: opened on opening the database,
                 // by its mark, or before by another hook that took it; here
                 // when the mark could not be made, or the session did not
@@ -646,7 +646,7 @@ fn handle(
             }
             Event::Prompt => {
                 store.open_session(Some(session), harness.hook_opener())?;
-                store.set_context_via(Some("UserPromptSubmit".to_owned()));
+                store.set_context_via("UserPromptSubmit");
                 // A key the user pasted goes nowhere from here: not into the
                 // database, not to the relevance judge (#169; the context
                 // masks again for callers that give it raw, #389).

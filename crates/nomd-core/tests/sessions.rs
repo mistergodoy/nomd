@@ -532,7 +532,7 @@ fn a_claim_for_a_session_that_ended_is_refused() {
         task(&mut s, "e"),
     );
     let reviewed = task(&mut s, "reviewed");
-    s.start_item(Some(reviewed), "cli").unwrap();
+    s.start_item(reviewed, "cli").unwrap();
     let kept = nomd_core::Kept::Nothing("nothing to keep in a test".into());
     s.submit_review(reviewed, Some("written"), Some(&kept))
         .unwrap();
@@ -545,8 +545,8 @@ fn a_claim_for_a_session_that_ended_is_refused() {
     };
     refused(s.claim(a, &holder));
     refused(s.claim(b, &format!("{holder}/agent-1")));
-    refused(s.start_item(Some(c), &holder).map(drop));
-    refused(s.start_review(Some(reviewed), &holder).map(drop));
+    refused(s.start_item(c, &holder).map(drop));
+    refused(s.start_review(reviewed, &holder).map(drop));
     // The actor's own session, ended: whoever moves work to in progress
     // takes it.
     refused(s.set_status(d, Status::InProgress, None).map(drop));

@@ -106,18 +106,6 @@ fn may_relate(conversation: Option<&Conversation<'_>>, i: &Item) -> Result<bool>
 }
 
 impl Store {
-    /// Decisions and notes related to item `id`, which the agent just
-    /// claimed (MCP `claim`, #97): title lines under one heading, or an
-    /// empty context when there is none (see the module doc).
-    pub fn context_claim(
-        &mut self,
-        id: i64,
-        counter: &dyn TokenCounter,
-        judge: Option<&dyn RelevanceJudge>,
-    ) -> Result<Context> {
-        self.context_related(id, "MCP claim", counter, judge)
-    }
-
     /// Whether `show` of item `id` should bring its related decisions and
     /// notes (#175): an open task, bug or debt that this conversation has
     /// not got since its last compaction and that `holder` (this
@@ -131,8 +119,11 @@ impl Store {
             && self.item_given_at(id)?.is_none())
     }
 
-    /// [`Store::context_claim`] for whatever brought it (`via`: `MCP
-    /// claim`, `MCP show`, `MCP set_status`), recorded under that name.
+    /// Decisions and notes related to item `id`, which the agent just
+    /// claimed (#97), or read or moved: title lines under one heading, or
+    /// an empty context when there is none (see the module doc). Recorded
+    /// under `via`, what brought it (`MCP claim`, `MCP show`, `MCP
+    /// set_status`).
     pub fn context_related(
         &mut self,
         id: i64,

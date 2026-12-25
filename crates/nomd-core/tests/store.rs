@@ -464,7 +464,10 @@ fn todo_view() {
     // takes next.
     s.set_status(bug, Status::InProgress, None).unwrap();
     assert_eq!(todo_ids(&s), vec![blocked, parent]);
-    assert_eq!(s.start_item(None, "session-x").unwrap(), blocked);
+    assert_eq!(
+        s.start_next("session-x", &[], false, false).unwrap(),
+        blocked
+    );
 }
 
 #[test]
@@ -545,15 +548,18 @@ fn starting_and_finishing_work() {
             ..NewItem::new(Kind::Bug, "Now")
         })
         .unwrap();
-    assert_eq!(s.start_item(None, "session-1").unwrap(), urgent);
+    assert_eq!(
+        s.start_next("session-1", &[], false, false).unwrap(),
+        urgent
+    );
     let i = s.get_item(urgent).unwrap();
     assert_eq!(i.status, Status::InProgress);
     assert_eq!(i.claimed_by.as_deref(), Some("session-1"));
     // Another holder cannot start it; the same one again is fine.
-    assert!(invalid(s.start_item(Some(urgent), "session-2")).contains("claimed by"));
-    s.start_item(Some(urgent), "session-1").unwrap();
+    assert!(invalid(s.start_item(urgent, "session-2")).contains("claimed by"));
+    s.start_item(urgent, "session-1").unwrap();
     // The next one is the other item now.
-    assert_eq!(s.start_item(None, "session-2").unwrap(), low);
+    assert_eq!(s.start_next("session-2", &[], false, false).unwrap(), low);
 
     let e = invalid(s.finish_item(
         urgent,
@@ -627,7 +633,7 @@ fn starting_and_finishing_work() {
         )),
     )
     .unwrap();
-    assert!(invalid(s.start_item(None, "session-1")).contains("nothing to do"));
+    assert!(invalid(s.start_next("session-1", &[], false, false)).contains("nothing to do"));
 }
 
 #[test]
@@ -1417,7 +1423,7 @@ fn knowledge_is_open_or_discarded() {
 
     // Work under way does not turn into knowledge; open or discarded does.
     let t = task(&mut s, "Do Y");
-    s.start_item(Some(t), "session-1").unwrap();
+    s.start_item(t, "session-1").unwrap();
     let to_note = ItemPatch {
         kind: Some(Kind::Note),
         ..Default::default()
@@ -1479,7 +1485,7 @@ fn work_that_waits_does_not_start() {
     let then = task(&mut s, "then");
     s.link(first, LinkKind::Blocks, then).unwrap();
     for e in [
-        invalid(s.start_item(Some(then), "session-1")),
+        invalid(s.start_item(then, "session-1")),
         invalid(s.claim(then, "session-1")),
         invalid(s.set_status(then, Status::InProgress, None)),
     ] {
@@ -1498,7 +1504,7 @@ fn work_that_waits_does_not_start() {
     // Blocked while waiting is fine; once the blocker is done it starts.
     s.set_status(then, Status::Blocked, Some("on #1")).unwrap();
     done(&mut s, first).unwrap();
-    s.start_item(Some(then), "session-1").unwrap();
+    s.start_item(then, "session-1").unwrap();
 }
 
 /// #323: only work blocks work. A decision or note never finishes, so
@@ -1534,7 +1540,7 @@ fn knowledge_blocks_nothing() {
         )
         .unwrap();
     s.set_status(work, Status::Open, None).unwrap();
-    s.start_item(Some(work), "session-1").unwrap();
+    s.start_item(work, "session-1").unwrap();
 }
 
 /// What is replaced is closed first: the superseded item, the duplicate.
@@ -1830,7 +1836,7 @@ fn related_items_are_of_any_kind_done_ones_too() {
         .create_item(NewItem::new(Kind::Note, "Upload 503 errors retry log"))
         .unwrap();
     s.set_status(dropped, Status::Discarded, None).unwrap();
-    s.start_item(Some(task), "test").unwrap();
+    s.start_item(task, "test").unwrap();
     s.finish_item(
         task,
         Some("retried"),

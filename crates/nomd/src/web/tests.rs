@@ -82,7 +82,7 @@ fn every_page_in_portuguese() {
     )
     .unwrap();
     s.start_session(Some("ext-2")).unwrap();
-    s.set_context_via(Some("SessionStart startup".into()));
+    s.set_context_via("SessionStart startup");
     s.context_start(2500, &nomd_core::context::DEFAULT_COUNTER)
         .unwrap();
     s.context_prompt(
@@ -102,7 +102,7 @@ fn every_page_in_portuguese() {
     let mut submitted = Vec::new();
     for title in ["Reviewed one", "Returned one"] {
         let id = s.create_item(NewItem::new(Kind::Task, title)).unwrap();
-        s.start_item(Some(id), &holder).unwrap();
+        s.start_item(id, &holder).unwrap();
         s.submit_review(id, Some("Written"), Some(&Kept::Nothing("x".into())))
             .unwrap();
         submitted.push(id);
@@ -110,7 +110,7 @@ fn every_page_in_portuguese() {
     s.set_status(submitted[1], Status::Open, Some("no test"))
         .unwrap();
     let asked = s.create_item(NewItem::new(Kind::Task, "Pick one")).unwrap();
-    s.start_item(Some(asked), &holder).unwrap();
+    s.start_item(asked, &holder).unwrap();
     s.ask_owner(
         asked,
         "Which?",

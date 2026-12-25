@@ -85,7 +85,7 @@ impl Nomd {
         let (id, head, text, mark, ask) = self.with(true, |s| {
             let holder = Self::holder(s);
             let id = match p.id {
-                Some(id) => s.start_item(Some(id), &holder)?,
+                Some(id) => s.start_item(id, &holder)?,
                 None => s.start_next(&holder, &p.tags, p.all_tags, p.all_topics)?,
             };
             let mark = s.event_mark()?;
@@ -134,7 +134,7 @@ impl Nomd {
         let (id, head, text, mark, ask) = self.with(true, |s| {
             let holder = Self::holder(s);
             let id = match id {
-                Some(id) => s.start_review(Some(id), &holder)?,
+                Some(id) => s.start_review(id, &holder)?,
                 None => s.start_next_review(&holder, tags, all_tags)?,
             };
             let mark = s.event_mark()?;

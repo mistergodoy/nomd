@@ -28,7 +28,7 @@ fn the_resolution_heading_follows_the_status() {
     let kept = Kept::Nothing("nothing to keep".into());
     let finished = |s: &mut Store, title: &str| {
         let id = s.create_item(NewItem::new(Kind::Task, title)).unwrap();
-        s.start_item(Some(id), &holder).unwrap();
+        s.start_item(id, &holder).unwrap();
         s.finish_item(id, Some("Fixed in abc123"), Some(&kept))
             .unwrap();
         id
@@ -71,7 +71,7 @@ fn the_resolution_heading_follows_the_status() {
     let submitted = s
         .create_item(NewItem::new(Kind::Task, "Submitted one"))
         .unwrap();
-    s.start_item(Some(submitted), &holder).unwrap();
+    s.start_item(submitted, &holder).unwrap();
     s.submit_review(submitted, Some("Fixed in abc123"), Some(&kept))
         .unwrap();
     s.set_status(submitted, Status::Discarded, None).unwrap();
@@ -83,7 +83,7 @@ fn the_resolution_heading_follows_the_status() {
     let returned = s
         .create_item(NewItem::new(Kind::Task, "Returned one"))
         .unwrap();
-    s.start_item(Some(returned), &holder).unwrap();
+    s.start_item(returned, &holder).unwrap();
     s.submit_review(returned, Some("Fixed in abc123"), Some(&kept))
         .unwrap();
     s.set_status(returned, Status::Open, Some("no test"))
@@ -216,7 +216,7 @@ fn an_items_page_links_and_unlinks() {
 fn an_items_page_writes_only_over_what_it_saw() {
     let (_dir, path) = form_db(&["Publish", "Held", "Every week"]);
     let mut w = Store::open(&path, Actor::default()).unwrap();
-    w.start_item(Some(1), "cli").unwrap();
+    w.start_item(1, "cli").unwrap();
     w.ask_owner(
         1,
         "Publish now?",
@@ -228,7 +228,7 @@ fn an_items_page_writes_only_over_what_it_saw() {
     .unwrap();
     w.answer_owner(1, &OwnerAnswer::Choice(1, None), "web", false)
         .unwrap();
-    w.start_item(Some(2), "session-9").unwrap();
+    w.start_item(2, "session-9").unwrap();
     w.update_item(
         3,
         ItemPatch {

@@ -354,14 +354,10 @@ impl Store {
         })
     }
 
-    /// Takes work in review to review it (#553): `id`, or the first in
-    /// review that no one holds and that `by` did not submit
-    /// ([`Store::start_next_review`] with no topic). Claims it for `by`, so
-    /// two reviewers do not take the same. Returns its id.
-    pub fn start_review(&mut self, id: Option<i64>, by: &str) -> Result<i64> {
-        let Some(id) = id else {
-            return self.start_next_review(by, &[], false);
-        };
+    /// Takes item `id`, in review, to review it (#553): claims it for `by`,
+    /// so two reviewers do not take the same. Returns its id, as
+    /// [`Store::start_next_review`], which takes the first one, does.
+    pub fn start_review(&mut self, id: i64, by: &str) -> Result<i64> {
         let by = by.trim();
         self.write(|w| w.take_review(id, by))?;
         Ok(id)

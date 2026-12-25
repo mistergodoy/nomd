@@ -33,23 +33,19 @@ impl Store {
         self.write(|w| w.claim(id, by))
     }
 
-    /// Starts work on an item (#215): `id`, or the first of the to-do
-    /// list (the worktree's focus applies) that no other holder has
-    /// ([`Store::start_next`] with no topic). Claims it for `by` and moves
-    /// it to in_progress. Returns its id.
+    /// Starts work on item `id` (#215): claims it for `by` and moves it to
+    /// in_progress. Returns its id, as [`Store::start_next`], which takes
+    /// the first of the to-do list, does.
     ///
     /// The item is read, claimed and moved in one write transaction
     /// (#321): checked first and claimed after, an item another process
     /// put to the owner in between was started over the question; and a
     /// status change that failed left the item claimed and not started.
-    pub fn start_item(&mut self, id: Option<i64>, by: &str) -> Result<i64> {
-        match id {
-            Some(id) => self.atomically(|s| s.start_locked(id, by)),
-            None => self.start_next(by, &[], false, false),
-        }
+    pub fn start_item(&mut self, id: i64, by: &str) -> Result<i64> {
+        self.atomically(|s| s.start_locked(id, by))
     }
 
-    /// [`Store::start_item`] of item `id`, under the write lock.
+    /// [`Store::start_item`] under the write lock.
     fn start_locked(&mut self, id: i64, by: &str) -> Result<i64> {
         // Nothing is claimed for work that cannot start.
         let cur = self.get_item(id)?;

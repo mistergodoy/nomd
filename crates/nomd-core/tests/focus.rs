@@ -346,7 +346,7 @@ fn start_takes_the_first_of_the_list_todo_shows() {
         // What they waited on done, the two come in, the bug first.
         for id in [blocker, child] {
             if !want.contains(&id) {
-                s.start_item(Some(id), "session-0").unwrap();
+                s.start_item(id, "session-0").unwrap();
             }
             s.finish_item(id, Some("done in a test"), nothing().as_ref())
                 .unwrap();
@@ -391,7 +391,7 @@ fn sessions_starting_at_once_take_each_item_once() {
     let review: Vec<i64> = (0..8)
         .map(|n| {
             let id = item(&mut s, &format!("Reviewed {n}"), &["parser"]);
-            s.start_item(Some(id), "session-9").unwrap();
+            s.start_item(id, "session-9").unwrap();
             s.submit_review(
                 id,
                 Some("done in a test"),

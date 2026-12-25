@@ -160,7 +160,7 @@ pub(super) fn start(
     let holder = store.actor().holder();
     let id = if review {
         let id = match id {
-            Some(id) => store.start_review(Some(id), &holder)?,
+            Some(id) => store.start_review(id, &holder)?,
             None => store.start_next_review(&holder, tags, all_tags)?,
         };
         let by = store
@@ -170,7 +170,7 @@ pub(super) fn start(
         id
     } else {
         let id = match id {
-            Some(id) => store.start_item(Some(id), &holder)?,
+            Some(id) => store.start_item(id, &holder)?,
             None => store.start_next(&holder, tags, all_tags, all_topics)?,
         };
         // Work returned from review: its priority, Jev's pick or to
@@ -497,7 +497,8 @@ pub(super) fn dispatch(
             };
             if let Some(id) = claim {
                 let judge = pick(judge.as_deref())?;
-                let ctx = store.context_claim(id, &DEFAULT_COUNTER, judge.as_deref())?;
+                let ctx =
+                    store.context_related(id, "MCP claim", &DEFAULT_COUNTER, judge.as_deref())?;
                 say_left_out(&ctx);
                 if ctx.text.is_empty() {
                     outln!("(no related decision or note)");

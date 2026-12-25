@@ -516,12 +516,12 @@ fn the_rules_a_command_brings_are_no_message() {
             )
             .unwrap();
     };
-    s.set_context_via(Some("UserPromptSubmit".into()));
+    s.set_context_via("UserPromptSubmit");
     s.context_prompt(&format!("#{id}"), &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
         .unwrap();
     at(&s, 10);
     let message_tokens = s.session_stat(sid).unwrap().unwrap().prompt_tokens;
-    s.set_context_via(Some("PreToolUse".into()));
+    s.set_context_via("PreToolUse");
     for (hour, command) in [(11, "git tag v1"), (12, "gh release create v1")] {
         let c = s
             .context_command(command, Shell::Bash, COMMAND_BUDGET, &DEFAULT_COUNTER)
@@ -549,7 +549,7 @@ fn a_message_is_told_by_its_hook_call() {
     new(&mut s, "Sessões compartilhadas entre worktrees");
     new(&mut s, "Parser de configuração");
     let sid = s.start_session(Some("claude-1")).unwrap();
-    s.set_context_via(Some("UserPromptSubmit".into()));
+    s.set_context_via("UserPromptSubmit");
     let at = |s: &Store, second: u32| {
         s.connection()
             .execute(

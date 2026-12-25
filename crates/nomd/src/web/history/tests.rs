@@ -279,7 +279,7 @@ fn the_history_marks_what_came_from_a_terminal_with_no_session() {
     for id in 1..=2 {
         s.create_item(NewItem::new(Kind::Task, format!("Task {id}")))
             .unwrap();
-        s.start_item(Some(id), "cli").unwrap();
+        s.start_item(id, "cli").unwrap();
         s.ask_owner(id, "Which?", &ask).unwrap();
         let via = if id == 1 {
             nomd_core::Event::AT_TERMINAL

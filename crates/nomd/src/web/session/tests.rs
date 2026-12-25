@@ -269,7 +269,7 @@ fn session_log_has_calls_changes_and_context_in_order() {
     // The agent starts #1; the session ends and nomd lets the claim go.
     let mark = s.call_mark().unwrap();
     let holder = s.actor().holder();
-    s.start_item(Some(1), &holder).unwrap();
+    s.start_item(1, &holder).unwrap();
     let mut start = NewCall::new(CallVia::Mcp, "start");
     start.args = Some(r#"{"id":1}"#);
     s.log_call(&mark, &start).unwrap();

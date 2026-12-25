@@ -5221,7 +5221,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
         .unwrap();
     other.set_session(Some(main));
     other
-        .start_item(Some(4), &nomd_core::session_holder(main))
+        .start_item(4, &nomd_core::session_holder(main))
         .unwrap();
     other
         .submit_review(

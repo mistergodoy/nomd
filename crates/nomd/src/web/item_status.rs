@@ -267,11 +267,11 @@ mod tests {
         let (_dir, path) = form_db(&["Ship it", "Reviewed", "Returned", "Started"]);
         let mut w = Store::open(&path, Actor::default()).unwrap();
         for id in [2, 3] {
-            w.start_item(Some(id), "cli").unwrap();
+            w.start_item(id, "cli").unwrap();
             w.submit_review(id, Some("did it"), Some(&Kept::Nothing("small".into())))
                 .unwrap();
         }
-        w.start_item(Some(4), "session-9").unwrap();
+        w.start_item(4, "session-9").unwrap();
         let decision = w
             .create_item(NewItem::new(Kind::Decision, "Use SQLite"))
             .unwrap();
