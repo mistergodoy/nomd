@@ -1,4 +1,7 @@
-use nomd_core::{Actor, Kind, NewItem, Store, db};
+mod common;
+
+use common::open;
+use nomd_core::{Kind, NewItem, db};
 use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,7 +12,7 @@ use std::time::{Duration, SystemTime};
 fn backups_are_consistent_copies_and_rotate() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     s.create_item(NewItem::new(Kind::Task, "kept in the copy"))
         .unwrap();
 
@@ -43,7 +46,7 @@ fn backups_are_consistent_copies_and_rotate() {
 #[test]
 fn the_copy_just_made_is_never_the_one_rotated() {
     let tmp = tempfile::tempdir().unwrap();
-    let s = Store::open(&tmp.path().join("state.db"), Actor::default()).unwrap();
+    let s = open(&tmp.path().join("state.db"));
     let dir = db::backup_dir(s.connection()).unwrap();
     for keep in [2, 2, 2, 1, 1, 1] {
         let made = db::manual_backup(s.connection(), keep).unwrap();
@@ -178,7 +181,7 @@ fn a_copy_stopped_midway_is_no_backup() {
 #[test]
 fn a_half_copy_left_behind_is_not_the_backup_of_the_day() {
     let tmp = tempfile::tempdir().unwrap();
-    let s = Store::open(&tmp.path().join("state.db"), Actor::default()).unwrap();
+    let s = open(&tmp.path().join("state.db"));
     let conn = s.connection();
     let dir = db::backup_dir(conn).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
@@ -213,7 +216,7 @@ fn backups_at_the_same_moment_do_not_share_a_name() {
     const AT_ONCE: usize = 8;
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    drop(Store::open(&path, Actor::default()).unwrap());
+    drop(open(&path));
     let start = Barrier::new(AT_ONCE);
     let made: HashSet<PathBuf> = std::thread::scope(|scope| {
         let all: Vec<_> = (0..AT_ONCE)

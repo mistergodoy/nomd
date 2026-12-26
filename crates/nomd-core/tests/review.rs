@@ -2,31 +2,16 @@
 //! return (#659), and work waiting on the owner (#554), as
 //! decision #591 chose them.
 
+mod common;
+
+use common::{invalid, nothing, open, task};
 use nomd_core::{
-    Actor, CHANGED_WHILE_READ, Choice, Error, ItemPatch, JudgedPriority, Kept, Kind, LinkKind,
-    NewItem, OwnerAnswer, PriorityBy, ReturnPriority, ReturnedPriority, Status, Store,
-    session_holder,
+    Actor, CHANGED_WHILE_READ, Choice, ItemPatch, JudgedPriority, Kept, Kind, LinkKind, NewItem,
+    OwnerAnswer, PriorityBy, ReturnPriority, ReturnedPriority, Status, Store, session_holder,
 };
 
 fn store() -> Store {
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    s.set_base_branch("main").unwrap();
-    s
-}
-
-fn task(s: &mut Store, title: &str) -> i64 {
-    s.create_item(NewItem::new(Kind::Task, title)).unwrap()
-}
-
-fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
-    match r {
-        Err(Error::Invalid(m)) => m,
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-}
-
-fn nothing() -> Kept {
-    Kept::Nothing("nothing to keep in a test".into())
+    common::based(Actor::default())
 }
 
 /// The changes recorded to `field` of item `id`, oldest first: `old ->
@@ -2114,7 +2099,7 @@ fn a_wait_from_outside_put_in_meanwhile_is_not_released() {
     use std::sync::{Arc, Mutex};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     s.set_base_branch("main").unwrap();
     let a = task(&mut s, "Publish");
     s.ask_owner(
@@ -2130,7 +2115,7 @@ fn a_wait_from_outside_put_in_meanwhile_is_not_released() {
         .unwrap();
     assert!(s.get_item(a).unwrap().waits_for_owner_release());
 
-    let other = Mutex::new(Some(Store::open(&path, Actor::default()).unwrap()));
+    let other = Mutex::new(Some(open(&path)));
     s.set_interrupt(Some(Arc::new(move || {
         if let Some(mut o) = other.lock().unwrap().take() {
             o.set_status(a, Status::Blocked, Some("supplier approval"))
@@ -2328,11 +2313,11 @@ fn done_and_review_see_the_item_as_their_write_finds_it() {
     use std::sync::{Arc, Mutex};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     s.set_base_branch("main").unwrap();
     let a = task(&mut s, "Parser");
     let b = task(&mut s, "Lexer");
-    let mut other = Store::open(&path, Actor::default()).unwrap();
+    let mut other = open(&path);
     let one = other.start_session(Some("one")).unwrap();
     let me = session_holder(one);
     other.start_item(a, &me).unwrap();
@@ -2389,10 +2374,10 @@ fn start_sees_the_item_as_its_write_finds_it() {
     use std::sync::{Arc, Mutex};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     s.set_base_branch("main").unwrap();
     let a = task(&mut s, "Parser");
-    let other = Arc::new(Mutex::new(Store::open(&path, Actor::default()).unwrap()));
+    let other = Arc::new(Mutex::new(open(&path)));
 
     let ask = Mutex::new(Some(Arc::clone(&other)));
     s.set_interrupt(Some(Arc::new(move || {

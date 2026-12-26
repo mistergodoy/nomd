@@ -4,8 +4,33 @@ use std::path::{Path, PathBuf};
 
 use nomd_core::context::{DEFAULT_COUNTER, HookLimit, START_BUDGET, START_CHARS};
 use nomd_core::topics::{NewTopic, NoJudge};
-use nomd_core::{Actor, Compaction, ItemPatch, Kept, RefKind, Result, Status, Store};
+use nomd_core::{
+    Actor, Compaction, Error, ItemPatch, Kept, Kind, NewItem, RefKind, Result, Status, Store,
+};
 use tempfile::TempDir;
+
+/// Who works on branch main of the worktree `/repo`.
+pub fn on_main() -> Actor {
+    Actor {
+        session_id: None,
+        agent: None,
+        branch: Some("main".into()),
+        worktree: Some("/repo".into()),
+    }
+}
+
+/// A database in memory, [`on_main`].
+pub fn store() -> Store {
+    Store::open_in_memory(on_main()).unwrap()
+}
+
+/// A database in memory written by `actor`, of a project whose base branch is
+/// main.
+pub fn based(actor: Actor) -> Store {
+    let mut s = Store::open_in_memory(actor).unwrap();
+    s.set_base_branch("main").unwrap();
+    s
+}
 
 /// The database at `path`, with no agent nor session.
 pub fn open(path: &Path) -> Store {
@@ -20,6 +45,24 @@ pub fn new_db() -> (TempDir, PathBuf) {
     (dir, db)
 }
 
+/// A new task, by its id.
+pub fn task(s: &mut Store, title: &str) -> i64 {
+    s.create_item(NewItem::new(Kind::Task, title)).unwrap()
+}
+
+/// Why nothing is kept of work that closes.
+pub fn nothing() -> Kept {
+    Kept::Nothing("nothing to keep in a test".into())
+}
+
+/// What `r` was refused with.
+pub fn invalid(r: Result<impl std::fmt::Debug>) -> String {
+    match r {
+        Err(Error::Invalid(m)) => m,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
 /// Closes work as the rules ask (#229): through in_progress, with a
 /// summary.
 pub fn done(s: &mut Store, id: i64) -> Result<()> {
@@ -27,8 +70,7 @@ pub fn done(s: &mut Store, id: i64) -> Result<()> {
     if i.kind.is_work() && i.status != Status::InProgress {
         s.set_status(id, Status::InProgress, None)?;
     }
-    let nothing = Kept::Nothing("nothing to keep in a test".into());
-    s.finish_item(id, Some("done in a test"), Some(&nothing))
+    s.finish_item(id, Some("done in a test"), Some(&nothing()))
 }
 
 /// Creates topic `name`, the list read just before, with no judge.

@@ -1,16 +1,9 @@
+mod common;
+
+use common::{open, store};
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::verify::{Finding, Severity, VerifyOptions};
-use nomd_core::{Actor, Kept, Kind, NewItem, Status, Store};
-
-fn store() -> Store {
-    Store::open_in_memory(Actor {
-        session_id: None,
-        agent: None,
-        branch: Some("main".into()),
-        worktree: Some("/repo".into()),
-    })
-    .unwrap()
-}
+use nomd_core::{Kept, Kind, NewItem, Status, Store};
 
 const CHECK: VerifyOptions = VerifyOptions {
     full: true,
@@ -434,7 +427,7 @@ fn sessions_whose_transcript_was_deleted_are_ended() {
 #[test]
 fn a_note_of_the_slow_checks_goes_once_it_is_settled() {
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Store::open(&dir.path().join("state.db"), Actor::default()).unwrap();
+    let mut s = open(&dir.path().join("state.db"));
     s.create_item(NewItem::new(Kind::Task, "Busca")).unwrap();
     let round = s.begin_upkeep(false).unwrap().unwrap();
     s.run_upkeep(round, None).unwrap();

@@ -4,22 +4,13 @@
 
 mod common;
 
-use common::topic;
+use common::{invalid, open, topic};
 use nomd_core::context::DEFAULT_COUNTER;
 use nomd_core::rounds::{Candidate, NewCandidate, Next, Promoted, Severity, Verdict, VerdictGiven};
 use nomd_core::{Actor, Error, Kind, LinkKind, NewItem, RefKind, Store};
 
 fn store() -> Store {
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    s.set_base_branch("main").unwrap();
-    s
-}
-
-fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
-    match r {
-        Err(Error::Invalid(m)) => m,
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    common::based(Actor::default())
 }
 
 fn found(title: &str) -> NewCandidate {
@@ -370,7 +361,7 @@ fn batches_go_by_unit_and_next_takes_one_back_after_a_cut() {
 fn two_reviewers_asking_at_once_never_get_the_same_batch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
     let round = s.open_round(review, None, "o").unwrap();
     let all: Vec<NewCandidate> = (0..24).map(|n| found(&format!("Finding {n}"))).collect();
@@ -382,7 +373,7 @@ fn two_reviewers_asking_at_once_never_get_the_same_batch() {
         .map(|n| {
             let path = path.clone();
             std::thread::spawn(move || {
-                let mut s = Store::open(&path, Actor::default()).unwrap();
+                let mut s = open(&path);
                 let mut got = Vec::new();
                 for _ in 0..3 {
                     let Next::Taken { batch, pending, .. } =

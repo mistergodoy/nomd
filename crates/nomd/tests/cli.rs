@@ -3,7 +3,7 @@ mod common;
 #[path = "common/fake_api.rs"]
 mod fake_api;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use fake_api::{listen, serve_always, serve_once};
@@ -28,6 +28,14 @@ fn ok(dir: &Path, db: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+/// A folder with a new database in it, made by `nomd init`, and its path.
+fn new_project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    ok(dir.path(), &db, &["init"]);
+    (dir, db)
 }
 
 #[test]
@@ -180,10 +188,8 @@ fn basic_flow() {
 #[test]
 fn due_dates_from_the_cli() {
     // #122.
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -213,10 +219,8 @@ fn due_dates_from_the_cli() {
 fn an_argument_with_spaces_is_searched_as_a_phrase() {
     // #365: the shell takes the quotes off `nomd search "relevance judge"`,
     // which arrives as one argument with a space.
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Relevance judge for the context"]);
     ok(
         d,
@@ -261,10 +265,8 @@ fn an_argument_with_spaces_is_searched_as_a_phrase() {
 /// as all.
 #[test]
 fn a_limit_that_would_hide_the_answer_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Upload retries"]);
     ok(d, &db, &["add", "Upload queue", "--body", "Unlike #1."]);
 
@@ -459,10 +461,8 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
 /// #167: `todo --tag` and the worktree's focus.
 #[test]
 fn todo_by_topic_and_the_focus() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     // `imported` is a topic every database has.
     ok(d, &db, &["add", "From the old TODO", "--tag", "imported"]);
     ok(d, &db, &["add", "New work"]);
@@ -492,11 +492,9 @@ fn todo_by_topic_and_the_focus() {
 #[test]
 fn start_by_topic_and_the_focus() {
     use nomd_core::topics::{NewTopic, NoJudge};
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
-    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let mut s = common::open(&db);
     for (name, description, aliases) in [
         (
             "parser",
@@ -771,10 +769,8 @@ fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
 
 #[test]
 fn file_adds_and_removes_references() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Pilot", "--file", "docs/DESIGN.md"]);
 
     assert_eq!(
@@ -812,10 +808,8 @@ fn file_adds_and_removes_references() {
 /// --remove took off before it.
 #[test]
 fn tag_refused_keeps_the_tag_removed_before() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -843,10 +837,8 @@ fn tag_refused_keeps_the_tag_removed_before() {
 /// merge` refuses what is not two topics.
 #[test]
 fn topic_aliases_change_and_topics_merge() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     let topics = || {
         nomd_core::Store::open_read_only(&db)
             .unwrap()
@@ -903,10 +895,8 @@ fn topic_aliases_change_and_topics_merge() {
 /// and a change asked of an item that does not exist says so.
 #[test]
 fn a_change_with_nothing_to_change_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Pilot"]);
 
     for id in ["1", "999"] {
@@ -945,10 +935,8 @@ fn a_change_with_nothing_to_change_is_refused() {
 #[test]
 fn add_brings_the_second_opinion_on_the_kind() {
     // #231.
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     let add = |url: &str, args: &[&str]| {
         let out = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -1044,10 +1032,8 @@ fn a_local_endpoint_is_called_without_the_proxy() {
 /// Work closes with the notes taken from it, linked to it (#236).
 #[test]
 fn done_names_the_notes_taken_from_the_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Measure the cache"]); // #1
     ok(d, &db, &["add", "Cache hits 92%", "-k", "note"]); // #2
     ok(d, &db, &["start", "1"]);
@@ -1089,10 +1075,8 @@ fn done_names_the_notes_taken_from_the_work() {
 /// it does not go with is refused by name.
 #[test]
 fn status_reads_an_empty_option_as_not_given() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Fix the parser", "-k", "bug"]); // #1
     ok(d, &db, &["start", "1"]);
     let done = [
@@ -1119,10 +1103,8 @@ fn status_reads_an_empty_option_as_not_given() {
 /// contradicts, with the CLI's calls; a judge that fails stops neither.
 #[test]
 fn an_edited_decision_and_a_rule_name_what_they_contradict() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     for title in [
         "Uploads retry 503 errors three times",
         "Uploads log 503 errors to the console",
@@ -1200,10 +1182,8 @@ fn an_edited_decision_and_a_rule_name_what_they_contradict() {
 /// What is already recorded is complemented, not created again (#237).
 #[test]
 fn add_refuses_what_is_already_recorded() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -1288,10 +1268,8 @@ fn add_refuses_what_is_already_recorded() {
 /// reading.
 #[test]
 fn a_decision_against_the_objective_goes_to_the_owner() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     assert!(ok(d, &db, &["objective"]).starts_with("(no objective yet"));
     let objective = "A local memory for coding agents, for any harness.";
     assert_eq!(
@@ -1370,10 +1348,8 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
 /// with a question to the owner when it reads a divergence.
 #[test]
 fn a_decision_unchecked_against_the_objective_is_not_recorded() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     // An answer without the objective's reading: the check did not run.
     let (url, _) = serve_always(r#"{"answers": {}}"#);
@@ -1540,10 +1516,8 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
 /// check does not run. Nothing changes when it is refused.
 #[test]
 fn an_item_made_a_decision_is_checked_against_the_objective() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     let version = nomd_core::objective_version("Never lose an upload.");
     assert_eq!(
@@ -1980,10 +1954,8 @@ fn an_unknown_judge_is_said_by_import_md_and_by_an_update_to_a_decision() {
 /// before it leaves the machine, invalid input before a call.
 #[test]
 fn add_checks_the_item_before_asking_the_judge() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     let title = "Deploy the release with the GitHub token";
     ok(
         d,
@@ -2049,10 +2021,8 @@ fn add_checks_the_item_before_asking_the_judge() {
 /// A new item comes with the items it bears on and its missing topic (#238).
 #[test]
 fn add_names_what_to_link_and_the_topic_missing() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -2122,10 +2092,8 @@ fn add_names_what_to_link_and_the_topic_missing() {
 /// A text that cites `#N` with no link gets the link suggested (#239).
 #[test]
 fn a_citation_without_a_link_is_suggested() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Retry three times", "-k", "decision"]); // #1
     ok(d, &db, &["add", "Queue the uploads"]); // #2
     let out = ok(
@@ -2164,10 +2132,8 @@ fn a_citation_without_a_link_is_suggested() {
 /// The review of citations with no link already written (#240).
 #[test]
 fn citations_lists_what_is_cited_with_no_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     assert_eq!(ok(d, &db, &["citations"]), "(every citation has a link)\n");
     ok(d, &db, &["add", "Retry three times", "-k", "decision"]); // #1
     ok(d, &db, &["add", "Queue uploads", "--body", "As #1 says."]); // #2
@@ -2229,10 +2195,8 @@ fn citations_lists_what_is_cited_with_no_link() {
 /// changed since (its own claim included), not whole a second time.
 #[test]
 fn start_in_a_session_brings_only_what_changed_since_a_show() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -2245,7 +2209,7 @@ fn start_in_a_session_brings_only_what_changed_since_a_show() {
             "the body only a whole item has",
         ],
     );
-    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let mut s = common::open(&db);
     s.start_session(Some("cc-493")).unwrap();
     drop(s);
     // Where the session notes its databases (#449): not the user's own.
@@ -2302,7 +2266,7 @@ fn a_reader_that_closes_the_pipe_ends_the_output_quietly() {
     let body: String = (0..12_000)
         .map(|n| format!("line {n} of a long body\n"))
         .collect();
-    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let mut s = common::open(&db);
     s.create_item(nomd_core::NewItem {
         body: Some(body),
         ..nomd_core::NewItem::new(nomd_core::Kind::Note, "A long note")
@@ -2336,10 +2300,8 @@ fn a_reader_that_closes_the_pipe_ends_the_output_quietly() {
 #[test]
 fn update_changes_an_item_as_update_item_does() {
     use nomd_core::{Kind, Store};
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -2519,10 +2481,8 @@ fn update_changes_an_item_as_update_item_does() {
 #[test]
 fn add_reads_the_body_from_a_file() {
     use nomd_core::Store;
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     // UTF-16 with its byte order mark: the `>` of Windows PowerShell 5.1.
     let file = d.join("found.md");
     let utf16: Vec<u8> = [0xFF, 0xFE]
@@ -3355,10 +3315,8 @@ impl Drop for Watch {
 
 #[test]
 fn watch_waits_for_an_item_to_close() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Write the parser"]);
     ok(d, &db, &["add", "Drop the lexer"]);
 
@@ -3396,10 +3354,8 @@ fn watch_waits_for_an_item_to_close() {
 
 #[test]
 fn watch_prints_what_enters_a_topic() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,

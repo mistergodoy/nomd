@@ -8,7 +8,7 @@ mod fake_api;
 use std::path::Path;
 use std::process::Output;
 
-use common::{git, new_repo};
+use common::{git, new_repo, open};
 use fake_api::serve_recorded;
 
 fn run(dir: &Path, args: &[&str]) -> Output {
@@ -139,11 +139,11 @@ fn a_discard_puts_back_its_handoffs_past_the_start_budget_from_the_cli() {
 /// the start, with no room for it, while one that took the room is pending.
 #[test]
 fn the_handoffs_left_out_of_the_start_are_named() {
-    use nomd_core::{Actor, Kind, NewItem, Store};
+    use nomd_core::{Kind, NewItem};
     let tmp = repo();
     let d = tmp.path();
     ok(d, &["handoff"]);
-    let mut s = Store::open(&d.join(".git/nomd/state.db"), Actor::default()).unwrap();
+    let mut s = open(&d.join(".git/nomd/state.db"));
     for words in [1000, 100, 10, 1] {
         loop {
             s.start_session(None).unwrap();
@@ -465,8 +465,7 @@ fn file_references_are_recorded_from_the_root() {
     assert!(files("1").is_empty());
 
     // One recorded before, spelled another way, comes off as listed.
-    let mut s =
-        nomd_core::Store::open(&d.join(".git/nomd/state.db"), nomd_core::Actor::default()).unwrap();
+    let mut s = open(&d.join(".git/nomd/state.db"));
     s.add_ref(1, nomd_core::RefKind::File, "./sub/y.rs")
         .unwrap();
     drop(s);
@@ -858,8 +857,7 @@ fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
     assert!(err(out).contains("nothing to count"));
 
     // The text of the item, as a session's agent would have pulled it.
-    let store =
-        nomd_core::Store::open(&d.join(".git/nomd/state.db"), nomd_core::Actor::default()).unwrap();
+    let store = open(&d.join(".git/nomd/state.db"));
     store
         .connection()
         .execute_batch(

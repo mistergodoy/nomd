@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{add_tag, remove_tag, topic};
+use common::{add_tag, nothing, remove_tag, topic};
 use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
 use nomd_core::topics::NoJudge;
 use nomd_core::{Actor, Kind, NewItem, Store, render};
@@ -221,7 +221,7 @@ fn a_merged_topic_in_a_focus_reads_as_the_one_it_went_into() {
 /// done, those come first.
 #[test]
 fn start_takes_the_first_of_the_list_todo_shows() {
-    use nomd_core::{Kept, LinkKind};
+    use nomd_core::LinkKind;
 
     struct Case {
         tags: &'static [&'static str],
@@ -235,7 +235,6 @@ fn start_takes_the_first_of_the_list_todo_shows() {
         all_topics,
         focus,
     };
-    let nothing = || Some(Kept::Nothing("nothing to keep in a test".into()));
     let new = |kind, title: &str, tags: &[&str], priority| NewItem {
         priority,
         tags: tags.iter().map(|t| (*t).to_owned()).collect(),
@@ -337,7 +336,7 @@ fn start_takes_the_first_of_the_list_todo_shows() {
             if !want.contains(&id) {
                 s.start_item(id, "session-0").unwrap();
             }
-            s.finish_item(id, Some("done in a test"), nothing().as_ref())
+            s.finish_item(id, Some("done in a test"), Some(&nothing()))
                 .unwrap();
         }
         assert_eq!(drain(&mut s), vec![blocked, parent], "{what}");
@@ -358,7 +357,6 @@ fn start_takes_the_first_of_the_list_todo_shows() {
 /// is a failure.
 #[test]
 fn sessions_starting_at_once_take_each_item_once() {
-    use nomd_core::Kept;
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
@@ -381,12 +379,8 @@ fn sessions_starting_at_once_take_each_item_once() {
         .map(|n| {
             let id = item(&mut s, &format!("Reviewed {n}"), &["parser"]);
             s.start_item(id, "session-9").unwrap();
-            s.submit_review(
-                id,
-                Some("done in a test"),
-                Some(&Kept::Nothing("nothing to keep in a test".into())),
-            )
-            .unwrap();
+            s.submit_review(id, Some("done in a test"), Some(&nothing()))
+                .unwrap();
             id
         })
         .collect();

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{add_tag, remove_tag};
+use common::{add_tag, invalid, open, remove_tag};
 use nomd_core::topics::{IMPORTED, MAX_TOPICS, NewTopic, NoJudge, TopicJudge, TopicPatch, Verdict};
 use nomd_core::{Actor, Error, ItemFilter, ItemPatch, Kind, NewItem, RefKind, Status, Store};
 
@@ -77,13 +77,6 @@ fn judged(
     s.create_topic(t, judge)
 }
 
-fn refused(r: Result<impl std::fmt::Debug, Error>) -> String {
-    match r {
-        Err(Error::Invalid(m)) => m,
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-}
-
 fn seeded() -> Store {
     let mut s = store();
     create(
@@ -112,7 +105,7 @@ fn seeded() -> Store {
 fn the_list_must_be_read_first() {
     let mut s = store();
     let t = topic("hooks", "Integração com o Claude Code e seus eventos");
-    assert!(refused(s.create_topic(t.clone(), &NoJudge)).contains("list_topics"));
+    assert!(invalid(s.create_topic(t.clone(), &NoJudge)).contains("list_topics"));
     let v = version(&s);
     create(
         &mut s,
@@ -124,7 +117,7 @@ fn the_list_must_be_read_first() {
         ..t.clone()
     };
     assert!(
-        refused(s.create_topic(stale, &NoJudge)).contains("list_topics"),
+        invalid(s.create_topic(stale, &NoJudge)).contains("list_topics"),
         "the list changed since"
     );
     create(&mut s, t).unwrap();
@@ -142,13 +135,13 @@ fn names_are_slugs_and_kinds_or_statuses_are_reserved() {
         "metricas-de-contexto"
     );
     for name in ["Decisões", "bugs", "pendência", "in progress"] {
-        let m = refused(create(
+        let m = invalid(create(
             &mut s,
             topic(name, "Qualquer coisa que se queira marcar"),
         ));
         assert!(m.contains("kind or status"), "{name}: {m}");
     }
-    assert!(refused(create(&mut s, topic("ui", "curta"))).contains("description"));
+    assert!(invalid(create(&mut s, topic("ui", "curta"))).contains("description"));
 }
 
 /// #368: a kind or status is compared without the stemmer, which is
@@ -200,14 +193,14 @@ fn kinds_and_statuses_are_compared_without_the_stem() {
         "em andamento",
         "decisions",
     ] {
-        let m = refused(create(
+        let m = invalid(create(
             &mut s,
             topic(name, "Qualquer coisa que se queira marcar"),
         ));
         assert!(m.contains("kind or status"), "{name}: {m}");
     }
     for alias in ["concluidos", "Pendências", "done"] {
-        let m = refused(other.update_topic(
+        let m = invalid(other.update_topic(
             "responsavel",
             TopicPatch {
                 add_aliases: vec![alias.into()],
@@ -229,12 +222,12 @@ fn todo_is_a_name() {
         "A lista do que dá para fazer agora, com o foco e os bloqueados",
     );
     assert_eq!(create(&mut s, t).unwrap(), "todo");
-    let m = refused(create(
+    let m = invalid(create(
         &mut s,
         topic("TODO", "Algo bem diferente de tudo o que existe aqui"),
     ));
     assert!(m.contains("same name"), "{m}");
-    let m = refused(create(
+    let m = invalid(create(
         &mut s,
         topic("de-o", "Qualquer coisa que se queira marcar"),
     ));
@@ -252,7 +245,7 @@ fn the_same_name_is_refused_even_with_a_reason() {
             ],
             ..topic(name, "Algo bem diferente de tudo o que existe aqui")
         };
-        let m = refused(create(&mut s, t));
+        let m = invalid(create(&mut s, t));
         assert!(m.contains("same name"), "{name}: {m}");
     }
 }
@@ -301,7 +294,7 @@ fn names_that_differ_only_in_numbers_are_different() {
     .unwrap();
 
     // Leading zeros are another spelling of the same number.
-    let m = refused(create(
+    let m = invalid(create(
         &mut s,
         topic("fase-06", "Qualquer coisa bem diferente do que já existe"),
     ));
@@ -315,21 +308,21 @@ fn close_topics_need_a_reason_for_each() {
         "busca-contexto",
         "Seleção do que entra no contexto de cada mensagem",
     );
-    let m = refused(create(&mut s, t.clone()));
+    let m = invalid(create(&mut s, t.clone()));
     assert!(
         m.contains("too close") && m.contains("- busca:") && !m.contains("- hooks:"),
         "{m}"
     );
 
     // Named in another's description.
-    let m = refused(create(
+    let m = invalid(create(
         &mut s,
         topic("mcp", "Servidor e ferramentas expostas ao agente"),
     ));
     assert!(m.contains("- hooks:") && m.contains("description"), "{m}");
 
     // Descriptions sharing most words.
-    let m = refused(create(
+    let m = invalid(create(
         &mut s,
         topic(
             "indice",
@@ -343,7 +336,7 @@ fn close_topics_need_a_reason_for_each() {
         distinct_from: vec![("busca".into(), "é outra".into())],
         ..t.clone()
     };
-    assert!(refused(create(&mut s, short)).contains("busca"));
+    assert!(invalid(create(&mut s, short)).contains("busca"));
 
     let ok = NewTopic {
         distinct_from: vec![(
@@ -385,9 +378,9 @@ fn tags_are_topics_or_their_aliases() {
     let id = s.create_item(n).unwrap();
     assert_eq!(s.show(id).unwrap().tags, ["busca"], "alias stored as topic");
 
-    let m = refused(add_tag(&mut s, id, "buscas-textuais"));
+    let m = invalid(add_tag(&mut s, id, "buscas-textuais"));
     assert!(m.contains("not a topic") && m.contains("'busca'"), "{m}");
-    let m = refused(add_tag(&mut s, id, "deploy"));
+    let m = invalid(add_tag(&mut s, id, "deploy"));
     assert!(m.contains("list_topics"), "{m}");
 
     assert!(
@@ -401,7 +394,7 @@ fn tags_are_topics_or_their_aliases() {
         topic("backup", "Cópias do banco antes de migrar e diárias"),
     )
     .unwrap();
-    assert!(refused(add_tag(&mut s, id, "backup")).contains("one to 3"));
+    assert!(invalid(add_tag(&mut s, id, "backup")).contains("one to 3"));
     assert!(!add_tag(&mut s, id, "pesquisa").unwrap(), "already there");
 
     let found = s
@@ -432,7 +425,7 @@ fn tags_come_off_by_name_alias_or_old_spelling() {
             [id],
         )
         .unwrap();
-    assert!(refused(add_tag(&mut s, id, "imported")).contains("one to 3"));
+    assert!(invalid(add_tag(&mut s, id, "imported")).contains("one to 3"));
 
     assert!(
         remove_tag(&mut s, id, "decisao").unwrap(),
@@ -494,11 +487,11 @@ fn an_update_refused_at_a_tag_changes_nothing() {
     };
 
     // The last tag is not a topic: refused after the old one came off.
-    let m = refused(s.update_item(id, patch(&["busca"], &["hooks", "lexer"])));
+    let m = invalid(s.update_item(id, patch(&["busca"], &["hooks", "lexer"])));
     assert!(m.contains("not a topic"), "{m}");
     unchanged(&s);
     // A fourth topic: refused after the second and the third went on.
-    let m = refused(s.update_item(id, patch(&[], &["hooks", "imported", "backup"])));
+    let m = invalid(s.update_item(id, patch(&[], &["hooks", "imported", "backup"])));
     assert!(m.contains("one to 3"), "{m}");
     unchanged(&s);
 
@@ -521,7 +514,7 @@ fn an_update_refused_at_a_tag_changes_nothing() {
 #[test]
 fn aliases_must_not_be_ambiguous() {
     let mut s = seeded();
-    let m = refused(s.update_topic(
+    let m = invalid(s.update_topic(
         "hooks",
         TopicPatch {
             add_aliases: vec!["buscas".into()],
@@ -547,8 +540,8 @@ fn aliases_must_not_be_ambiguous() {
         description: Some("Busca por texto: FTS5, normalização, radicais e BM25".into()),
         ..Default::default()
     };
-    assert!(refused(s.update_topic("hooks", patch.clone(), &NoJudge)).contains("list_topics"));
-    let m = refused(s.update_topic(
+    assert!(invalid(s.update_topic("hooks", patch.clone(), &NoJudge)).contains("list_topics"));
+    let m = invalid(s.update_topic(
         "hooks",
         TopicPatch {
             seen_version: Some(version(&s)),
@@ -617,7 +610,7 @@ fn a_merge_takes_two_different_topics() {
         ("deploy", "hooks", "no topic 'deploy'"),
         ("hooks", "deploy", "no topic 'deploy'"),
     ] {
-        let m = refused(s.merge_topic(from, into));
+        let m = invalid(s.merge_topic(from, into));
         assert!(m.contains(why), "{from} into {into}: {m}");
     }
     assert_eq!(s.list_topics().unwrap(), before);
@@ -660,7 +653,7 @@ fn the_import_marker_is_not_merged_either_way() {
         ("busca", IMPORTED),
         ("Imported", "busca"),
     ] {
-        let m = refused(s.merge_topic(from, into));
+        let m = invalid(s.merge_topic(from, into));
         assert!(m.contains("import-md"), "{from} into {into}: {m}");
     }
 
@@ -677,7 +670,7 @@ fn a_judged_synonym_is_refused_even_with_reasons() {
         distinct_from: vec![("busca".into(), "é outra coisa, prometo, juro mesmo".into())],
         ..topic("localizar", "Encontrar registros pelo conteúdo escrito")
     };
-    let m = refused(judged(&mut s, &judge, t));
+    let m = invalid(judged(&mut s, &judge, t));
     assert!(
         m.contains("semantic") && m.contains("'busca'") && m.contains("rewrite"),
         "{m}"
@@ -696,7 +689,7 @@ fn judged_close_topics_need_a_reason() {
     let mut s = seeded();
     let judge = Fake(vec![close("eventos", &["hooks", "nao-existe"])]);
     let t = topic("eventos", "Momentos do agente que disparam o nomd");
-    let m = refused(judged(&mut s, &judge, t.clone()));
+    let m = invalid(judged(&mut s, &judge, t.clone()));
     assert!(
         m.contains("- hooks:") && m.contains("semantic") && !m.contains("nao-existe"),
         "{m}"
@@ -737,7 +730,7 @@ fn a_judge_answering_with_an_alias_names_its_topic() {
         same_as("procura", "Pesquisa"),
         close("eventos", &["pesquisa", "hooks"]),
     ]);
-    let m = refused(judged(
+    let m = invalid(judged(
         &mut s,
         &judge,
         topic("procura", "Encontrar registros pelo conteúdo escrito"),
@@ -749,7 +742,7 @@ fn a_judge_answering_with_an_alias_names_its_topic() {
 
     // Close by an alias: the reason is asked for the topic, by its name.
     let t = topic("eventos", "Momentos do agente que disparam o nomd");
-    let m = refused(judged(&mut s, &judge, t.clone()));
+    let m = invalid(judged(&mut s, &judge, t.clone()));
     assert!(
         m.contains("- busca:") && m.contains("- hooks:") && !m.contains("pesquisa:"),
         "{m}"
@@ -776,7 +769,7 @@ fn a_judge_answering_with_an_alias_names_its_topic() {
         seen_version: Some(version(&s)),
         ..Default::default()
     };
-    let m = refused(s.update_topic("hooks", patch, &judge));
+    let m = invalid(s.update_topic("hooks", patch, &judge));
     assert!(
         m.contains("semantic") && m.contains("the topic 'busca'"),
         "{m}"
@@ -792,7 +785,7 @@ fn a_judge_answering_with_an_alias_names_its_topic() {
 fn an_alias_judged_another_topics_alias_is_ambiguous() {
     let mut s = seeded();
     let judge = Fake(vec![same_as("localizar", "pesquisa")]);
-    let m = refused(s.update_topic(
+    let m = invalid(s.update_topic(
         "hooks",
         TopicPatch {
             add_aliases: vec!["localizar".into()],
@@ -804,7 +797,7 @@ fn an_alias_judged_another_topics_alias_is_ambiguous() {
         m.contains("ambiguous") && m.contains("the topic 'busca'"),
         "{m}"
     );
-    let m = refused(judged(
+    let m = invalid(judged(
         &mut s,
         &judge,
         NewTopic {
@@ -886,7 +879,7 @@ fn the_judge_checks_new_aliases_and_descriptions() {
         same_as("localizar", "busca"),
         same_as("hooks", "busca"),
     ]);
-    let m = refused(s.update_topic(
+    let m = invalid(s.update_topic(
         "hooks",
         TopicPatch {
             add_aliases: vec!["localizar".into()],
@@ -897,7 +890,7 @@ fn the_judge_checks_new_aliases_and_descriptions() {
     assert!(m.contains("ambiguous") && m.contains("'busca'"), "{m}");
 
     // The same for an alias given at creation.
-    let m = refused(judged(
+    let m = invalid(judged(
         &mut s,
         &judge,
         NewTopic {
@@ -916,7 +909,7 @@ fn the_judge_checks_new_aliases_and_descriptions() {
         seen_version: Some(version(&s)),
         ..Default::default()
     };
-    let m = refused(s.update_topic("hooks", patch, &judge));
+    let m = invalid(s.update_topic("hooks", patch, &judge));
     assert!(m.contains("semantic") && m.contains("'busca'"), "{m}");
 }
 
@@ -936,7 +929,7 @@ struct Meanwhile(std::path::PathBuf);
 
 impl TopicJudge for Meanwhile {
     fn judge(&self, _: &[(String, String)], _: &str, _: &str) -> Result<Verdict, String> {
-        let mut other = Store::open(&self.0, Actor::default()).unwrap();
+        let mut other = open(&self.0);
         create(
             &mut other,
             topic("query", "Perguntas SQL feitas ao banco de dados"),
@@ -954,14 +947,14 @@ fn an_alias_judged_on_topics_that_changed_is_refused() {
     for given in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = open(&db);
         create(&mut s, topic("busca", "Achar itens pelo texto que contêm")).unwrap();
         let patch = TopicPatch {
             add_aliases: vec!["consulta".into()],
             seen_version: given.then(|| version(&s)),
             ..Default::default()
         };
-        let m = refused(s.update_topic("busca", patch.clone(), &Meanwhile(db)));
+        let m = invalid(s.update_topic("busca", patch.clone(), &Meanwhile(db)));
         assert!(m.contains("list_topics"), "{m}");
         let (now, topics) = s.list_topics().unwrap();
         assert!(topics.iter().any(|t| t.name == "query"));
@@ -971,7 +964,7 @@ fn an_alias_judged_on_topics_that_changed_is_refused() {
         let judge = Asked::default();
         let r = s.update_topic("busca", patch.clone(), &judge);
         if given {
-            assert!(refused(r).contains("list_topics"));
+            assert!(invalid(r).contains("list_topics"));
             assert!(judge.0.borrow().is_empty());
             let patch = TopicPatch {
                 seen_version: Some(now),
@@ -992,12 +985,12 @@ fn an_alias_judged_on_topics_that_changed_is_refused() {
 fn a_topic_judged_on_topics_that_changed_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = open(&db);
     // With no other topic, there would be nothing to ask the judge.
     let other = topic("hooks", "Integração com o Claude Code e seus eventos");
     create(&mut s, other).unwrap();
     let t = topic("backup", "Cópias do banco antes de migrar e diárias");
-    let m = refused(judged(&mut s, &Meanwhile(db), t.clone()));
+    let m = invalid(judged(&mut s, &Meanwhile(db), t.clone()));
     assert!(m.contains("list_topics"), "{m}");
     let (_, topics) = s.list_topics().unwrap();
     let names: Vec<&str> = topics.iter().map(|t| t.name.as_str()).collect();
@@ -1011,7 +1004,7 @@ fn a_topic_judged_on_topics_that_changed_is_refused() {
 fn a_description_judged_on_topics_that_changed_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = open(&db);
     // With no other topic, there would be nothing to ask the judge.
     let other = topic("hooks", "Integração com o Claude Code e seus eventos");
     create(&mut s, other).unwrap();
@@ -1029,7 +1022,7 @@ fn a_description_judged_on_topics_that_changed_is_refused() {
         t.description
     };
     let read = patch(&s);
-    let m = refused(s.update_topic("busca", read, &Meanwhile(db)));
+    let m = invalid(s.update_topic("busca", read, &Meanwhile(db)));
     assert!(m.contains("list_topics"), "{m}");
     assert_eq!(description(&s), old, "not written");
     let read = patch(&s);
@@ -1054,7 +1047,7 @@ fn aliases_are_removed_from_their_own_topic() {
         // The first one is of this topic: it stays too.
         ("busca", &["pesquisa", "procura"], "procura"),
     ] {
-        let m = refused(s.update_topic(name, remove(aliases), &NoJudge));
+        let m = invalid(s.update_topic(name, remove(aliases), &NoJudge));
         assert!(
             m.contains(&format!("'{missing}' is not an alias of '{name}'")),
             "{m}"
@@ -1070,7 +1063,7 @@ fn aliases_are_removed_from_their_own_topic() {
     let id = s
         .create_item(NewItem::new(Kind::Task, "Ordenar os resultados"))
         .unwrap();
-    assert!(refused(add_tag(&mut s, id, "pesquisa")).contains("not a topic"));
+    assert!(invalid(add_tag(&mut s, id, "pesquisa")).contains("not a topic"));
 }
 
 /// #372: the topic past the limit is refused before the judge is asked, and
@@ -1094,7 +1087,7 @@ fn a_project_has_a_limit_of_topics() {
 
     let t = topic("backup", "Cópias do banco antes de migrar e diárias");
     let judge = Asked::default();
-    let m = refused(judged(&mut s, &judge, t.clone()));
+    let m = invalid(judged(&mut s, &judge, t.clone()));
     assert!(
         m.contains(&format!("already has {MAX_TOPICS} topics")) && m.contains("merge_topic"),
         "{m}"
@@ -1186,7 +1179,7 @@ fn filters_take_several_topics_any_or_all() {
     let mut same = ids(&s, &["busca", "Pesquisa", "Buscas"], true);
     same.sort();
     assert_eq!(same, [a, b], "three spellings of one topic count once");
-    let m = refused(listed(&s, &["busca", "nada"], true));
+    let m = invalid(listed(&s, &["busca", "nada"], true));
     assert!(m.contains("'nada' is not a topic"), "{m}");
 
     let found = |tags: &[&str], all: bool| {
@@ -1201,7 +1194,7 @@ fn filters_take_several_topics_any_or_all() {
     assert_eq!(hits(&[], false), [a, b]);
     assert_eq!(hits(&["hooks"], false), [b]);
     assert_eq!(hits(&["busca", "hooks"], true), [b]);
-    assert!(refused(found(&["nada"], false)).contains("'nada' is not a topic"));
+    assert!(invalid(found(&["nada"], false)).contains("'nada' is not a topic"));
 }
 
 /// `ls`, `search` and `todo` read a tag filter by one rule, the one that
@@ -1252,9 +1245,9 @@ fn every_filter_reads_a_tag_as_tagging_does() {
             [b],
             "{what}: tag from before topics"
         );
-        let m = refused(filter(&s, "hoks"));
+        let m = invalid(filter(&s, "hoks"));
         assert!(m.contains("Did you mean 'hooks'"), "{what}: {m}");
-        let m = refused(filter(&s, "deploy"));
+        let m = invalid(filter(&s, "deploy"));
         assert!(
             m.contains("not a topic") && m.contains("list_topics"),
             "{what}: {m}"

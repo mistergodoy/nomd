@@ -11,15 +11,7 @@ use nomd_core::branch::Verdict;
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, Status, Store, process};
 
 fn store() -> Store {
-    let mut s = Store::open_in_memory(Actor {
-        session_id: None,
-        agent: None,
-        branch: Some("main".into()),
-        worktree: Some("/repo".into()),
-    })
-    .unwrap();
-    s.set_base_branch("main").unwrap();
-    s
+    common::based(common::on_main())
 }
 
 fn on(s: &mut Store, branch: &str) {

@@ -233,7 +233,7 @@ fn a_database_a_newer_nomd_changed_is_refused() {
             ),
         )
     };
-    let store = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let store = common::open(&db);
     let sql = |sql: &str| store.connection().execute_batch(sql).unwrap();
     let index = || -> String {
         store

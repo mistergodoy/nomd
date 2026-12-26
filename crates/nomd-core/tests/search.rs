@@ -1,6 +1,6 @@
 mod common;
 
-use common::done;
+use common::{done, open};
 use nomd_core::{Actor, ItemPatch, Kept, Kind, NewItem, Status, Store, search};
 
 fn store_with(items: &[(&str, Option<&str>)]) -> (Store, Vec<i64>) {
@@ -94,7 +94,7 @@ fn decomposed_text_indexed_before_is_reindexed_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     {
-        let mut s = Store::open(&path, Actor::default()).unwrap();
+        let mut s = open(&path);
         s.create_item(NewItem::new(Kind::Bug, nfd("Migração lenta")))
             .unwrap();
     }
@@ -108,7 +108,7 @@ fn decomposed_text_indexed_before_is_reindexed_on_open() {
         )
         .unwrap();
     }
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     assert_eq!(ids(&s, "migração"), vec![1]);
 }
 
@@ -298,7 +298,7 @@ fn resolutions_indexed_before_are_reindexed_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     {
-        let mut s = Store::open(&path, Actor::default()).unwrap();
+        let mut s = open(&path);
         let id = s.create_item(NewItem::new(Kind::Bug, "Busca")).unwrap();
         done_with(&mut s, id, "commit afb8b30");
     }
@@ -311,7 +311,7 @@ fn resolutions_indexed_before_are_reindexed_on_open() {
         )
         .unwrap();
     }
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     assert_eq!(ids(&s, "afb8b30"), vec![1]);
 }
 
@@ -320,7 +320,7 @@ fn old_normalization_is_reindexed_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     {
-        let mut s = Store::open(&path, Actor::default()).unwrap();
+        let mut s = open(&path);
         s.create_item(NewItem::new(Kind::Bug, "Sessões duplicadas"))
             .unwrap();
     }
@@ -343,7 +343,7 @@ fn old_normalization_is_reindexed_on_open() {
             .unwrap();
         assert_eq!(stale, 0, "stems are not indexed yet");
     }
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     assert_eq!(ids(&s, "sessão"), vec![1]);
     let version: String = s
         .connection()

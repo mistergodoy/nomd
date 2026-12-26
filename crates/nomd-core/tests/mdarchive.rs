@@ -3,7 +3,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{add_worktree, git, new_repo};
+use common::{add_worktree, git, new_repo, open};
 use nomd_core::encoding::decode;
 use nomd_core::mdarchive::{
     self, Action, Found, MdCategory, MdFile, MdStatus, PART_CHARS, split_parts,
@@ -749,10 +749,10 @@ fn a_file_one_session_converts_is_refused_to_another() {
     git(root, &["init", "-q"]);
     write(root, "CLAUDE.md", "# Rules\n\n- Test first.\n");
     let db = root.join("state.db");
-    let mut a = Store::open(&db, Actor::default()).unwrap();
+    let mut a = open(&db);
     let archive = a.md_archive_dir().unwrap();
     let id = archive_all(&mut a, root, &archive)[0].id;
-    let mut b = Store::open(&db, Actor::default()).unwrap();
+    let mut b = open(&db);
     let one = a.start_session(Some("one")).unwrap();
     a.set_session(Some(one));
     let two = b.start_session(Some("two")).unwrap();
@@ -2771,7 +2771,7 @@ fn verify_compares_the_inventory_with_the_archive() {
     write(root, "b.md", "# B\n");
     write(root, "docs/c.md", "# C\n");
     let db = tempfile::tempdir().unwrap();
-    let mut s = Store::open(&db.path().join("state.db"), Actor::default()).unwrap();
+    let mut s = open(&db.path().join("state.db"));
     let archive = s.md_archive_dir().unwrap();
     let rows = archive_all(&mut s, root, &archive);
     let md = |s: &mut Store| -> Vec<String> {

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{done, pull, remove_file, topic};
+use common::{done, invalid, nothing, open, pull, remove_file, task, topic};
 use nomd_core::{
     Actor, Error, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, db,
 };
@@ -15,20 +15,7 @@ fn actor(branch: &str) -> Actor {
 }
 
 fn store() -> Store {
-    let mut s = Store::open_in_memory(actor("main")).unwrap();
-    s.set_base_branch("main").unwrap();
-    s
-}
-
-fn task(s: &mut Store, title: &str) -> i64 {
-    s.create_item(NewItem::new(Kind::Task, title)).unwrap()
-}
-
-fn invalid(r: Result<impl std::fmt::Debug, Error>) -> String {
-    match r {
-        Err(Error::Invalid(m)) => m,
-        other => panic!("expected Error::Invalid, got {other:?}"),
-    }
+    common::based(actor("main"))
 }
 
 fn todo_ids(s: &Store) -> Vec<i64> {
@@ -538,21 +525,9 @@ fn starting_and_finishing_work() {
     // The next one is the other item now.
     assert_eq!(s.start_next("session-2", &[], false, false).unwrap(), low);
 
-    let e = invalid(s.finish_item(
-        urgent,
-        None,
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    ));
+    let e = invalid(s.finish_item(urgent, None, Some(&nothing())));
     assert!(e.contains("needs a summary"), "{e}");
-    invalid(s.finish_item(
-        urgent,
-        Some("  "),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    ));
+    invalid(s.finish_item(urgent, Some("  "), Some(&nothing())));
     // What it leaves to remember is required too (#236).
     let e = invalid(s.finish_item(
         urgent,
@@ -566,9 +541,7 @@ fn starting_and_finishing_work() {
     s.finish_item(
         urgent,
         Some("Fixed the parser (abc1234, src/parse.rs)"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
+        Some(&nothing()),
     )
     .unwrap();
     let i = s.get_item(urgent).unwrap();
@@ -590,26 +563,11 @@ fn starting_and_finishing_work() {
     let d = s
         .create_item(NewItem::new(Kind::Decision, "Use X"))
         .unwrap();
-    assert!(
-        invalid(s.finish_item(
-            d,
-            None,
-            Some(&nomd_core::Kept::Nothing(
-                "nothing to keep in a test".into()
-            ))
-        ))
-        .contains("open while it holds")
-    );
+    assert!(invalid(s.finish_item(d, None, Some(&nothing()))).contains("open while it holds"));
     s.set_status(d, Status::Discarded, None).unwrap();
     // Nothing left to do.
-    s.finish_item(
-        low,
-        Some("Done later"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-    .unwrap();
+    s.finish_item(low, Some("Done later"), Some(&nothing()))
+        .unwrap();
     assert!(invalid(s.start_next("session-1", &[], false, false)).contains("nothing to do"));
 }
 
@@ -839,8 +797,8 @@ fn update_records_each_changed_field() {
 fn migrations_refuse_newer_schema_and_are_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    drop(Store::open(&path, Actor::default()).unwrap());
-    drop(Store::open(&path, Actor::default()).unwrap());
+    drop(open(&path));
+    drop(open(&path));
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(db::user_version(&c).unwrap(), db::schema_version());
@@ -1230,26 +1188,11 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
     assert!(e.to_string().contains("summary of what was done"), "{e}");
     // The store says so first, for open and for blocked work.
     let o = task(&mut s, "Open one");
-    let e = invalid(s.finish_item(
-        o,
-        Some("done"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    ));
+    let e = invalid(s.finish_item(o, Some("done"), Some(&nothing())));
     assert!(e.contains("is open") && e.contains("start 3"), "{e}");
     s.set_status(o, Status::Blocked, Some("the vendor"))
         .unwrap();
-    assert!(
-        invalid(s.finish_item(
-            o,
-            Some("done"),
-            Some(&nomd_core::Kept::Nothing(
-                "nothing to keep in a test".into()
-            ))
-        ))
-        .contains("is blocked")
-    );
+    assert!(invalid(s.finish_item(o, Some("done"), Some(&nothing()))).contains("is blocked"));
     // Discarding is not finishing: from any status.
     s.set_status(o, Status::Discarded, None).unwrap();
     // A decision is not work: it is discarded, without a resolution.
@@ -1274,14 +1217,8 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
 
     // Reopened, it keeps how it ended the first time, shown as such;
     // closing it again replaces it.
-    s.finish_item(
-        a,
-        Some("First version (abc1234)"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-    .unwrap();
+    s.finish_item(a, Some("First version (abc1234)"), Some(&nothing()))
+        .unwrap();
     s.set_status(a, Status::Open, None).unwrap();
     let i = s.get_item(a).unwrap();
     assert!(
@@ -1299,14 +1236,8 @@ fn the_database_holds_work_to_a_claim_and_a_resolution() {
     );
     // Reopened work goes through in_progress again (#229).
     s.set_status(a, Status::InProgress, None).unwrap();
-    s.finish_item(
-        a,
-        Some("Second version (def5678)"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-    .unwrap();
+    s.finish_item(a, Some("Second version (def5678)"), Some(&nothing()))
+        .unwrap();
     assert_eq!(
         s.get_item(a).unwrap().resolution.as_deref(),
         Some("Second version (def5678)\n\nNo notes: nothing to keep in a test")
@@ -1372,14 +1303,7 @@ fn knowledge_is_open_or_discarded() {
         assert!(invalid(s.set_status(d, st, why)).contains("open while it holds"));
     }
     assert!(
-        invalid(s.finish_item(
-            d,
-            Some("held"),
-            Some(&nomd_core::Kept::Nothing(
-                "nothing to keep in a test".into()
-            ))
-        ))
-        .contains("open while it holds")
+        invalid(s.finish_item(d, Some("held"), Some(&nothing()))).contains("open while it holds")
     );
     let c = s.connection();
     let e = c
@@ -1651,7 +1575,7 @@ fn migrating_opens_the_knowledge_closed_as_done() {
         )
         .unwrap();
     }
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     let one = s.get_item(1).unwrap();
     assert_eq!(
         (one.status, one.closed_at, one.archived),
@@ -1814,14 +1738,8 @@ fn related_items_are_of_any_kind_done_ones_too() {
         .unwrap();
     s.set_status(dropped, Status::Discarded, None).unwrap();
     s.start_item(task, "test").unwrap();
-    s.finish_item(
-        task,
-        Some("retried"),
-        Some(&nomd_core::Kept::Nothing(
-            "nothing to keep in a test".into(),
-        )),
-    )
-    .unwrap();
+    s.finish_item(task, Some("retried"), Some(&nothing()))
+        .unwrap();
     let mut found: Vec<i64> = s
         .related_items("Upload retry loops on 503 errors", None, None, 6)
         .unwrap()
@@ -2027,7 +1945,7 @@ fn takes_the_write_lock(other: &rusqlite::Connection) -> rusqlite::Result<()> {
 fn what_is_read_atomically_is_what_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     let id = task(&mut s, "Parser");
     let other = rusqlite::Connection::open(&path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
@@ -2096,7 +2014,7 @@ fn what_is_read_atomically_is_what_is_written() {
 fn a_panic_in_atomically_rolls_it_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     let id = task(&mut s, "Parser");
     let other = rusqlite::Connection::open(&path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();

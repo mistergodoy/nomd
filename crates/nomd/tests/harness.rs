@@ -14,8 +14,9 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use common::open;
 use mcp_client::{Client, answered};
-use nomd_core::{Actor, Kind, NewItem, Store};
+use nomd_core::{Kind, NewItem};
 use serde_json::{Value, json};
 
 /// Every variable a harness puts its session in, the ones nomd reads
@@ -110,7 +111,7 @@ fn context(v: &Value) -> &str {
 /// A database in `dir`, with an item for each title: #1, #2...
 fn project(dir: &Path, titles: &[&str]) -> std::path::PathBuf {
     let db = dir.join("state.db");
-    let mut store = Store::open(&db, Actor::default()).unwrap();
+    let mut store = open(&db);
     for t in titles {
         store.create_item(NewItem::new(Kind::Task, *t)).unwrap();
     }
@@ -212,7 +213,7 @@ fn codexs_hooks_and_server_work_with_its_input() {
         context(&sub_prompt).contains("Split the parser module"),
         "{sub_prompt}"
     );
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     assert_eq!(
         store.draft(1).unwrap().last_prompt.as_deref(),
         Some("what is left in #1?")
@@ -398,7 +399,7 @@ fn codexs_start_is_cut_to_codexs_limit() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &[]);
-    let mut store = Store::open(&db, Actor::default()).unwrap();
+    let mut store = open(&db);
     let long = "Regra em português: ação, atenção, código, não, você. 規則的文字很長。".repeat(12);
     for n in 0..16 {
         store
@@ -890,7 +891,7 @@ fn kimi_code_records_a_call_by_its_tool_call_id() {
     ] {
         assert_eq!(hook(d, &db, harness, "pre-tool-use", &input), Value::Null);
     }
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let session = |ext: &str| -> i64 {
         store
             .connection()
@@ -949,8 +950,7 @@ fn a_hook_for_a_harness_this_nomd_does_not_know_never_blocks() {
             "{args:?}: {err}"
         );
     }
-    let sessions: i64 = Store::open(&db, Actor::default())
-        .unwrap()
+    let sessions: i64 = open(&db)
         .connection()
         .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
         .unwrap();
@@ -1015,8 +1015,7 @@ fn a_refused_hook_line_that_names_a_harness_never_blocks() {
     let db = project(d, &[]);
     let input = json!({"session_id": "s", "cwd": d.to_str().unwrap(), "prompt": "hi"}).to_string();
     let sessions = || -> i64 {
-        Store::open(&db, Actor::default())
-            .unwrap()
+        open(&db)
             .connection()
             .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
             .unwrap()
@@ -1144,8 +1143,7 @@ fn a_hook_given_a_database_that_is_not_there_fails_as_claude_codes_does() {
     }
     assert!(!missing.exists(), "nothing made at the path given");
     assert!(!missing.parent().unwrap().exists());
-    let sessions: i64 = Store::open(&db, Actor::default())
-        .unwrap()
+    let sessions: i64 = open(&db)
         .connection()
         .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
         .unwrap();
@@ -1468,7 +1466,7 @@ impl Client {
 type SessionRow = (i64, Option<String>, bool, Option<String>, Option<String>);
 
 fn session_rows(db: &Path) -> Vec<SessionRow> {
-    let s = Store::open(db, Actor::default()).unwrap();
+    let s = open(db);
     let mut stmt = s
         .connection()
         .prepare(
@@ -1492,7 +1490,7 @@ fn ended(db: &Path) -> Vec<(i64, bool)> {
 /// Whether each session of `db` ended, and what ended it (`ended_by`), by
 /// id.
 fn ended_by(db: &Path) -> Vec<(i64, bool, Option<String>)> {
-    let s = Store::open(db, Actor::default()).unwrap();
+    let s = open(db);
     let mut stmt = s
         .connection()
         .prepare("SELECT id, ended_at IS NOT NULL, ended_by FROM sessions ORDER BY id")
@@ -1505,7 +1503,7 @@ fn ended_by(db: &Path) -> Vec<(i64, bool, Option<String>)> {
 
 /// Who holds each item of `db`, by id.
 fn holders(db: &Path) -> Vec<(i64, Option<String>)> {
-    let s = Store::open(db, Actor::default()).unwrap();
+    let s = open(db);
     let mut stmt = s
         .connection()
         .prepare("SELECT id, claimed_by FROM items ORDER BY id")
@@ -1659,7 +1657,7 @@ fn each_conversation_of_one_server_has_its_own_session() {
     }
     server.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = open(&db);
     let sessions = || -> Vec<(i64, String, bool, Option<String>)> {
         let mut stmt = s
             .connection()
@@ -1758,7 +1756,7 @@ fn two_conversations_with_no_hook_and_no_session_keep_their_handoffs_apart() {
     assert!(text.contains("session-1"), "{text}");
     server.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = open(&db);
     let mut stmt = s
         .connection()
         .prepare(
@@ -1924,7 +1922,7 @@ fn a_session_a_hook_takes_over_as_its_last_server_ends_it_is_left_to_the_hook() 
     let db = project(d, &["A"]);
     let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     claim_in(&mut server, 1, "ses_a", "session-1");
-    let hook = Store::open(&db, Actor::default()).unwrap();
+    let hook = open(&db);
     let hook = hook.connection();
     hook.execute_batch("BEGIN IMMEDIATE").unwrap();
     let mut stopping = server.hang_up();
@@ -1966,7 +1964,7 @@ fn a_hook_reopens_the_session_its_last_server_ended_as_the_hook_took_it_over() {
         harness: "opencode",
         by: nomd_core::SessionBy::Mcp,
     };
-    let mut server = Store::open(&db, Actor::default()).unwrap();
+    let mut server = open(&db);
     server.open_session(Some("ses_a"), opener).unwrap();
     server
         .connection()
@@ -2291,7 +2289,7 @@ fn only_claude_codes_transcript_is_noted() {
         hook(d, &db, harness, "session-start", &input);
         hook(d, &db, harness, "prompt", &input);
     }
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let transcript = |ext: &str| -> Option<String> {
         store
             .connection()

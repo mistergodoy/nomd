@@ -1,17 +1,7 @@
 mod common;
 
-use common::{done, pull, resume, topic};
+use common::{done, nothing, open, pull, resume, store, topic};
 use nomd_core::{Actor, Error, Kind, NewItem, Store};
-
-fn store() -> Store {
-    Store::open_in_memory(Actor {
-        session_id: None,
-        agent: None,
-        branch: Some("main".into()),
-        worktree: Some("/repo".into()),
-    })
-    .unwrap()
-}
 
 #[test]
 fn sessions_are_started_lazily_and_tag_events() {
@@ -77,7 +67,7 @@ fn a_database_says_whether_it_knows_a_session() {
     use nomd_core::db;
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     s.start_session(Some("claude-abc")).unwrap();
     drop(s);
     assert!(db::knows_session(&path, " claude-abc\n", None).unwrap());
@@ -116,7 +106,7 @@ fn a_database_held_whole_is_waited_for_until_the_deadline() {
     use std::time::{Duration, Instant};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     s.start_session(Some("claude-abc")).unwrap();
     drop(s);
     let lock = rusqlite::Connection::open(&path).unwrap();
@@ -549,7 +539,7 @@ fn a_claim_for_a_session_that_ended_is_refused() {
     );
     let reviewed = task(&mut s, "reviewed");
     s.start_item(reviewed, "cli").unwrap();
-    let kept = nomd_core::Kept::Nothing("nothing to keep in a test".into());
+    let kept = nothing();
     s.submit_review(reviewed, Some("written"), Some(&kept))
         .unwrap();
     let id = s.start_session(Some("cc-a")).unwrap();
@@ -961,10 +951,10 @@ fn closing_a_handoff_sees_it_as_its_write_finds_it() {
     use std::sync::{Arc, Mutex};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     let a = s.record_session("did A", "do B").unwrap();
     s.set_session(None);
-    let mut other = Store::open(&path, Actor::default()).unwrap();
+    let mut other = open(&path);
     let b = other.start_session(Some("b")).unwrap();
     let mark = Arc::new(Mutex::new(0));
 
@@ -1165,7 +1155,7 @@ fn the_objective_comes_below_the_brief() {
 fn the_objective_written_meanwhile_is_what_the_next_write_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
-    let mut late = Store::open(&path, Actor::default()).unwrap();
+    let mut late = open(&path);
     let lock = rusqlite::Connection::open(&path).unwrap();
     lock.execute_batch(
         "BEGIN IMMEDIATE;
@@ -1220,7 +1210,7 @@ fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
         lock.execute_batch("COMMIT").unwrap();
         writer.join().unwrap()
     };
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     let (s, stopped) = other(
         "INSERT INTO meta(key, value) VALUES ('objective', 'Never lose an upload.');",
         s,
@@ -1372,7 +1362,7 @@ fn migrating_marks_every_handoff_but_the_latest_as_taken_over() {
         )
         .unwrap();
     }
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     let one = s.get_session(1).unwrap().unwrap();
     assert_eq!(one.taken_over_by, Some(3));
     assert_eq!(one.taken_over_at.as_deref(), Some("2026-12-03T10:00:00Z"));

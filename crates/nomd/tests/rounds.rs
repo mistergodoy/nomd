@@ -8,7 +8,7 @@ mod common;
 #[path = "common/fake_api.rs"]
 mod fake_api;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
 
 use fake_api::{serve_always, serve_recorded};
@@ -56,6 +56,14 @@ fn failed(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 
+/// A folder with a new database in it, made by `nomd init`, and its path.
+fn new_project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    ok(dir.path(), &db, &["init"]);
+    (dir, db)
+}
+
 /// A whole round from the command line, with a judge turned on: nothing
 /// before `promote` asks it (the dry run included), and nothing of the
 /// round shows where the items are read until it is promoted. The judge
@@ -63,10 +71,8 @@ fn failed(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> String {
 /// at and not the same, it is promoted. Promoted again: nothing twice.
 #[test]
 fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -276,10 +282,8 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
 /// always.
 #[test]
 fn a_decision_promoted_from_a_round_is_checked_against_the_objective() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Review the uploads"]);
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     ok(d, &db, &["round", "open", "--for", "1"]);
@@ -371,10 +375,8 @@ fn a_decision_promoted_from_a_round_is_checked_against_the_objective() {
 /// unread). The next promote, with no objective, makes it.
 #[test]
 fn a_decision_jev_could_not_read_is_not_promoted_when_the_objective_is_cleared_meanwhile() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Review the uploads"]);
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     ok(d, &db, &["round", "open", "--for", "1"]);
@@ -388,10 +390,7 @@ fn a_decision_jev_could_not_read_is_not_promoted_when_the_objective_is_cleared_m
     ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
     let cleared = db.clone();
     let (url, asked) = serve_recorded(move |_| {
-        nomd_core::Store::open(&cleared, nomd_core::Actor::default())
-            .unwrap()
-            .set_objective("")
-            .unwrap();
+        common::open(&cleared).set_objective("").unwrap();
         ("200 OK", r#"{"answers": {}}"#.into())
     });
     let env = [
@@ -442,8 +441,7 @@ fn items_recorded_at_every_reading_stop_the_creation() {
     ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
     let other = db.clone();
     let (url, asked) = serve_recorded(move |_| {
-        nomd_core::Store::open(&other, nomd_core::Actor::default())
-            .unwrap()
+        common::open(&other)
             .create_item(nomd_core::NewItem::new(nomd_core::Kind::Bug, title))
             .unwrap();
         let none = r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#;
@@ -470,7 +468,7 @@ fn items_recorded_at_every_reading_stop_the_creation() {
     let same = asked.iter().filter(|r| r.contains(r#""same""#)).count();
     assert_eq!(same, 3, "{asked:?}");
     // The first two, and one per request: none of the command's.
-    let s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let s = common::open(&db);
     assert_eq!(
         s.last_item_id().unwrap(),
         2 + i64::try_from(asked.len()).unwrap()
@@ -485,10 +483,8 @@ fn items_recorded_at_every_reading_stop_the_creation() {
 /// promoted with the note that the check did not run.
 #[test]
 fn a_search_that_fails_leaves_out_only_its_candidate() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Review the uploads"]);
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     ok(d, &db, &["round", "open", "--for", "1"]);
@@ -505,8 +501,7 @@ fn a_search_that_fails_leaves_out_only_its_candidate() {
     for c in ["C1", "C2"] {
         ok(d, &db, &["round", "verdict", c, "confirmed"]);
     }
-    nomd_core::Store::open(&db, nomd_core::Actor::default())
-        .unwrap()
+    common::open(&db)
         .connection()
         .execute_batch(
             "DROP TRIGGER rules_fts_ai; DROP TRIGGER rules_fts_au;
@@ -554,10 +549,8 @@ fn a_search_that_fails_leaves_out_only_its_candidate() {
 /// batch.
 #[test]
 fn two_processes_asking_at_once_get_two_batches() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Review"]);
     ok(d, &db, &["round", "open", "--for", "1"]);
     let list: Vec<String> = (0..6)
@@ -601,10 +594,8 @@ fn two_processes_asking_at_once_get_two_batches() {
 /// with `>`: read whole, accents and all.
 #[test]
 fn candidates_come_from_a_utf16_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = new_project();
     let d = dir.path();
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Revisão"]);
     ok(d, &db, &["round", "open", "--for", "1"]);
     let json = r#"{"title": "Migração deixa o índice desatualizado", "severity": "critical"}"#;

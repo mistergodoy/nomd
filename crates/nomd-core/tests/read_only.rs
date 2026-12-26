@@ -1,6 +1,9 @@
 //! `Store::open_read_only`: what `nomd web` reads through.
 
-use nomd_core::{Actor, Kind, NewItem, Store};
+mod common;
+
+use common::open;
+use nomd_core::{Kind, NewItem, Store};
 use rusqlite::Connection;
 
 #[test]
@@ -8,14 +11,14 @@ fn reads_and_refuses_every_write() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state.db");
     {
-        let mut s = Store::open(&path, Actor::default()).unwrap();
+        let mut s = open(&path);
         s.create_item(NewItem::new(Kind::Task, "Write the parser"))
             .unwrap();
         s.start_session(Some("ext")).unwrap();
         s.record_session("did a", "do b").unwrap();
     }
     // A writer keeps the database open meanwhile, as the MCP server does.
-    let mut writer = Store::open(&path, Actor::default()).unwrap();
+    let mut writer = open(&path);
 
     let mut ro = Store::open_read_only(&path).unwrap();
     assert_eq!(ro.todo().unwrap().len(), 1);
@@ -56,7 +59,7 @@ fn refuses_a_database_it_would_have_to_change() {
 
     let old = tmp.path().join("old.db");
     {
-        Store::open(&old, Actor::default()).unwrap();
+        open(&old);
         let c = Connection::open(&old).unwrap();
         c.pragma_update(None, "user_version", 1).unwrap();
     }
@@ -65,7 +68,7 @@ fn refuses_a_database_it_would_have_to_change() {
 
     let stale = tmp.path().join("stale.db");
     {
-        Store::open(&stale, Actor::default()).unwrap();
+        open(&stale);
         let c = Connection::open(&stale).unwrap();
         c.execute(
             "UPDATE meta SET value = '0' WHERE key = 'search_version'",

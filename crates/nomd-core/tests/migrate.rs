@@ -1,13 +1,16 @@
 //! Migrating old databases: one that more than one connection opens
 //! (#243), one whose data a released migration does not handle (#246).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use common::open;
 use nomd_core::mdarchive::{MdCategory, MdStatus};
 use nomd_core::verify::VerifyOptions;
-use nomd_core::{Actor, ItemPatch, Kind, SessionBy, SessionKey, Status, Store, db};
+use nomd_core::{ItemPatch, Kind, SessionBy, SessionKey, Status, Store, db};
 use rusqlite::{Connection, OptionalExtension};
 
 /// A database left at `version` by an older binary, in WAL mode like the
@@ -457,7 +460,7 @@ fn superseded_knowledge_with_work_open_under_it_goes_back_to_open() {
     .unwrap();
     drop(conn);
 
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     let status_change = |id| {
         s.item_events(id)
@@ -513,7 +516,7 @@ fn a_claim_on_an_open_item_from_before_0018_is_released_by_verify() {
     .unwrap();
     drop(conn);
 
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     // As an edit outside the core would leave it.
     s.connection()
         .execute_batch(
@@ -589,7 +592,7 @@ fn a_handoff_before_0026_names_the_files_of_the_sessions_last_hook() {
     .unwrap();
     drop(conn);
 
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     let named = |s: &Store, id: i64| -> Option<String> {
         s.connection()
@@ -672,7 +675,7 @@ fn items_rebuilt_by_0027_keep_their_rows_links_search_and_rules() {
     assert_eq!(version(&path), db::schema_version());
     assert_eq!(item_rows(&migrated), before);
     drop(migrated);
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     let c = s.connection();
     let on: bool = c
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
@@ -749,7 +752,7 @@ fn a_foreign_key_broken_before_0027_does_not_stop_it() {
     )
     .unwrap();
     drop(conn);
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     let broken: i64 = s
         .connection()
@@ -780,7 +783,7 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
     .unwrap();
     drop(conn);
 
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     let f = s.md_file(1).unwrap();
     assert_eq!(
@@ -855,7 +858,7 @@ fn a_session_with_an_id_before_0030_was_opened_by_claude_codes_hooks() {
     .unwrap();
     drop(conn);
 
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     let mut stmt = s
         .connection()
@@ -934,7 +937,7 @@ fn what_waited_before_0033_is_not_taken_for_the_owners_wait() {
     .unwrap();
     drop(conn);
 
-    let mut s = Store::open(&path, Actor::default()).unwrap();
+    let mut s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     assert!(s.owner_waits().unwrap().is_empty());
     for id in [2, 3] {
@@ -1003,7 +1006,7 @@ fn events_rebuilt_by_0034_keep_their_rows_and_take_a_rounds_writes() {
     let before = rows(&conn);
     drop(conn);
 
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     assert_eq!(version(&path), db::schema_version());
     let conn = s.connection();
     assert_eq!(rows(conn), before);
@@ -1058,7 +1061,7 @@ fn an_event_is_marked_reverted_with_no_other_column_changed() {
         .expect("39 let the agent change");
     drop(conn);
 
-    let s = Store::open(&path, Actor::default()).unwrap();
+    let s = open(&path);
     let conn = s.connection();
     let columns: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('events') WHERE name <> 'reverted_at'")
@@ -1293,7 +1296,7 @@ fn a_released_database_with_data_keeps_it_all() {
             .collect();
         drop(conn);
 
-        let mut s = Store::open(&path, Actor::default()).unwrap();
+        let mut s = open(&path);
         assert_eq!(version(&path), db::schema_version());
         assert_eq!(schema(&path), schema(&new), "v{released}");
         for (table, columns, before) in &before {

@@ -6,16 +6,16 @@ mod common;
 #[path = "common/fake_api.rs"]
 mod fake_api;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use common::{
     CallersGitEnvironment, IndexWatch, NO_GIT_CONFIG, Seen, callers_git_environments,
-    each_shows_where_it_says, git, make_outside, new_repo, reaches_no_test, stat_changed,
+    each_shows_where_it_says, git, make_outside, new_repo, open, reaches_no_test, stat_changed,
     to_slashes,
 };
 use fake_api::{Got, serve_recorded};
-use nomd_core::{Actor, Kind, NewItem, Store, session_holder};
+use nomd_core::{Kind, NewItem, session_holder};
 use serde_json::{Value, json};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
@@ -121,6 +121,14 @@ fn context(v: &Value) -> &str {
     v["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap_or("")
+}
+
+/// A folder with a new database in it, made by `nomd init`, and its path.
+fn new_project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    ok(dir.path(), &db, &["init"]);
+    (dir, db)
 }
 
 #[test]
@@ -312,10 +320,8 @@ fn an_install_in_shell_form_moves_to_exec_form() {
 /// as before.
 #[test]
 fn nomd_alone_from_a_hook_is_the_hook_its_input_names() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser drops BOM"]);
     let cwd = d.to_str().unwrap();
     let from_hook = [("CLAUDE_PROJECT_DIR", cwd)];
@@ -350,7 +356,7 @@ fn nomd_alone_from_a_hook_is_the_hook_its_input_names() {
         json!({"tool_name": "mcp__nomd__show", "tool_input": {"id": 1}, "tool_use_id": "toolu_1"}),
     ));
     let query = |sql: &str| -> i64 {
-        let store = Store::open(&db, Actor::default()).unwrap();
+        let store = open(&db);
         store.connection().query_row(sql, [], |r| r.get(0)).unwrap()
     };
     let calls = "SELECT count(*) FROM tool_calls WHERE tool_use_id = 'toolu_1'";
@@ -384,10 +390,8 @@ fn nomd_alone_from_a_hook_is_the_hook_its_input_names() {
 /// context and is not the session's last request (#147).
 #[test]
 fn an_automatic_message_gets_no_context() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -416,7 +420,7 @@ fn an_automatic_message_gets_no_context() {
     ] {
         assert_eq!(prompt(text), Value::Null, "{text}");
     }
-    let s = Store::open(&db, nomd_core::Actor::default()).unwrap();
+    let s = open(&db);
     let last: String = s
         .connection()
         .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
@@ -430,10 +434,8 @@ fn an_automatic_message_gets_no_context() {
 /// its own; when it stops, its claims go (#150).
 #[test]
 fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser drops BOM"]);
     let cwd = d.to_str().unwrap();
     hook(
@@ -474,7 +476,7 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
         Value::Null
     );
 
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = open(&db);
     let (sid, agent): (i64, Option<String>) = s
         .connection()
         .query_row(
@@ -489,7 +491,7 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
     drop(s);
 
     assert_eq!(hook(d, &db, "subagent-stop", sub), Value::Null);
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = open(&db);
     assert_eq!(s.get_item(1).unwrap().claimed_by, None);
 }
 
@@ -500,10 +502,8 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
 /// is not asked again and keeps the handoff that names what it held.
 #[test]
 fn what_nomd_writes_in_a_sessions_name_is_not_its_work() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser drops BOM"]);
     let cwd = d.to_str().unwrap();
     let input = |session: &str, extra: Value| {
@@ -532,7 +532,7 @@ fn what_nomd_writes_in_a_sessions_name_is_not_its_work() {
         "session-start",
         input("claude-dead", startup.clone()),
     );
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = open(&db);
     let dead = s.attach_session("claude-dead").unwrap().unwrap();
     s.claim(1, &session_holder(dead)).unwrap();
     s.connection()
@@ -577,10 +577,8 @@ fn what_nomd_writes_in_a_sessions_name_is_not_its_work() {
 /// of the session, deletes the record of its calls (#336).
 #[test]
 fn every_nomd_call_is_recorded_until_its_conversation_ends() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let cwd = d.to_str().unwrap();
     hook(
         d,
@@ -646,10 +644,8 @@ fn every_nomd_call_is_recorded_until_its_conversation_ends() {
 /// whose nomd never ran goes with its subagent.
 #[test]
 fn the_nomd_a_subagent_runs_in_the_shell_is_its_conversation() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser drops BOM"]);
     let cwd = d.to_str().unwrap();
     hook(
@@ -722,10 +718,8 @@ fn the_nomd_a_subagent_runs_in_the_shell_is_its_conversation() {
 /// item whole; the next line, of one alone, only what changed.
 #[test]
 fn two_conversations_with_the_same_line_get_the_item_whole() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser drops BOM"]);
     let cwd = d.to_str().unwrap();
     hook(
@@ -774,10 +768,8 @@ fn two_conversations_with_the_same_line_get_the_item_whole() {
 
 #[test]
 fn session_lifecycle() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
     ok(
         d,
@@ -838,7 +830,7 @@ fn session_lifecycle() {
 
     // The MCP server of the same worktree joins the hook's session; its
     // writes make Stop ask for a handoff.
-    let mut mcp = Store::open(&db, Actor::default()).unwrap();
+    let mut mcp = open(&db);
     let sid = mcp.ensure_session().unwrap();
     let id = mcp.create_item(NewItem::new(Kind::Task, "x")).unwrap();
     mcp.claim(id, &session_holder(sid)).unwrap();
@@ -927,10 +919,8 @@ fn broken_database_blocks_the_prompt_only() {
 /// input that cannot be read at all fails without blocking (1).
 #[test]
 fn input_the_hook_cannot_read_never_bars_the_message() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser drops BOM"]);
     let cwd = d.to_str().unwrap();
     // `U+` for a backslash and `u`: the escape `JSON.stringify` writes.
@@ -949,7 +939,7 @@ fn input_the_hook_cannot_read_never_bars_the_message() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(context(&v).contains("Parser drops BOM"), "{args:?}: {v}");
     }
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let prompt: String = store
         .connection()
         .query_row(
@@ -1488,10 +1478,8 @@ fn stop_asks_for_a_handoff_after_a_commit() {
 /// subagent whose process died is not running once the session is resumed.
 #[test]
 fn a_running_subagents_writes_ask_for_the_handoff_when_it_stops() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let input = |extra: Value| {
         let mut v = json!({"session_id": "cc-sub", "cwd": d.to_str().unwrap()});
         v.as_object_mut()
@@ -1508,7 +1496,7 @@ fn a_running_subagents_writes_ask_for_the_handoff_when_it_stops() {
         );
     };
     let write = |agent: Option<&str>, title: &str| {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = open(&db);
         s.attach_session("cc-sub").unwrap().unwrap();
         s.set_agent(agent.map(str::to_owned));
         s.create_item(NewItem::new(Kind::Task, title)).unwrap();
@@ -1564,10 +1552,8 @@ fn a_running_subagents_writes_ask_for_the_handoff_when_it_stops() {
 /// the next Stop does not show it again, and an answered item is not shown.
 #[test]
 fn stop_shows_the_owner_what_the_turn_left_waiting_on_them() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let input = json!({"session_id": "cc-ask", "cwd": d.to_str().unwrap()});
     hook(d, &db, "session-start", input.clone());
     ok(d, &db, &["add", "Pick a storage"]);
@@ -1711,10 +1697,8 @@ fn auto_memory_choice_is_respected() {
 
 #[test]
 fn cli_run_by_the_agent_belongs_to_its_session() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let input = json!({"session_id": "cc-1", "cwd": d.to_str().unwrap()});
     hook(d, &db, "session-start", input.clone());
 
@@ -1725,7 +1709,7 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
     ok_as(d, &db, &["context", "--prompt", "#1"], "cc-1");
     ok_as(d, &db, &["show", "1"], "cc-1");
 
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let conn = store.connection();
     let sid: i64 = conn
         .query_row(
@@ -1799,10 +1783,8 @@ fn cli_run_by_the_agent_belongs_to_its_session() {
 /// to the newest open one and says so; with none open, apart too.
 #[test]
 fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let input = json!({"session_id": "cc-1", "cwd": d.to_str().unwrap()});
     hook(d, &db, "session-start", input.clone());
     ok_as(d, &db, &["add", "The agent's task"], "cc-1");
@@ -1811,7 +1793,7 @@ fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
         ["handoff", "--summary", summary, "--next", "a step"]
     }
     let out = ok(d, &db, &handoff("the owner's text"));
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let conn = store.connection();
     let session = |external: &str| -> i64 {
         conn.query_row(
@@ -1926,10 +1908,8 @@ fn fake_claude(dir: &Path, held: bool) -> std::path::PathBuf {
 
 #[test]
 fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let transcript = d.join("transcript.jsonl");
     std::fs::write(
         &transcript,
@@ -1988,7 +1968,7 @@ fn a_session_that_ends_without_a_handoff_gets_one_from_its_transcript() {
 
     // It ends without record_session (the agent forgot, or the user quit).
     run("session-end", json!({"reason": "prompt_input_exit"}));
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let sid: i64 = store
         .connection()
         .query_row(
@@ -2116,10 +2096,8 @@ fn a_summary_that_fails_keeps_the_draft_and_says_why() {
         ),
     ];
     for (case, transcript, fake, why) in cases {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, db) = new_project();
         let d = dir.path();
-        let db = d.join("state.db");
-        ok(d, &db, &["init"]);
         let path = d.join("transcript.jsonl");
         if transcript {
             let line = json!({"type": "user", "message": {"content": "fix the parser"}});
@@ -2161,10 +2139,8 @@ fn a_summary_that_fails_keeps_the_draft_and_says_why() {
 /// next start, which starts its summary.
 #[test]
 fn a_start_summarizes_the_dead_session_it_ends() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let path = d.join("transcript.jsonl");
     let line = json!({"type": "user", "message": {"content": "fix the parser"}});
     std::fs::write(&path, line.to_string()).unwrap();
@@ -2206,10 +2182,8 @@ fn a_start_summarizes_the_dead_session_it_ends() {
 /// it.
 #[test]
 fn the_summary_left_running_does_not_hold_the_hooks_output() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let transcript = d.join("transcript.jsonl");
     std::fs::write(
         &transcript,
@@ -2256,7 +2230,7 @@ fn the_summary_left_running_does_not_hold_the_hooks_output() {
 /// The text recorded in `injections` after row `after`, in order, and the
 /// last row id.
 fn recorded_since(db: &Path, after: i64) -> (String, i64) {
-    let store = Store::open(db, Actor::default()).unwrap();
+    let store = open(db);
     store
         .connection()
         .query_row(
@@ -2272,10 +2246,8 @@ fn recorded_since(db: &Path, after: i64) -> (String, i64) {
 fn everything_a_hook_sends_is_recorded() {
     // #103: what reaches the agent and what the session page shows are
     // the same text, piece by piece.
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
     ok(d, &db, &["brief", "--set", "A parser for config files."]);
     ok(
@@ -2382,10 +2354,8 @@ fn everything_a_hook_sends_is_recorded() {
 /// and not recorded.
 #[test]
 fn the_start_stays_under_claude_codes_limit() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let long = "Words of a standing instruction that the owner wants in every session. ".repeat(20);
     for n in 0..10 {
         ok(
@@ -2422,10 +2392,8 @@ fn the_start_stays_under_claude_codes_limit() {
 /// start hook installed, or after a start that came, no such line.
 #[test]
 fn a_message_says_when_the_start_never_came() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["rule", "add", "Answer in Portuguese", "--always"]);
     ok(d, &db, &["brief", "--set", "A parser for config files."]);
     let cwd = d.to_str().unwrap();
@@ -2606,7 +2574,7 @@ fn context_of(out: &Output) -> String {
 /// The context epoch of Claude Code session `session` in the database
 /// `db`.
 fn epoch_on(db: &Path, session: &str) -> i64 {
-    let mut store = Store::open(db, Actor::default()).unwrap();
+    let mut store = open(db);
     store.attach_session(session).unwrap().unwrap();
     store.context_epoch().unwrap()
 }
@@ -3530,7 +3498,7 @@ fn a_start_takes_the_compactions_other_sessions_left() {
     assert_eq!(epoch_on(&p.db, "t"), 1);
     assert_eq!(p.epoch(), 0);
     assert_eq!(p.marks(), ["73.cc", "junk"]);
-    let mut store = Store::open(&p.db, Actor::default()).unwrap();
+    let mut store = open(&p.db);
     assert_eq!(store.attach_session("u").unwrap(), None);
     drop(store);
 
@@ -3553,10 +3521,8 @@ fn jev_down() -> (String, Got) {
 /// marks the entries it let through, and `nomd stats` counts it.
 #[test]
 fn a_failing_relevance_judge_is_said_once_and_recorded() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(
         d,
         &db,
@@ -3616,7 +3582,7 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
         )
     };
     let signals = |title: &str| -> String {
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = open(&db);
         s.connection()
             .query_row(
                 "SELECT j.signals FROM injections j JOIN items i ON i.id = j.target_id
@@ -3720,10 +3686,8 @@ fn fake_claude_printing(dir: &Path, stdout: &[u8]) -> std::path::PathBuf {
 /// works with --prompt only; --judge needs --prompt or --claim.
 #[test]
 fn context_runs_the_judge_it_is_asked_for_or_says_why_not() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
     let fake = fake_relevance_claude(d);
     let fake = fake.to_str().unwrap();
@@ -4507,10 +4471,8 @@ fn the_topic_judge_is_jev_by_default_and_claude_without_the_key() {
 /// becoming a second copy of the transcript.
 #[test]
 fn keys_written_in_the_draft_reach_the_summary_as_written() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let message = "fill {conversation} and {draft} in one pass";
     let transcript = d.join("transcript.jsonl");
     std::fs::write(
@@ -4585,12 +4547,10 @@ fn keys_written_in_the_draft_reach_the_summary_as_written() {
 /// start says the same; the others stay quiet.
 #[test]
 fn a_database_newer_than_the_hooks_warns_without_blocking() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     {
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = open(&db);
         s.connection()
             .pragma_update(None, "user_version", nomd_core::db::schema_version() + 1)
             .unwrap();
@@ -4608,10 +4568,8 @@ fn a_database_newer_than_the_hooks_warns_without_blocking() {
 /// refused.
 #[test]
 fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
     hook(
         d,
@@ -4619,7 +4577,7 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
         "prompt",
         json!({"session_id": "cc-1", "cwd": d, "prompt": format!("deploy with {token}")}),
     );
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = open(&db);
     let stored: i64 = s
         .connection()
         .query_row(
@@ -4655,10 +4613,8 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
 /// the same message is kept.
 #[test]
 fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let body = "Fake_0nly-".repeat(10);
     let key = format!("sk-ant-api03-{}AA", &body[..93]);
     let tail = &key[key.len() - 20..];
@@ -4675,7 +4631,7 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
         "prompt",
         json!({"session_id": "cc-1", "cwd": d, "prompt": format!("{url} and {slug} via {gateway}")}),
     );
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = open(&db);
     let last: String = s
         .connection()
         .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
@@ -4784,10 +4740,8 @@ fn hooks_without_a_database_do_not_block() {
 /// PreToolUse blocks.
 #[test]
 fn a_refused_command_line_fails_as_its_hook_does() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     let input = json!({"session_id": "cc-1", "cwd": d, "prompt": "hi"}).to_string();
     let code = |args: &[&str]| nomd(d, &db, args, &input).status.code();
 
@@ -5111,10 +5065,8 @@ fn a_command_brings_its_rule_before_it_runs() {
 /// second are two.
 #[test]
 fn the_messages_with_context_are_the_users() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     for title in ["Write the parser", "Write the lexer", "Write the printer"] {
         ok(d, &db, &["add", title]);
     }
@@ -5150,7 +5102,7 @@ fn the_messages_with_context_are_the_users() {
             "{v}"
         );
     }
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let sid: i64 = store
         .connection()
         .query_row(
@@ -5221,7 +5173,7 @@ fn hooks_and_commands_go_into_the_sessions_log() {
     hook(d, &db, "subagent-stop", with(sub));
     hook(d, &db, "session-end", input);
 
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = open(&db);
     let sid: i64 = store
         .connection()
         .query_row(
@@ -5316,7 +5268,7 @@ fn stats_puts_each_number_under_its_name() {
         ok_as(d, &db, &["show", id], "cc-1");
     }
     // A subagent's share is said apart.
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = open(&db);
     s.set_session(Some(1));
     s.set_agent(Some("agent-1".into()));
     for id in [4, 5] {
@@ -5394,10 +5346,8 @@ fn stats_puts_each_number_under_its_name() {
 /// to run says so of both, after the mechanical selection's numbers.
 #[test]
 fn context_for_a_claim_and_with_the_judge_off() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, db) = new_project();
     let d = dir.path();
-    let db = d.join("state.db");
-    ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser de configuração"]);
     let note = "Parser de configuração em TOML";
     ok(d, &db, &["add", note, "--kind", "note"]);

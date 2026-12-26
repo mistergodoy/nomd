@@ -1,21 +1,11 @@
 mod common;
 
-use common::{add_tag, compact, done, pull, remove_file, remove_tag, resume, topic};
+use common::{add_tag, compact, done, pull, remove_file, remove_tag, resume, store, topic};
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, LEFT_OUT_IDS, PROMPT_BUDGET, RelevanceAsk,
     RelevanceJudge, START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
 };
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
-
-fn store() -> Store {
-    Store::open_in_memory(Actor {
-        session_id: None,
-        agent: None,
-        branch: Some("main".into()),
-        worktree: Some("/repo".into()),
-    })
-    .unwrap()
-}
 
 fn item(s: &mut Store, kind: Kind, title: &str, body: Option<&str>, files: &[&str]) -> i64 {
     let mut n = NewItem::new(kind, title);

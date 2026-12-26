@@ -152,7 +152,7 @@ fn the_readmes_show_the_same_diagrams() {
 fn tools_list() -> Value {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
-    drop(nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap());
+    drop(common::open(&db));
     let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
         .arg("--db")
         .arg(&db)
