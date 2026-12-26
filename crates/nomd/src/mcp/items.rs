@@ -1,7 +1,7 @@
 //! Writing items: created, changed, moved from one status to another, linked.
 
 use nomd_core::context::Piece;
-use nomd_core::import::file_ref;
+use nomd_core::file_refs::file_ref;
 use nomd_core::{
     Choice, Error, Item, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, Status, Store,
 };

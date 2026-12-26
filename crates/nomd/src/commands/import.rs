@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use nomd_core::Store;
 use nomd_core::context::START_BUDGET;
-use nomd_core::import::{Entry, ImportReport, classify, describe, parse, source_path};
+use nomd_core::file_refs::source_path;
+use nomd_core::import::{Entry, ImportReport, classify, describe, parse};
 
 use super::read_whole;
 use crate::output::{out, outln};

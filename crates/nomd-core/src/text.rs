@@ -1,5 +1,6 @@
-//! Pieces of text more than one module writes the same way: a text on one
-//! line, cut short, and a list of ids.
+//! Pieces of text more than one module writes, or reads, the same way: a
+//! text on one line, cut short, without its byte order mark, and a list of
+//! ids.
 
 /// `text` on one line: its words, one space between two of them.
 pub fn flat(text: &str) -> String {
@@ -18,6 +19,14 @@ pub fn cut_chars(text: &str, max: usize) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+/// `text` without the byte order mark an editor may put at its start
+/// (U+FEFF: the Notepad of older Windows, `Out-File -Encoding utf8` in
+/// PowerShell 5.1). It is not whitespace to `trim`, so left there it
+/// hides the first heading or bullet of the file (#275).
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// `ids` in a list, each after `prefix`: `#1, #2`.

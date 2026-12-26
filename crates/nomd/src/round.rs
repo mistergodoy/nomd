@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Subcommand;
-use nomd_core::import::file_ref;
+use nomd_core::file_refs::file_ref;
 use nomd_core::render::one_line;
 use nomd_core::rounds::{Batch, Candidate, Next, Round, Severity, Verdict, VerdictGiven};
 use nomd_core::text::ids;

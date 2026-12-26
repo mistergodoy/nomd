@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
-use nomd_core::import::file_ref;
+use nomd_core::file_refs::file_ref;
 use nomd_core::{Choice, ItemPatch, NewItem, Status, Store};
 
 use super::text_file;

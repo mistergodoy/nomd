@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use nomd_core::text::strip_bom;
 use serde_json::{Map, Value, json};
 
 /// The text of the file at `path`; empty when there is none.
@@ -34,7 +35,7 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// the parser; and empty, or only whitespace (a file made by `touch` or
 /// `New-Item`), as a file with no settings, an empty object.
 pub(crate) fn parse(raw: &str) -> serde_json::Result<Value> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let text = strip_bom(raw);
     if text.trim().is_empty() {
         return Ok(json!({}));
     }

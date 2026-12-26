@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use nomd_core::import::strip_bom;
+use nomd_core::text::strip_bom;
 use nomd_core::{Store, objective_version, render};
 
 use super::recorded;
