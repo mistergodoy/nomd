@@ -51,6 +51,11 @@ impl Params {
         self.number(key).filter(|&n| n > 0)
     }
 
+    /// The number of an item `key` holds, with its `#` or not.
+    pub(super) fn item(&self, key: &str) -> Option<i64> {
+        self.get(key)?.trim_start_matches('#').parse().ok()
+    }
+
     pub(super) fn flag(&self, key: &str) -> bool {
         self.get(key).is_some_and(|v| v != "0")
     }

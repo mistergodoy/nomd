@@ -71,9 +71,9 @@
 //!
 //! Each page of the table is in the file of its name: `/` in `start`,
 //! `/item/N` in `item` (its forms in `item_edit` and `item_status`),
-//! `/session/N` in `session`; `/files/<name>` is here. `history` draws the
-//! events of an item and of a session's log, and `query` reads and writes
-//! addresses.
+//! `/session/N` in `session` (its log in `session_log`); `/files/<name>` is
+//! here. `history` draws the events of an item and of a session's log, and
+//! `query` reads and writes addresses.
 
 use std::borrow::Borrow;
 use std::io::Write;
@@ -106,6 +106,7 @@ mod query;
 mod rounds;
 mod rules;
 mod session;
+mod session_log;
 mod sessions;
 mod start;
 #[cfg(test)]

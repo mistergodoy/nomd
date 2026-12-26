@@ -146,6 +146,11 @@ pub(super) fn due_text(i: &Item) -> Option<String> {
     })
 }
 
+/// A fact of a `<dl>`: its name, and what it is (HTML).
+pub(super) fn fact(label: &str, said: &str) -> String {
+    format!("<dt>{label}</dt><dd>{said}</dd>")
+}
+
 /// What a list with nothing in it says instead (HTML).
 pub(super) fn empty(said: &str) -> String {
     format!("<p class=\"empty\">{said}</p>")

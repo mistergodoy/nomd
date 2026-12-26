@@ -43,7 +43,7 @@ use super::layout::layout;
 use super::markdown::markdown;
 use super::owner::{owner_link, release_link};
 use super::pieces::{
-    due_text, empty, esc, item_links, kind_badge, link_verb, note, reference, section_head,
+    due_text, empty, esc, fact, item_links, kind_badge, link_verb, note, reference, section_head,
     status_badge, tag_link,
 };
 use super::query::{Params, encode};
@@ -179,11 +179,6 @@ fn facts(store: &Store, i: &Item) -> String {
     }
     c.push_str("</dl>");
     c
-}
-
-/// One of the [`facts`]: its name, and what it is (HTML).
-fn fact(label: &str, html: &str) -> String {
-    format!("<dt>{label}</dt><dd>{html}</dd>")
 }
 
 /// The `reason` item `i` waits, as a fact: what it asks the owner, with the
@@ -478,10 +473,9 @@ fn release(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
     Ok("done=release".to_owned())
 }
 
-/// The number of an item the form gives in `key`, with its `#` or not.
+/// The number of an item the form gives in `key`.
 fn item_number(form: &Params, key: &str) -> nomd_core::Result<i64> {
-    form.get(key)
-        .and_then(|v| v.trim_start_matches('#').parse().ok())
+    form.item(key)
         .ok_or_else(|| Error::Invalid(format!("the form gives no item number in {key}")))
 }
 
