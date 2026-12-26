@@ -73,13 +73,11 @@ use nomd_core::secrets::{mask, mask_cut};
 use nomd_core::{Item, JudgedPriority, ReturnPriority};
 use serde_json::{Map, Value, json};
 
-use crate::judge::jev;
-use crate::kind_judge::{Which, picked_from_env};
+use crate::judge::{Which, jev};
+use crate::kind_judge::{jev_client, picked_from_env};
 
-const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
-const JEV_MODEL: &str = "jev-latest";
 /// How long the return waits for Jev, as the check of a new item does.
-pub const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of Jev's failure the return keeps in why the priority stayed.
 const ERROR_CHARS: usize = 300;
 
@@ -123,29 +121,19 @@ const LEVELS: [(&str, &str); 5] = [
 /// Picks the priority of what is left of `item` (as it is in review),
 /// given what the review found `missing`: the priority and the
 /// probability the judge gave it.
-pub trait PriorityJudge {
+trait PriorityJudge {
     fn pick(&self, item: &Item, missing: &str) -> Result<(u8, f64), String>;
 }
 
 /// The judge a return asks, or why there is none.
-pub fn from_env() -> Result<Box<dyn PriorityJudge>, String> {
+fn from_env() -> Result<Box<dyn PriorityJudge>, String> {
     match picked_from_env()? {
-        Some(Which::Jev) => {}
+        Some(Which::Jev) => Ok(Box::new(jev_client().ok_or(jev::KEY_MISSING)?)),
         Some(Which::Claude) => {
-            return Err("NOMD_KIND_JUDGE=claude: only Jev picks it (unset or jev)".to_owned());
+            Err("NOMD_KIND_JUDGE=claude: only Jev picks it (unset or jev)".to_owned())
         }
-        None => return Err("turned off by NOMD_KIND_JUDGE=off".to_owned()),
+        None => Err("turned off by NOMD_KIND_JUDGE=off".to_owned()),
     }
-    let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
-    let key = key.trim();
-    if key.is_empty() {
-        return Err("TYPESAFE_API_KEY is not set".to_owned());
-    }
-    Ok(Box::new(Jev {
-        key: key.to_owned(),
-        model: std::env::var("NOMD_KIND_JUDGE_MODEL").unwrap_or_else(|_| JEV_MODEL.to_owned()),
-        url: std::env::var("NOMD_KIND_JUDGE_URL").unwrap_or_else(|_| JEV_URL.to_owned()),
-    }))
 }
 
 /// What a return of `item` with `missing` leaves to the priority when no
@@ -154,11 +142,7 @@ pub fn from_env() -> Result<Box<dyn PriorityJudge>, String> {
 /// why: one line, masked and cut, since a failure may quote what the
 /// judge answered, of any size: only its start is masked
 /// ([`mask_cut`]).
-pub fn decide(
-    judge: Result<&dyn PriorityJudge, &str>,
-    item: Item,
-    missing: &str,
-) -> ReturnPriority {
+fn decide(judge: Result<&dyn PriorityJudge, &str>, item: Item, missing: &str) -> ReturnPriority {
     let why = |what: &str, e: &str| Some(format!("{what} ({})", mask_cut(e, ERROR_CHARS)));
     match judge {
         Err(e) => ReturnPriority::Kept(why("no judge picked it", e)),
@@ -179,21 +163,10 @@ pub fn decide_from_env(item: Item, missing: &str) -> ReturnPriority {
     decide(judge.as_deref().map_err(String::as_str), item, missing)
 }
 
-struct Jev {
-    key: String,
-    model: String,
-    url: String,
-}
-
-impl PriorityJudge for Jev {
+impl PriorityJudge for jev::Client {
     fn pick(&self, item: &Item, missing: &str) -> Result<(u8, f64), String> {
-        let answer = jev::post(
-            &self.url,
-            &self.key,
-            &request(&self.model, item, missing),
-            TIMEOUT,
-        )?;
-        parse(&answer, &self.key)
+        let reply = self.ask(&request(&self.model, item, missing), TIMEOUT)?;
+        parse(&reply, &self.key)
     }
 }
 
@@ -221,46 +194,32 @@ fn request(model: &str, item: &Item, missing: &str) -> Value {
     })
 }
 
-/// How much of a choice that is no priority its error quotes.
-const CHOICE_CHARS: usize = 100;
-
 /// Jev's choice, as a priority, and its probability: from the choice's
 /// `probabilities`, or else its `confidence`. Without one, or with one out
 /// of 0 to 1 (which the record refuses), the answer is no pick: a
 /// probability is never made up, nor one Jev gave cut to fit.
 ///
-/// The choice is one of the five priorities Jev was offered, spelled
-/// exactly as they were (`P0` to `P4`): not `P03` nor `P+3`, which a
-/// number's parse took (#691, the review of 2a26637), nor with spaces or a
-/// line break around it (the review of e8c3a09). So what an error says
-/// after it quotes only the priority as offered, never what Jev spelled,
-/// which may hold the key; nor the probability out of range as Jev wrote
-/// it, which may be the key too, when it is of digits (the same review). A
-/// choice that is no priority is quoted in the error masked first, the
-/// `key` the judge was called with included ([`jev::shown`]), and only then
-/// in quotes: quoted first, its own quotes come escaped (`\"`), and a
-/// password in them no longer reads as one (the review of 396484c).
-fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
-    let q = answer
-        .get("answers")
-        .ok_or("Jev's answer has no 'answers'")?
+/// The choice is one of the five priorities Jev was offered, spelled exactly
+/// as they were (`P0` to `P4`): not `P03` nor `P+3`, which a number's parse
+/// took (#691, the review of 2a26637), nor with spaces or a line break around
+/// it (the review of e8c3a09). So what an error says after it quotes only the
+/// priority as offered, never what Jev spelled, which may hold the key; nor
+/// the probability out of range as Jev wrote it, which may be the key too,
+/// when it is of digits (the same review). A choice that is no priority is
+/// quoted masked, the `key` Jev was asked with included
+/// ([`jev::unknown_choice`]).
+fn parse(reply: &Value, key: &str) -> Result<(u8, f64), String> {
+    let answers = jev::answers(reply)?;
+    answers
         .get("priority")
         .ok_or("Jev's answer has no priority")?;
-    let choice = q["choice"]
-        .as_str()
-        .ok_or("Jev's answer has no choice for priority")?;
+    let (choice, p) = jev::choice(answers, "priority")?;
     let (priority, level) = (0u8..)
         .zip(LEVELS)
         .find(|(_, (level, _))| *level == choice)
         .map(|(priority, (level, _))| (priority, level))
-        .ok_or_else(|| {
-            let shown = jev::shown(choice, key, CHOICE_CHARS);
-            format!("Jev chose an unknown priority {shown:?}")
-        })?;
-    let p = q["probabilities"][level]
-        .as_f64()
-        .or_else(|| q["confidence"].as_f64())
-        .ok_or_else(|| format!("Jev's answer has no probability for {level:?}"))?;
+        .ok_or_else(|| jev::unknown_choice("priority", choice, key))?;
+    let p = p.ok_or_else(|| format!("Jev's answer has no probability for {level:?}"))?;
     if !(0.0..=1.0).contains(&p) {
         return Err(format!("Jev gave {level:?} a probability out of 0 to 1"));
     }
@@ -270,6 +229,7 @@ fn parse(answer: &Value, key: &str) -> Result<(u8, f64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::judge::jev::tests::serve;
     use nomd_core::{Kind, Status};
 
     fn item() -> Item {
@@ -570,20 +530,19 @@ mod tests {
     #[test]
     fn a_failure_does_not_hold_the_judges_key() {
         const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
-        let judge = |url: String| Jev {
+        let judge = |url: String| jev::Client {
             key: KEY.into(),
-            model: JEV_MODEL.into(),
+            model: jev::DEFAULT_MODEL.into(),
             url,
         };
-        let (url, server) =
-            crate::judge::jev::tests::serve("500 Internal Server Error", format!("bad key {KEY}"));
+        let (url, server) = serve("500 Internal Server Error", format!("bad key {KEY}"));
         let e = judge(url).pick(&item(), "x").unwrap_err();
         server.join().unwrap();
         assert_eq!(
             e,
             "Jev answered 500: bad key [secret: the TypeSafe API key]"
         );
-        let (url, server) = crate::judge::jev::tests::serve(
+        let (url, server) = serve(
             "200 OK",
             format!(r#"{{"answers": {{"priority": {{"choice": "{KEY}"}}}}}}"#),
         );
@@ -596,7 +555,7 @@ mod tests {
         );
         // A password that starts with the key goes whole (the review of
         // 396484c: the key masked first left the rest of it).
-        let (url, server) = crate::judge::jev::tests::serve(
+        let (url, server) = serve(
             "200 OK",
             json!({"answers": {"priority": {"choice": format!("password={KEY}hunter22")}}})
                 .to_string(),
@@ -611,13 +570,10 @@ mod tests {
         // A short key of an endpoint of one's own is sent (the review of
         // 2a26637: it was refused), and masked in what echoes it, in why
         // the priority stayed too.
-        let (url, server) = crate::judge::jev::tests::serve(
-            "500 Internal Server Error",
-            "bad key abc1 (abc1)".into(),
-        );
-        let short = Jev {
+        let (url, server) = serve("500 Internal Server Error", "bad key abc1 (abc1)".into());
+        let short = jev::Client {
             key: "abc1".into(),
-            model: JEV_MODEL.into(),
+            model: jev::DEFAULT_MODEL.into(),
             url,
         };
         let ReturnPriority::Kept(Some(why)) = decide(Ok(&short), item(), "x") else {
@@ -629,13 +585,13 @@ mod tests {
             "Jev did not pick it (Jev answered 500: bad key [secret: the TypeSafe API key] \
              ([secret: the TypeSafe API key]))"
         );
-        let (url, server) = crate::judge::jev::tests::serve(
+        let (url, server) = serve(
             "200 OK",
             r#"{"answers": {"priority": {"choice": "P3", "probabilities": {"P3": 0.7}}}}"#.into(),
         );
-        let short = Jev {
+        let short = jev::Client {
             key: "abc1".into(),
-            model: JEV_MODEL.into(),
+            model: jev::DEFAULT_MODEL.into(),
             url,
         };
         assert_eq!(short.pick(&item(), "x").unwrap(), (3, 0.7));

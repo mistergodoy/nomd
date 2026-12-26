@@ -8,8 +8,9 @@ use anyhow::{Result, bail};
 use nomd_core::context::{Context, DEFAULT_COUNTER, PROMPT_BUDGET, RelevanceJudge, START_BUDGET};
 use nomd_core::{Store, git};
 
+use crate::judge::Which;
 use crate::output::{out, outln};
-use crate::relevance::{self, Which};
+use crate::relevance;
 
 /// The judge `--judge` names, or the environment's. One asked for by name
 /// runs or the command fails: the mechanical selection in its place would

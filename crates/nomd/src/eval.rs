@@ -70,6 +70,7 @@ use nomd_core::{Actor, Kept, Kind, LinkKind, NewItem, RuleTrigger, Status, Store
 use serde::{Deserialize, Serialize};
 
 use crate::changes::file_refs;
+use crate::judge::Which;
 use crate::output::{out, outln};
 use crate::relevance;
 
@@ -235,7 +236,7 @@ enum Judge {
     /// Jev's answers recorded in `eval/jev.json`.
     Recorded,
     /// That judge, over the network.
-    Live(relevance::Which),
+    Live(Which),
 }
 
 impl Judge {
@@ -243,8 +244,8 @@ impl Judge {
         match self {
             Judge::Off => "mechanical selection (no judge)",
             Judge::Recorded => "Jev, recorded answers (eval/jev.json)",
-            Judge::Live(relevance::Which::Jev) => "Jev, live",
-            Judge::Live(relevance::Which::Claude) => "Claude (Haiku), live",
+            Judge::Live(Which::Jev) => "Jev, live",
+            Judge::Live(Which::Claude) => "Claude (Haiku), live",
         }
     }
 
@@ -929,8 +930,8 @@ fn evaluate(judges: &[Judge], record: Option<&Path>, all: bool) -> Result<Vec<Re
                     );
                     let recorded = Recorded {
                         judge: match which {
-                            relevance::Which::Jev => "jev",
-                            relevance::Which::Claude => "claude",
+                            Which::Jev => "jev",
+                            Which::Claude => "claude",
                         }
                         .to_owned(),
                         answers: recorder.answers.into_inner(),
@@ -980,8 +981,8 @@ pub fn run(
         None => vec![Judge::Off, Judge::Recorded],
         Some("off") => vec![Judge::Off],
         Some("recorded") => vec![Judge::Recorded],
-        Some("jev") => vec![Judge::Live(relevance::Which::Jev)],
-        Some("claude") => vec![Judge::Live(relevance::Which::Claude)],
+        Some("jev") => vec![Judge::Live(Which::Jev)],
+        Some("claude") => vec![Judge::Live(Which::Claude)],
         Some(other) => bail!("--judge {other}: off, recorded, jev or claude"),
     };
     if record.is_some() && !matches!(judges[..], [Judge::Live(_)]) {

@@ -43,8 +43,9 @@
 //!   (#387). Without the command, the answer says the check did not run, and
 //!   why;
 //! - `off`: no second opinion;
-//! - anything else: none either, and the answer says so ([`picked`], #390):
-//!   a value meant to turn the judge on (`on`, `true`) turned it off unseen.
+//! - anything else: none either, and the answer says so ([`judge::picked`],
+//!   #390): a value meant to turn the judge on (`on`, `true`) turned it off
+//!   unseen.
 //!
 //! `NOMD_KIND_JUDGE_MODEL` changes the model, `NOMD_KIND_JUDGE_URL` the Jev
 //! endpoint (tests, a recording proxy). A failure or a timeout never stops
@@ -74,18 +75,15 @@
 //! the items of a real database, whose kinds are known, again (see the
 //! thresholds).
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use nomd_core::Kind;
+use nomd_core::topics::MAX_TAGS_PER_ITEM;
 use serde_json::{Map, Value, json};
 
-use crate::judge::{CLAUDE_MISSING, answer_json, find_claude, jev, run_claude_within};
+use crate::judge::{self, CLAUDE_MISSING, ClaudeCli, Unavailable, Which, answer_json, jev};
 use crate::similar::Via;
 
-const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
-const JEV_MODEL: &str = "jev-latest";
-const CLAUDE_MODEL: &str = "haiku";
 /// Creating an item waits for this.
 const JEV_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(40);
@@ -129,8 +127,6 @@ const ALSO_MIN: f64 = 0.85;
 /// 0.011 and 0.019 both ways), and 205 of 216 items got the same notes,
 /// against 204 between the two grouped runs.
 const TOPIC_MIN: f64 = 0.8;
-/// Topics an item has at most (as `update_item` says).
-const MAX_TAGS: usize = 3;
 
 /// The kinds looked for inside an item of another kind.
 const INSIDE: [Kind; 4] = [Kind::Task, Kind::Bug, Kind::Debt, Kind::Decision];
@@ -203,40 +199,22 @@ pub fn topics(store: &nomd_core::Store) -> nomd_core::Result<Vec<(String, String
         .collect())
 }
 
-/// One of the two judges `NOMD_KIND_JUDGE` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Which {
-    Jev,
-    Claude,
-}
-
-/// The judge a value of `NOMD_KIND_JUDGE` picks: unset or `jev`, Jev;
-/// `claude` or `haiku`, the CLI; `off`, none. `Err`, an unknown value, with
-/// what to say of it (#390).
-fn picked(choice: &str) -> Result<Option<Which>, String> {
-    match choice.trim().to_ascii_lowercase().as_str() {
-        "" | "jev" => Ok(Some(Which::Jev)),
-        "claude" | "haiku" => Ok(Some(Which::Claude)),
-        "off" => Ok(None),
-        _ => Err(unknown_value("NOMD_KIND_JUDGE", choice)),
-    }
-}
-
-/// What is said of a `value` of `var` that names no judge (#390). Masked: a
-/// key pasted in the wrong variable does not go into an answer.
-pub(crate) fn unknown_value(var: &str, value: &str) -> String {
-    let value = nomd_core::secrets::mask_cut(value.trim(), CHOICE_CHARS);
-    format!("unknown {var}={value:?} (use jev, claude or off)")
-}
-
-/// [`picked`] with the value of the environment.
+/// Who the switch of the environment picks ([`judge::picked`]).
 pub fn picked_from_env() -> Result<Option<Which>, String> {
-    picked(&std::env::var("NOMD_KIND_JUDGE").unwrap_or_default())
+    const SWITCH: &str = "NOMD_KIND_JUDGE";
+    judge::picked(SWITCH, &std::env::var(SWITCH).unwrap_or_default())
 }
 
-/// A judge asked for that cannot run, and why: the reading fails with it,
-/// which becomes the note in the answer (#390).
-struct Unavailable(String);
+/// The model `NOMD_KIND_JUDGE_MODEL` names, if any.
+fn model() -> Option<String> {
+    std::env::var("NOMD_KIND_JUDGE_MODEL").ok()
+}
+
+/// Jev as every judge of this switch asks it (this one, `similar`,
+/// `priority_judge`), if the key is set.
+pub(crate) fn jev_client() -> Option<jev::Client> {
+    jev::Client::from_env(model(), "NOMD_KIND_JUDGE_URL")
+}
 
 impl KindJudge for Unavailable {
     fn judge(&self, _: &Ask<'_>) -> Result<Opinion, String> {
@@ -246,37 +224,17 @@ impl KindJudge for Unavailable {
 
 /// The judge `create_item` and `nomd add` use, if any.
 pub fn from_env() -> Option<Box<dyn KindJudge>> {
-    let model = std::env::var("NOMD_KIND_JUDGE_MODEL").ok();
     let which = match picked_from_env() {
         Ok(which) => which?,
         Err(why) => return Some(Box::new(Unavailable(why))),
     };
-    match which {
-        Which::Jev => {
-            let key = std::env::var("TYPESAFE_API_KEY").ok()?;
-            let key = key.trim();
-            (!key.is_empty()).then(|| {
-                Box::new(Jev {
-                    key: key.to_owned(),
-                    model: model.unwrap_or_else(|| JEV_MODEL.to_owned()),
-                    url: std::env::var("NOMD_KIND_JUDGE_URL")
-                        .unwrap_or_else(|_| JEV_URL.to_owned()),
-                }) as Box<dyn KindJudge>
-            })
-        }
-        Which::Claude => {
-            let program = std::env::var_os("NOMD_JUDGE_CMD")
-                .map(PathBuf::from)
-                .or_else(find_claude);
-            Some(match program {
-                Some(program) => Box::new(Claude {
-                    program,
-                    model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
-                }),
-                None => Box::new(Unavailable(CLAUDE_MISSING.to_owned())),
-            })
-        }
-    }
+    Some(match which {
+        Which::Jev => Box::new(jev_client()?),
+        Which::Claude => match judge::claude(model()) {
+            Some(cli) => Box::new(cli),
+            None => Box::new(Unavailable(CLAUDE_MISSING.to_owned())),
+        },
+    })
 }
 
 /// What a kind is, as the judge is told and as the note explains.
@@ -497,12 +455,12 @@ fn topic_note(id: i64, o: &Opinion, tags: &[String], via: Via) -> String {
     if p.is_none_or(|p| p < TOPIC_MIN) || tags.iter().any(|t| t == topic) {
         return String::new();
     }
-    let room = if tags.len() >= MAX_TAGS {
+    let room = if tags.len() >= MAX_TAGS_PER_ITEM {
         let remove = match via {
             Via::Mcp => "remove_tags",
             Via::Cli => "--remove",
         };
-        format!(" (it has {MAX_TAGS} already: swap the one that fits least with {remove})")
+        format!(" (it has {MAX_TAGS_PER_ITEM} already: swap the one that fits least with {remove})")
     } else {
         String::new()
     };
@@ -567,26 +525,12 @@ fn inside_question(kind: Kind, k: Kind) -> String {
     )
 }
 
-struct Jev {
-    key: String,
-    model: String,
-    url: String,
-}
-
-impl KindJudge for Jev {
+impl KindJudge for jev::Client {
     fn judge(&self, ask: &Ask<'_>) -> Result<Opinion, String> {
-        let answer = jev::post(
-            &self.url,
-            &self.key,
-            &jev_request(&self.model, ask),
-            JEV_TIMEOUT,
-        )?;
-        jev_parse(&answer, ask, &self.key)
+        let reply = self.ask(&jev_request(&self.model, ask), JEV_TIMEOUT)?;
+        jev_parse(&reply, ask, &self.key)
     }
 }
-
-/// How much of a kind that is none its error quotes.
-const CHOICE_CHARS: usize = 100;
 
 fn jev_request(model: &str, ask: &Ask<'_>) -> Value {
     let mut kinds = Map::new();
@@ -627,38 +571,19 @@ fn jev_request(model: &str, ask: &Ask<'_>) -> Value {
     })
 }
 
-/// Jev's reading. A kind that is none is quoted in the error masked first
-/// ([`jev::shown`]), the `key` the judge was called with included, then in
-/// quotes, and only its start (#691, the review of e8c3a09: with no minimum
-/// for the key, an answer of 200 that echoed a short one as the kind put it
-/// in the error as it was).
-fn jev_parse(answer: &Value, ask: &Ask<'_>, key: &str) -> Result<Opinion, String> {
-    let answers = answer
-        .get("answers")
-        .ok_or("Jev's answer has no 'answers'")?;
-    let k = &answers["kind"];
-    let choice = k["choice"]
-        .as_str()
-        .ok_or("Jev's answer has no choice for kind")?;
-    let kind: Kind = choice.parse().map_err(|_| {
-        let shown = jev::shown(choice, key, CHOICE_CHARS);
-        format!("Jev chose an unknown kind {shown:?}")
-    })?;
-    let p = k["probabilities"][choice]
-        .as_f64()
-        .or_else(|| k["confidence"].as_f64());
-    let t = &answers["topic"];
-    let topic = t["choice"].as_str().map(|name| {
-        let p = t["probabilities"][name]
-            .as_f64()
-            .or_else(|| t["confidence"].as_f64());
-        (name.to_owned(), p)
-    });
-    let (inside, topic, unanswered) = answered(
-        ask,
-        |k| answers[format!("also_{k}")]["noul"].as_f64(),
-        topic,
-    );
+/// Jev's reading; `key` is the one it was asked with, which an error masks
+/// ([`jev::unknown_choice`]).
+fn jev_parse(reply: &Value, ask: &Ask<'_>, key: &str) -> Result<Opinion, String> {
+    let answers = jev::answers(reply)?;
+    let (choice, p) = jev::choice(answers, "kind")?;
+    let kind: Kind = choice
+        .parse()
+        .map_err(|_| jev::unknown_choice("kind", choice, key))?;
+    let topic = jev::choice(answers, "topic")
+        .ok()
+        .map(|(name, p)| (name.to_owned(), p));
+    let (inside, topic, unanswered) =
+        answered(ask, |k| jev::noul(answers, &format!("also_{k}")), topic);
     Ok(Opinion {
         by: "Jev".to_owned(),
         scored: true,
@@ -670,19 +595,9 @@ fn jev_parse(answer: &Value, ask: &Ask<'_>, key: &str) -> Result<Opinion, String
     })
 }
 
-struct Claude {
-    program: PathBuf,
-    model: String,
-}
-
-impl KindJudge for Claude {
+impl KindJudge for ClaudeCli {
     fn judge(&self, ask: &Ask<'_>) -> Result<Opinion, String> {
-        let out = run_claude_within(
-            &self.program,
-            &self.model,
-            &claude_prompt(ask),
-            CLAUDE_TIMEOUT,
-        )?;
+        let out = self.ask(&claude_prompt(ask), CLAUDE_TIMEOUT)?;
         claude_parse(&out, ask, &self.model)
     }
 }
@@ -768,25 +683,6 @@ fn claude_parse(stdout: &str, ask: &Ask<'_>, model: &str) -> Result<Opinion, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #390: an unknown value is not `off`: it says so, a key in it masked.
-    #[test]
-    fn an_unknown_value_of_the_switch_is_said() {
-        for v in ["", " JEV "] {
-            assert_eq!(picked(v), Ok(Some(Which::Jev)), "{v:?}");
-        }
-        for v in ["claude", "Haiku"] {
-            assert_eq!(picked(v), Ok(Some(Which::Claude)), "{v:?}");
-        }
-        assert_eq!(picked("off"), Ok(None));
-        assert_eq!(
-            picked(" On "),
-            Err("unknown NOMD_KIND_JUDGE=\"On\" (use jev, claude or off)".to_owned())
-        );
-        let key = format!("ghp_{}", "aB3dE6gH9".repeat(4));
-        let said = picked(&key).unwrap_err();
-        assert!(!said.contains(&key), "{said}");
-    }
 
     struct Fake(Result<Opinion, String>);
 
@@ -1393,9 +1289,9 @@ mod tests {
 
     #[test]
     fn a_decision_at_the_end_of_a_long_body_is_found() {
-        let judge = Jev {
+        let judge = jev::Client {
             key: "test-key".into(),
-            model: JEV_MODEL.into(),
+            model: jev::DEFAULT_MODEL.into(),
             url: fake_jev("task"),
         };
         let filler = (0..6)
@@ -1433,9 +1329,9 @@ mod tests {
                 "200 OK",
                 json!({"answers": {"kind": {"choice": key}}}).to_string(),
             );
-            let judge = Jev {
+            let judge = jev::Client {
                 key: key.into(),
-                model: JEV_MODEL.into(),
+                model: jev::DEFAULT_MODEL.into(),
                 url,
             };
             let e = judge

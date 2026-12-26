@@ -10,11 +10,9 @@ use serde_json::{Map, Value, json};
 use super::candidates::{Candidates, RULE_CHARS};
 use super::found::{SAME_MIN, rule_start, start};
 use super::{New, Reading, SimilarJudge, Subject};
-use crate::judge::jev;
-use crate::kind_judge::{Which, picked_from_env};
+use crate::judge::{Which, jev};
+use crate::kind_judge::{jev_client, picked_from_env};
 
-const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
-const JEV_MODEL: &str = "jev-latest";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The judge the creation uses, if any.
@@ -22,15 +20,7 @@ pub fn from_env() -> Option<Box<dyn SimilarJudge>> {
     if picked_from_env() != Ok(Some(Which::Jev)) {
         return None;
     }
-    let key = std::env::var("TYPESAFE_API_KEY").ok()?;
-    let key = key.trim();
-    (!key.is_empty()).then(|| {
-        Box::new(Jev {
-            key: key.to_owned(),
-            model: std::env::var("NOMD_KIND_JUDGE_MODEL").unwrap_or_else(|_| JEV_MODEL.to_owned()),
-            url: std::env::var("NOMD_KIND_JUDGE_URL").unwrap_or_else(|_| JEV_URL.to_owned()),
-        }) as Box<dyn SimilarJudge>
-    })
+    Some(Box::new(jev_client()?))
 }
 
 const QUESTION: &str = "The state is a new item about to be recorded in a software project's \
@@ -238,30 +228,21 @@ fn request(model: &str, key: &str, new: Value, c: &Candidates) -> Value {
     })
 }
 
-/// The probability of yes to question `name`, which must be in `answers`.
-fn noul(answers: &Value, name: &str) -> Result<f64, String> {
-    answers[name]["noul"]
-        .as_f64()
-        .ok_or_else(|| format!("Jev's answer has no '{name}'"))
-}
-
 /// An item the answer left out, as a note names it.
 pub(super) fn named(i: &Item) -> String {
     format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title))
 }
 
-pub(super) fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, String> {
+pub(super) fn jev_parse(reply: &Value, c: &Candidates) -> Result<Reading, String> {
     let (same, related) = (&c.same, &c.related);
-    let answers = answer
-        .get("answers")
-        .ok_or("Jev's answer has no 'answers'")?;
+    let answers = jev::answers(reply)?;
     // The objective first: a question to the owner hangs on it, and an
     // answer without it is not read as "it does not diverge" (#668).
     let mut reading = Reading {
         objective: c
             .objective
             .as_ref()
-            .map(|_| noul(answers, "objective"))
+            .map(|_| jev::noul(answers, "objective").ok_or("Jev's answer has no 'objective'"))
             .transpose()?,
         ..Reading::default()
     };
@@ -293,9 +274,9 @@ pub(super) fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, Strin
         }
     }
     for i in related {
-        match noul(answers, &format!("related_{}", i.id)) {
-            Ok(p) => reading.related.push((i.id, p)),
-            Err(_) => reading.related_unanswered.push(named(i)),
+        match jev::noul(answers, &format!("related_{}", i.id)) {
+            Some(p) => reading.related.push((i.id, p)),
+            None => reading.related_unanswered.push(named(i)),
         }
     }
     // What it contradicts: one left out is not read as "no contradiction",
@@ -303,15 +284,15 @@ pub(super) fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, Strin
     // unanswered, and the rest of the answer (the objective's above all)
     // stands.
     for i in &c.conflict {
-        match noul(answers, &format!("conflict_{}", i.id)) {
-            Ok(p) => reading.conflict.push((i.id, p)),
-            Err(_) => reading.unanswered.push(named(i)),
+        match jev::noul(answers, &format!("conflict_{}", i.id)) {
+            Some(p) => reading.conflict.push((i.id, p)),
+            None => reading.unanswered.push(named(i)),
         }
     }
     for r in &c.rules {
-        match noul(answers, &format!("conflict_r{}", r.id)) {
-            Ok(p) => reading.rule_conflict.push((r.id, p)),
-            Err(_) => reading
+        match jev::noul(answers, &format!("conflict_r{}", r.id)) {
+            Some(p) => reading.rule_conflict.push((r.id, p)),
+            None => reading
                 .unanswered
                 .push(format!("rule R{} ({})", r.id, rule_start(&r.text))),
         }
@@ -319,31 +300,15 @@ pub(super) fn jev_parse(answer: &Value, c: &Candidates) -> Result<Reading, Strin
     Ok(reading)
 }
 
-pub(super) struct Jev {
-    key: String,
-    model: String,
-    url: String,
-}
-
-impl SimilarJudge for Jev {
+impl SimilarJudge for jev::Client {
     fn read(&self, new: &New<'_>, c: &Candidates) -> Result<Reading, String> {
-        let answer = jev::post(
-            &self.url,
-            &self.key,
-            &jev_request(&self.model, new, c),
-            TIMEOUT,
-        )?;
-        jev_parse(&answer, c)
+        let request = jev_request(&self.model, new, c);
+        jev_parse(&self.ask(&request, TIMEOUT)?, c)
     }
 
     fn read_rule(&self, text: &str, c: &Candidates) -> Result<Reading, String> {
-        let answer = jev::post(
-            &self.url,
-            &self.key,
-            &jev_rule_request(&self.model, text, c),
-            TIMEOUT,
-        )?;
-        jev_parse(&answer, c)
+        let request = jev_rule_request(&self.model, text, c);
+        jev_parse(&self.ask(&request, TIMEOUT)?, c)
     }
 }
 

@@ -36,19 +36,14 @@
 //! of each candidate (title and up to 400 characters of body), to
 //! TypeSafe's API with `jev`, to Anthropic's with `claude`.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nomd_core::context::{Candidate, RelevanceAsk, RelevanceJudge};
 use serde_json::{Map, Value, json};
 
 use crate::hook;
-use crate::judge::{CLAUDE_MISSING, answer_json, find_claude, jev, run_claude_within};
-use crate::kind_judge::unknown_value;
+use crate::judge::{self, CLAUDE_MISSING, ClaudeCli, Unavailable, Which, answer_json, jev};
 
-const JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
-const JEV_MODEL: &str = "jev-latest";
-const CLAUDE_MODEL: &str = "haiku";
 /// The message hook waits for the judge, every message: short, and well
 /// under the hook's own limit ([`hook::TIMEOUT`]). Past it Claude Code
 /// kills the hook, and the message goes without any context, not even
@@ -104,30 +99,10 @@ to do or know now. Sharing words with the message is not enough. A short message
 continues, approves, answers a question or says thanks (\"continuar\", \"sim\", \"ok, faz\", \
 \"pode seguir\") needs no entry: the agent already has the handoff and the conversation.";
 
-/// One of the two judges, by name (`nomd context --judge`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Which {
-    Jev,
-    Claude,
+/// Who a value of `NOMD_RELEVANCE` picks ([`judge::picked`]).
+fn picked(choice: &str) -> Result<Option<Which>, String> {
+    judge::picked("NOMD_RELEVANCE", choice)
 }
-
-impl Which {
-    /// The judge a value of `NOMD_RELEVANCE` picks: unset or `jev`, Jev;
-    /// `claude` or `haiku`, the CLI; `off`, none. `Err`, an unknown value,
-    /// with what to say of it (#390).
-    fn picked(choice: &str) -> Result<Option<Which>, String> {
-        match choice.trim().to_ascii_lowercase().as_str() {
-            "" | "jev" => Ok(Some(Which::Jev)),
-            "claude" | "haiku" => Ok(Some(Which::Claude)),
-            "off" => Ok(None),
-            _ => Err(unknown_value("NOMD_RELEVANCE", choice)),
-        }
-    }
-}
-
-/// A judge asked for that cannot run, and why: it fails with it, so the
-/// selection stays whole and the reason is told as any failure's (#390).
-struct Unavailable(String);
 
 impl RelevanceJudge for Unavailable {
     fn relevant(&self, _: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
@@ -141,7 +116,7 @@ impl RelevanceJudge for Unavailable {
 /// names (#390).
 fn picked_by(by: Option<Instant>) -> Option<Box<dyn RelevanceJudge>> {
     let choice = std::env::var("NOMD_RELEVANCE").unwrap_or_default();
-    let which = match Which::picked(&choice) {
+    let which = match picked(&choice) {
         Ok(which) => which?,
         Err(why) => return Some(Box::new(Unavailable(why))),
     };
@@ -190,22 +165,22 @@ fn named_by(which: Which, by: Option<Instant>) -> Result<Box<dyn RelevanceJudge>
         &std::env::var("NOMD_RELEVANCE").unwrap_or_default(),
         std::env::var("NOMD_RELEVANCE_MODEL").ok(),
     );
-    match which {
-        Which::Jev => jev(
-            model,
-            Time {
+    Ok(match which {
+        Which::Jev => Box::new(Jev {
+            client: jev::Client::from_env(model, "NOMD_RELEVANCE_URL").ok_or(jev::KEY_MISSING)?,
+            time: Time {
                 own: JEV_TIMEOUT,
                 by,
             },
-        ),
-        Which::Claude => claude(
-            model,
-            Time {
+        }),
+        Which::Claude => Box::new(Claude {
+            cli: judge::claude(model).ok_or(CLAUDE_MISSING)?,
+            time: Time {
                 own: CLAUDE_TIMEOUT,
                 by,
             },
-        ),
-    }
+        }),
+    })
 }
 
 /// A judge's time: its own limit, and when the message hook it runs in
@@ -247,36 +222,7 @@ impl Time {
 /// default, since a Jev model means nothing to the Claude CLI and the
 /// reverse.
 fn model_for(which: Which, choice: &str, model: Option<String>) -> Option<String> {
-    model.filter(|_| Which::picked(choice) == Ok(Some(which)))
-}
-
-/// Jev, if the key is set, answering within `time`.
-fn jev(model: Option<String>, time: Time) -> Result<Box<dyn RelevanceJudge>, String> {
-    let key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
-    let key = key.trim();
-    if key.is_empty() {
-        return Err("TYPESAFE_API_KEY is not set".to_owned());
-    }
-    Ok(Box::new(Jev {
-        key: key.to_owned(),
-        model: model.unwrap_or_else(|| JEV_MODEL.to_owned()),
-        url: std::env::var("NOMD_RELEVANCE_URL").unwrap_or_else(|_| JEV_URL.to_owned()),
-        time,
-    }))
-}
-
-/// The Claude Code CLI, if it is in the PATH (or `NOMD_JUDGE_CMD`),
-/// answering within `time`.
-fn claude(model: Option<String>, time: Time) -> Result<Box<dyn RelevanceJudge>, String> {
-    let program = std::env::var_os("NOMD_JUDGE_CMD")
-        .map(PathBuf::from)
-        .or_else(find_claude)
-        .ok_or(CLAUDE_MISSING)?;
-    Ok(Box::new(Claude {
-        program,
-        model: model.unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
-        time,
-    }))
+    model.filter(|_| picked(choice) == Ok(Some(which)))
 }
 
 fn entry_line(c: &Candidate) -> String {
@@ -288,9 +234,7 @@ fn entry_line(c: &Candidate) -> String {
 }
 
 struct Jev {
-    key: String,
-    model: String,
-    url: String,
+    client: jev::Client,
     /// [`JEV_TIMEOUT`], or less when the message hook has less left
     /// ([`from_env_by`]).
     time: Time,
@@ -298,13 +242,11 @@ struct Jev {
 
 impl RelevanceJudge for Jev {
     fn relevant(&self, ask: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
-        let answer = jev::post(
-            &self.url,
-            &self.key,
-            &jev_request(&self.model, ask),
-            self.time.left(),
-        )?;
-        jev_parse(&answer, ask.candidates)
+        let request = jev_request(&self.client.model, ask);
+        jev_parse(
+            &self.client.ask(&request, self.time.left())?,
+            ask.candidates,
+        )
     }
 
     fn declines(&self) -> Option<String> {
@@ -339,14 +281,11 @@ fn jev_request(model: &str, ask: &RelevanceAsk<'_>) -> Value {
     json!({"model": model, "state": state, "questions": questions})
 }
 
-fn jev_parse(answer: &Value, candidates: &[Candidate]) -> Result<Vec<String>, String> {
-    let answers = answer
-        .get("answers")
-        .ok_or("Jev's answer has no 'answers'")?;
+fn jev_parse(reply: &Value, candidates: &[Candidate]) -> Result<Vec<String>, String> {
+    let answers = jev::answers(reply)?;
     let mut keep = Vec::new();
     for (i, c) in candidates.iter().enumerate() {
-        let yes = answers[format!("needed_{i}")]["noul"]
-            .as_f64()
+        let yes = jev::noul(answers, &format!("needed_{i}"))
             .ok_or_else(|| format!("Jev's answer has no needed_{i}"))?;
         if yes >= KEEP_MIN {
             keep.push(c.key.clone());
@@ -356,8 +295,7 @@ fn jev_parse(answer: &Value, candidates: &[Candidate]) -> Result<Vec<String>, St
 }
 
 struct Claude {
-    program: PathBuf,
-    model: String,
+    cli: ClaudeCli,
     /// [`CLAUDE_TIMEOUT`], or less when the message hook has less left
     /// ([`from_env_by`]).
     time: Time,
@@ -365,12 +303,7 @@ struct Claude {
 
 impl RelevanceJudge for Claude {
     fn relevant(&self, ask: &RelevanceAsk<'_>) -> Result<Vec<String>, String> {
-        let out = run_claude_within(
-            &self.program,
-            &self.model,
-            &claude_prompt(ask),
-            self.time.left(),
-        )?;
+        let out = self.cli.ask(&claude_prompt(ask), self.time.left())?;
         claude_parse(&out, ask.candidates)
     }
 

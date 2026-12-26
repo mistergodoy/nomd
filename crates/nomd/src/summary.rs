@@ -15,8 +15,9 @@
 //! Each run leaves one line in `summary.log`, next to the database.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use nomd_core::Store;
@@ -24,8 +25,9 @@ use nomd_core::text::cut;
 use serde_json::Value;
 
 use crate::background;
+use crate::judge::{ClaudeCli, answer_json, fill};
 
-const DEFAULT_MODEL: &str = "haiku";
+const TIMEOUT: Duration = Duration::from_secs(60);
 /// How much of the conversation the model reads, in bytes (about 8k tokens).
 const TRANSCRIPT_BYTES: usize = 24_000;
 /// How much of one message.
@@ -33,22 +35,21 @@ const MESSAGE_CHARS: usize = 1_200;
 const DONE_CHARS: usize = 1_000;
 const NEXT_CHARS: usize = 500;
 
-/// The program to run, unless the summary is turned off.
-fn program() -> Option<PathBuf> {
+/// Who writes the summary, unless it is turned off.
+fn cli() -> Option<ClaudeCli> {
     let choice = std::env::var("NOMD_SUMMARY").unwrap_or_default();
     if choice.trim().eq_ignore_ascii_case("off") {
         return None;
     }
-    std::env::var_os("NOMD_SUMMARY_CMD")
-        .map(PathBuf::from)
-        .or_else(crate::judge::find_claude)
+    let model = std::env::var("NOMD_SUMMARY_MODEL").ok();
+    ClaudeCli::from_env("NOMD_SUMMARY_CMD", model)
 }
 
 /// Starts the summary of these sessions in the background, if there is a
 /// model to ask. Never fails the caller: a session left unsummarized keeps
 /// its draft handoff.
 pub fn spawn(db: &Path, sessions: &[i64]) {
-    if sessions.is_empty() || program().is_none() {
+    if sessions.is_empty() || cli().is_none() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -81,7 +82,7 @@ pub fn run(store: &mut Store, db: &Path, id: i64) -> Result<String> {
 }
 
 fn summarize(store: &mut Store, id: i64) -> Result<String> {
-    let Some(program) = program() else {
+    let Some(cli) = cli() else {
         return Ok("skipped (NOMD_SUMMARY=off or no claude command)".to_owned());
     };
     let Some(job) = store.take_summary_job(id)? else {
@@ -95,15 +96,14 @@ fn summarize(store: &mut Store, id: i64) -> Result<String> {
     }
     // In one pass (#391): a `{conversation}` in the draft (the user's last
     // message) stays, instead of becoming a second copy of the transcript.
-    let prompt = crate::judge::fill(
+    let prompt = fill(
         PROMPT,
         &[("draft", &job.draft), ("conversation", &conversation)],
     );
-    let model = std::env::var("NOMD_SUMMARY_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
-    let out = crate::judge::run_claude(&program, &model, &prompt).map_err(anyhow::Error::msg)?;
+    let out = cli.ask(&prompt, TIMEOUT).map_err(anyhow::Error::msg)?;
     let (done, next) = parse(&out).map_err(anyhow::Error::msg)?;
     if store.set_model_handoff(id, &done, &next)? {
-        Ok(format!("summarized by {model}"))
+        Ok(format!("summarized by {}", cli.model))
     } else if store
         .get_session(id)?
         .is_some_and(|s| s.handoff_source.as_deref() == Some("draft"))
@@ -245,7 +245,7 @@ fn tool_line(block: &Value) -> String {
 /// The CLI's JSON result, whose `result` holds `{"done", "next"}`, read as
 /// the judges read theirs (#384).
 fn parse(stdout: &str) -> Result<(String, String), String> {
-    let answer = crate::judge::answer_json(stdout)?;
+    let answer = answer_json(stdout)?;
     // Masked before the cut (#311): cut first, a key across it loses its
     // shape, and the handoff, which masks what it is given, kept its start.
     let field = |k: &str, max: usize| {

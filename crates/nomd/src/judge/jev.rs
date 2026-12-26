@@ -14,15 +14,81 @@ use std::time::{Duration, Instant};
 use nomd_core::secrets::mask_cut_with;
 use serde_json::Value;
 
-/// The System One API.
-pub(crate) const URL: &str = "https://api.typesafe.ai/v1/systemone";
+const URL: &str = "https://api.typesafe.ai/v1/systemone";
 pub(crate) const DEFAULT_MODEL: &str = "jev-latest";
+/// Why the environment gives no [`Client`].
+pub(crate) const KEY_MISSING: &str = "TYPESAFE_API_KEY is not set";
 
 /// `TYPESAFE_API_KEY`, if it is set and not blank.
 pub(crate) fn key() -> Option<String> {
     let key = std::env::var("TYPESAFE_API_KEY").ok()?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_owned())
+}
+
+/// Jev, as one judge asks it.
+pub(crate) struct Client {
+    pub(crate) key: String,
+    pub(crate) model: String,
+    pub(crate) url: String,
+}
+
+impl Client {
+    /// With the key of the environment, `None` without it; `model`, or the
+    /// default one; and the endpoint the variable `url` names, or the API's.
+    pub(crate) fn from_env(model: Option<String>, url: &str) -> Option<Self> {
+        Some(Self {
+            key: key()?,
+            model: model.unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
+            url: std::env::var(url).unwrap_or_else(|_| URL.to_owned()),
+        })
+    }
+
+    /// Jev's reply to `request` ([`post`]), which [`answers`] reads.
+    pub(crate) fn ask(&self, request: &Value, timeout: Duration) -> Result<Value, String> {
+        post(&self.url, &self.key, request, timeout)
+    }
+}
+
+/// The answers in a `reply` of Jev's, by question.
+pub(crate) fn answers(reply: &Value) -> Result<&Value, String> {
+    reply
+        .get("answers")
+        .ok_or_else(|| "Jev's answer has no 'answers'".to_owned())
+}
+
+/// What was chosen in the `choice` question `name`, and how sure Jev is of
+/// it: the probability of the choice, or else the answer's `confidence`.
+/// None when it gave neither: that is not a 0 (#782).
+pub(crate) fn choice<'a>(answers: &'a Value, name: &str) -> Result<(&'a str, Option<f64>), String> {
+    let answer = &answers[name];
+    let choice = answer["choice"]
+        .as_str()
+        .ok_or_else(|| format!("Jev's answer has no choice for {name}"))?;
+    let p = answer["probabilities"][choice]
+        .as_f64()
+        .or_else(|| answer["confidence"].as_f64());
+    Ok((choice, p))
+}
+
+/// The probability of a yes to the `noul` question `name`, if it was
+/// answered.
+pub(crate) fn noul(answers: &Value, name: &str) -> Option<f64> {
+    answers[name]["noul"].as_f64()
+}
+
+/// How much of a choice that is none of the options its error quotes.
+const CHOICE_CHARS: usize = 100;
+
+/// The error for a `choice` that is none of the `what`s Jev was offered,
+/// quoted masked ([`shown`]), the `key` it was asked with included (#691,
+/// the review of e8c3a09: an answer of 200 that echoed a short key as the
+/// choice put it in the error as it was), and only its start. Masked first
+/// and quoted then: quoted first, its own quotes come escaped (`\"`), and a
+/// password in them no longer reads as one (the review of 396484c).
+pub(crate) fn unknown_choice(what: &str, choice: &str, key: &str) -> String {
+    let shown = shown(choice, key, CHOICE_CHARS);
+    format!("Jev chose an unknown {what} {shown:?}")
 }
 
 /// The wait before the one retry after a 429 or a 529.
@@ -41,7 +107,7 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 /// this machine is called without the environment's proxy ([`local`]) (#691,
 /// the review of 2a26637). An error keeps what the API answered with the
 /// key masked, as it is and as JSON writes it ([`shown`]).
-pub(crate) fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
+fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     post_waiting(url, key, body, timeout, RETRY_WAIT)
 }
 
@@ -144,7 +210,7 @@ const KEY_KIND: &str = "the TypeSafe API key";
 /// letter, at each time it is written) the error is masks before the cut
 /// (the review of e8c3a09; `secrets::mask_cut_with`). An empty key, or one
 /// of spaces only, masks nothing more.
-pub(crate) fn shown(text: &str, key: &str, max: usize) -> String {
+fn shown(text: &str, key: &str, max: usize) -> String {
     mask_cut_with(text, max, key.trim(), KEY_KIND)
 }
 
