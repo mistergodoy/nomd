@@ -506,6 +506,47 @@ mod tests {
         assert!(last.contains("nomd link 9 supersedes <it>"), "{notes}");
     }
 
+    /// #668: a new decision is asked, in the same request, whether it
+    /// diverges from the project's objective.
+    #[test]
+    fn a_decision_is_asked_whether_it_diverges_from_the_objective() {
+        let objective = "A local memory for any harness.";
+        let c = Candidates {
+            objective: Some(objective.into()),
+            ..Candidates::default()
+        };
+        let req = jev_request("jev-latest", &DECISION, &c);
+        assert_eq!(req["state"]["objective"], objective);
+        assert_eq!(req["questions"]["objective"]["type"], "noul");
+        assert!(
+            req["questions"]["objective"]["instructions"]
+                .as_str()
+                .unwrap()
+                .ends_with("Does the new decision diverge from the project's objective?")
+        );
+        let answer = json!({"answers": {"objective": {"noul": 0.93}}});
+        assert_eq!(
+            jev_parse(&answer, &c).unwrap(),
+            Reading {
+                objective: Some(0.93),
+                ..Reading::default()
+            }
+        );
+        // An answer without it is not read as "it does not diverge".
+        let e = jev_parse(&json!({"answers": {}}), &c).unwrap_err();
+        assert!(e.contains("'objective'"), "{e}");
+        // No objective: not asked.
+        let none = Candidates {
+            same: vec![item(4, Kind::Decision, "Uploads go through the queue")],
+            ..Candidates::default()
+        };
+        let req = jev_request("jev-latest", &DECISION, &none);
+        assert!(req["questions"].get("objective").is_none());
+        assert!(req["state"].get("objective").is_none());
+        let answer = json!({"answers": {"same": {"probabilities": {"none": 1.0}}}});
+        assert_eq!(jev_parse(&answer, &none).unwrap().objective, None);
+    }
+
     /// #668: an answer with the objective's reading and without what the
     /// decision contradicts keeps the objective's: the question to the
     /// owner does not hang on the other questions.
@@ -526,9 +567,7 @@ mod tests {
         // Without the objective's, nothing is read, whatever else came.
         let answer =
             json!({"answers": {"conflict_5": {"noul": 0.1}, "conflict_r3": {"noul": 0.1}}});
-        let Err(e) = jev_parse(&answer, &c()) else {
-            panic!("read")
-        };
+        let e = jev_parse(&answer, &c()).unwrap_err();
         assert!(e.contains("'objective'"), "{e}");
     }
 }

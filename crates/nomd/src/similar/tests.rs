@@ -47,6 +47,25 @@ impl SimilarJudge for Fake {
     }
 }
 
+/// A judge that reads a decision as diverging from the objective with
+/// probability `p`, and nothing else.
+pub(super) fn jev_says(p: f64) -> Fake {
+    Fake(Reading {
+        objective: Some(p),
+        ..Reading::default()
+    })
+}
+
+/// The objective of [`project`].
+pub(super) const OBJECTIVE: &str = "Never lose an upload.";
+
+/// A project with an objective, [`OBJECTIVE`].
+pub(super) fn project() -> nomd_core::Store {
+    let mut s = nomd_core::Store::open_in_memory(nomd_core::Actor::default()).unwrap();
+    s.set_objective(OBJECTIVE).unwrap();
+    s
+}
+
 pub(super) fn rule(id: i64, text: &str) -> Rule {
     Rule {
         id,

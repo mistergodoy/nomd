@@ -773,7 +773,87 @@ mod tests {
     use crate::similar::Reading;
     use crate::similar::create::Created;
     use crate::similar::jev::jev_request;
-    use crate::similar::tests::DECISION;
+    use crate::similar::tests::{DECISION, OBJECTIVE, jev_says};
+
+    /// #668: read as diverging from [`OBJECTIVE_MIN`], a decision puts a
+    /// question to the owner. The objective alone is something to ask
+    /// about.
+    #[test]
+    fn a_decision_diverges_from_the_minimum_on() {
+        let read = |p: f64| {
+            objective_reading(&jev_says(p), OBJECTIVE, DECISION.title, DECISION.body)
+                .unwrap()
+                .diverges()
+        };
+        assert_eq!(read(0.93), Some(0.93));
+        assert_eq!(read(OBJECTIVE_MIN), Some(OBJECTIVE_MIN));
+        assert_eq!(read(OBJECTIVE_MIN - 0.01), None);
+    }
+
+    /// #668: the question to the owner says who read the divergence, brings
+    /// the objective, and how to do what each alternative says.
+    #[test]
+    fn the_question_to_the_owner_says_what_to_do() {
+        let q = ask_owner(DECISION.title, OBJECTIVE, Asker::Jev(0.93))(9);
+        assert_eq!(
+            q.title,
+            "Decision #9 diverges from the project objective: Uploads are never retried"
+        );
+        assert!(!q.question.contains('\n'), "{}", q.question);
+        assert!(q.question.contains("(Jev, 0.93)"), "{}", q.question);
+        let labels: Vec<&str> = q.choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Keep the decision",
+                "Discard the decision",
+                "Change the objective"
+            ]
+        );
+        assert!(q.choices.iter().all(|c| !c.wait));
+        assert!(
+            q.body.contains(&format!("Objective:\n{OBJECTIVE}\n")),
+            "{}",
+            q.body
+        );
+        assert!(
+            q.body
+                .contains("discard #9 (set_status discarded, or nomd status 9 discarded)"),
+            "{}",
+            q.body
+        );
+    }
+
+    #[test]
+    fn a_stance_is_read_as_an_agent_may_write_it() {
+        assert_eq!(" Diverges ".parse::<Stance>(), Ok(Stance::Diverges));
+        assert_eq!("agree".parse::<Stance>(), Ok(Stance::Agrees));
+        let wrong = "maybe".parse::<Stance>().unwrap_err();
+        assert!(wrong.contains("agrees or diverges"), "{wrong}");
+    }
+
+    /// A check that did not run refuses the decision, and says what to do
+    /// with it until it runs.
+    #[test]
+    fn a_check_that_did_not_run_refuses_the_decision() {
+        for (act, refused, keep) in [
+            (Act::Create, "not created", "record it once the check runs"),
+            (
+                Act::Retype,
+                "not changed",
+                "make it a decision once the check runs",
+            ),
+        ] {
+            let msg = objective_not_run("no answer in 10 s", act);
+            assert!(
+                msg.starts_with(&format!(
+                    "{refused}: the check of the decision did not run (no answer in 10 s), and \
+                     the project has an objective"
+                )) && msg.contains(keep),
+                "{msg}"
+            );
+        }
+    }
 
     /// Review of aff91a9: Jev's reading below the minimum is shown so it
     /// reads below it, 0.599 not as "0.60", in the question and the note.
@@ -783,12 +863,7 @@ mod tests {
         assert_eq!(below_min(0.594), "0.59");
         assert_eq!(below_min(0.599), "0.599");
         assert_eq!(below_min(0.59999), "0.59999");
-        let q = owner_question(
-            7,
-            "Uploads",
-            "Never lose an upload.",
-            Asker::Agent(Some(0.599)),
-        );
+        let q = owner_question(7, "Uploads", OBJECTIVE, Asker::Agent(Some(0.599)));
         assert!(
             q.body.contains("did not (0.599, below the 0.60 that asks)")
                 && q.question.contains("(the agent's reading; Jev 0.599)"),
@@ -811,14 +886,21 @@ mod tests {
     /// no judge do not do: they record it, and the owner reads it after.
     #[test]
     fn an_imported_decision_is_not_said_to_be_checked() {
-        let q = import_question("Never lose an upload.", "Uploads")(7);
+        let q = import_question(OBJECTIVE, "Uploads")(7);
+        assert!(
+            q.title.starts_with(
+                "Decision #7 was imported with no check against the project objective"
+            ),
+            "{}",
+            q.title
+        );
+        assert_eq!(q.choices.len(), 3);
         assert!(
             q.body
                 .contains("this one was not read against it: the owner reads it"),
             "{}",
             q.body
         );
-        let objective = "Never lose an upload.";
         let text = Text {
             title: "Uploads",
             body: Some("Kept a week."),
@@ -832,7 +914,7 @@ mod tests {
         ]
         .into_iter()
         .flat_map(|by| {
-            let q = owner_question(7, "Uploads", objective, by);
+            let q = owner_question(7, "Uploads", OBJECTIVE, by);
             [q.title, q.body, q.question]
         })
         .collect();
@@ -840,7 +922,7 @@ mod tests {
             texts.push(objective_not_run("no answer in 10 s", act));
             for via in [Via::Mcp, Via::Cli] {
                 for text in [None, Some(text)] {
-                    texts.push(undeclared(objective, Attempt { act, text, via }));
+                    texts.push(undeclared(OBJECTIVE, Attempt { act, text, via }));
                 }
             }
         }
@@ -864,12 +946,12 @@ mod tests {
             ..retype
         };
         let refusals = [
-            own_reading(Some(&stale), objective, create).err().unwrap(),
-            own_reading(Some(&stale), objective, retype_cli)
+            own_reading(Some(&stale), OBJECTIVE, create).err().unwrap(),
+            own_reading(Some(&stale), OBJECTIVE, retype_cli)
                 .err()
                 .unwrap(),
-            changed_while_checked(Some(&stale), Some(objective), create),
-            changed_while_checked(Some(&stale), Some(objective), retype),
+            changed_while_checked(Some(&stale), Some(OBJECTIVE), create),
+            changed_while_checked(Some(&stale), Some(OBJECTIVE), retype),
             changed_while_checked(Some(&stale), None, create),
         ];
         texts.extend(refusals.iter().map(ToString::to_string));
@@ -882,7 +964,7 @@ mod tests {
                 "{t}"
             );
         }
-        let jev = owner_question(7, "Uploads", objective, Asker::Jev(0.9));
+        let jev = owner_question(7, "Uploads", OBJECTIVE, Asker::Jev(0.9));
         assert!(
             jev.body.contains(
                 "A decision that diverges from the objective is the owner's to settle (#668): \
@@ -910,17 +992,17 @@ mod tests {
             }
         }
         let judge = Asked(Default::default(), 0.9);
-        let ask = objective_check(&judge, "Never lose an upload.", DECISION.title, None)
+        let ask = objective_check(&judge, OBJECTIVE, DECISION.title, None)
             .unwrap()
             .expect("diverges");
         assert!(ask(4).title.starts_with("Decision #4 diverges"));
         let asked = judge.0.borrow();
         let q: Vec<&String> = asked[0]["questions"].as_object().unwrap().keys().collect();
         assert_eq!(q, ["objective"]);
-        assert_eq!(asked[0]["state"]["objective"], "Never lose an upload.");
+        assert_eq!(asked[0]["state"]["objective"], OBJECTIVE);
         let low = Asked(Default::default(), 0.1);
         assert!(
-            objective_check(&low, "Never lose an upload.", DECISION.title, None)
+            objective_check(&low, OBJECTIVE, DECISION.title, None)
                 .unwrap()
                 .is_none()
         );
