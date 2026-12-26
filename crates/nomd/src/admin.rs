@@ -1,18 +1,22 @@
 //! Maintenance commands: `verify`, `branch`, `backup`, `export`, `md scan`,
 //! `import-md` and `stats`, and how the CLI and the web page show time.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use nomd_core::branch::{DiscardPlan, Verdict};
-use nomd_core::import::{classify, describe, parse, source_path};
-use nomd_core::metrics::JudgeStats;
+use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET, TokenCounter};
+use nomd_core::import::{Entry, ImportReport, classify, describe, parse, source_path};
+use nomd_core::mdarchive::{self, Action, Archived, EMPTY_NOTE, Found};
+use nomd_core::metrics::{JudgeStats, SessionStats, SignalCounts};
 use nomd_core::session_log::JudgeOutcome;
 use nomd_core::verify::{Severity, VerifyOptions};
-use nomd_core::{Store, db, git, render};
+use nomd_core::{Store, db, git, mdrefs, render};
 
 use crate::output::{out, outln};
+use crate::similar::{self, SimilarJudge};
 
 /// `2026-12-05T21:04:00Z` → `2026-12-05 18:04` in the local time zone.
 pub fn local_time(t: &str) -> String {
@@ -251,7 +255,7 @@ pub fn backup(store: &Store, list: bool, keep: usize) -> Result<()> {
 
 /// Files to import: the paths given, and the `*.md` of directories given
 /// (without README, CHANGELOG, LICENSE, CONTRIBUTING).
-fn md_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn files_to_import(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
@@ -292,8 +296,6 @@ pub fn md_scan(
     exclude: &[String],
     apply: bool,
 ) -> Result<()> {
-    use nomd_core::mdarchive::{self, Action};
-    use nomd_core::mdrefs;
     let mut found = mdarchive::scan(store, root, exclude)?;
     if let Some(config) = crate::claude::config_dir() {
         mdarchive::scan_memory(store, &config, root, exclude, &mut found)?;
@@ -302,39 +304,7 @@ pub fn md_scan(
         outln!("(no markdown files in {})", root.display());
         return Ok(());
     }
-    let shown: Vec<String> = found
-        .iter()
-        .map(|f| match &f.link {
-            Some(to) => format!("{} -> {to}", f.path),
-            None => f.path.clone(),
-        })
-        .collect();
-    let width = shown.iter().map(String::len).max().unwrap_or(4).max(4);
-    outln!(
-        "{:<width$}  {:>6}  {:>5}  {:<12}  action",
-        "path",
-        "lines",
-        "parts",
-        "sha256"
-    );
-    for (f, path) in found.iter().zip(&shown) {
-        let action = match &f.action {
-            Action::Archive => "archive, to convert".to_owned(),
-            Action::Duplicate(of) => format!("archive, duplicate of {of}"),
-            Action::Empty => "archive, empty: nothing to convert".to_owned(),
-            Action::Keep(why) => format!("keep: {why}"),
-        };
-        let action = match (&f.memory, &f.action) {
-            (Some(_), Action::Keep(_)) | (None, _) => action,
-            (Some(_), _) => format!("{action} (a copy)"),
-        };
-        outln!(
-            "{path:<width$}  {:>6}  {:>5}  {:<12}  {action}",
-            f.lines,
-            f.parts,
-            &f.sha256[..12]
-        );
-    }
+    say_found(&found);
     let to_archive = || found.iter().filter(|f| f.to_archive());
     let copying = to_archive().filter(|f| f.memory.is_some()).count();
     let moving = to_archive().count() - copying;
@@ -390,6 +360,45 @@ pub fn md_scan(
     Ok(())
 }
 
+/// The files found, one line each: its lines, its parts, its checksum and what is
+/// done with it.
+fn say_found(found: &[Found]) {
+    let shown: Vec<String> = found
+        .iter()
+        .map(|f| match &f.link {
+            Some(to) => format!("{} -> {to}", f.path),
+            None => f.path.clone(),
+        })
+        .collect();
+    let width = shown.iter().map(String::len).max().unwrap_or(4).max(4);
+    outln!(
+        "{:<width$}  {:>6}  {:>5}  {:<12}  action",
+        "path",
+        "lines",
+        "parts",
+        "sha256"
+    );
+    for (f, path) in found.iter().zip(&shown) {
+        let action = match &f.action {
+            Action::Archive => "archive, to convert".to_owned(),
+            Action::Duplicate(of) => format!("archive, duplicate of {of}"),
+            Action::Empty => "archive, empty: nothing to convert".to_owned(),
+            Action::Keep(why) => format!("keep: {why}"),
+        };
+        let copy = if f.memory.is_some() && f.to_archive() {
+            " (a copy)"
+        } else {
+            ""
+        };
+        outln!(
+            "{path:<width$}  {:>6}  {:>5}  {:<12}  {action}{copy}",
+            f.lines,
+            f.parts,
+            &f.sha256[..12]
+        );
+    }
+}
+
 /// ` and copy N` for the auto memory (#702), or nothing.
 fn and_copies(copying: usize) -> String {
     match copying {
@@ -404,11 +413,7 @@ fn and_copies(copying: usize) -> String {
 /// another of its path and content, and left in the worktree. `rows` are
 /// what `archive_files` returned, each as it stood under the database's
 /// lock, in the order of the files of `found` it archived.
-fn changed_since_scan(
-    found: &[nomd_core::mdarchive::Found],
-    rows: &[nomd_core::mdarchive::Archived],
-) -> Vec<String> {
-    use nomd_core::mdarchive::{Action, EMPTY_NOTE};
+fn changed_since_scan(found: &[Found], rows: &[Archived]) -> Vec<String> {
     let archived = found.iter().filter(|f| f.to_archive());
     let id_of = |path: &str| rows.iter().find(|a| a.row.path == path).map(|a| a.row.id);
     let mut out = Vec::new();
@@ -462,7 +467,7 @@ pub fn import_md(
     paths: &[PathBuf],
     apply: bool,
 ) -> Result<()> {
-    let files = md_files(paths)?;
+    let files = files_to_import(paths)?;
     if files.is_empty() {
         outln!("(no markdown files)");
         return Ok(());
@@ -473,7 +478,7 @@ pub fn import_md(
     // to the owner, who reads it after (the owner's answer of 20/12/2026;
     // review of abed461: not that each one is checked before it is
     // written).
-    let judge = crate::similar::from_env();
+    let judge = similar::from_env();
     let mut unchecked = false;
     for file in files {
         let text = crate::commands::read_whole(&file)?;
@@ -486,72 +491,14 @@ pub fn import_md(
         outln!("{source} ({class:?}): {} entr(ies)", entries.len());
         out!("{}", describe(&entries));
         if apply {
-            let r = match &judge {
-                Some(j) => {
-                    let mut check = |objective: &str, title: &str, body: Option<&str>| {
-                        crate::similar::objective_check(j.as_ref(), objective, title, body)
-                    };
-                    store.import_entries(&source, &entries, Some(&mut check))?
-                }
-                None => {
-                    let mut ask = |objective: &str, title: &str, _: Option<&str>| {
-                        Ok::<_, String>(Some(crate::similar::import_question(objective, title)))
-                    };
-                    store.import_entries(&source, &entries, Some(&mut ask))?
-                }
-            };
-            let brief = if r.brief { ", the brief" } else { "" };
-            outln!(
-                "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there; \
-                 {} closed as checked",
-                r.items,
-                r.rules,
-                r.handoffs,
-                r.skipped,
-                r.closed
-            );
-            if !r.left_open.is_empty() {
-                outln!(
-                    "  checked but left open (work closes after what it waits on; import \
-                     again once that is closed):"
-                );
-                for l in &r.left_open {
-                    outln!("    #{} {}: {}", l.id, l.title, l.waits_on);
-                }
-            }
-            for n in &r.as_notes {
-                outln!(
-                    "  the {} is kept as note #{}: with the brief and the pending handoffs it \
-                     would pass the {} tokens the start of every session reads whole",
-                    n.what,
-                    n.id,
-                    nomd_core::context::START_BUDGET
-                );
-            }
-            let read = |d: i64| match &judge {
-                Some(_) => {
-                    format!("Jev reads decision #{d} as diverging from the project objective")
-                }
-                None => format!(
-                    "decision #{d} was not checked against the project objective: no judge runs \
-                     here (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and \
-                     with none every imported decision goes to the owner"
-                ),
-            };
+            let r = import(store, judge.as_deref(), &source, &entries)?;
             unchecked |= judge.is_none() && !r.asked.is_empty();
-            for (decision, task) in &r.asked {
-                outln!(
-                    "  {}: the owner settles it. Task #{task} waits on them (awaiting_owner): \
-                     keep the decision, discard it, or change the objective (nomd answer {task} \
-                     <letter>)",
-                    read(*decision)
-                );
-            }
+            say_imported(&r, judge.is_some());
         }
     }
     // Once for the whole import (#782).
     if unchecked {
-        out!("{}", crate::similar::objective_unknown_judge());
+        out!("{}", similar::objective_unknown_judge());
     }
     if !apply {
         outln!("\nnothing written yet: add --apply. The .md files are never changed or deleted.");
@@ -559,146 +506,227 @@ pub fn import_md(
     Ok(())
 }
 
-pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
-    use nomd_core::context::{DEFAULT_COUNTER, TokenCounter};
+/// Imports the entries of one file: a judge reads each decision against the
+/// project's objective, and with none each goes to the owner as a question.
+fn import(
+    store: &mut Store,
+    judge: Option<&dyn SimilarJudge>,
+    source: &str,
+    entries: &[Entry],
+) -> nomd_core::Result<ImportReport> {
+    let mut check = |objective: &str, title: &str, body: Option<&str>| match judge {
+        Some(j) => similar::objective_check(j, objective, title, body),
+        None => Ok(Some(similar::import_question(objective, title))),
+    };
+    store.import_entries(source, entries, Some(&mut check))
+}
 
+/// What the import of one file recorded, and what it left to the owner; `judged`
+/// tells whether a judge read its decisions.
+fn say_imported(r: &ImportReport, judged: bool) {
+    let brief = if r.brief { ", the brief" } else { "" };
+    outln!(
+        "  imported: {} item(s), {} rule(s), {} handoff(s){brief}; {} already there; \
+         {} closed as checked",
+        r.items,
+        r.rules,
+        r.handoffs,
+        r.skipped,
+        r.closed
+    );
+    if !r.left_open.is_empty() {
+        outln!(
+            "  checked but left open (work closes after what it waits on; import \
+             again once that is closed):"
+        );
+        for l in &r.left_open {
+            outln!("    #{} {}: {}", l.id, l.title, l.waits_on);
+        }
+    }
+    for n in &r.as_notes {
+        outln!(
+            "  the {} is kept as note #{}: with the brief and the pending handoffs it \
+             would pass the {} tokens the start of every session reads whole",
+            n.what,
+            n.id,
+            START_BUDGET
+        );
+    }
+    for (decision, task) in &r.asked {
+        let read = if judged {
+            format!("Jev reads decision #{decision} as diverging from the project objective")
+        } else {
+            format!(
+                "decision #{decision} was not checked against the project objective: no judge \
+                 runs here (Jev, with TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and \
+                 with none every imported decision goes to the owner"
+            )
+        };
+        outln!(
+            "  {read}: the owner settles it. Task #{task} waits on them (awaiting_owner): \
+             keep the decision, discard it, or change the objective (nomd answer {task} \
+             <letter>)"
+        );
+    }
+}
+
+/// `nomd stats`: what the last `limit` sessions were given and what became of
+/// it, and the tokens of the `baseline` files, what a session would read without
+/// nomd.
+pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
     let sessions = store.session_stats(limit)?;
     if sessions.is_empty() {
         outln!("(no sessions with context yet)");
     } else {
-        outln!(
-            "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
-            "session",
-            "started",
-            "start",
-            "prompt",
-            "pulled",
-            "other",
-            "prompts",
-            "items",
-            "hit",
-            "read",
-            "noise",
-            "miss"
-        );
-        for s in &sessions {
-            outln!(
-                "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
-                s.session_id,
-                render::time(&s.started_at),
-                s.start_tokens,
-                s.prompt_tokens,
-                s.pulled_tokens,
-                s.other_tokens,
-                s.prompts_with_context,
-                s.injected,
-                s.hits,
-                s.read,
-                s.noise,
-                s.misses
-            );
-        }
-        let n = sessions.len() as f64;
-        let sum = |f: fn(&nomd_core::metrics::SessionStats) -> i64| -> i64 {
-            sessions.iter().map(f).sum()
-        };
-        let (injected, hits, read, noise, misses) = (
-            sum(|s| s.injected),
-            sum(|s| s.hits),
-            sum(|s| s.read),
-            sum(|s| s.noise),
-            sum(|s| s.misses),
-        );
-        let pct = |a: i64| {
-            if injected == 0 {
-                "-".to_owned()
-            } else {
-                format!("{:.0}%", 100.0 * a as f64 / injected as f64)
-            }
-        };
-        outln!(
-            "\n{} session(s): ~{:.0} tokens of context per session; of {injected} items given, \
-             {} changed ({}), {} read ({}), {} noise ({}); {misses} looked up without being given",
-            sessions.len(),
-            sum(|s| s.tokens()) as f64 / n,
-            hits,
-            pct(hits),
-            read,
-            pct(read),
-            noise,
-            pct(noise),
-        );
-        // The judge's failures count apart from what it filtered (#291).
-        let failed = sum(|s| s.prompts_judge_failed);
-        if failed > 0 {
-            outln!(
-                "relevance judge: failed on {failed} of {} message(s) with context; what it was \
-                 to decide on went in unfiltered (signal judge_failed)",
-                sum(|s| s.prompts_with_context),
-            );
-        }
-        // What it did on every message, by the hook's calls (#503).
-        let mut judge = JudgeStats::default();
-        for s in &sessions {
-            judge.merge(&s.judge);
-        }
-        if let Some(line) = judge_line(judge) {
-            outln!("{line}");
-        }
-        // Subagents get no context: their share stays apart (#150).
-        let subagents = sum(|s| s.subagents);
-        if subagents > 0 {
-            outln!(
-                "subagents: {subagents} (not in the numbers above), ~{} tokens, {} item(s) pulled",
-                sum(|s| s.subagent_tokens),
-                sum(|s| s.subagent_pulls),
-            );
-        }
-
-        // By signal: an item brought by two signals counts under both.
-        let mut by_signal: std::collections::BTreeMap<_, nomd_core::metrics::SignalCounts> =
-            Default::default();
-        for s in &sessions {
-            for (signal, o) in &s.by_signal {
-                by_signal.entry(*signal).or_default().merge(o);
-            }
-        }
-        if !by_signal.is_empty() {
-            outln!(
-                "\n{:<15} {:>5} {:>4} {:>4} {:>5} {:>6}",
-                "signal",
-                "items",
-                "hit",
-                "read",
-                "noise",
-                "noise%"
-            );
-            for (signal, o) in &by_signal {
-                let name = signal.map_or("(not recorded)", |s| s.as_str());
-                outln!(
-                    "{:<15} {:>5} {:>4} {:>4} {:>5} {:>5.0}%",
-                    name,
-                    o.given,
-                    o.hits,
-                    o.read,
-                    o.noise,
-                    100.0 * o.noise as f64 / o.given as f64
-                );
-            }
-            outln!("(an item brought by more than one signal counts under each)");
-        }
+        say_sessions(&sessions);
+        say_totals(&sessions);
+        say_signals(&sessions);
     }
     if !baseline.is_empty() {
-        let mut total = 0;
-        for f in baseline {
-            let text =
-                std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
-            let t = DEFAULT_COUNTER.tokens(&text);
-            outln!("baseline {}: ~{t} tokens", f.display());
-            total += t;
-        }
-        outln!("baseline: ~{total} tokens loaded every session (and every message, if re-read)");
+        say_baseline(baseline)?;
     }
+    Ok(())
+}
+
+/// A line for each session.
+fn say_sessions(sessions: &[SessionStats]) {
+    outln!(
+        "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
+        "session",
+        "started",
+        "start",
+        "prompt",
+        "pulled",
+        "other",
+        "prompts",
+        "items",
+        "hit",
+        "read",
+        "noise",
+        "miss"
+    );
+    for s in sessions {
+        outln!(
+            "{:>7}  {:<16}  {:>6} {:>6} {:>6} {:>5}  {:>7}  {:>5} {:>4} {:>4} {:>5} {:>4}",
+            s.session_id,
+            render::time(&s.started_at),
+            s.start_tokens,
+            s.prompt_tokens,
+            s.pulled_tokens,
+            s.other_tokens,
+            s.prompts_with_context,
+            s.injected,
+            s.hits,
+            s.read,
+            s.noise,
+            s.misses
+        );
+    }
+}
+
+/// All of them together, and what the relevance judge and the subagents did.
+fn say_totals(sessions: &[SessionStats]) {
+    let sum = |f: fn(&SessionStats) -> i64| -> i64 { sessions.iter().map(f).sum() };
+    let (injected, hits, read, noise, misses) = (
+        sum(|s| s.injected),
+        sum(|s| s.hits),
+        sum(|s| s.read),
+        sum(|s| s.noise),
+        sum(|s| s.misses),
+    );
+    let pct = |a: i64| {
+        if injected == 0 {
+            "-".to_owned()
+        } else {
+            format!("{:.0}%", 100.0 * a as f64 / injected as f64)
+        }
+    };
+    outln!(
+        "\n{} session(s): ~{:.0} tokens of context per session; of {injected} items given, \
+         {} changed ({}), {} read ({}), {} noise ({}); {misses} looked up without being given",
+        sessions.len(),
+        sum(|s| s.tokens()) as f64 / sessions.len() as f64,
+        hits,
+        pct(hits),
+        read,
+        pct(read),
+        noise,
+        pct(noise),
+    );
+    // The judge's failures count apart from what it filtered (#291).
+    let failed = sum(|s| s.prompts_judge_failed);
+    if failed > 0 {
+        outln!(
+            "relevance judge: failed on {failed} of {} message(s) with context; what it was \
+             to decide on went in unfiltered (signal judge_failed)",
+            sum(|s| s.prompts_with_context),
+        );
+    }
+    // What it did on every message, by the hook's calls (#503).
+    let mut judge = JudgeStats::default();
+    for s in sessions {
+        judge.merge(&s.judge);
+    }
+    if let Some(line) = judge_line(judge) {
+        outln!("{line}");
+    }
+    // Subagents get no context: their share stays apart (#150).
+    let subagents = sum(|s| s.subagents);
+    if subagents > 0 {
+        outln!(
+            "subagents: {subagents} (not in the numbers above), ~{} tokens, {} item(s) pulled",
+            sum(|s| s.subagent_tokens),
+            sum(|s| s.subagent_pulls),
+        );
+    }
+}
+
+/// What each signal brought: an item brought by two counts under both.
+fn say_signals(sessions: &[SessionStats]) {
+    let mut by_signal: BTreeMap<_, SignalCounts> = BTreeMap::new();
+    for s in sessions {
+        for (signal, o) in &s.by_signal {
+            by_signal.entry(*signal).or_default().merge(o);
+        }
+    }
+    if by_signal.is_empty() {
+        return;
+    }
+    outln!(
+        "\n{:<15} {:>5} {:>4} {:>4} {:>5} {:>6}",
+        "signal",
+        "items",
+        "hit",
+        "read",
+        "noise",
+        "noise%"
+    );
+    for (signal, o) in &by_signal {
+        let name = signal.map_or("(not recorded)", |s| s.as_str());
+        outln!(
+            "{:<15} {:>5} {:>4} {:>4} {:>5} {:>5.0}%",
+            name,
+            o.given,
+            o.hits,
+            o.read,
+            o.noise,
+            100.0 * o.noise as f64 / o.given as f64
+        );
+    }
+    outln!("(an item brought by more than one signal counts under each)");
+}
+
+/// The tokens of each file of `baseline`, and of all.
+fn say_baseline(baseline: &[PathBuf]) -> Result<()> {
+    let mut total = 0;
+    for f in baseline {
+        let text =
+            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        let t = DEFAULT_COUNTER.tokens(&text);
+        outln!("baseline {}: ~{t} tokens", f.display());
+        total += t;
+    }
+    outln!("baseline: ~{total} tokens loaded every session (and every message, if re-read)");
     Ok(())
 }
 
