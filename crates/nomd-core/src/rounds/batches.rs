@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 
 use super::candidates::{CANDIDATE_COLUMNS, Candidate, candidate_from_row, fill_refs};
 use super::{checked_holder, open_round};
-use crate::store::NOW;
+use crate::store::{NOW, Writer};
 use crate::{Error, Result, Store, db};
 
 /// A batch of candidates to check, with how many it holds and how many
@@ -41,6 +41,59 @@ pub enum Next {
     Nothing { held: Vec<Batch> },
 }
 
+/// `loose` in batches of at most `size`, as [`Store::make_batches`] groups
+/// them: the units each batch has, and the ids of its candidates.
+fn shared_out(loose: &[Candidate], size: usize, by_unit: bool) -> Vec<(Vec<&str>, Vec<i64>)> {
+    // Groups: one per unit, or one of all.
+    let mut groups: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for c in loose {
+        let unit = if by_unit { c.unit_key() } else { "" };
+        groups.entry(unit).or_default().push(c.id);
+    }
+    let mut batches = Vec::new();
+    let (mut units, mut held) = (Vec::new(), Vec::new());
+    for (unit, ids) in groups {
+        for chunk in ids.chunks(size) {
+            if !held.is_empty() && held.len() + chunk.len() > size {
+                batches.push((std::mem::take(&mut units), std::mem::take(&mut held)));
+            }
+            if !unit.is_empty() && units.last() != Some(&unit) {
+                units.push(unit);
+            }
+            held.extend_from_slice(chunk);
+        }
+    }
+    if !held.is_empty() {
+        batches.push((units, held));
+    }
+    batches
+}
+
+/// Makes a batch of round `round` of the candidates `ids`, named by their
+/// `units` or, with none, by the first and the last of them. Returns its id.
+fn insert_batch(w: &Writer<'_>, round: i64, units: &[&str], ids: &[i64]) -> Result<i64> {
+    let label = if units.is_empty() {
+        format!("C{} to C{}", ids[0], ids[ids.len() - 1])
+    } else {
+        units.join(", ")
+    };
+    w.conn.execute(
+        "INSERT INTO round_batches(round_id, label) VALUES (?1, ?2)",
+        params![round, label],
+    )?;
+    let batch = w.conn.last_insert_rowid();
+    let batch_id = batch.to_string();
+    w.event("round_batch", &batch_id, "create", None, None, Some(&label))?;
+    for id in ids {
+        w.conn.execute(
+            "UPDATE round_candidates SET batch_id = ?1 WHERE id = ?2",
+            params![batch, id],
+        )?;
+        w.changed("round_candidate", id, "batch_id", None, Some(&batch_id))?;
+    }
+    Ok(batch)
+}
+
 impl Store {
     /// Groups the candidates of round `round` with no verdict and no batch
     /// in batches of at most `size`: with `by_unit`, those of a unit
@@ -64,57 +117,10 @@ impl Store {
             for c in &mut loose {
                 fill_refs(w.conn, c)?;
             }
-            // Groups: one per unit, or one of all.
-            let mut groups: Vec<(String, Vec<i64>)> = Vec::new();
-            if by_unit {
-                let mut by: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-                for c in &loose {
-                    by.entry(c.unit_key().to_owned()).or_default().push(c.id);
-                }
-                groups.extend(by);
-            } else {
-                groups.push((String::new(), loose.iter().map(|c| c.id).collect()));
-            }
-            let mut batches: Vec<(Vec<String>, Vec<i64>)> = Vec::new();
-            let mut cur: (Vec<String>, Vec<i64>) = (Vec::new(), Vec::new());
-            for (unit, ids) in groups {
-                for chunk in ids.chunks(size) {
-                    if !cur.1.is_empty() && cur.1.len() + chunk.len() > size {
-                        batches.push(std::mem::take(&mut cur));
-                    }
-                    if !unit.is_empty() && cur.0.last() != Some(&unit) {
-                        cur.0.push(unit.clone());
-                    }
-                    cur.1.extend_from_slice(chunk);
-                }
-            }
-            if !cur.1.is_empty() {
-                batches.push(cur);
-            }
-            let mut made = Vec::new();
-            for (units, ids) in batches {
-                let label = if units.is_empty() {
-                    format!("C{} to C{}", ids[0], ids[ids.len() - 1])
-                } else {
-                    units.join(", ")
-                };
-                w.conn.execute(
-                    "INSERT INTO round_batches(round_id, label) VALUES (?1, ?2)",
-                    params![round, label],
-                )?;
-                let batch = w.conn.last_insert_rowid();
-                let batch_id = batch.to_string();
-                w.event("round_batch", &batch_id, "create", None, None, Some(&label))?;
-                for id in &ids {
-                    w.conn.execute(
-                        "UPDATE round_candidates SET batch_id = ?1 WHERE id = ?2",
-                        params![batch, id],
-                    )?;
-                    w.changed("round_candidate", id, "batch_id", None, Some(&batch_id))?;
-                }
-                made.push(batch);
-            }
-            Ok(made)
+            shared_out(&loose, size, by_unit)
+                .iter()
+                .map(|(units, ids)| insert_batch(w, round, units, ids))
+                .collect::<Result<Vec<_>>>()
         })?;
         let all = self.batches(round)?;
         Ok(all.into_iter().filter(|b| made.contains(&b.id)).collect())

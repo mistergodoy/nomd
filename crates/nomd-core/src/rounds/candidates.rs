@@ -306,33 +306,31 @@ fn check_candidate(c: &NewCandidate) -> Result<()> {
     Ok(())
 }
 
-/// Writes candidate `c` into round `round`; `before`: the candidates this
-/// same write added before it, which it may bear on too.
-fn insert_candidate(
-    w: &Writer<'_>,
-    round: i64,
-    c: &NewCandidate,
-    by: &str,
-    before: &[i64],
-) -> Result<i64> {
-    // The topics as the project names them: an alias, as its topic.
-    let mut tags = Vec::new();
-    for t in &c.tags {
-        let t = crate::topics::resolve_tag(w.conn, t.trim())?;
-        if !tags.contains(&t) {
-            tags.push(t);
+/// The topics of `c` as the project names them (an alias, as its topic),
+/// each once, in the order given.
+fn topics_of(conn: &Connection, c: &NewCandidate) -> Result<Vec<String>> {
+    let mut topics = Vec::new();
+    for tag in &c.tags {
+        let topic = crate::topics::resolve_tag(conn, tag.trim())?;
+        if !topics.contains(&topic) {
+            topics.push(topic);
         }
     }
+    Ok(topics)
+}
+
+/// Refuses a candidate that names what is not there: an item it cites, or a
+/// candidate it bears on, of round `round` or in `before`.
+fn check_named(conn: &Connection, round: i64, c: &NewCandidate, before: &[i64]) -> Result<()> {
     for item in &c.cites {
-        if !item_exists(w.conn, *item)? {
+        if !item_exists(conn, *item)? {
             return Err(Error::invalid(format!(
                 "it cites #{item}, which does not exist"
             )));
         }
     }
     for other in &c.related {
-        let same_round: Option<i64> = w
-            .conn
+        let same_round: Option<i64> = conn
             .query_row(
                 "SELECT round_id FROM round_candidates WHERE id = ?1",
                 [other],
@@ -345,6 +343,20 @@ fn insert_candidate(
             )));
         }
     }
+    Ok(())
+}
+
+/// Writes candidate `c` into round `round`; `before`: the candidates this
+/// same write added before it, which it may bear on too.
+fn insert_candidate(
+    w: &Writer<'_>,
+    round: i64,
+    c: &NewCandidate,
+    by: &str,
+    before: &[i64],
+) -> Result<i64> {
+    let tags = topics_of(w.conn, c)?;
+    check_named(w.conn, round, c, before)?;
     w.conn.execute(
         "INSERT INTO round_candidates(round_id, kind, lead, title, body, severity, category,
                                       confidence, evidence, scenario, unit, added_by)

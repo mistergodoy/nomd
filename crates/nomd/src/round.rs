@@ -289,18 +289,7 @@ pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> Path
             round,
             size,
             group_by,
-        } => {
-            let made = store.make_batches(round, usize::from(size), group_by == "unit")?;
-            if made.is_empty() {
-                outln!("no candidate to check is out of a batch in round {round}");
-            } else {
-                outln!("made {} batch(es) in round {round}:", made.len());
-                for b in &made {
-                    outln!("  {}", batch_line(b));
-                }
-                outln!("each reviewer takes one with `nomd round next {round} --as <its name>`");
-            }
-        }
+        } => make_batches(store, round, usize::from(size), group_by == "unit")?,
         RoundCommand::Next { round, by, batch } => next(store, round, &by, batch)?,
         RoundCommand::Verdict {
             candidate,
@@ -313,31 +302,20 @@ pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> Path
             not_same_as,
             by,
         } => {
-            let mut v = VerdictGiven::new(verdict, by.unwrap_or(me));
-            v.note = note;
-            v.duplicate_of = of;
-            v.duplicate_item = item;
-            v.severity = severity;
-            v.kind = kind;
-            v.not_same_as = not_same_as;
-            store.give_verdict(candidate, &v)?;
+            let given = VerdictGiven {
+                verdict,
+                note,
+                by: by.unwrap_or(me),
+                duplicate_of: of,
+                duplicate_item: item,
+                severity,
+                kind,
+                not_same_as,
+            };
+            store.give_verdict(candidate, &given)?;
             outln!("{}", line(&store.candidate(candidate)?));
         }
-        RoundCommand::Similar { candidate, limit } => {
-            let close = store.similar_candidates(candidate, limit)?;
-            if close.is_empty() {
-                outln!("(no candidate of the round shares three terms with C{candidate})");
-            }
-            for c in close {
-                let mark = if c.alike { "  close" } else { "" };
-                outln!(
-                    "{} ({} title term(s), {} in all){mark}",
-                    line(&c.candidate),
-                    c.title_terms,
-                    c.terms
-                );
-            }
-        }
+        RoundCommand::Similar { candidate, limit } => say_similar(store, candidate, limit)?,
         RoundCommand::Status { round } => out!("{}", status(store, round)?),
         RoundCommand::Promote { round, dry_run } => promotion::promote(store, round, dry_run)?,
         RoundCommand::Summary { round } => out!("{}", store.round_summary(round)?),
@@ -427,6 +405,41 @@ fn add(
         for c in close {
             outln!("  {}", line(&c.candidate));
         }
+    }
+    Ok(())
+}
+
+/// Groups the candidates still to check in batches of at most `size`, one
+/// line each.
+fn make_batches(store: &mut Store, round: i64, size: usize, by_unit: bool) -> Result<()> {
+    let made = store.make_batches(round, size, by_unit)?;
+    if made.is_empty() {
+        outln!("no candidate to check is out of a batch in round {round}");
+        return Ok(());
+    }
+    outln!("made {} batch(es) in round {round}:", made.len());
+    for b in &made {
+        outln!("  {}", batch_line(b));
+    }
+    outln!("each reviewer takes one with `nomd round next {round} --as <its name>`");
+    Ok(())
+}
+
+/// The candidates of the same round closest in words to `candidate`, at most
+/// `limit`, one line each.
+fn say_similar(store: &Store, candidate: i64, limit: usize) -> Result<()> {
+    let close = store.similar_candidates(candidate, limit)?;
+    if close.is_empty() {
+        outln!("(no candidate of the round shares three terms with C{candidate})");
+    }
+    for c in close {
+        let mark = if c.alike { "  close" } else { "" };
+        outln!(
+            "{} ({} title term(s), {} in all){mark}",
+            line(&c.candidate),
+            c.title_terms,
+            c.terms
+        );
     }
     Ok(())
 }

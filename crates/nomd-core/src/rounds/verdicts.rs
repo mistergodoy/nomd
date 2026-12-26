@@ -1,8 +1,8 @@
 //! The verdict on a candidate: what its check found, and what it corrects.
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
-use super::candidates::{add_ref, get_candidate};
+use super::candidates::{Candidate, add_ref, get_candidate};
 use super::{Severity, Verdict, checked_holder, item_exists, open_round};
 use crate::store::{NOW, clean_opt};
 use crate::{Error, Kind, Result, Store, secrets};
@@ -40,6 +40,62 @@ impl VerdictGiven {
             not_same_as: Vec::new(),
         }
     }
+
+    /// Refuses what does not go together in a verdict on candidate `id`: a
+    /// duplicate names the one thing it repeats, another candidate or an
+    /// item, and no other verdict names any.
+    fn check(&self, id: i64) -> Result<()> {
+        let duplicate = self.verdict == Verdict::Duplicate;
+        match (duplicate, self.duplicate_of, self.duplicate_item) {
+            (true, None, None) | (true, Some(_), Some(_)) => Err(Error::invalid(
+                "a duplicate names what it repeats: one candidate (--of) or one item already \
+                 recorded (--item)",
+            )),
+            (false, Some(_), _) | (false, _, Some(_)) => Err(Error::invalid(format!(
+                "only a duplicate names what it repeats, not a verdict of {}",
+                self.verdict
+            ))),
+            (true, Some(of), None) if of == id => {
+                Err(Error::invalid(format!("C{id} cannot repeat itself")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses a verdict on candidate `c` that names what is not there: a
+    /// candidate of its round, or an item.
+    fn check_named(&self, conn: &Connection, c: &Candidate) -> Result<()> {
+        if let Some(of) = self.duplicate_of {
+            let other = get_candidate(conn, of)?;
+            if other.round_id != c.round_id {
+                return Err(Error::invalid(format!(
+                    "C{of} is in another round (round {}), not in round {}",
+                    other.round_id, c.round_id
+                )));
+            }
+        }
+        for item in self.duplicate_item.iter().chain(&self.not_same_as) {
+            if !item_exists(conn, *item)? {
+                return Err(Error::NotFound(*item));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a verdict changes of `c` besides the verdict itself, each field as
+/// its event has it.
+fn verdict_fields(c: &Candidate) -> [(&'static str, Option<String>); 7] {
+    let text = |id: Option<i64>| id.map(|id| id.to_string());
+    [
+        ("verdict_note", c.verdict_note.clone()),
+        ("verdict_by", c.verdict_by.clone()),
+        ("verdict_at", c.verdict_at.clone()),
+        ("duplicate_of", text(c.duplicate_of)),
+        ("duplicate_item", text(c.duplicate_item)),
+        ("severity", Some(c.severity.to_string())),
+        ("kind", Some(c.kind.to_string())),
+    ]
 }
 
 impl Store {
@@ -50,55 +106,23 @@ impl Store {
         let by = checked_holder(&v.by)?.to_owned();
         let note = clean_opt(v.note.as_deref()).map(str::to_owned);
         secrets::refuse_opt("the note", note.as_deref())?;
-        let duplicate = v.verdict == Verdict::Duplicate;
-        match (duplicate, v.duplicate_of, v.duplicate_item) {
-            (true, None, None) | (true, Some(_), Some(_)) => {
-                return Err(Error::invalid(
-                    "a duplicate names what it repeats: one candidate (--of) or one item \
-                     already recorded (--item)",
-                ));
-            }
-            (false, Some(_), _) | (false, _, Some(_)) => {
-                return Err(Error::invalid(format!(
-                    "only a duplicate names what it repeats, not a verdict of {}",
-                    v.verdict
-                )));
-            }
-            _ => {}
-        }
-        if v.duplicate_of == Some(id) {
-            return Err(Error::invalid(format!("C{id} cannot repeat itself")));
-        }
+        v.check(id)?;
         self.write_with(false, |w| {
-            let c = get_candidate(w.conn, id)?;
-            open_round(w.conn, c.round_id)?;
-            if let Some(item) = c.item_id {
+            let before = get_candidate(w.conn, id)?;
+            open_round(w.conn, before.round_id)?;
+            if let Some(item) = before.item_id {
                 return Err(Error::invalid(format!(
                     "C{id} is already promoted, as #{item}: change the item instead"
                 )));
             }
-            if let Some(of) = v.duplicate_of {
-                let other = get_candidate(w.conn, of)?;
-                if other.round_id != c.round_id {
-                    return Err(Error::invalid(format!(
-                        "C{of} is in another round (round {}), not in round {}",
-                        other.round_id, c.round_id
-                    )));
-                }
-            }
-            for item in v.duplicate_item.iter().chain(&v.not_same_as) {
-                if !item_exists(w.conn, *item)? {
-                    return Err(Error::NotFound(*item));
-                }
-            }
-            let at: String = w.conn.query_row(
+            v.check_named(w.conn, &before)?;
+            w.conn.execute(
                 &format!(
                     "UPDATE round_candidates
                         SET verdict = ?1, verdict_note = ?2, verdict_by = ?3, verdict_at = {NOW},
                             duplicate_of = ?4, duplicate_item = ?5,
                             severity = coalesce(?6, severity), kind = coalesce(?7, kind)
-                      WHERE id = ?8
-                  RETURNING verdict_at"
+                      WHERE id = ?8"
                 ),
                 params![
                     v.verdict,
@@ -110,7 +134,6 @@ impl Store {
                     v.kind,
                     id
                 ],
-                |r| r.get(0),
             )?;
             // The verdict always, even the same again (it is this check's,
             // and moves the candidate's revision on); the rest only where it
@@ -119,32 +142,11 @@ impl Store {
                 "round_candidate",
                 id,
                 "verdict",
-                c.verdict.map(Verdict::as_str),
+                before.verdict.map(Verdict::as_str),
                 Some(v.verdict.as_str()),
             )?;
-            let severity = v.severity.unwrap_or(c.severity);
-            let kind = v.kind.unwrap_or(c.kind);
-            for (field, old, new) in [
-                ("verdict_note", c.verdict_note.clone(), note.clone()),
-                ("verdict_by", c.verdict_by.clone(), Some(by.clone())),
-                ("verdict_at", c.verdict_at.clone(), Some(at.clone())),
-                (
-                    "duplicate_of",
-                    c.duplicate_of.map(|i| i.to_string()),
-                    v.duplicate_of.map(|i| i.to_string()),
-                ),
-                (
-                    "duplicate_item",
-                    c.duplicate_item.map(|i| i.to_string()),
-                    v.duplicate_item.map(|i| i.to_string()),
-                ),
-                (
-                    "severity",
-                    Some(c.severity.to_string()),
-                    Some(severity.to_string()),
-                ),
-                ("kind", Some(c.kind.to_string()), Some(kind.to_string())),
-            ] {
+            let after = verdict_fields(&get_candidate(w.conn, id)?);
+            for ((field, old), (_, new)) in verdict_fields(&before).into_iter().zip(after) {
                 if old != new {
                     w.changed("round_candidate", id, field, old.as_deref(), new.as_deref())?;
                 }
