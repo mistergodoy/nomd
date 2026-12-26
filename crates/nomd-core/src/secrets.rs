@@ -44,8 +44,10 @@ use std::collections::HashSet;
 use crate::{Error, Result};
 
 mod assign;
+mod escapes;
 mod formats;
 mod json;
+mod literal;
 mod markdown;
 mod masking;
 mod names;

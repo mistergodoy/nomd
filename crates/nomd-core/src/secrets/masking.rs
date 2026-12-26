@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::json::joined;
+use super::escapes::{ends_escape, json_escaped};
 use super::{Secret, scan};
 
 /// What a masked secret becomes: `[secret: <kind>]`.
@@ -111,6 +111,20 @@ pub fn mask_cut_with(text: &str, max: usize, value: &str, kind: &'static str) ->
     crate::text::cut(&out, max)
 }
 
+/// `found` in order, the secrets that overlap joined into one, of the kind
+/// of the first.
+fn joined(mut found: Vec<Secret>) -> Vec<Secret> {
+    found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut out: Vec<Secret> = Vec::with_capacity(found.len());
+    for s in found {
+        match out.last_mut() {
+            Some(l) if s.start < l.end => l.end = l.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
 /// Below how many characters [`mask_cut_with`] masks its value only where
 /// it stands apart ([`stands_apart`]).
 const APART_BELOW: usize = 4;
@@ -204,21 +218,6 @@ fn stands_apart(text: &str, start: usize, end: usize) -> bool {
             .is_some_and(char::is_alphanumeric)
 }
 
-/// Whether `text` ends with an escape of JSON written with a letter or with
-/// digits: `\n`, `\r`, `\t`, `\b`, `\f` or `\u` and four hex digits, after
-/// one or more backslashes, as [`escape`](super::formats::escape) reads them (a JSON string inside
-/// another doubles them).
-pub(super) fn ends_escape(text: &str) -> bool {
-    let b = text.as_bytes();
-    let slash_at = |at: usize| at > 0 && b[at - 1] == b'\\';
-    let n = b.len();
-    (n >= 2 && matches!(b[n - 1], b'n' | b'r' | b't' | b'b' | b'f') && slash_at(n - 1))
-        || (n >= 6
-            && b[n - 5] == b'u'
-            && b[n - 4..].iter().all(u8::is_ascii_hexdigit)
-            && slash_at(n - 5))
-}
-
 /// How `value` may be written in a text, each once: as it is, and as JSON
 /// writes it in a string, a `"`, a `\` and a control character escaped
 /// (`\"`, `\\`, `\n`, `\u001b`); also what is not printable ASCII as `\u…`
@@ -231,31 +230,6 @@ fn spellings(value: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
-}
-
-/// `value` as JSON writes it between the quotes of a string; with `ascii`,
-/// what is not printable ASCII as `\u…`, and with `slash`, `/` as `\/`.
-pub(super) fn json_escaped(value: &str, ascii: bool, slash: bool) -> String {
-    let mut s = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '/' if slash => s.push_str("\\/"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            '\u{8}' => s.push_str("\\b"),
-            '\u{c}' => s.push_str("\\f"),
-            c if c < ' ' || (ascii && !matches!(c, ' '..='~')) => {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    s.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
-            c => s.push(c),
-        }
-    }
-    s
 }
 
 /// Where [`head`] may stop reading: a space or a quote, which end a word

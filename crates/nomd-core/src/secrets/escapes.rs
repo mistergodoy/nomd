@@ -1,0 +1,102 @@
+//! The escapes JSON writes in a string, read and written.
+
+use std::borrow::Cow;
+
+/// What JSON's `raw`, between the quotes of a string, says. An escape that
+/// is none (cut in the middle) stays as it is written.
+pub(super) fn json_unescaped(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    let unit = |s: &str| {
+        let hex = s.strip_prefix("\\u")?.get(..4)?;
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u16::from_str_radix(hex, 16).ok())?
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let simple = match rest.as_bytes().get(1) {
+            Some(b'"') => Some('"'),
+            Some(b'\\') => Some('\\'),
+            Some(b'/') => Some('/'),
+            Some(b'n') => Some('\n'),
+            Some(b'r') => Some('\r'),
+            Some(b't') => Some('\t'),
+            Some(b'b') => Some('\u{8}'),
+            Some(b'f') => Some('\u{c}'),
+            _ => None,
+        };
+        let (c, len) = if let Some(c) = simple {
+            (c, 2)
+        } else if let Some(first) = unit(rest) {
+            // A character past U+FFFF is written as a pair of them.
+            let pair = unit(&rest[6..])
+                .and_then(|second| char::decode_utf16([first, second]).next()?.ok())
+                .filter(|c| c.len_utf16() == 2);
+            match (pair, char::from_u32(first.into())) {
+                (Some(c), _) => (c, 12),
+                (None, Some(c)) => (c, 6),
+                (None, None) => (char::REPLACEMENT_CHARACTER, 6),
+            }
+        } else {
+            ('\\', 1)
+        };
+        out.push(c);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// `value` as JSON writes it between the quotes of a string; with `ascii`,
+/// what is not printable ASCII as `\u…`, and with `slash`, `/` as `\/`.
+pub(super) fn json_escaped(value: &str, ascii: bool, slash: bool) -> String {
+    let mut s = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '/' if slash => s.push_str("\\/"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            '\u{8}' => s.push_str("\\b"),
+            '\u{c}' => s.push_str("\\f"),
+            c if c < ' ' || (ascii && !matches!(c, ' '..='~')) => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    s.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => s.push(c),
+        }
+    }
+    s
+}
+
+/// The escape `t` starts with: its length in bytes and the escaped
+/// character, after one or more backslashes (a JSON string inside another
+/// doubles them).
+pub(super) fn escape(t: &str) -> Option<(usize, u8)> {
+    let slashes = t.len() - t.trim_start_matches('\\').len();
+    let c = *t.as_bytes().get(slashes)?;
+    (slashes > 0).then_some((slashes + 1, c))
+}
+
+/// Whether `text` ends with an escape of JSON written with a letter or with
+/// digits: `\n`, `\r`, `\t`, `\b`, `\f` or `\u` and four hex digits, after
+/// one or more backslashes, as [`escape`] reads them (a JSON string inside
+/// another doubles them).
+pub(super) fn ends_escape(text: &str) -> bool {
+    let b = text.as_bytes();
+    let slash_at = |at: usize| at > 0 && b[at - 1] == b'\\';
+    let n = b.len();
+    (n >= 2 && matches!(b[n - 1], b'n' | b'r' | b't' | b'b' | b'f') && slash_at(n - 1))
+        || (n >= 6
+            && b[n - 5] == b'u'
+            && b[n - 4..].iter().all(u8::is_ascii_hexdigit)
+            && slash_at(n - 5))
+}

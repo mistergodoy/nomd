@@ -1,3 +1,4 @@
+use crate::secrets::json::mask_json;
 use crate::secrets::masking::{head, mask, mask_cut};
 use crate::secrets::tests::{GH, assert_linear, kind, timed};
 use crate::secrets::{refuse, scan};
@@ -368,5 +369,163 @@ fn a_word_in_place_of_the_secret_is_not_one() {
     for (text, want) in cases {
         assert_eq!(mask(&text), want, "{text}");
         assert!(refuse("the body", &text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn the_result_of_a_test_is_not_a_password() {
+    // The review of 32fd947 (#359): `pass` alone labels a result.
+    for text in [
+        "=== RUN   TestLogin2\n--- PASS: TestLogin2 (0.00s)\nPASS\nok  \tapp/auth\t0.012s",
+        "    --- PASS: TestLogin2/with_token_22 (0.00s)",
+        r"FAIL: test_1.sh\nPASS: test_login22.sh\n",
+        "\u{1b}[32mPASS: test_login22.sh",
+        "PASS: test_login22.sh",
+        "PASS:test_login22.sh",
+        "PASS : test_login22.sh",
+        "Pass: test_login22",
+        "pass: test_login22",
+        "- PASS: tests/test_login22.py::test_ok",
+        "run.log:12:PASS: test_login22.sh",
+        r#"PASS: "adds 22 items""#,
+        r#"Pass: "adds 22 items""#,
+        "Done. PASS=1024 WARN=0 ERROR=0 SKIP=0 TOTAL=1024",
+        "pass=1024,fail=3",
+        "pass = 1024/1030",
+        "pass=1024&fail=3",
+        r#"{"pass": 1024, "fail": 3}"#,
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        assert!(refuse("the body", text).is_ok(), "{text}");
+    }
+    // What gives a password to `pass`, or to a name that ends in it.
+    let a = "[secret: a password or token assigned to a name]";
+    for (before, value, after) in [
+        ("pass=", "hunter22", " user=bob"),
+        ("mysqldump --pass=", "hunter22", " app"),
+        ("pass=", "22hunter", ""),
+        ("pass = \"", "hunter22", "\""),
+        ("PASS=\"", "20241122", "\""),
+        ("https://h/?user=bob&pass=", "hunter22", "&page=2"),
+        ("{\"pass\":\"", "hunter22", "\"}"),
+        ("{\"PASS\": \"", "hunter22", "\"}"),
+        ("auth: { user: 'bob', pass: '", "riverstone", "' }"),
+        ("smtp:\n  pass: \"", "hunter22", "\""),
+        ("DB_PASS: ", "hunter22", ""),
+        ("DB_PASS=", "20241122", ""),
+        ("dbPass: ", "hunter22", ""),
+    ] {
+        let text = format!("{before}{value}{after}");
+        assert_eq!(mask(&text), format!("{before}{a}{after}"));
+    }
+    assert_eq!(
+        mask_json(r#"{"pass":"riverstone"}"#),
+        format!(r#"{{"pass":"{a}"}}"#)
+    );
+}
+
+/// #691, the review of 396484c: JSON laid out with the value on the
+/// line after its name went to Jev as it was; the string is read on the
+/// next line too. A new line with no string after it is still no value.
+#[test]
+fn a_value_in_quotes_on_the_next_line_is_read() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            "{\n  \"password\":\n    \"riverstone\"\n}",
+            format!("{{\n  \"password\":\n    \"{a}\"\n}}"),
+        ),
+        (
+            "{\"password\":\r\n\t\"correct horse\", \"user\": \"bob\"}",
+            format!("{{\"password\":\r\n\t\"{a}\", \"user\": \"bob\"}}"),
+        ),
+        ("password=\n  \"hunter22\"", format!("password=\n  \"{a}\"")),
+    ] {
+        assert_eq!(mask(text), want, "{text:?}");
+        assert!(refuse("the body", text).is_err(), "{text:?}");
+    }
+    for text in [
+        "password=\nhunter22",
+        "token:\n\nThe next paragraph",
+        "{\"password\":\n  null}",
+    ] {
+        assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+    }
+}
+
+/// #691, the review of e8c3a09: the string was no longer read past a
+/// blank line after any name, and a password of JSON laid out with a
+/// blank line before its value went to Jev as it was (the commit before
+/// masked it). A blank line ends the value of a label of prose (a name
+/// out of quotes, then `:`), not one of code: after a name in quotes or
+/// a `=`.
+#[test]
+fn a_blank_line_ends_only_a_value_of_prose() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            "{\"password\":\n\n  \"riverstone\"}",
+            format!("{{\"password\":\n\n  \"{a}\"}}"),
+        ),
+        (
+            "{'api_key':\r\n\r\n\t'blue sky'}",
+            format!("{{'api_key':\r\n\r\n\t'{a}'}}"),
+        ),
+        (
+            "login(\n    password=\n\n    \"hunter22\",\n)",
+            format!("login(\n    password=\n\n    \"{a}\",\n)"),
+        ),
+    ] {
+        assert_eq!(mask(text), want, "{text:?}");
+        assert!(refuse("the body", text).is_err(), "{text:?}");
+    }
+    for text in [
+        "senha:\n\n\"mesa azul\"",
+        "Password:\n\n  \"Required\" is shown in red",
+        "{\"password\":\n\n  null}",
+    ] {
+        assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
+    }
+}
+
+/// #691, the review of 27c7322: a value out of quotes cut before the
+/// next word that assigns to a secret name was judged alone, and after
+/// `password = ` (spaces around the `=`) a password of letters glued to
+/// `,token=…` read as a name in code and was shown (the commit before
+/// read the word whole, which is no name, and masked it). A value that
+/// runs into such a word is a literal of a list of them: not code nor
+/// prose, of 4 characters or more.
+#[test]
+fn a_value_that_runs_into_the_next_assignment_is_a_literal() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            "password = hunter,token=riverstone1 x",
+            format!("password = {a},token={a} x"),
+        ),
+        (
+            "senha: abcdefgh,token=riverstone x",
+            format!("senha: {a},token={a} x"),
+        ),
+        (
+            "token = hunter``password=riverstone x",
+            format!("token = {a}``password={a} x"),
+        ),
+        // Ended by a space, or where a code span opens, it is judged
+        // alone, as before: a name in code, a label in prose.
+        (
+            "password = hunter, token=riverstone1",
+            format!("password = hunter, token={a}"),
+        ),
+        (
+            "password = hunter`token=riverstone1` x",
+            format!("password = hunter`token={a}` x"),
+        ),
+        (
+            "senha: abcdefgh, token=riverstone x",
+            format!("senha: abcdefgh, token={a} x"),
+        ),
+    ] {
+        assert_eq!(mask(text), want, "{text:?}");
     }
 }

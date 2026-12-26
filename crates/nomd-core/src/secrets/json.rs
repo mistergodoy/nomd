@@ -2,58 +2,9 @@
 
 use std::borrow::Cow;
 
-use super::masking::{MASK_PREFIX, json_escaped, mask};
-use super::{Secret, scan};
-
-/// What JSON's `raw`, between the quotes of a string, says. An escape that
-/// is none (cut in the middle) stays as it is written.
-fn json_unescaped(raw: &str) -> Cow<'_, str> {
-    if !raw.contains('\\') {
-        return Cow::Borrowed(raw);
-    }
-    let unit = |s: &str| {
-        let hex = s.strip_prefix("\\u")?.get(..4)?;
-        hex.bytes()
-            .all(|b| b.is_ascii_hexdigit())
-            .then(|| u16::from_str_radix(hex, 16).ok())?
-    };
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(at) = rest.find('\\') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let simple = match rest.as_bytes().get(1) {
-            Some(b'"') => Some('"'),
-            Some(b'\\') => Some('\\'),
-            Some(b'/') => Some('/'),
-            Some(b'n') => Some('\n'),
-            Some(b'r') => Some('\r'),
-            Some(b't') => Some('\t'),
-            Some(b'b') => Some('\u{8}'),
-            Some(b'f') => Some('\u{c}'),
-            _ => None,
-        };
-        let (c, len) = if let Some(c) = simple {
-            (c, 2)
-        } else if let Some(first) = unit(rest) {
-            // A character past U+FFFF is written as a pair of them.
-            let pair = unit(&rest[6..])
-                .and_then(|second| char::decode_utf16([first, second]).next()?.ok())
-                .filter(|c| c.len_utf16() == 2);
-            match (pair, char::from_u32(first.into())) {
-                (Some(c), _) => (c, 12),
-                (None, Some(c)) => (c, 6),
-                (None, None) => (char::REPLACEMENT_CHARACTER, 6),
-            }
-        } else {
-            ('\\', 1)
-        };
-        out.push(c);
-        rest = &rest[len..];
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
-}
+use super::escapes::{json_escaped, json_unescaped};
+use super::masking::{MASK_PREFIX, mask};
+use super::scan;
 
 /// [`mask`] for JSON, as the arguments of an MCP call in the log of calls
 /// (#677): each string is masked as what it says, without its escapes, and
@@ -151,18 +102,4 @@ fn kind_by_name(name: &str, raw: &str) -> Option<&'static str> {
         .into_iter()
         .find(|s| s.start == start && s.end >= start + value.len())
         .map(|s| s.kind)
-}
-
-/// `found` in order, the secrets that overlap joined into one, of the kind
-/// of the first.
-pub(super) fn joined(mut found: Vec<Secret>) -> Vec<Secret> {
-    found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-    let mut out: Vec<Secret> = Vec::with_capacity(found.len());
-    for s in found {
-        match out.last_mut() {
-            Some(l) if s.start < l.end => l.end = l.end.max(s.end),
-            _ => out.push(s),
-        }
-    }
-    out
 }

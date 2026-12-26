@@ -44,43 +44,10 @@
 //! around the `=` (`token = chars / 2.2`) and, after `:`, a type name
 //! (`password: Utf8String`); nor is a path a name (`token::decode`).
 
-use super::masking::ends_escape;
+use super::escapes::ends_escape;
 use super::names::{last_name, secret_name};
 use super::nesting::Nesting;
-use super::value::value_span;
-
-/// Whether `v`, given to the name `key` after `sep`, is what a test gave and
-/// not a password (the review of 32fd947): `pass` alone also labels a result
-/// (`--- PASS: TestLogin2 (0.00s)` of `go test -v`, `PASS: test_2.sh`) and
-/// counts them (`PASS=12 WARN=0`, `pass=12,fail=3`). So after `:` it takes
-/// only a value in quotes, and not after a name with capitals out of quotes
-/// (`PASS: "adds 2 items"`); after `=`, out of quotes, no number. A name with
-/// more before it (`DB_PASS`) is no such label.
-pub(super) fn test_result(key: &str, quoted_name: bool, sep: u8, quoted: bool, v: &str) -> bool {
-    // What a log may glue before the word: a line break written `\n`, and
-    // the end of a terminal's color (`ESC[32mPASS`).
-    let mut word = key;
-    if let Some(at) = key.rfind('\\')
-        && let Some((escape, rest)) = key.split_at_checked(at + 2)
-        && ends_escape(escape)
-    {
-        word = rest;
-    }
-    let color = word.trim_start_matches(|c: char| c.is_ascii_digit());
-    if color.len() < word.len() {
-        word = color.strip_prefix('m').unwrap_or(word);
-    }
-    let word = word.trim_start_matches(['-', '$', '@']);
-    if !word.eq_ignore_ascii_case("pass") {
-        return false;
-    }
-    if sep == b':' {
-        !quoted || (!quoted_name && word != "pass")
-    } else {
-        let after = v.trim_start_matches(|c: char| c.is_ascii_digit());
-        !quoted && after.len() < v.len() && !after.starts_with(char::is_alphanumeric)
-    }
-}
+use super::value::{Assignment, value_span};
 
 /// Only spaces and quotes between a name and its separator: anything else
 /// (a comma, a closing backtick, a new line) means it is not an assignment.
@@ -129,8 +96,8 @@ pub(super) fn assignments(
 }
 
 /// Whether the place of the name at byte `at` of the word `tok` is read
-/// ([`place_at`]): it starts the word, or comes after a `:` in it, which may
-/// be that of the place grep prints before a line (`app.yml:12:password: …`,
+/// (`literal`): it starts the word, or comes after a `:` in it, which may be
+/// that of the place grep prints before a line (`app.yml:12:password: …`,
 /// #772).
 fn name_place(tok: &str, at: usize) -> bool {
     at == 0 || tok[..at].ends_with(':')
@@ -353,207 +320,6 @@ fn arn_resource(before: &str) -> bool {
         }
     }
     false
-}
-
-/// What a value comes after: the name it is given to and the separator, and
-/// what the text around them says of where it ends and of how it is judged.
-#[derive(Clone, Copy)]
-pub(super) struct Assignment<'a> {
-    /// The byte just after the separator: the value starts there, or past
-    /// the spaces.
-    pub(super) at: usize,
-    /// The separator, a `=` or a `:`.
-    pub(super) sep: u8,
-    /// In a pair further on in a word: the value ends at the next `&`.
-    pub(super) amp: bool,
-    /// Where the value ends at the latest: before the next pair after a `:`
-    /// in its word ([`prefixed_pairs`]).
-    pub(super) until: Option<usize>,
-    /// With spaces on both sides of the separator (`token = …`, not
-    /// `token=…`).
-    pub(super) spaced: bool,
-    /// With the name in quotes (`"token":`).
-    pub(super) quoted_name: bool,
-    /// The name as it is written.
-    pub(super) name: &'a str,
-    /// The byte where the name starts, whose place ([`place_at`]) is read
-    /// only when a value in quotes after `:` asks it and the name has no
-    /// quotes of its own; none in a pair of a query string ([`name_place`]).
-    name_at: Option<usize>,
-    /// Where the words of the text that assign to a secret name start (a
-    /// pair of [`named_pairs`]), in order, which a value out of quotes does
-    /// not reach (`extent`), each with where the backticks right before it
-    /// start (the word, if none).
-    pub(super) assigning: &'a [(usize, usize)],
-}
-
-/// Where a name out of quotes stands, which tells a literal in quotes after
-/// it from a word in quotes after a label in a sentence (#691).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// After other words: a label in a sentence.
-    Prose,
-    /// Starting its line, as the key of a YAML mapping: before it, only
-    /// spaces, tabs and a list's `-` or `*`, and the place grep prints
-    /// ([`grep_prefix`]); not in braces left open.
-    Block,
-    /// In braces left open ([`Nesting`]), right after the `{` or a `,`: a
-    /// YAML mapping in flow, an object of JS or Ruby (`{user: bob,
-    /// password: "…"}`), also one opened on a line before; or starting a
-    /// line in them, an entry of a mapping in flow laid out on many lines
-    /// (`{user: bob,\n password: "…", port: 5432}`).
-    Flow,
-}
-
-/// Where the name at byte `at` of `text` stands ([`Place`]), with what is open
-/// around it read in `nesting`. It reads back only over the spaces, tabs, `-`
-/// and `*` right before the name, not to the start of its line: a long line of
-/// many names costs what reading it once does (the review of e8c3a09: going
-/// back to the start of the line at each one made it quadratic).
-///
-/// A name that starts its line in braces left open is an entry of them,
-/// not a key of YAML's block (the review of df63ddd: read as one first,
-/// another field after its value on the line failed the end of its entry,
-/// and a password of letters went to Jev as it was).
-///
-/// The place grep prints before a line (`app.yml:12:`, [`grep_prefix`]) is
-/// not part of it: a name right after it, or after the indentation grep
-/// keeps, starts the line (#772).
-fn place_at(text: &str, at: usize, nesting: &Nesting<'_>) -> Place {
-    let lead = text[..at].trim_end_matches([' ', '\t']);
-    let starts_line = starts_line(lead) || grep_prefix(lead);
-    if (starts_line || lead.ends_with(['{', ','])) && nesting.open_at(at) {
-        Place::Flow
-    } else if starts_line {
-        Place::Block
-    } else {
-        Place::Prose
-    }
-}
-
-/// Whether what comes after `before` starts its line, but for spaces, tabs
-/// and a list's `-` or `*`.
-fn starts_line(before: &str) -> bool {
-    let line = before.trim_end_matches([' ', '\t', '-', '*']);
-    line.is_empty() || line.ends_with(['\n', '\r'])
-}
-
-/// Whether `before` is, from the start of its line, what grep prints before
-/// one (#772): the number of the line, after the path of the file or not,
-/// each with its `:` (`app.yml:12:`, `C:\app\app.yml:12:`, `12:`), then the
-/// indentation of the line and a list's `-` or `*`. Not a path with spaces:
-/// `see item 3:12: password: "…"` is a sentence. Nor a path with no number
-/// (`app.yml:`), which reads as a label.
-///
-/// It reads back no further than the quote before, and is asked only of a
-/// name with a value in quotes: a line of many names is read once.
-fn grep_prefix(before: &str) -> bool {
-    let line = before.trim_end_matches([' ', '\t', '-', '*']);
-    let Some(numbered) = line.strip_suffix(':') else {
-        return false;
-    };
-    let place = numbered.trim_end_matches(|c: char| c.is_ascii_digit());
-    if place.len() == numbered.len() {
-        return false;
-    }
-    if starts_line(place) {
-        return true;
-    }
-    place.strip_suffix(':').is_some_and(|path| {
-        path.char_indices()
-            .rev()
-            .take_while(|&(_, c)| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`'))
-            .last()
-            .is_some_and(|(from, _)| starts_line(&path[..from]))
-    })
-}
-
-/// The byte where the line of byte `at` of `text` starts.
-fn line_start(text: &str, at: usize) -> usize {
-    text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1)
-}
-
-/// The spaces and tabs that start the line of byte `at` of `text`.
-fn indent(text: &str, at: usize) -> usize {
-    let line = &text[line_start(text, at)..];
-    line.len() - line.trim_start_matches([' ', '\t']).len()
-}
-
-/// Whether the value in quotes that ends at byte `end` of `text` (its
-/// closing quote, or where it stops without one) ends the entry of a name
-/// at `place`: the line, as a YAML value does (after it, only spaces, tabs,
-/// `,` and `}`, then the end of the line or a comment after a space, `// …`
-/// or `# …`); in braces, a `,` or a `}` too, before another entry (the
-/// review of 2a26637: both went to Jev as they were).
-///
-/// A `#` after a space starts a comment whatever follows it, as YAML reads
-/// it (the review of e8c3a09: `password: "riverstone" #1 main` went as it
-/// was). So prose that starts its line with a name and a word in quotes
-/// followed by a reference (`token: "expired" #123 after the refresh`)
-/// reads as YAML: refused, it is written again; the other way, a password
-/// would go to Jev.
-fn ends_entry(text: &str, end: usize, quote: char, place: Place) -> bool {
-    let rest = &text[end..];
-    let rest = rest.strip_prefix(quote).unwrap_or(rest);
-    if place == Place::Flow && rest.trim_start_matches([' ', '\t']).starts_with([',', '}']) {
-        return true;
-    }
-    let tail = rest.trim_start_matches([' ', '\t', ',', '}']);
-    let spaced = rest[..rest.len() - tail.len()].ends_with([' ', '\t']);
-    let comment = tail.starts_with("//") || tail.starts_with('#');
-    tail.is_empty() || tail.starts_with(['\n', '\r']) || (spaced && comment)
-}
-
-/// Whether `name` is written as the first word of a sentence: a capital,
-/// then lower case letters (`Password`, `Senha`; not `password`,
-/// `PASSWORD` or `Db_password`).
-fn capitalized(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(char::is_uppercase)
-        && !chars.as_str().is_empty()
-        && chars.all(char::is_lowercase)
-}
-
-/// Whether `v` reads as a label of a form or a screen: words of letters,
-/// the first one capitalized, maybe ended by `.`, `?`, `!`, `…` or `:`
-/// (`Required`, `Forgot your password?`, `Mostrar senha`).
-fn form_label(v: &str) -> bool {
-    let words = v.trim_end_matches(['.', '?', '!', '…', ':']);
-    words.chars().next().is_some_and(char::is_uppercase)
-        && words
-            .chars()
-            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '\'' | '-'))
-}
-
-/// Whether the value in quotes `v`, from byte `body` to byte `end` of `text`,
-/// after a name out of quotes, is a literal by its line (#691): its name
-/// stands as a key ([`Place::Block`], [`Place::Flow`], with what is open
-/// around it in `nesting`) and it ends the entry ([`ends_entry`]); on the line
-/// after its name, it is indented deeper, as YAML has it (a line after a
-/// label, as prose lays it out, is not; nor one past a blank line, which
-/// `extent` does not cross after such a name). Not a label of a form after a
-/// name as a sentence starts (`Password: "Required"`, the review of 2a26637: a
-/// line of prose was refused for it).
-pub(super) fn literal_by_line(
-    text: &str,
-    after: Assignment<'_>,
-    body: usize,
-    end: usize,
-    quote: char,
-    v: &str,
-    nesting: &Nesting<'_>,
-) -> bool {
-    let place = after
-        .name_at
-        .map_or(Place::Prose, |at| place_at(text, at, nesting));
-    let next_line = text[after.at..body].contains(['\n', '\r']);
-    if place == Place::Prose
-        || (next_line && indent(text, body) <= indent(text, after.at))
-        || !ends_entry(text, end, quote, place)
-    {
-        return false;
-    }
-    !(place == Place::Block && capitalized(after.name) && form_label(v))
 }
 
 #[cfg(test)]

@@ -245,8 +245,10 @@ fn this_module_s_documentation_holds_no_secret() {
     let doc = [
         include_str!("../secrets.rs"),
         include_str!("assign.rs"),
+        include_str!("escapes.rs"),
         include_str!("formats.rs"),
         include_str!("json.rs"),
+        include_str!("literal.rs"),
         include_str!("markdown.rs"),
         include_str!("masking.rs"),
         include_str!("names.rs"),

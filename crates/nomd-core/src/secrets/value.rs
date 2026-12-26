@@ -3,12 +3,45 @@
 
 use std::cell::OnceCell;
 
-use super::assign::{Assignment, literal_by_line, test_result};
+use super::escapes::ends_escape;
 use super::formats::known;
 use super::is_delim;
+use super::literal::literal_by_line;
 use super::masking::{MASK_MAX, MASK_PREFIX};
 use super::names::{SECRET_NAMES, secret_name, snake_case};
 use super::nesting::Nesting;
+
+/// What a value comes after: the name it is given to and the separator, and
+/// what the text around them says of where it ends and of how it is judged.
+#[derive(Clone, Copy)]
+pub(super) struct Assignment<'a> {
+    /// The byte just after the separator: the value starts there, or past
+    /// the spaces.
+    pub(super) at: usize,
+    /// The separator, a `=` or a `:`.
+    pub(super) sep: u8,
+    /// In a pair further on in a word: the value ends at the next `&`.
+    pub(super) amp: bool,
+    /// Where the value ends at the latest: before the next pair after a `:`
+    /// in its word (`assign`).
+    pub(super) until: Option<usize>,
+    /// With spaces on both sides of the separator (`token = …`, not
+    /// `token=…`).
+    pub(super) spaced: bool,
+    /// With the name in quotes (`"token":`).
+    pub(super) quoted_name: bool,
+    /// The name as it is written.
+    pub(super) name: &'a str,
+    /// The byte where the name starts, whose place ([`literal_by_line`]) is
+    /// read only when a value in quotes after `:` asks it and the name has no
+    /// quotes of its own; none in a pair of a query string.
+    pub(super) name_at: Option<usize>,
+    /// Where the words of the text that assign to a secret name start (a
+    /// pair of [`named_pairs`](super::assign::named_pairs)), in order, which
+    /// a value out of quotes does not reach ([`extent`]), each with where the
+    /// backticks right before it start (the word, if none).
+    pub(super) assigning: &'a [(usize, usize)],
+}
 
 /// A value that stands for the secret instead of holding it: `$VAR`,
 /// `<x>`, `***`, `${X}`, `your_…`, a word like `example` or `changeme`, or
@@ -161,6 +194,39 @@ fn is_real(
         v.chars().count() >= 8
             && v.chars().any(char::is_alphabetic)
             && v.chars().any(|c| c.is_ascii_digit())
+    }
+}
+
+/// Whether `v`, given to the name `key` after `sep`, is what a test gave and
+/// not a password (the review of 32fd947): `pass` alone also labels a result
+/// (`--- PASS: TestLogin2 (0.00s)` of `go test -v`, `PASS: test_2.sh`) and
+/// counts them (`PASS=12 WARN=0`, `pass=12,fail=3`). So after `:` it takes
+/// only a value in quotes, and not after a name with capitals out of quotes
+/// (`PASS: "adds 2 items"`); after `=`, out of quotes, no number. A name with
+/// more before it (`DB_PASS`) is no such label.
+fn test_result(key: &str, quoted_name: bool, sep: u8, quoted: bool, v: &str) -> bool {
+    // What a log may glue before the word: a line break written `\n`, and
+    // the end of a terminal's color (`ESC[32mPASS`).
+    let mut word = key;
+    if let Some(at) = key.rfind('\\')
+        && let Some((escape, rest)) = key.split_at_checked(at + 2)
+        && ends_escape(escape)
+    {
+        word = rest;
+    }
+    let color = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    if color.len() < word.len() {
+        word = color.strip_prefix('m').unwrap_or(word);
+    }
+    let word = word.trim_start_matches(['-', '$', '@']);
+    if !word.eq_ignore_ascii_case("pass") {
+        return false;
+    }
+    if sep == b':' {
+        !quoted || (!quoted_name && word != "pass")
+    } else {
+        let after = v.trim_start_matches(|c: char| c.is_ascii_digit());
+        !quoted && after.len() < v.len() && !after.starts_with(char::is_alphanumeric)
     }
 }
 
@@ -454,14 +520,6 @@ fn type_name(v: &str) -> bool {
                 || b.get(i + 1)
                     .is_some_and(|n| n.is_ascii_digit() || n.is_ascii_uppercase())
         })
-}
-
-/// Whether `rest` is `min` characters or more of base64url.
-pub(super) fn base64url(rest: &str, min: usize) -> bool {
-    rest.len() >= min
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 #[cfg(test)]

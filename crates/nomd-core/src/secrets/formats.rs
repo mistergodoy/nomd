@@ -25,7 +25,8 @@
 //! long id in a URL path is not a key).
 
 use super::Secret;
-use super::value::{base64url, placeholder};
+use super::escapes::escape;
+use super::value::placeholder;
 
 /// The kind of a PEM private key.
 pub(super) const PRIVATE_KEY: &str = "a private key";
@@ -94,6 +95,14 @@ fn sk_key(tail: &str) -> Option<&'static str> {
         .is_some_and(|r| base64url(r, 8) && (digit || word_runs(r).is_none()));
     let taken = base64url(tail, 20) && digit;
     (taken || langfuse || helicone(tail)).then_some(SK)
+}
+
+/// Whether `rest` is `min` characters or more of base64url.
+fn base64url(rest: &str, min: usize) -> bool {
+    rest.len() >= min
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Whether `tail`, what follows `sk-`, starts with one of [`SK_NAMES`], in
@@ -435,15 +444,6 @@ fn material_line(t: &str) -> bool {
         && (rest.is_empty()
             || rest.starts_with(['\r', '\n'])
             || matches!(escape(rest), Some((_, b'n' | b'r'))))
-}
-
-/// The escape `t` starts with: its length in bytes and the escaped
-/// character, after one or more backslashes (a JSON string inside another
-/// doubles them).
-pub(super) fn escape(t: &str) -> Option<(usize, u8)> {
-    let slashes = t.len() - t.trim_start_matches('\\').len();
-    let c = *t.as_bytes().get(slashes)?;
-    (slashes > 0).then_some((slashes + 1, c))
 }
 
 #[cfg(test)]
