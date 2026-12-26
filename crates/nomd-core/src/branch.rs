@@ -91,15 +91,14 @@ pub const DISCARD: &str = "discard:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchInfo {
     pub name: String,
-    pub worktree: Option<String>,
     /// `active`, `merged` or `discarded`.
     pub state: String,
     /// HEAD at its first write; `None` when there was no commit yet (#343)
     /// or git did not give one.
     pub start_commit: Option<String>,
-    pub created_at: String,
     pub resolved_at: Option<String>,
-    /// Events written on the branch and not reverted.
+    /// Events written on the branch and not reverted: on an active one,
+    /// those since it was last resolved (#219).
     pub events: i64,
 }
 
@@ -120,6 +119,8 @@ pub struct LinkChange {
     pub kind: LinkKind,
     pub dst: i64,
     pub recreate: bool,
+    /// The events of the branch on it, to mark reverted once it is put back.
+    events: Vec<i64>,
 }
 
 impl LinkChange {
@@ -130,6 +131,11 @@ impl LinkChange {
             self.src, self.kind, self.dst
         )
     }
+}
+
+/// The conflict of item `id`, whose fields cannot be put back, by `why`.
+fn not_restored(id: i64, why: &Error) -> String {
+    format!("#{id}: not restored: {why}")
 }
 
 /// What discarding a branch does. `nomd branch discard` shows it before
@@ -153,9 +159,8 @@ pub struct DiscardPlan {
     /// (`plan`).
     pub handoffs: Vec<i64>,
     handoff_events: Vec<i64>,
-    /// Events each action reverts, to mark when it is applied.
+    /// Events each item's action reverts, to mark when it is applied.
     item_events: BTreeMap<i64, Vec<i64>>,
-    link_events: Vec<(LinkChange, Vec<i64>)>,
     /// Events already at their pre-branch value (nothing to do).
     noop_events: Vec<i64>,
 }
@@ -237,12 +242,10 @@ pub(crate) fn resume_if_resolved(w: &Writer<'_>, branch: &str, mark: i64) -> Res
 
 impl Store {
     pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
-        // An active branch counts what it wrote since it was resumed
-        // (#219); a resolved one, everything.
         db::rows(
             self.connection(),
             &format!(
-                "SELECT b.name, b.worktree, b.state, b.start_commit, b.created_at, b.resolved_at,
+                "SELECT b.name, b.state, b.start_commit, b.resolved_at,
                     (SELECT count(*) FROM events e
                       WHERE e.branch = b.name AND e.reverted_at IS NULL
                         AND (b.state <> 'active' OR e.id > {}))
@@ -253,12 +256,10 @@ impl Store {
             |r| {
                 Ok(BranchInfo {
                     name: r.get(0)?,
-                    worktree: r.get(1)?,
-                    state: r.get(2)?,
-                    start_commit: r.get(3)?,
-                    created_at: r.get(4)?,
-                    resolved_at: r.get(5)?,
-                    events: r.get(6)?,
+                    state: r.get(1)?,
+                    start_commit: r.get(2)?,
+                    resolved_at: r.get(3)?,
+                    events: r.get(4)?,
                 })
             },
         )
@@ -290,9 +291,9 @@ impl Store {
     }
 
     /// Discards the branch: reverts its work (see the module docs). Returns
-    /// what was done; steps that failed are added to `conflicts`. The
-    /// handoffs it puts back are pending again even past the start's
-    /// budget (#345).
+    /// the plan it applied, with each step that failed in `conflicts` too. The
+    /// handoffs it puts back are pending again even past the start's budget
+    /// (#345).
     pub fn discard_branch(&mut self, name: &str) -> Result<DiscardPlan> {
         self.active_branch(name)?;
         self.write_with(false, |w| {

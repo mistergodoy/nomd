@@ -58,29 +58,19 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};
 
-use super::undo::{put_back, reopened_while_replaced, under_closed_parent};
-use super::{DISCARD, DiscardPlan, FieldChange, LinkChange, resolved_mark};
-use crate::model::{Choice, Item, Kind, LinkKind, Status};
+use super::undo::{field_value, put_back, reopened_while_replaced, under_closed_parent};
+use super::{DISCARD, DiscardPlan, FieldChange, LinkChange, not_restored, resolved_mark};
+use crate::model::{Event, Item, Kind, LinkKind, Status};
 use crate::store::{
-    flag, get_item, link_exists, link_id, mirrored, refuse_mirrored, refuse_open_replaced,
-    replaced_by_link,
+    EVENT_COLUMNS, event_from_row, get_item, link_exists, link_id, mirrored, refuse_mirrored,
+    refuse_open_replaced, replaced_by_link,
 };
 use crate::{Result, db, secrets};
 
-/// An event the branch wrote.
-struct Ev {
-    id: i64,
-    target_type: String,
-    target_id: String,
-    action: String,
-    field: Option<String>,
-    old: Option<String>,
-    new: Option<String>,
-}
-
-/// Status, blocking reason, claim and archiving: workflow, reverted on any
-/// item. The other fields are content, reverted only on an item that
-/// [goes with the branch](goes_with_branch).
+/// Whether `field` is of the flow of the work: the status, with its reason, its
+/// alternatives and the mark of the owner's wait, the claim, the review note
+/// and the archiving. It is reverted on any item; the others are content,
+/// reverted only on an item that [goes with the branch](goes_with_branch).
 fn is_workflow(field: &str) -> bool {
     matches!(
         field,
@@ -100,29 +90,6 @@ fn goes_with_branch(item: &Item) -> bool {
     matches!(item.kind, Kind::Task | Kind::Debt) && !item.permanent
 }
 
-/// Current value of an item field, encoded as events encode it.
-fn field_value(i: &Item, field: &str) -> Option<String> {
-    match field {
-        "kind" => Some(i.kind.as_str().to_owned()),
-        "title" => Some(i.title.clone()),
-        "body" => i.body.clone(),
-        "priority" => Some(i.priority.to_string()),
-        "parent_id" => i.parent_id.map(|p| p.to_string()),
-        "permanent" => Some(flag(i.permanent).to_owned()),
-        "status" => Some(i.status.as_str().to_owned()),
-        "blocked_reason" => i.blocked_reason.clone(),
-        "claimed_by" => i.claimed_by.clone(),
-        "archived" => Some(flag(i.archived).to_owned()),
-        "due" => i.due.clone(),
-        "every" => i.every.map(|n| n.to_string()),
-        "resolution" => i.resolution.clone(),
-        "review_note" => i.review_note.clone(),
-        "choices" => Choice::stored(&i.choices),
-        "owner_wait" => Some(flag(i.owner_wait).to_owned()),
-        _ => None,
-    }
-}
-
 fn parse_link(id: &str) -> Option<(i64, i64, LinkKind)> {
     let mut parts = id.splitn(3, ':');
     let src = parts.next()?.parse().ok()?;
@@ -134,8 +101,8 @@ fn parse_link(id: &str) -> Option<(i64, i64, LinkKind)> {
 /// What discarding `branch` does now.
 pub(super) fn of(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     let events = written(conn, branch)?;
-    let mut by_item: BTreeMap<i64, Vec<&Ev>> = BTreeMap::new();
-    let mut by_link: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
+    let mut by_item: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
+    let mut by_link: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
     for e in &events {
         match e.target_type.as_str() {
             "item" => {
@@ -176,32 +143,22 @@ pub(super) fn of(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
 }
 
 /// The events `branch` wrote since it was last resolved (#219), not reverted.
-fn written(conn: &Connection, branch: &str) -> Result<Vec<Ev>> {
+fn written(conn: &Connection, branch: &str) -> Result<Vec<Event>> {
     db::rows(
         conn,
         &format!(
-            "SELECT id, target_type, target_id, action, field, old_value, new_value
-           FROM events WHERE branch = ?1 AND reverted_at IS NULL AND id > {}
-          ORDER BY id",
+            "SELECT {EVENT_COLUMNS} FROM events
+              WHERE branch = ?1 AND reverted_at IS NULL AND id > {}
+              ORDER BY id",
             resolved_mark("?1")
         ),
         [branch],
-        |r| {
-            Ok(Ev {
-                id: r.get(0)?,
-                target_type: r.get(1)?,
-                target_id: r.get(2)?,
-                action: r.get(3)?,
-                field: r.get(4)?,
-                old: r.get(5)?,
-                new: r.get(6)?,
-            })
-        },
+        event_from_row,
     )
 }
 
 /// The ids of `evs`.
-fn ids(evs: &[&Ev]) -> Vec<i64> {
+fn ids(evs: &[&Event]) -> Vec<i64> {
     evs.iter().map(|e| e.id).collect()
 }
 
@@ -210,9 +167,9 @@ struct Planner<'a> {
     conn: &'a Connection,
     branch: &'a str,
     /// What the branch wrote ([`written`]).
-    events: &'a [Ev],
+    events: &'a [Event],
     /// Its events on items, by item.
-    by_item: &'a BTreeMap<i64, Vec<&'a Ev>>,
+    by_item: &'a BTreeMap<i64, Vec<&'a Event>>,
     plan: DiscardPlan,
 }
 
@@ -268,7 +225,7 @@ impl Planner<'_> {
     }
 
     /// Item `id`, on which the branch wrote `evs`.
-    fn item(&mut self, id: i64, evs: &[&Ev]) -> Result<()> {
+    fn item(&mut self, id: i64, evs: &[&Event]) -> Result<()> {
         let item = get_item(self.conn, id)?;
         if let Some(created) = evs.iter().find(|e| e.action == "create") {
             if goes_with_branch(&item) {
@@ -287,14 +244,14 @@ impl Planner<'_> {
                 let events = self.plan.item_events.entry(id).or_default();
                 events.extend(reverts.into_iter().flatten());
             }
-            Err(e) => self.conflict(format!("#{id}: not restored: {e}")),
+            Err(e) => self.conflict(not_restored(id, &e)),
         }
         Ok(())
     }
 
     /// A task or debt the branch `created`: discarded, unless it was changed
     /// elsewhere since.
-    fn created_work(&mut self, item: Item, created: &Ev, evs: &[&Ev]) -> Result<()> {
+    fn created_work(&mut self, item: Item, created: &Event, evs: &[&Event]) -> Result<()> {
         if self.touched_elsewhere("item", &created.target_id, None, created.id)? {
             self.conflict(format!(
                 "#{} \"{}\" was created on {} and then changed elsewhere: not discarded",
@@ -310,8 +267,8 @@ impl Planner<'_> {
     }
 
     /// The fields of `item` that go back, each with the events that reverts.
-    fn fields(&mut self, item: &Item, evs: &[&Ev]) -> Result<Vec<(FieldChange, Vec<i64>)>> {
-        let mut fields: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
+    fn fields(&mut self, item: &Item, evs: &[&Event]) -> Result<Vec<(FieldChange, Vec<i64>)>> {
+        let mut fields: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
         for e in evs.iter().filter(|e| e.action == "update") {
             if let Some(f) = e.field.as_deref() {
                 fields.entry(f).or_default().push(e);
@@ -359,7 +316,7 @@ impl Planner<'_> {
     }
 
     /// `field` of `item`, which the branch changed by `evs`.
-    fn field(&mut self, item: &Item, field: &str, evs: &[&Ev]) -> Result<Field> {
+    fn field(&mut self, item: &Item, field: &str, evs: &[&Event]) -> Result<Field> {
         let (id, branch) = (item.id, self.branch);
         let first = evs[0];
         let last = evs[evs.len() - 1];
@@ -368,7 +325,7 @@ impl Planner<'_> {
         // compared, and shown, as the history would hold it.
         let masked = secrets::mask_opt(current.as_deref());
         if self.touched_elsewhere("item", &first.target_id, Some(field), first.id)?
-            || masked.as_deref() != last.new.as_deref()
+            || masked.as_deref() != last.new_value.as_deref()
         {
             self.conflict(format!(
                 "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
@@ -376,7 +333,7 @@ impl Planner<'_> {
             ));
             return Ok(Field::Held);
         }
-        if first.old == current {
+        if first.old_value == current {
             return Ok(Field::Same);
         }
         // A secret in the value before the branch (text from before #169, or
@@ -384,7 +341,7 @@ impl Planner<'_> {
         // (#344): that is not the value the item had, and the original is
         // nowhere else.
         if first
-            .old
+            .old_value
             .as_deref()
             .is_some_and(|v| v.contains(secrets::MASK_PREFIX))
         {
@@ -398,7 +355,7 @@ impl Planner<'_> {
             item: id,
             field: field.to_owned(),
             from: masked.map(std::borrow::Cow::into_owned),
-            to: first.old.clone(),
+            to: first.old_value.clone(),
         }))
     }
 
@@ -420,7 +377,7 @@ impl Planner<'_> {
     }
 
     /// The link of id `lid`, which the branch made or removed by `evs`.
-    fn link(&mut self, lid: &str, evs: &[&Ev]) -> Result<()> {
+    fn link(&mut self, lid: &str, evs: &[&Event]) -> Result<()> {
         let Some((src, dst, kind)) = parse_link(lid) else {
             return Ok(());
         };
@@ -429,6 +386,7 @@ impl Planner<'_> {
             kind,
             dst,
             recreate: evs[0].action == "delete",
+            events: ids(evs),
         };
         // As it was before the branch already: nothing to keep or undo,
         // whoever else changed it since (#803).
@@ -468,8 +426,7 @@ impl Planner<'_> {
             self.conflict(change.not_restored(&e));
             return Ok(());
         }
-        self.plan.links.push(change.clone());
-        self.plan.link_events.push((change, ids(evs)));
+        self.plan.links.push(change);
         Ok(())
     }
 
@@ -480,7 +437,7 @@ impl Planner<'_> {
                 && e.action == "create"
                 && let Ok(id) = e.target_id.parse()
             {
-                let text = e.new.clone().unwrap_or_default();
+                let text = e.new_value.clone().unwrap_or_default();
                 self.plan.kept_rules.push((id, text));
             }
         }
@@ -507,7 +464,7 @@ impl Planner<'_> {
                 "SELECT EXISTS (SELECT 1 FROM sessions
                                  WHERE id = ?1 AND branch IS NOT ?2 AND taken_over_at IS NOT NULL
                                    AND coalesce(CAST(taken_over_by AS TEXT), 'closed') IS ?3)",
-                params![id, self.branch, e.new],
+                params![id, self.branch, e.new_value],
                 |r| r.get(0),
             )?;
             if still {

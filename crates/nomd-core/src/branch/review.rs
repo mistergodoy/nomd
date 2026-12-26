@@ -1,7 +1,7 @@
 //! What the repository says of each branch: merged, by history or by content,
 //! renamed, gone, or still pending.
 //!
-//! # Detection (run by `nomd verify` at the start of every session)
+//! # Detection (run by `nomd verify`, and in the background after a session's start, #706)
 //!
 //! | Situation | Action |
 //! |---|---|
@@ -126,8 +126,8 @@
 //!   to before it (#189), leaves the branch merged (#188): the revert is new work on the base, and what the
 //!   branch recorded (a bug found, a decision, a task done) is not taken
 //!   back. Whoever reverts reopens what needs reopening.
-//! - The state of the PR on GitHub is not consulted: verify runs at the
-//!   start of every session and must not depend on the network.
+//! - The state of the PR on GitHub is not consulted: this runs after every
+//!   session's start and must not depend on the network.
 
 use std::cell::OnceCell;
 use std::path::Path;
@@ -155,7 +155,8 @@ pub enum Verdict {
     /// exists and is not merged.
     Renamed { to: String },
     /// The branch is gone and not contained in the base. Maybe a squash
-    /// merge, maybe abandoned: only a person can tell.
+    /// merge, maybe abandoned: only a person can tell. `last_commit`, the
+    /// last it is known to have been at, only the tests read.
     Gone { last_commit: Option<String> },
 }
 

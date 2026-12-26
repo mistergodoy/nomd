@@ -7,24 +7,24 @@
 //!   below) becomes a conflict and the rest goes on.
 //!   The parent put back is checked as `update_item` checks it: a change
 //!   on another item, elsewhere, may have made it a child of this one.
-//! - What is put back is not moving work (the `restoring` mark lets it
-//!   past the rules on starting and finishing), but it must be a state the
-//!   write path leaves (#271): a decision or note open or discarded, a
-//!   claim only on a task, bug or debt in progress or blocked. The kind is
-//!   content, so a task the branch released and made a note stays a note,
-//!   and its status and claim do not go back: a conflict, shown by the
-//!   plan already, and the item stays as it is. Nor is a task, bug or debt
-//!   put back open under a closed parent (#469): a child the branch closed,
-//!   whose parent was closed elsewhere since, or one it moved, whose old
-//!   parent was. A parent the same discard reopens is no conflict: the
-//!   child waits for it (see the order below). The plan shows it when the
-//!   branch did not touch the parent; otherwise only applying it can tell.
-//!   Nor is an item reopened while another replaces it (`supersedes`,
-//!   `duplicates`), or such a link put back over an item open again (#322):
-//!   conflicts, unless the same discard undoes the link, or closes the item.
-//!   Nor is a link put back beside its mirror (#331), made elsewhere since:
-//!   a `related` one is there already, nothing to do; `supersedes` or
-//!   `duplicates` the other way round is a conflict.
+//! - What is put back is not moving work (the `restoring` mark lets it past
+//!   the rules on starting and finishing), but it must be a state the write
+//!   path leaves (#271): a decision or note open or discarded, a claim only on
+//!   a task, bug or debt in progress, in review or waiting. The kind is
+//!   content, so a task the branch released and made a note stays a note, and
+//!   its status and claim do not go back: a conflict, shown by the plan
+//!   already, and the item stays as it is. Nor is a task, bug or debt put back
+//!   open under a closed parent (#469): a child the branch closed, whose
+//!   parent was closed elsewhere since, or one it moved, whose old parent was.
+//!   A parent the same discard reopens is no conflict: the child waits for it
+//!   (see the order below). The plan shows it when the branch did not touch
+//!   the parent; otherwise only applying it can tell. Nor is an item reopened
+//!   while another replaces it (`supersedes`, `duplicates`), or such a link
+//!   put back over an item open again (#322): conflicts, unless the same
+//!   discard undoes the link, or closes the item. Nor is a link put back
+//!   beside its mirror (#331), made elsewhere since: a `related` one is there
+//!   already, nothing to do; `supersedes` or `duplicates` the other way round
+//!   is a conflict.
 //! - Items are discarded in decreasing id order (children before parents,
 //!   as they usually come), then fields are put back, then links. A step
 //!   may wait on one after it (#339): a parent created after its child, one
@@ -40,7 +40,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{DiscardPlan, FieldChange, LinkChange};
+use super::{DiscardPlan, FieldChange, LinkChange, not_restored};
 use crate::model::{Choice, Item, LinkKind, Status};
 use crate::search::{search_body, search_text};
 use crate::store::{
@@ -66,32 +66,9 @@ use crate::{Error, Result, db};
 /// going back. The rule that reads another item, the parent, is
 /// [`under_closed_parent`] (#469).
 pub(super) fn put_back(cur: &Item, changes: &[FieldChange]) -> Result<Item> {
-    let id = cur.id;
     let mut next = cur.clone();
     for c in changes {
-        let to = c.to.as_deref();
-        let bad = || Error::invalid(format!("#{id} {}: cannot restore {to:?}", c.field));
-        match c.field.as_str() {
-            "kind" => next.kind = to.ok_or_else(bad)?.parse()?,
-            "title" => next.title = to.ok_or_else(bad)?.to_owned(),
-            "body" => next.body = to.map(str::to_owned),
-            "priority" => next.priority = to.ok_or_else(bad)?.parse().map_err(|_| bad())?,
-            "parent_id" => {
-                next.parent_id = to.map(str::parse).transpose().map_err(|_| bad())?;
-            }
-            "permanent" => next.permanent = to == Some("1"),
-            "status" => next.status = to.ok_or_else(bad)?.parse()?,
-            "blocked_reason" => next.blocked_reason = to.map(str::to_owned),
-            "claimed_by" => next.claimed_by = to.map(str::to_owned),
-            "archived" => next.archived = to == Some("1"),
-            "due" => next.due = to.map(str::to_owned),
-            "every" => next.every = to.map(str::parse).transpose().map_err(|_| bad())?,
-            "resolution" => next.resolution = to.map(str::to_owned),
-            "review_note" => next.review_note = to.map(str::to_owned),
-            "choices" => next.choices = Choice::parse(to),
-            "owner_wait" => next.owner_wait = to == Some("1"),
-            _ => return Err(bad()),
-        }
+        set_field(&mut next, &c.field, c.to.as_deref())?;
     }
     // The mark of the owner's wait (#664) holds only on the wait: a status
     // put back other than blocked takes it off, as the write path does,
@@ -120,6 +97,56 @@ pub(super) fn put_back(cur: &Item, changes: &[FieldChange]) -> Result<Item> {
         )));
     }
     Ok(next)
+}
+
+/// Current value of an item's field, by the name events give it and encoded as
+/// they encode it.
+pub(super) fn field_value(i: &Item, field: &str) -> Option<String> {
+    match field {
+        "kind" => Some(i.kind.as_str().to_owned()),
+        "title" => Some(i.title.clone()),
+        "body" => i.body.clone(),
+        "priority" => Some(i.priority.to_string()),
+        "parent_id" => i.parent_id.map(|p| p.to_string()),
+        "permanent" => Some(flag(i.permanent).to_owned()),
+        "status" => Some(i.status.as_str().to_owned()),
+        "blocked_reason" => i.blocked_reason.clone(),
+        "claimed_by" => i.claimed_by.clone(),
+        "archived" => Some(flag(i.archived).to_owned()),
+        "due" => i.due.clone(),
+        "every" => i.every.map(|n| n.to_string()),
+        "resolution" => i.resolution.clone(),
+        "review_note" => i.review_note.clone(),
+        "choices" => Choice::stored(&i.choices),
+        "owner_wait" => Some(flag(i.owner_wait).to_owned()),
+        _ => None,
+    }
+}
+
+/// Writes `to` in a field of `item`, as [`field_value`] reads it.
+fn set_field(item: &mut Item, field: &str, to: Option<&str>) -> Result<()> {
+    let id = item.id;
+    let bad = || Error::invalid(format!("#{id} {field}: cannot restore {to:?}"));
+    match field {
+        "kind" => item.kind = to.ok_or_else(bad)?.parse()?,
+        "title" => item.title = to.ok_or_else(bad)?.to_owned(),
+        "body" => item.body = to.map(str::to_owned),
+        "priority" => item.priority = to.ok_or_else(bad)?.parse().map_err(|_| bad())?,
+        "parent_id" => item.parent_id = to.map(str::parse).transpose().map_err(|_| bad())?,
+        "permanent" => item.permanent = to == Some("1"),
+        "status" => item.status = to.ok_or_else(bad)?.parse()?,
+        "blocked_reason" => item.blocked_reason = to.map(str::to_owned),
+        "claimed_by" => item.claimed_by = to.map(str::to_owned),
+        "archived" => item.archived = to == Some("1"),
+        "due" => item.due = to.map(str::to_owned),
+        "every" => item.every = to.map(str::parse).transpose().map_err(|_| bad())?,
+        "resolution" => item.resolution = to.map(str::to_owned),
+        "review_note" => item.review_note = to.map(str::to_owned),
+        "choices" => item.choices = Choice::parse(to),
+        "owner_wait" => item.owner_wait = to == Some("1"),
+        _ => return Err(bad()),
+    }
+    Ok(())
 }
 
 /// Do `changes` touch any of the fields of `rule`? The rules on the state
@@ -367,7 +394,7 @@ impl Step<'_> {
             Step::Discard(item) => {
                 format!("#{} \"{}\": not discarded: {e}", item.id, item.title)
             }
-            Step::Restore(id, _) => format!("#{id}: not restored: {e}"),
+            Step::Restore(id, _) => not_restored(*id, e),
             Step::Link(l) => l.not_restored(e),
         }
     }
@@ -391,9 +418,9 @@ pub(super) fn apply(w: &Writer<'_>, plan: &DiscardPlan) -> Result<Vec<String>> {
             (Step::Restore(id, changes), events(id))
         });
     let links = plan
-        .link_events
+        .links
         .iter()
-        .map(|(link, events)| (Step::Link(link), events.as_slice()));
+        .map(|link| (Step::Link(link), link.events.as_slice()));
     let failed = run_all(w, discarded.chain(restored).chain(links).collect())?;
     mark_reverted(w, &plan.noop_events)?;
     for id in &plan.handoffs {
@@ -436,4 +463,70 @@ fn mark_reverted(w: &Writer<'_>, ids: &[i64]) -> Result<()> {
         stmt.execute([id])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, NewItem};
+    use crate::{Actor, Store};
+
+    /// The two sides of a field in the history: what [`field_value`] reads of
+    /// an item, [`set_field`] writes in another.
+    #[test]
+    fn a_field_is_written_as_it_is_read() {
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        let id = s.create_item(NewItem::new(Kind::Task, "bare")).unwrap();
+        let bare = get_item(s.connection(), id).unwrap();
+        let full = Item {
+            kind: Kind::Bug,
+            title: "full".into(),
+            body: Some("body".into()),
+            priority: 0,
+            parent_id: Some(7),
+            permanent: true,
+            status: Status::AwaitingOwner,
+            blocked_reason: Some("which one?".into()),
+            claimed_by: Some("agent".into()),
+            archived: true,
+            due: Some("2026-12-25".into()),
+            every: Some(30),
+            resolution: Some("done so".into()),
+            review_note: Some("not yet".into()),
+            choices: vec![
+                Choice::new("this", Some("as it is".into())),
+                Choice::new("later", None).waiting(),
+            ],
+            owner_wait: true,
+            ..bare.clone()
+        };
+        for field in [
+            "kind",
+            "title",
+            "body",
+            "priority",
+            "parent_id",
+            "permanent",
+            "status",
+            "blocked_reason",
+            "claimed_by",
+            "archived",
+            "due",
+            "every",
+            "resolution",
+            "review_note",
+            "choices",
+            "owner_wait",
+        ] {
+            for (from, to) in [(&bare, &full), (&full, &bare)] {
+                let value = field_value(to, field);
+                assert_ne!(field_value(from, field), value, "{field}");
+                let mut item = from.clone();
+                set_field(&mut item, field, value.as_deref()).unwrap();
+                assert_eq!(field_value(&item, field), value, "{field}");
+            }
+        }
+        assert_eq!(field_value(&full, "updated_at"), None);
+        assert!(set_field(&mut full.clone(), "updated_at", None).is_err());
+    }
 }
