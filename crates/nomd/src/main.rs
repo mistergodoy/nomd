@@ -4,13 +4,12 @@
 //!
 //! The command line is in `cli`, what each command does in `commands`, and the
 //! setup of a project in `init`. Here is what the roles share: how times are
-//! shown ([`main_on_big_stack`]) and the refusal of a development build to
-//! migrate a database it found by itself ([`guard_migration`]).
+//! shown ([`local_time`]) and the refusal of a development build to migrate a
+//! database it found by itself ([`guard_migration`]).
 
 // A command writes its output with `out!`/`outln!` (#376, see `output`).
 #![warn(clippy::print_stdout)]
 
-mod admin;
 mod background;
 mod calibrate;
 mod changes;
@@ -49,10 +48,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Local};
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{Actor, Store, git, render};
-
-pub(crate) use commands::text_file;
 
 use cli::{Cli, Command, parse, refused};
 use commands::{command_line, dispatch};
@@ -82,7 +80,7 @@ fn main_on_big_stack() -> ExitCode {
     };
     // Humans read local time; the hooks and the MCP server keep UTC.
     if !matches!(cli.command, Command::Hook { .. } | Command::Mcp { .. }) {
-        render::set_time_format(admin::local_time);
+        render::set_time_format(local_time);
     }
     if let Command::Hook { event, harness } = cli.command {
         // Clap takes `--harness` after the event too; it is refused, for
@@ -103,6 +101,14 @@ fn main_on_big_stack() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `2026-12-05T21:04:00Z` → `2026-12-05 18:04` in the local time zone.
+fn local_time(t: &str) -> String {
+    DateTime::parse_from_rfc3339(t).map_or_else(
+        |_| t.to_owned(),
+        |d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+    )
 }
 
 /// Set to 1, a development build migrates the database it found by itself.

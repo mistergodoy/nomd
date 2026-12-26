@@ -1,9 +1,8 @@
 //! What each command does on the database: [`dispatch`] gives it to its function,
-//! in a file per subject, the ones of the MCP server's tools (`items`, `work`,
-//! `reading`, `rules`, `topics`, `project`, `archive`), or in `similar` and
-//! `context`, for `nomd similar` and `nomd context`. What a change to an item does
-//! and says as the server's is in `changes.rs`, and the maintenance of the
-//! database in `admin.rs`.
+//! in a file per subject: the ones of the MCP server's tools (`items`, `work`,
+//! `reading`, `rules`, `topics`, `project`, `archive`), and the command line's own,
+//! `similar`, `context`, `import`, `stats`, `branches` and `database`. What a
+//! change to an item does and says as the server's is in `changes.rs`.
 
 use std::path::Path;
 
@@ -11,18 +10,22 @@ use anyhow::{Context, Result, bail};
 use nomd_core::render::History;
 use nomd_core::{Store, mdarchive};
 
-use crate::cli::{BranchCommand, Command};
+use crate::cli::Command;
 use crate::hook::Place;
 use crate::output::outln;
-use crate::{admin, codex, round, summary, upkeep, watch};
+use crate::{codex, round, summary, upkeep, watch};
 
 mod archive;
+mod branches;
 mod context;
+mod database;
+mod import;
 mod items;
 mod project;
 mod reading;
 mod rules;
 mod similar;
+mod stats;
 mod topics;
 mod work;
 
@@ -203,24 +206,16 @@ pub(super) fn dispatch(
             close,
         } => project::handoff(store, summary, next, close)?,
         Command::Md { command } => archive::run(store, command, &root())?,
-        Command::ImportMd { paths, apply } => admin::import_md(store, &root(), cwd, &paths, apply)?,
+        Command::ImportMd { paths, apply } => import::run(store, &root(), cwd, &paths, apply)?,
         Command::Reindex => {
             store.reindex()?;
             outln!("search index rebuilt");
         }
-        Command::Verify { fix, quick } => admin::verify(store, dir, fix, quick)?,
-        Command::Branch { command } => match command {
-            BranchCommand::Ls => admin::branches(store, dir)?,
-            BranchCommand::Merged { name } => {
-                store.merge_branch(&name)?;
-                outln!("{name}: merged; its writes are definitive");
-            }
-            BranchCommand::Discard { name, yes } => admin::discard(store, &name, yes)?,
-            BranchCommand::Base { name } => admin::base(store, dir, name.as_deref())?,
-        },
-        Command::Backup { list, keep } => admin::backup(store, list, keep)?,
-        Command::Export { out } => admin::export(store, out.as_deref())?,
-        Command::Stats { limit, baseline } => admin::stats(store, limit, &baseline)?,
+        Command::Verify { fix, quick } => database::verify(store, dir, fix, quick)?,
+        Command::Branch { command } => branches::run(store, command, dir)?,
+        Command::Backup { list, keep } => database::backup(store, list, keep)?,
+        Command::Export { out } => database::export(store, out.as_deref())?,
+        Command::Stats { limit, baseline } => stats::run(store, limit, &baseline)?,
     }
     Ok(())
 }

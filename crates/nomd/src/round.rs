@@ -336,7 +336,7 @@ fn parse_candidates(text: &str) -> Result<Vec<NewCandidate>> {
 /// The JSON of `round add`: from `input`, or the standard input.
 fn read_input(input: Option<&std::path::Path>) -> Result<String> {
     if let Some(path) = input {
-        return crate::text_file(path);
+        return crate::commands::text_file(path);
     }
     // A terminal would wait for what no one types.
     if std::io::stdin().is_terminal() {
