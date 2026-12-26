@@ -250,7 +250,7 @@ impl Harness {
     /// names a conversation that is not this server's. ZCode sets Claude
     /// Code's. Claude Code's server reads them all: it is also what another
     /// harness runs when registered without `--harness`.
-    pub fn session_env(self) -> &'static [&'static str] {
+    fn session_env(self) -> &'static [&'static str] {
         match self {
             Harness::ClaudeCode => &SESSION_ENV,
             Harness::Codex => &["NOMD_SESSION_ID", crate::codex::SESSION_ENV],
@@ -284,7 +284,7 @@ impl Harness {
     /// for a subagent is its own, and which its SubagentStart recorded as
     /// the origin of its calls (#651). The main conversation's has no such
     /// record, and is the session itself ([`session_from_meta`]).
-    pub fn meta_call_id(self) -> &'static str {
+    fn meta_call_id(self) -> &'static str {
         match self {
             Harness::Codex => "callId",
             Harness::OpenCode => META_SESSION[0],
@@ -341,7 +341,7 @@ impl Harness {
     /// Whether the PreCompact hook's output instructs the compaction's
     /// summary, which nomd's does (#128): Claude Code's. Codex and Kimi Code
     /// only let it stop the compaction or observe it.
-    pub fn pre_compact_instructs(self) -> bool {
+    fn pre_compact_instructs(self) -> bool {
         self == Harness::ClaudeCode
     }
 
@@ -561,7 +561,7 @@ pub struct DbWait {
 /// together ([`Harness::db_wait`]): under the 3 s Codex gives it, with room
 /// for the process to start, for git and for the statements that wait for
 /// nothing.
-pub const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
+const CODEX_SESSION_END_WAIT: Duration = Duration::from_secs(2);
 
 /// The environment variables that give the session of the agent that runs
 /// a nomd command or the MCP server, in the order they are read
@@ -673,19 +673,19 @@ pub fn without_session(cmd: &mut Command) -> &mut Command {
 /// it, in the order they are read for any harness
 /// ([`session_from_meta`]): OpenCode's (documented) and ChatGPT's
 /// (`openai/session`).
-pub const META_SESSION: [&str; 2] = ["ai.opencode/sessionID", "openai/session"];
+const META_SESSION: [&str; 2] = ["ai.opencode/sessionID", "openai/session"];
 
 /// Where Codex names the call's session in `_meta`: `sessionId`, its hooks'
 /// `session_id` (module doc). A name that general is read only for Codex's
 /// server (`nomd mcp --harness codex`), before [`META_SESSION`]. Codex also
 /// sends it inside `x-codex-turn-metadata`, which is not read.
-pub const CODEX_META_SESSION: &str = "sessionId";
+const CODEX_META_SESSION: &str = "sessionId";
 
 /// Where ZCode names the call's session in `_meta` (`mcpRequestMeta` of its
 /// MCP adapter): the root session's, which a subagent's call has besides
 /// its own `session_id`, then the session's. Names that general are read
 /// only for ZCode's server.
-pub const ZCODE_META_SESSION: [&str; 2] = ["root_session_id", "session_id"];
+const ZCODE_META_SESSION: [&str; 2] = ["root_session_id", "session_id"];
 
 /// The session a tool call's `_meta` names, for the server of `harness`
 /// (Codex's [`CODEX_META_SESSION`] for Codex and [`ZCODE_META_SESSION`] for

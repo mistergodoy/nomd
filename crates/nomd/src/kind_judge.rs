@@ -95,7 +95,7 @@ const CLAUDE_TIMEOUT: Duration = Duration::from_secs(40);
 /// items get a note, among them the debts #40 and #68 and the task #150,
 /// all defects; from 0.8, 2. Read on the whole text, the kind is less sure
 /// than on its start (more subjects in it), hence the lower bar.
-pub const KIND_MIN: f64 = 0.75;
+const KIND_MIN: f64 = 0.75;
 /// Probability from which an item is read as holding another one. Measured
 /// on 11/12/2026 with this project's 233 items sent whole, in two runs (the
 /// answers moved by 0.02 on average), with the question's yes and no
@@ -115,7 +115,7 @@ pub const KIND_MIN: f64 = 0.75;
 /// right (#235), the judge exists to split them; the work that did fix a
 /// rule came at 0.91-0.97. A note inside an item was asked too and left
 /// out: 40% of all items, mostly a decision's own why or a task's context.
-pub const ALSO_MIN: f64 = 0.85;
+const ALSO_MIN: f64 = 0.85;
 /// Probability from which the topic the judge reads an item as mainly
 /// about is said to be missing from its tags. Measured on 11/12/2026 with
 /// this project's 214 live items and 15 topics: from 0.8, 11 tagged items
@@ -128,7 +128,7 @@ pub const ALSO_MIN: f64 = 0.85;
 /// runs (topic 0.004 against 0.003 on average; kind and the kinds inside
 /// 0.011 and 0.019 both ways), and 205 of 216 items got the same notes,
 /// against 204 between the two grouped runs.
-pub const TOPIC_MIN: f64 = 0.8;
+const TOPIC_MIN: f64 = 0.8;
 /// Topics an item has at most (as `update_item` says).
 const MAX_TAGS: usize = 3;
 

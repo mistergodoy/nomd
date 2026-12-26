@@ -39,14 +39,14 @@ mod put_back;
 mod tests;
 mod text;
 
-pub use archiving::{Archived, archive, archive_dir, archive_files};
+pub use archiving::{Archived, archive, archive_files};
 pub use convert::{CONVERT_GUIDE, inventory_text};
 pub use inventory::{Action, Found, scan};
 pub(crate) use inventory::{is_markdown, markdown_files};
-pub use memory::{MEMORY_KEY_MAX, scan_memory};
-pub use order::{CATEGORIES, conversion_rank, is_agent_file};
+pub use memory::scan_memory;
+pub use order::{CATEGORIES, is_agent_file};
 pub use parts::{PART_CHARS, Part, split_parts};
-pub use text::{EMPTY_NOTE, Text, decode, is_empty_text, sha256_hex};
+pub use text::{EMPTY_NOTE, Text, decode, sha256_hex};
 
 use memory::MEMORY_ROOT;
 
@@ -59,7 +59,7 @@ pub struct MdFile {
     pub bytes: i64,
     pub lines: i64,
     pub parts: i64,
-    /// Relative to [`archive_dir`].
+    /// Relative to [`Store::md_archive_dir`].
     pub archive_path: String,
     pub archived_at: String,
     pub status: String,
@@ -147,11 +147,11 @@ fn md_row(conn: &rusqlite::Connection, id: i64) -> Result<Option<MdFile>> {
 }
 
 impl Store {
-    /// The archive of this store's database ([`archive_dir`]); refused
-    /// for a database in memory.
+    /// Where the archive lives, next to the database file; refused for a
+    /// database in memory.
     pub fn md_archive_dir(&self) -> Result<PathBuf> {
         match self.connection().path() {
-            Some(p) if !p.is_empty() => Ok(archive_dir(Path::new(p))),
+            Some(p) if !p.is_empty() => Ok(Path::new(p).with_file_name("archive")),
             _ => Err(Error::invalid("the database is in memory: no archive")),
         }
     }

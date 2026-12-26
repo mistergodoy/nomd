@@ -335,7 +335,7 @@ pub fn read(dir: &Path) -> Result<Option<GitInfo>, Failed> {
 
 /// Prefix of the branch name writes made with a detached HEAD take
 /// ([`write_branch`]).
-pub const DETACHED: &str = "detached@";
+pub(crate) const DETACHED: &str = "detached@";
 
 /// The branch a write in `dir` belongs to (#184). The current branch,
 /// also before its first commit (#343): one other than the base is then
@@ -414,7 +414,7 @@ pub fn list_files(dir: &Path) -> Result<Option<Vec<String>>, Failed> {
 /// (its root), with any of `texts` in them, whatever the case: path, line
 /// number and text. Binary files are left out, and submodules. `None` when
 /// git does not answer.
-pub fn grep(dir: &Path, texts: &[&str]) -> Option<Vec<(String, usize, String)>> {
+pub(crate) fn grep(dir: &Path, texts: &[&str]) -> Option<Vec<(String, usize, String)>> {
     let mut cmd = git();
     // Each option against the user's `grep.*` configuration.
     cmd.args(["grep", "-nIizF", "--no-color", "--no-column", "--full-name"])
@@ -606,7 +606,7 @@ pub fn unpushed_files(dir: &Path) -> Vec<String> {
 
 /// The remote-tracking branch `branch` is set to follow (`<branch>@{u}`),
 /// as a full ref such as `refs/remotes/upstream/main`, if any (#193).
-pub fn upstream_of(dir: &Path, branch: &str) -> Option<String> {
+pub(crate) fn upstream_of(dir: &Path, branch: &str) -> Option<String> {
     run(
         dir,
         &[
@@ -639,7 +639,7 @@ pub fn head_and_branch(dir: &Path) -> Option<(String, Option<String>)> {
 }
 
 /// Commit a revision points to, if it exists.
-pub fn commit_of(dir: &Path, rev: &str) -> Option<String> {
+pub(crate) fn commit_of(dir: &Path, rev: &str) -> Option<String> {
     run(
         dir,
         &[
@@ -711,7 +711,7 @@ fn renamed_from_at(dir: &Path, branch: &str) -> Vec<(String, i64)> {
 /// reflog (#182): `git branch -m old new` moves the reflog to the new
 /// name and writes "Branch: renamed refs/heads/old to refs/heads/new" in
 /// it. Empty without a reflog (expired, or `core.logAllRefUpdates` off).
-pub fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
+pub(crate) fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
     let mut names: Vec<String> = renamed_from_at(dir, branch)
         .into_iter()
         .map(|(old, _)| old)
@@ -731,7 +731,7 @@ pub struct Rename {
 }
 
 /// Local branches by the names they had before (#182), from each
-/// branch's reflog ([`renamed_from`]).
+/// branch's reflog.
 pub fn renames(dir: &Path) -> Vec<Rename> {
     local_branches(dir)
         .into_iter()
@@ -915,7 +915,7 @@ pub fn amended_from(dir: &Path) -> Vec<String> {
 /// here or in the remote branch it pulled) or its own were all dropped (a
 /// rebase that drops them, a reset): it is then inside the base without
 /// anything of it having been merged. `None` without a reflog.
-pub fn has_own_commits(
+pub(crate) fn has_own_commits(
     dir: &Path,
     branch: &str,
     start: &str,
@@ -1236,7 +1236,7 @@ pub fn default_branch(dir: &Path) -> Option<String> {
 
 /// The branch `origin/HEAD` points to (the remote's default branch, as of
 /// the clone or the last `git remote set-head`), if known.
-pub fn origin_head(dir: &Path) -> Option<String> {
+pub(crate) fn origin_head(dir: &Path) -> Option<String> {
     run(
         dir,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],

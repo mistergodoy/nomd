@@ -117,13 +117,13 @@ impl Status {
 
     /// Waits with a reason: on something outside (`blocked`) or on the
     /// owner (`awaiting_owner`), whose reason is the question.
-    pub fn has_reason(self) -> bool {
+    pub(crate) fn has_reason(self) -> bool {
         matches!(self, Status::Blocked | Status::AwaitingOwner)
     }
 
     /// A claim may be held on a task, bug or debt in this status: started
     /// work, waiting or not, and the review of it.
-    pub fn holds_claim(self) -> bool {
+    pub(crate) fn holds_claim(self) -> bool {
         matches!(
             self,
             Status::InProgress | Status::Blocked | Status::Review | Status::AwaitingOwner
@@ -148,7 +148,7 @@ impl Choice {
     /// The most alternatives one question takes: `a` to `h`.
     pub const MAX: usize = 8;
     /// The longest label, in characters: it names a button.
-    pub const LABEL_MAX: usize = 100;
+    pub(crate) const LABEL_MAX: usize = 100;
 
     pub fn new(label: impl Into<String>, text: Option<String>) -> Self {
         Choice {
@@ -319,7 +319,7 @@ impl Item {
     /// How the reason of an item the owner told to wait starts (#595):
     /// `the owner chose to wait (AAAA-MM-DD): ...`. Text for whoever reads
     /// it, not the mark: a reason given by hand may start so too.
-    pub const OWNER_WAIT: &'static str = "the owner chose to wait (";
+    pub(crate) const OWNER_WAIT: &'static str = "the owner chose to wait (";
 
     /// Blocked by the owner's choice to wait (an alternative that defers
     /// it, #595), not by something outside: it waits for the owner's
@@ -668,7 +668,7 @@ pub enum RuleTrigger {
 
 impl RuleTrigger {
     /// The prefix of a command trigger in `rules.triggers`.
-    pub const COMMAND_PREFIX: &'static str = "cmd:";
+    const COMMAND_PREFIX: &'static str = "cmd:";
 
     /// The triggers of `words` (of the owner's message) and `commands`
     /// (patterns of the shell command), as given.

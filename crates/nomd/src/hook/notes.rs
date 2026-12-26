@@ -61,7 +61,7 @@ pub fn subagent_guide(store: &Store) -> nomd_core::Result<String> {
 }
 
 /// The line of [`subagent_guide`] for round `r`.
-pub(super) fn round_line(r: &nomd_core::rounds::Round) -> String {
+fn round_line(r: &nomd_core::rounds::Round) -> String {
     format!(
         "\n- Review round {id} (for #{item}) is open: if you review for it, each finding goes to \
          `nomd round add {id}` (JSON on the standard input; `nomd round add --help`), not to \

@@ -347,7 +347,7 @@ impl Store {
 
     /// Moves a file reference to the file's new path (#197, a rename):
     /// the new one added, the old one removed, both in the history.
-    pub fn move_file_ref(&mut self, id: i64, from: &str, to: &str) -> Result<()> {
+    pub(crate) fn move_file_ref(&mut self, id: i64, from: &str, to: &str) -> Result<()> {
         self.write(|w| {
             w.add_ref(id, RefKind::File, to)?;
             w.remove_ref(id, RefKind::File, from)?;

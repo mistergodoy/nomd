@@ -50,8 +50,8 @@ pub enum Action {
     /// row it points at, or whether it is archived to convert after all
     /// (none is left), is decided again as its row is written (#474).
     Duplicate(String),
-    /// Nothing but blank space, or nothing ([`is_empty_text`]): archived as
-    /// converted, with [`EMPTY_NOTE`](super::text::EMPTY_NOTE) (#354).
+    /// Nothing but blank space, or nothing: archived as converted, with
+    /// [`EMPTY_NOTE`](super::text::EMPTY_NOTE) (#354).
     Empty,
 }
 

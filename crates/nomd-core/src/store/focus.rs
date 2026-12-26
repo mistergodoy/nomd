@@ -63,7 +63,7 @@ impl Store {
     }
 
     /// The worktrees that have a focus (#192): (root, topics as stored).
-    pub fn focused_worktrees(&self) -> Result<Vec<(String, String)>> {
+    pub(crate) fn focused_worktrees(&self) -> Result<Vec<(String, String)>> {
         db::rows(
             &self.conn,
             &format!(
@@ -78,7 +78,7 @@ impl Store {
     /// Moves the focus of worktree `from` (gone) to worktree `to`, or drops
     /// it with `None` (#192). Each key change is an event, as in
     /// [`Store::set_focus`].
-    pub fn move_focus(&mut self, from: &str, to: Option<&str>) -> Result<()> {
+    pub(crate) fn move_focus(&mut self, from: &str, to: Option<&str>) -> Result<()> {
         let old_key = focus_key(Some(from));
         self.write_with(false, |w| {
             let Some(value) = db::meta(w.conn, &old_key)? else {

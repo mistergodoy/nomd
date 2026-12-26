@@ -4,7 +4,7 @@
 //! **Conversion, by the agent**: the start of the next session says
 //! what is pending ([`Store::md_pending_line`]). The agent reads the
 //! inventory first, then works in a fixed order (decision of the owner,
-//! 08/12/2026, #136; [`conversion_rank`](super::order::conversion_rank)): the `AGENTS.md` and
+//! 08/12/2026, #136; [`order`](super::order)): the `AGENTS.md` and
 //! `CLAUDE.md` files and their variants ([`is_agent_file`]), which set
 //! how the project works; then a subagent
 //! skims the others ([`Store::md_skim`]: outline and opening, not

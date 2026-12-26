@@ -36,7 +36,7 @@ const HEAD_BYTES: usize = 12;
 const NAME_CHARS: usize = 40;
 
 /// Extension for the image in `bytes`, from its first bytes.
-pub fn kind_of(bytes: &[u8]) -> Option<&'static str> {
+fn kind_of(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -188,7 +188,7 @@ impl Store {
     }
 
     /// Image references whose file is missing from `files/`: `(item, name)`.
-    pub fn missing_images(&self) -> Result<Vec<(i64, String)>> {
+    pub(crate) fn missing_images(&self) -> Result<Vec<(i64, String)>> {
         let Some(dir) = db::files_dir(self.connection()) else {
             return Ok(Vec::new());
         };

@@ -24,7 +24,7 @@ pub fn is_agent_file(path: &str) -> bool {
 /// Where a file comes in the conversion (#136), lowest first: the agent
 /// files (0), then by category (1 to 4), then the files not skimmed yet
 /// (5). Ties go by folder depth, then id.
-pub fn conversion_rank(f: &MdFile) -> (usize, usize, i64) {
+fn conversion_rank(f: &MdFile) -> (usize, usize, i64) {
     let rank = if is_agent_file(&f.path) {
         0
     } else {

@@ -43,9 +43,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::git::{self, GitInfo};
 
-pub const FILE_NAME: &str = "state.db";
-pub const GIT_SUBDIR: &str = "nomd";
-pub const LOCAL_DIR: &str = ".nomd";
+const FILE_NAME: &str = "state.db";
+const GIT_SUBDIR: &str = "nomd";
+const LOCAL_DIR: &str = ".nomd";
 
 /// Path `nomd init` creates the database at, for a command run in `cwd`.
 /// Outside git, that is `cwd`, even below a folder whose `.nomd` [`find`]

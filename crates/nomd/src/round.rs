@@ -180,7 +180,7 @@ pub enum RoundCommand {
 }
 
 /// A candidate's id: `C12`, `c12` or 12.
-pub fn candidate_id(s: &str) -> Result<i64, String> {
+fn candidate_id(s: &str) -> Result<i64, String> {
     let n = s.trim().trim_start_matches(['C', 'c']);
     n.parse()
         .map_err(|_| format!("{s:?} is not a candidate (C12, or 12)"))

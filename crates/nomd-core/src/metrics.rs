@@ -85,7 +85,7 @@
 //! the agent pulled (`show`, `todo`, `claim`) and the Stop and compaction
 //! pieces included, so it is the sum of the context history's lines. An
 //! entry recorded without tokens (pulls before #212) counts what its kept
-//! text weighs ([`entry_tokens`]).
+//! text weighs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -308,7 +308,7 @@ fn injections_of(conn: &Connection, sid: i64) -> Result<Vec<Injection>> {
 /// The tokens of an entry: as recorded, or, for one recorded without them
 /// (pulls before #212), what its kept text weighs. `None` when neither is
 /// known.
-pub fn entry_tokens(tokens: Option<i64>, text: Option<&str>) -> Option<i64> {
+pub(crate) fn entry_tokens(tokens: Option<i64>, text: Option<&str>) -> Option<i64> {
     use crate::context::{DEFAULT_COUNTER, TokenCounter};
     tokens.or_else(|| {
         text.filter(|t| !t.trim().is_empty())

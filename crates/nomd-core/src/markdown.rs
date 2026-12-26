@@ -56,7 +56,7 @@ pub enum Fenced {
 impl Fenced {
     /// Whether the line is part of a fenced code block, its fences
     /// included.
-    pub fn is_code(self) -> bool {
+    pub(crate) fn is_code(self) -> bool {
         self != Fenced::Outside
     }
 }

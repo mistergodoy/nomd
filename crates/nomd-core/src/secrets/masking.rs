@@ -36,7 +36,7 @@ pub(super) fn masked(text: &str, found: Vec<Secret>) -> Cow<'_, str> {
 }
 
 /// [`mask`] for an optional text.
-pub fn mask_opt(text: Option<&str>) -> Option<Cow<'_, str>> {
+pub(crate) fn mask_opt(text: Option<&str>) -> Option<Cow<'_, str>> {
     text.map(mask)
 }
 

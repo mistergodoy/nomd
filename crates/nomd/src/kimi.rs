@@ -50,7 +50,7 @@ use crate::hook::{Event, PROGRAM, TIMEOUT};
 use crate::output::outln;
 
 /// The project's MCP servers, relative to the worktree's root.
-pub const MCP_FILE: &str = ".kimi-code/mcp.json";
+const MCP_FILE: &str = ".kimi-code/mcp.json";
 
 /// The plugin's name, its id in Kimi Code.
 const PLUGIN: &str = "nomd";

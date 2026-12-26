@@ -1360,7 +1360,7 @@ impl Store {
     /// branch, origin's, and the one it follows on a remote with another
     /// name (#193), those that exist. Empty without a base, or when none
     /// of them exists (a base renamed or deleted, #269).
-    pub fn base_commits(&self, dir: &Path) -> Vec<String> {
+    pub(crate) fn base_commits(&self, dir: &Path) -> Vec<String> {
         commits_of(dir, &self.base_refs(dir))
     }
 

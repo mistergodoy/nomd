@@ -55,7 +55,8 @@ mod tests;
 mod value;
 
 pub use json::mask_json;
-pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with, mask_opt};
+pub(crate) use masking::mask_opt;
+pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with};
 
 use assign::{Pair, assignments, named_pairs};
 use braces::Braces;

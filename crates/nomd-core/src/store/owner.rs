@@ -58,7 +58,7 @@ impl Store {
     /// with that question to the owner, as
     /// [`Store::create_item_asking_owner`] does. Returns the item's id and
     /// the question's task, if any.
-    pub fn create_checked_decision(
+    pub(crate) fn create_checked_decision(
         &mut self,
         new: NewItem,
         read: Option<&str>,

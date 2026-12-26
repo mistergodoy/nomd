@@ -381,7 +381,7 @@ fn cut_block(b: &Block, max: usize) -> Vec<Block> {
 }
 
 /// `text` in parts of about `max` characters (see the module docs).
-/// Joined, the parts are `text`; an empty one ([`is_empty_text`]) has none
+/// Joined, the parts are `text`; one with nothing but blank space has none
 /// (#354).
 pub fn split_parts(text: &str, max: usize) -> Vec<Part> {
     if is_empty_text(text) {

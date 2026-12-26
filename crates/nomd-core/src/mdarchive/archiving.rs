@@ -55,13 +55,6 @@ use super::{MdFile, md_row, meanwhile};
 use crate::folder::{self, Folder, Removed, Sub};
 use crate::{Error, Result, Store};
 
-/// Where the archive lives, next to the database file.
-pub fn archive_dir(db_path: &Path) -> PathBuf {
-    db_path
-        .parent()
-        .map_or_else(|| PathBuf::from("archive"), |d| d.join("archive"))
-}
-
 /// A file the archive recorded ([`archive_files`]): its row, as it stood
 /// under the database's lock when the file left the worktree, or was left
 /// there (#474).

@@ -444,13 +444,7 @@ impl Writer<'_> {
     /// draft keeps its place. Before #286 each one kept 200 + 200
     /// characters however full the budget was, and sessions ending in a
     /// row without a handoff piled them up past it.
-    pub(crate) fn auto_handoff(
-        &self,
-        id: i64,
-        summary: &str,
-        next_step: &str,
-        source: &str,
-    ) -> Result<bool> {
+    fn auto_handoff(&self, id: i64, summary: &str, next_step: &str, source: &str) -> Result<bool> {
         let mut session = self.conn.query_row(
             &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
             [id],

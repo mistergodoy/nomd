@@ -316,7 +316,7 @@ fn collect_terms(
 /// two or more capitals (PostgreSQL, SQLite, WAL) or letters mixed with
 /// digits (FTS5, BM25). Plain words, capitalized or not, are left out: a
 /// sentence can start with any of them.
-pub fn name_terms(text: &str) -> Vec<String> {
+pub(crate) fn name_terms(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in text.split(|c: char| !word_char(c)) {
         let upper = w.chars().filter(|c| c.is_uppercase()).count();
@@ -338,7 +338,7 @@ pub fn name_terms(text: &str) -> Vec<String> {
 }
 
 /// FTS5 query matching any of `terms` (from [`terms`]).
-pub fn any_of(terms: &[String]) -> Option<String> {
+pub(crate) fn any_of(terms: &[String]) -> Option<String> {
     (!terms.is_empty()).then(|| {
         terms
             .iter()

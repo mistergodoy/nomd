@@ -30,7 +30,7 @@ pub(super) const MEMORY_ROOT: &str = "~/.claude/projects/";
 
 /// The longest folder name Claude Code makes of a project's path alone:
 /// past it, the name is cut and ends in a hash nomd does not compute.
-pub const MEMORY_KEY_MAX: usize = 200;
+const MEMORY_KEY_MAX: usize = 200;
 
 /// The folder name Claude Code gives the project at `path`: every UTF-16
 /// unit that is not an ASCII letter or digit becomes `-`

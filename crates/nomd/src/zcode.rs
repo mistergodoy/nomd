@@ -51,7 +51,7 @@ use crate::hook::{Event, PROGRAM, TIMEOUT};
 use crate::output::outln;
 
 /// The project's file, relative to the worktree's root.
-pub const CONFIG: &str = ".zcode/config.json";
+const CONFIG: &str = ".zcode/config.json";
 
 /// Every source ZCode runs SessionStart for (`SessionStartSource`).
 const SOURCES: [&str; 5] = ["startup", "resume", "fork", "clear", "compact"];

@@ -54,7 +54,7 @@ pub(crate) fn start_budget_used(conn: &Connection, skip: Option<i64>) -> Result<
 }
 
 /// The sessions whose handoff is pending, oldest first, but `skip`'s.
-pub(crate) fn pending_sessions(conn: &Connection, skip: Option<i64>) -> Result<Vec<Session>> {
+fn pending_sessions(conn: &Connection, skip: Option<i64>) -> Result<Vec<Session>> {
     db::rows(
         conn,
         &format!(
@@ -69,7 +69,7 @@ pub(crate) fn pending_sessions(conn: &Connection, skip: Option<i64>) -> Result<V
 
 /// Tokens the handoff of `s` takes at the start of a session, as it shows
 /// it.
-pub(crate) fn handoff_tokens(s: &Session) -> usize {
+fn handoff_tokens(s: &Session) -> usize {
     use crate::context::{DEFAULT_COUNTER, TokenCounter};
     DEFAULT_COUNTER.tokens(&crate::render::handoff(s))
 }

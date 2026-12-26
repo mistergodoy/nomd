@@ -311,7 +311,7 @@ pub struct Close {
     pub title_terms: usize,
     /// Terms shared by the whole texts.
     pub terms: usize,
-    /// Read as close enough to warn ([`is_alike`]).
+    /// Close enough to warn that the two may be one finding.
     pub alike: bool,
 }
 
@@ -490,7 +490,7 @@ fn item_exists(conn: &Connection, id: i64) -> Result<bool> {
 /// least half the terms of the shorter title shared (the titles of a round
 /// all speak of the same code, so the words of the whole text alone match
 /// too much), and at least three terms of the whole texts.
-pub fn is_alike(
+fn is_alike(
     title_terms_a: usize,
     title_terms_b: usize,
     shared_title: usize,
@@ -910,7 +910,7 @@ impl Store {
 
     /// The candidates of round `round` closest in words to `title` and
     /// `body`, `exclude` left out, as [`Store::similar_candidates`].
-    pub fn close_to(
+    fn close_to(
         &self,
         round: i64,
         title: &str,
@@ -982,8 +982,8 @@ impl Store {
 
     /// The item candidate `c` becomes: its kind and title; its text, the
     /// evidence, the scenario and where it came from as the body; the
-    /// priority of its severity; its files; its topics, or those
-    /// [`Store::suggested_topics`] reads from its files.
+    /// priority of its severity; its files; its topics or, with none, those
+    /// the live items that cite its files have most.
     pub fn promotion_item(&self, c: &Candidate) -> Result<NewItem> {
         let round = self.round(c.round_id)?;
         let mut item = NewItem::new(c.kind, c.title.trim());
@@ -1000,7 +1000,7 @@ impl Store {
 
     /// The topics of the live items that cite `files`, most cited first,
     /// at most two: the subject a finding on those files likely has.
-    pub fn suggested_topics(&self, files: &[String]) -> Result<Vec<String>> {
+    fn suggested_topics(&self, files: &[String]) -> Result<Vec<String>> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -1440,7 +1440,7 @@ fn link_related(w: &Writer<'_>, src: i64, dst: i64) -> Result<bool> {
 
 /// The body of the item candidate `c` becomes: its text, its evidence and
 /// scenario, and a last paragraph with where it came from and its verdict.
-pub fn promotion_body(c: &Candidate, round: &Round) -> String {
+fn promotion_body(c: &Candidate, round: &Round) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(b) = clean_opt(c.body.as_deref()) {
         parts.push(b.to_owned());

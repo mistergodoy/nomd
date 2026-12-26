@@ -107,17 +107,17 @@ pub const DIR: &str = ".codex";
 const EXCLUDED: &str = ".codex/";
 
 /// The hooks file in [`DIR`] (and in Codex's home).
-pub const HOOKS_FILE: &str = "hooks.json";
+const HOOKS_FILE: &str = "hooks.json";
 
 /// The configuration file in [`DIR`], where the MCP server goes.
-pub const CONFIG_FILE: &str = "config.toml";
+const CONFIG_FILE: &str = "config.toml";
 
 /// The MCP server's name, which nomd's tools take in Codex
 /// (`mcp__nomd__<tool>`, the PreToolUse matcher's).
-pub const SERVER: &str = "nomd";
+const SERVER: &str = "nomd";
 
 /// What the MCP server runs: `nomd mcp --harness codex`.
-pub const SERVER_ARGS: [&str; 3] = ["mcp", "--harness", "codex"];
+const SERVER_ARGS: [&str; 3] = ["mcp", "--harness", "codex"];
 
 /// The SessionEnd hook's time limit, in seconds: the most Codex gives it
 /// (`SESSION_END_MAX_TIMEOUT_SEC`, rust-v0.178.0; it clamps a larger one).
@@ -135,13 +135,13 @@ pub const SESSION_END_TIMEOUT: u64 = 3;
 /// the start failed (`hook::MISSED_START`). A subagent's fork runs
 /// SubagentStart instead. Named one by one, not `*`: a source Codex adds
 /// later does not run nomd's start until nomd knows it.
-pub const START_MATCHER: &str = "startup|resume|clear|compact|fork";
+const START_MATCHER: &str = "startup|resume|clear|compact|fork";
 
 /// The variables Codex passes on to nomd's MCP server (`env_vars`), the
 /// ones set: where the database is, nomd's state folder and its judges'
 /// settings, and where the judges' key and the state folder may come from.
 /// Its hooks get the whole environment.
-pub const FORWARDED_ENV: [&str; 17] = [
+const FORWARDED_ENV: [&str; 17] = [
     "NOMD_DB",
     "NOMD_STATE_DIR",
     "NOMD_JUDGE",
@@ -203,7 +203,7 @@ fn shell_in(var: impl Fn(&str) -> Option<String>, session: Option<String>) -> bo
 
 /// What nomd adds, in the shell of Codex's agent, to the error of a write
 /// the database refused as read-only ([`read_only_note`]).
-pub const READ_ONLY: &str = "this is a shell of Codex's agent, and Codex's sandbox (workspace-write, \
+const READ_ONLY: &str = "this is a shell of Codex's agent, and Codex's sandbox (workspace-write, \
                              its default) leaves .git/, where nomd's database is by default, and \
                              every folder outside the workspace read-only: here nomd's commands \
                              read the database but cannot write it. Write with nomd's MCP tools \

@@ -330,7 +330,7 @@ fn last_owner(owners: Option<&Owners>, id: i64, owner: Owner) -> std::io::Result
     let owners =
         owners.ok_or_else(|| std::io::Error::other("the database's path has no folder"))?;
     let held = owners.lock()?;
-    Ok((!owners.give_up(&held, id, Some(owner))?).then_some(held))
+    Ok((!owners.give_up(&held, id, owner)?).then_some(held))
 }
 
 impl Nomd {
@@ -475,7 +475,7 @@ mod tests {
             on("seen", move || {
                 let owners = Owners::of(&path).unwrap();
                 let held = owners.lock().unwrap();
-                assert!(!owners.give_up(&held, id, None).unwrap());
+                assert!(!owners.owned(&held, id).unwrap());
                 assert!(a.close_session_opened_by(id, None, SessionBy::Mcp).unwrap());
             });
             let way = match by {

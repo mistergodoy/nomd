@@ -8,7 +8,7 @@ pub const EMPTY_NOTE: &str = "empty: nothing to convert";
 
 /// Whether `text` has nothing to read: nothing but blank space, or
 /// nothing (#354). It has no part.
-pub fn is_empty_text(text: &str) -> bool {
+pub(super) fn is_empty_text(text: &str) -> bool {
     text.trim().is_empty()
 }
 

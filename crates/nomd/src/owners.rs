@@ -106,22 +106,21 @@ impl Owners {
         }
     }
 
-    /// Gives up `owner` (`None`: none of this process) and
-    /// says whether session `session` has another owner left, with the
-    /// folder's lock `_held`, which the caller keeps while it ends the
-    /// session: the files no process holds are removed, and the session's
-    /// folder with the last.
-    pub(crate) fn give_up(
-        &self,
-        _held: &Held,
-        session: i64,
-        owner: Option<Owner>,
-    ) -> io::Result<bool> {
-        if let Some(Owner { path, file }) = owner {
-            // Its lock goes with the file.
-            drop(file);
-            remove(&path)?;
-        }
+    /// Gives up `owner` and says whether session `session` has another one
+    /// left, with the folder's lock `held`, which the caller keeps while it
+    /// ends the session.
+    pub(crate) fn give_up(&self, held: &Held, session: i64, owner: Owner) -> io::Result<bool> {
+        let Owner { path, file } = owner;
+        // Its lock goes with the file.
+        drop(file);
+        remove(&path)?;
+        self.owned(held, session)
+    }
+
+    /// Whether session `session` has an owner, with the folder's lock `_held`:
+    /// the files no process holds are removed, and the session's folder with
+    /// the last.
+    pub(crate) fn owned(&self, _held: &Held, session: i64) -> io::Result<bool> {
         let dir = self.dir.join(session.to_string());
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -193,7 +192,7 @@ mod tests {
         live.try_lock().unwrap();
         // A dead one: a file no one holds.
         drop(open(&dir.join("dead"), true).unwrap());
-        assert!(owners.give_up(&held, 7, Some(mine)).unwrap());
+        assert!(owners.give_up(&held, 7, mine).unwrap());
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -201,9 +200,9 @@ mod tests {
         left.sort();
         assert_eq!(left, ["live"]);
         drop(live);
-        assert!(!owners.give_up(&held, 7, None).unwrap());
+        assert!(!owners.owned(&held, 7).unwrap());
         assert!(!dir.exists());
         // A session no server noted has none.
-        assert!(!owners.give_up(&held, 8, None).unwrap());
+        assert!(!owners.owned(&held, 8).unwrap());
     }
 }

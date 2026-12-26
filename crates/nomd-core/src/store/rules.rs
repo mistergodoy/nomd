@@ -14,7 +14,7 @@ impl Writer<'_> {
     /// [`COMMAND_BUDGET`](crate::context::COMMAND_BUDGET): before the
     /// command it would only ever come as its index line (#251). `what`
     /// names the rule in the error.
-    pub(crate) fn rule_fits_command(&self, id: i64, what: &str) -> Result<()> {
+    fn rule_fits_command(&self, id: i64, what: &str) -> Result<()> {
         let (rule, _) = get_rule(self.conn, id)?;
         fits_command(&rule, what)
     }
@@ -83,10 +83,10 @@ fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
 
 // ------------------------------------------------------ sessions and rules
 
-pub(super) const RULE_COLUMNS: &str =
+const RULE_COLUMNS: &str =
     "id, scope, text, active, always, origin_branch, created_at, updated_at, triggers";
 
-pub(super) fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
+fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
     Ok(Rule {
         id: r.get(0)?,
         scope: r.get(1)?,

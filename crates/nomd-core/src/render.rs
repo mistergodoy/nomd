@@ -101,7 +101,7 @@ const DUE_TITLE_CHARS: usize = 60;
 /// how many days from today (`days`, negative when overdue):
 /// `due: #2 Weekly review (every 7 days), today; #5 Publish, 2 days overdue`.
 /// Empty for no items.
-pub fn due_line(items: &[(Item, i64)]) -> String {
+pub(crate) fn due_line(items: &[(Item, i64)]) -> String {
     if items.is_empty() {
         return String::new();
     }
@@ -161,7 +161,7 @@ pub fn waiting_line(waiting: &[Waiting]) -> String {
 
 /// The heading of a section of work in one status, as `todo` shows it
 /// (#591).
-pub fn section_heading(status: crate::model::Status) -> &'static str {
+fn section_heading(status: crate::model::Status) -> &'static str {
     use crate::model::Status;
     match status {
         Status::InProgress => "in progress",
@@ -191,20 +191,13 @@ pub fn item_list(items: &[Item]) -> String {
     items.iter().map(|i| item_line(i) + "\n").collect()
 }
 
-/// The to-do list cut to its first `limit` items (#166), in the order it
-/// came (most urgent, then oldest); "… and N more" says what was left out,
-/// as the context's index does. No limit, or 0, is the whole list.
-pub fn todo_list(items: &[Item], limit: Option<usize>) -> String {
-    cut_list(items, limit, "")
-}
-
 /// How many items `list_items` gives when no limit is asked for (#520):
 /// ~14,000 characters. Whole, the list of a project with some 350 open
 /// items passes the 50,000 past which Claude Code writes a tool's result to
 /// a file and gives the agent its path.
 pub const LIST_LIMIT: usize = 100;
 
-/// [`item_list`] cut as [`todo_list`] is, [`LIST_LIMIT`] items without a
+/// [`item_list`] cut to its first `limit` items, [`LIST_LIMIT`] without a
 /// limit, and the whole list with 0; the line of what was left out says how
 /// to get it (#520).
 pub fn filtered_list(items: &[Item], limit: Option<usize>) -> String {
@@ -225,10 +218,13 @@ fn cut_list(items: &[Item], limit: Option<usize>, how: &str) -> String {
     }
 }
 
-/// [`todo_list`] of a [`crate::TodoView`]: with a focus, a first line names
-/// it and a last one says how many items it left out (#167).
+/// The to-do list of a [`crate::TodoView`], cut to its first `limit` items
+/// (#166), in the order it came (most urgent, then oldest); "… and N more"
+/// says what was left out, as the context's index does. No limit, or 0, is
+/// the whole list. With a focus, a first line names it and a last one says
+/// how many items it left out (#167).
 pub fn todo_view(view: &crate::TodoView, limit: Option<usize>) -> String {
-    let list = todo_list(&view.items, limit);
+    let list = cut_list(&view.items, limit, "");
     if view.focus.is_empty() {
         return list;
     }
@@ -649,7 +645,7 @@ fn body_change(old: &str, new: &str) -> String {
     }
 }
 
-pub fn rule_line(r: &Rule) -> String {
+pub(crate) fn rule_line(r: &Rule) -> String {
     let mut flags = Vec::new();
     if r.always {
         flags.push("always");

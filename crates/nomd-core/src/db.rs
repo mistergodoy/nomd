@@ -978,17 +978,17 @@ fn pre_migration_backup(conn: &Connection, found: i64, patience: Patience) -> Re
 }
 
 /// Images attached to items live next to the database, in `files/`.
-pub const FILES_DIR: &str = "files";
+const FILES_DIR: &str = "files";
 
 /// Directory of the attached files of `conn`'s database (`None` in memory).
-pub fn files_dir(conn: &Connection) -> Option<PathBuf> {
+pub(crate) fn files_dir(conn: &Connection) -> Option<PathBuf> {
     let path = conn.path().filter(|p| !p.is_empty())?;
     Some(Path::new(path).parent()?.join(FILES_DIR))
 }
 
 /// Backups live next to the database, in `backups/`.
 pub const BACKUP_DIR: &str = "backups";
-pub const DAILY_KEEP: usize = 7;
+const DAILY_KEEP: usize = 7;
 const PRE_MIGRATION_KEEP: usize = 3;
 
 /// Directory of the backups of `conn`'s database (`None` in memory).

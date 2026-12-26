@@ -54,9 +54,9 @@ pub const IMPORTED: &str = "imported";
 /// Active topics per project: past this, merge before adding.
 pub const MAX_TOPICS: usize = 40;
 /// Tags per item.
-pub const MAX_TAGS_PER_ITEM: usize = 3;
+pub(crate) const MAX_TAGS_PER_ITEM: usize = 3;
 /// Shortest accepted reason in `distinct_from`.
-pub const MIN_REASON_CHARS: usize = 15;
+const MIN_REASON_CHARS: usize = 15;
 const MIN_DESCRIPTION_CHARS: usize = 20;
 const MIN_DESCRIPTION_TERMS: usize = 3;
 /// Share of the smaller description's terms found in the other one.
