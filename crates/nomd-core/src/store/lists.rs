@@ -128,30 +128,33 @@ impl Store {
         tags: &[String],
         all_tags: bool,
     ) -> Result<Vec<(Status, Vec<Item>)>> {
-        let statuses = [
+        // All in one read, inside the caller's transaction or one of its own:
+        // an item whose status changes meanwhile is in one section, not in
+        // two or in none. But a query for each status, which reads only its
+        // items: asked for the four at once, SQLite goes through the table.
+        let _one_read = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for status in [
             Status::InProgress,
             Status::Review,
             Status::AwaitingOwner,
             Status::Blocked,
-        ];
-        // Read at once: an item whose status changes meanwhile is in one
-        // section, not in two or in none.
-        let items = self.list_items(&ItemFilter {
-            statuses: statuses.to_vec(),
-            tags: tags.to_vec(),
-            all_tags,
-            ..ItemFilter::default()
-        })?;
-        let mut sections = statuses.map(|status| (status, Vec::new()));
-        for item in items {
-            if let Some((_, those)) = sections.iter_mut().find(|(s, _)| *s == item.status) {
-                those.push(item);
+        ] {
+            let items = self.list_items(&ItemFilter {
+                statuses: vec![status],
+                tags: tags.to_vec(),
+                all_tags,
+                ..ItemFilter::default()
+            })?;
+            if !items.is_empty() {
+                out.push((status, items));
             }
         }
-        Ok(sections
-            .into_iter()
-            .filter(|(_, items)| !items.is_empty())
-            .collect())
+        Ok(out)
     }
 
     /// The open tasks, debts and bugs left out of [`Store::todo`] because

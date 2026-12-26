@@ -154,8 +154,10 @@ pub(super) fn text_items(
     text: &str,
     related_to: Option<i64>,
 ) -> Result<Vec<(i64, f64)>> {
+    // These go first: SQLite tests the conditions in the order written, and an
+    // item's status is stored after its body, so testing it reads the body.
     let among = related_to.map_or(String::new(), |id| {
-        format!("AND i.id <> {id} AND i.kind IN ('decision', 'note')")
+        format!("i.id <> {id} AND i.kind IN ('decision', 'note') AND")
     });
     text_search(
         conn,
@@ -164,7 +166,7 @@ pub(super) fn text_items(
             "SELECT i.id, {ITEMS_RANK},
                     i.search_title || ' ' || coalesce(i.search_body, ''), i.title
                FROM items_fts JOIN items i ON i.id = items_fts.rowid
-              WHERE items_fts MATCH ?1 AND {UNCITED_SQL} {among}
+              WHERE items_fts MATCH ?1 AND {among} {UNCITED_SQL}
               ORDER BY 2, i.id LIMIT ?2"
         ),
     )
