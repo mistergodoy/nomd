@@ -38,16 +38,13 @@ fn every_git_and_nomd_of_the_tests_comes_from_common() {
     assert!(read > 60, "{read} files read");
 }
 
-/// Every test of these files that has a repository, or reads git with nomd
+/// Every test of these binaries that has a repository, or reads git with nomd
 /// in its own process, does it in a child out of both.
 #[test]
 fn every_test_that_reads_git_in_its_process_is_run_out_of_the_environment() {
     let isolated = concat!("out_of_git", "_env!();");
-    for (file, source) in [
-        ("branch.rs", include_str!("branch.rs")),
-        ("context.rs", include_str!("context.rs")),
-        ("mdarchive.rs", include_str!("mdarchive.rs")),
-    ] {
+    for file in ["branch", "context", "mdarchive"] {
+        let source = common::source_of(file);
         let mut found = 0;
         for test in source.split("#[test]").skip(1) {
             let test = test.replace("\r\n", "\n");
