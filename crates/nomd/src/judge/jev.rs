@@ -199,68 +199,13 @@ fn shown(text: &str, key: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::fake_api::{Request, listen, respond, serve_once};
     use serde_json::json;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Reads one HTTP request: head and body.
-    fn read_request(stream: &TcpStream) -> String {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut head = String::new();
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = v.trim().parse().unwrap();
-            }
-            head.push_str(&line);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let mut req = vec![0; length];
-        reader.read_exact(&mut req).unwrap();
-        head + &String::from_utf8(req).unwrap()
-    }
-
-    /// The whole answer (#748): in pieces, since one write of megabytes may
-    /// find no room in the system's buffers under load, and closed only
-    /// once the client has gone, since a reset drops what it has not read.
-    fn respond(mut stream: &TcpStream, status: &str, body: &str) {
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).unwrap();
-        for piece in body.as_bytes().chunks(16 * 1024) {
-            stream.write_all(piece).unwrap();
-        }
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.read_to_end(&mut Vec::new());
-    }
-
-    /// Serves one HTTP response; the thread returns the request it got. The
-    /// tests of the judges that ask Jev use it too.
-    pub(crate) fn serve(
-        status: &'static str,
-        body: String,
-    ) -> (String, std::thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let req = read_request(&stream);
-            respond(&stream, status, &body);
-            req
-        });
-        (url, handle)
-    }
 
     /// What the scripted server does with a request.
     enum Step {
@@ -273,14 +218,13 @@ pub(crate) mod tests {
     /// Serves one connection per step, in order, then stops listening;
     /// counts the requests it read.
     fn serve_steps(steps: Vec<Step>) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let (listener, url) = listen();
         let count = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&count);
         std::thread::spawn(move || {
             for step in steps {
                 let (stream, _) = listener.accept().unwrap();
-                read_request(&stream);
+                Request::read(&stream).unwrap();
                 seen.fetch_add(1, Ordering::SeqCst);
                 match step {
                     Step::Answer(after, status) => {
@@ -340,7 +284,7 @@ pub(crate) mod tests {
             );
             assert_eq!(count.load(Ordering::SeqCst), 2, "{status}");
         }
-        let (url, server) = serve("200 OK", "<html>maintenance</html>".into());
+        let (url, server) = serve_once("200 OK", "<html>maintenance</html>");
         let e = post(&url, "test-key", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
         assert!(e.starts_with("unreadable answer from Jev"), "{e}");
@@ -392,7 +336,7 @@ pub(crate) mod tests {
     #[test]
     fn an_errors_body_is_masked_in_one_line() {
         const KEY: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "500 Internal Server Error",
             format!("{{\"detail\": \"bad\\n\",\n \"input\": \"{KEY}\"}}"),
         );
@@ -404,7 +348,7 @@ pub(crate) mod tests {
         );
         // A key across the cut is masked whole, not cut into a piece
         // that no longer reads as one.
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "500 Internal Server Error",
             format!("{} {KEY}", "x".repeat(190)),
         );
@@ -424,7 +368,7 @@ pub(crate) mod tests {
             nomd_core::secrets::scan(KEY).is_empty(),
             "the detector does not read it as a secret"
         );
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "500 Internal Server Error",
             format!(
                 "{{\"error\": \"upstream failed\",\n \"headers\": {{\"authorization\": \"Bearer \
@@ -439,7 +383,7 @@ pub(crate) mod tests {
              \"Bearer [secret: the TypeSafe API key]\"}}"
         );
         // Across the cut too: masked whole first.
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "500 Internal Server Error",
             format!("{} {KEY} {KEY}", "x".repeat(190)),
         );
@@ -461,7 +405,7 @@ pub(crate) mod tests {
     #[test]
     fn a_password_that_starts_with_the_key_is_masked_whole() {
         const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "500 Internal Server Error",
             format!("{{\"echo\": {{\"password\": \"{KEY}hunter22\"}}, \"auth\": \"{KEY}\"}}"),
         );
@@ -496,13 +440,13 @@ pub(crate) mod tests {
     fn a_short_key_is_sent_and_masked_where_it_is_echoed() {
         let k = "[secret: the TypeSafe API key]";
         for key in ["k9", "abc1234", "x"] {
-            let (url, server) = serve(
+            let (url, server) = serve_once(
                 "500 Internal Server Error",
                 format!("bad key {key}, as in Bearer {key}!"),
             );
             let e = post(&url, key, &json!({}), Duration::from_secs(10)).unwrap_err();
-            let req = server.join().unwrap();
-            assert!(req.contains(&format!("Bearer {key}\r\n")), "{key}: {req}");
+            let head = server.join().unwrap().head;
+            assert!(head.contains(&format!("Bearer {key}\r\n")), "{key}: {head}");
             assert_eq!(
                 e,
                 format!("Jev answered 500: bad key {k}, as in Bearer {k}!"),
@@ -527,7 +471,7 @@ pub(crate) mod tests {
     fn an_echo_of_the_key_in_json_is_masked() {
         let k = "[secret: the TypeSafe API key]";
         for key in [r"k\9", r"tsk\riverstone/91", r#"tsk"river"#] {
-            let (url, server) = serve(
+            let (url, server) = serve_once(
                 "500 Internal Server Error",
                 json!({"error": "bad key", "auth": format!("Bearer {key}")}).to_string(),
             );
@@ -558,10 +502,9 @@ pub(crate) mod tests {
     #[test]
     fn a_key_of_a_character_leaves_the_error_readable() {
         let k = "[secret: the TypeSafe API key]";
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "422 Unprocessable Entity",
-            r#"{"detail": "a value is missing at state.title, a string is expected", "key": "a"}"#
-                .into(),
+            r#"{"detail": "a value is missing at state.title, a string is expected", "key": "a"}"#,
         );
         let e = post(&url, "a", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
@@ -580,7 +523,7 @@ pub(crate) mod tests {
                 "{key:?}"
             );
         }
-        let (url, server) = serve("500 Internal Server Error", "a value is missing".into());
+        let (url, server) = serve_once("500 Internal Server Error", "a value is missing");
         let e = post(&url, "", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
         assert_eq!(e, "Jev answered 500: a value is missing");
@@ -596,7 +539,7 @@ pub(crate) mod tests {
         // #691, the review of c050453: `nn` after the `n` of `\n`, and `tt`
         // after the `t` of `\t`, overlap the escape's letter.
         for key in ["k9", "abc", "x", "nn", "tt"] {
-            let (url, server) = serve(
+            let (url, server) = serve_once(
                 "500 Internal Server Error",
                 json!({"error": format!("bad key:\n{key}"), "auth": format!("\t{key}")})
                     .to_string(),
@@ -618,7 +561,7 @@ pub(crate) mod tests {
     fn a_huge_error_page_is_masked_in_time() {
         // Under ureq's limit of 10 MB for a body read whole.
         let page = "password=hunter22 ".repeat(400_000);
-        let (url, server) = serve("500 Internal Server Error", page);
+        let (url, server) = serve_once("500 Internal Server Error", page);
         let start = Instant::now();
         let e = post(&url, "test-key", &json!({}), Duration::from_secs(30)).unwrap_err();
         let took = start.elapsed();

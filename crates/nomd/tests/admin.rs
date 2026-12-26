@@ -2,9 +2,13 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/fake_api.rs"]
+mod fake_api;
 
 use std::path::Path;
 use std::process::Output;
+
+use fake_api::serve_recorded;
 
 fn run(dir: &Path, args: &[&str]) -> Output {
     common::command(env!("CARGO_BIN_EXE_nomd"))
@@ -855,8 +859,6 @@ fn backup_keeps_what_it_is_told_and_export_writes_a_file() {
 /// with it, the samples go to the endpoint and the ratio comes out.
 #[test]
 fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
-    use std::io::{BufRead, BufReader, Read, Write};
-
     let tmp = repo();
     let d = tmp.path();
     let body = "Uma tarefa com texto em português. ".repeat(60);
@@ -879,8 +881,13 @@ fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
         .unwrap();
     drop(store);
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/count", listener.local_addr().unwrap());
+    // Two characters a token, and seven tokens around the text.
+    let (url, got) = serve_recorded(|request| {
+        let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        let text = request["messages"][0]["content"].as_str().unwrap();
+        let tokens = 7 + (text.chars().count() / 2).max(1);
+        ("200 OK", format!(r#"{{"input_tokens":{tokens}}}"#))
+    });
     let calibrate = |args: &[&str], key: &str| {
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -901,39 +908,11 @@ fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
     assert!(!out.status.success());
     assert!(err(out).contains("ANTHROPIC_API_KEY is not set"));
     // Neither called the endpoint.
-    listener.set_nonblocking(true).unwrap();
-    assert!(listener.accept().is_err(), "sent without --send or a key");
-    listener.set_nonblocking(false).unwrap();
+    assert!(
+        got.lock().unwrap().is_empty(),
+        "sent without --send or a key"
+    );
 
-    // Two characters a token, and seven tokens around the text.
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut line, mut length) = (String::new(), 0);
-            while line != "\r\n" {
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let text = body["messages"][0]["content"].as_str().unwrap();
-            let answer = format!(
-                r#"{{"input_tokens":{}}}"#,
-                7 + (text.chars().count() / 2).max(1)
-            );
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len()
-            )
-            .unwrap();
-        }
-    });
     let out = calibrate(&["--send", "--model", "some-model"], "test-key");
     let shown = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(out.status.success(), "{shown}{}", err(out));

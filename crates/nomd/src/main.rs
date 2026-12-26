@@ -24,6 +24,9 @@ mod commands;
 mod config_file;
 mod eval;
 mod exclude;
+#[cfg(test)]
+#[path = "../tests/common/fake_api.rs"]
+mod fake_api;
 mod harness;
 mod hook;
 mod http_client;

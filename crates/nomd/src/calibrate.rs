@@ -360,7 +360,7 @@ fn count_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judge::jev::tests::serve;
+    use crate::fake_api::serve_once;
 
     fn text(target_type: &str, title_only: bool, piece: Option<Piece>, text: &str) -> InjectedText {
         InjectedText {
@@ -428,20 +428,19 @@ mod tests {
 
     #[test]
     fn the_request_is_the_api_s_and_an_error_hides_the_key() {
-        let (url, server) = serve("200 OK", r#"{"input_tokens":14}"#.into());
+        let (url, server) = serve_once("200 OK", r#"{"input_tokens":14}"#);
         let n = count_tokens(&url, "test-key", "some-model", "olá", Duration::ZERO).unwrap();
         assert_eq!(n, 14);
         let req = server.join().unwrap();
-        let (head, body) = req.split_once("\r\n\r\n").unwrap();
-        let head = head.to_ascii_lowercase();
+        let head = req.head.to_ascii_lowercase();
         assert!(head.contains("authorization: bearer test-key"), "{head}");
         assert!(head.contains("anthropic-version: 2026-10-21"), "{head}");
         assert_eq!(
-            serde_json::from_str::<Value>(body).unwrap(),
+            serde_json::from_str::<Value>(&req.body).unwrap(),
             json!({"model": "some-model", "messages": [{"role": "user", "content": "olá"}]})
         );
 
-        let (url, server) = serve("400 Bad Request", r#"{"error":"no test-key"}"#.into());
+        let (url, server) = serve_once("400 Bad Request", r#"{"error":"no test-key"}"#);
         let e = count_tokens(&url, "test-key", "m", "x", Duration::ZERO).unwrap_err();
         server.join().unwrap();
         let e = format!("{e:#}");

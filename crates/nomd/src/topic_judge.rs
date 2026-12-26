@@ -228,8 +228,8 @@ fn claude_parse(stdout: &str) -> Result<Verdict, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_api::serve_once;
     use crate::judge::claude_cli::{DEFAULT_MODEL, tests::fake_claude};
-    use crate::judge::jev::tests::serve;
 
     /// #596: unset, `NOMD_JUDGE` is Jev with the key and the Claude Code
     /// CLI without it; a value given is that judge whatever the key.
@@ -286,7 +286,7 @@ mod tests {
             },
             "usage": {"input_tokens": 300, "output_tokens": 3},
         });
-        let (url, server) = serve("200 OK", answer.to_string());
+        let (url, server) = serve_once("200 OK", answer.to_string());
         let verdict = jev_at(url)
             .judge(&pool(), "pesquisa", "Pesquisa nos itens")
             .unwrap();
@@ -300,13 +300,14 @@ mod tests {
         );
 
         let req = server.join().unwrap();
-        assert!(req.starts_with("POST /v1/systemone"), "{req}");
+        let head = req.head;
+        assert!(head.starts_with("POST /v1/systemone"), "{head}");
         assert!(
-            req.contains("authorization: Bearer test-key")
-                || req.contains("Authorization: Bearer test-key"),
-            "{req}"
+            head.contains("authorization: Bearer test-key")
+                || head.contains("Authorization: Bearer test-key"),
+            "{head}"
         );
-        let body: Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["model"], "jev-latest");
         assert_eq!(body["state"]["proposed_topic"]["name"], "pesquisa");
         let q = &body["questions"];
@@ -352,12 +353,12 @@ mod tests {
 
     #[test]
     fn errors_become_notes() {
-        let (url, server) = serve("401 Unauthorized", r#"{"detail":"bad key"}"#.into());
+        let (url, server) = serve_once("401 Unauthorized", r#"{"detail":"bad key"}"#);
         let e = jev_at(url).judge(&pool(), "x", "y").unwrap_err();
         assert!(e.contains("TYPESAFE_API_KEY"), "{e}");
         server.join().unwrap();
 
-        let (url, server) = serve("422 Unprocessable Entity", r#"{"detail":[]}"#.into());
+        let (url, server) = serve_once("422 Unprocessable Entity", r#"{"detail":[]}"#);
         let e = jev_at(url).judge(&pool(), "x", "y").unwrap_err();
         assert!(e.starts_with("Jev answered 422"), "{e}");
         server.join().unwrap();
@@ -372,7 +373,7 @@ mod tests {
     #[test]
     fn an_error_does_not_hold_the_judges_key() {
         const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
-        let (url, server) = serve("503 Service Unavailable", format!("no quota for {KEY}"));
+        let (url, server) = serve_once("503 Service Unavailable", format!("no quota for {KEY}"));
         let e = jev_with(KEY, url).judge(&pool(), "x", "y").unwrap_err();
         server.join().unwrap();
         assert_eq!(
@@ -385,14 +386,13 @@ mod tests {
     /// short key judges.
     #[test]
     fn a_short_key_judges() {
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "200 OK",
             r#"{"answers": {"same_as": {"choice": "(none)", "probabilities": {"(none)": 0.9}},
-                "close_0": {"noul": 0.1}, "close_1": {"noul": 0.8}}}"#
-                .into(),
+                "close_0": {"noul": 0.1}, "close_1": {"noul": 0.8}}}"#,
         );
         let verdict = jev_with("abc", url).judge(&pool(), "x", "y").unwrap();
-        assert!(server.join().unwrap().contains("Bearer abc\r\n"));
+        assert!(server.join().unwrap().head.contains("Bearer abc\r\n"));
         assert_eq!(verdict.same_as, None);
         assert_eq!(verdict.close, ["hooks"]);
     }

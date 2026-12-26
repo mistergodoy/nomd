@@ -1,9 +1,12 @@
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/fake_api.rs"]
+mod fake_api;
 
 use std::path::Path;
 use std::process::Output;
-use std::sync::{Arc, Mutex};
+
+use fake_api::{listen, serve_always, serve_once};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
     common::command(env!("CARGO_BIN_EXE_nomd"))
@@ -939,38 +942,6 @@ fn a_change_with_nothing_to_change_is_refused() {
     );
 }
 
-/// Serves one HTTP response with `body` on a local port.
-fn serve_once(body: String) -> String {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = v.trim().parse().unwrap();
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let mut req = vec![0; length];
-        reader.read_exact(&mut req).unwrap();
-        let mut stream = stream;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-    });
-    url
-}
-
 #[test]
 fn add_brings_the_second_opinion_on_the_kind() {
     // #231.
@@ -999,10 +970,10 @@ fn add_brings_the_second_opinion_on_the_kind() {
     };
 
     // A note that describes a defect: created as asked, with the advice.
-    let url = serve_once(
+    let (url, _) = serve_once(
+        "200 OK",
         r#"{"answers": {"kind": {"type": "choice", "choice": "bug",
-            "probabilities": {"bug": 0.9, "note": 0.1}}}}"#
-            .into(),
+            "probabilities": {"bug": 0.9, "note": 0.1}}}}"#,
     );
     let out = add(&url, &["add", "Upload fails on 503", "--kind", "note"]);
     assert!(
@@ -1012,18 +983,17 @@ fn add_brings_the_second_opinion_on_the_kind() {
     assert!(ok(d, &db, &["show", "1"]).contains("kind: note"));
 
     // A task that also sets a decision.
-    let url = serve_once(
+    let (url, _) = serve_once(
+        "200 OK",
         r#"{"answers": {"kind": {"choice": "task", "probabilities": {"task": 0.8}},
-            "also_decision": {"noul": 0.9}}}"#
-            .into(),
+            "also_decision": {"noul": 0.9}}}"#,
     );
     let out = add(&url, &["add", "List only open items in the TODO"]);
     assert!(out.contains("as also holding a decision (0.90)"), "{out}");
 
     // Jev out of reach (it hangs up on every call): the item is there all
     // the same.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", gone.local_addr().unwrap());
+    let (gone, url) = listen();
     std::thread::spawn(move || gone.incoming().for_each(drop));
     let out = add(&url, &["add", "Write the docs"]);
     assert!(
@@ -1040,8 +1010,9 @@ fn a_local_endpoint_is_called_without_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     ok(dir.path(), &db, &["init"]);
-    let url = serve_once(
-        r#"{"answers": {"kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"#.into(),
+    let (url, _) = serve_once(
+        "200 OK",
+        r#"{"answers": {"kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"#,
     );
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}", proxy.local_addr().unwrap());
@@ -1144,50 +1115,6 @@ fn status_reads_an_empty_option_as_not_given() {
     assert!(ok(d, &db, &["show", "1"]).contains("Done: fixed"));
 }
 
-/// A Jev that answers every request with `body`.
-fn serve_always(body: String) -> String {
-    serve_recorded(body).0
-}
-
-/// [`serve_always`], with the body of every request it got, kept before
-/// the answer goes.
-fn serve_recorded(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    let got = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&got);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut req = vec![0; length];
-            reader.read_exact(&mut req).unwrap();
-            kept.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&req).into_owned());
-            let mut stream = stream;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    (url, got)
-}
-
 /// #515: `update` of a decision and `rule add` name what the new text
 /// contradicts, with the CLI's calls; a judge that fails stops neither.
 #[test]
@@ -1217,9 +1144,8 @@ fn an_edited_decision_and_a_rule_name_what_they_contradict() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let url = serve_always(
-        r#"{"answers": {"conflict_1": {"noul": 0.95}, "conflict_2": {"noul": 0.1}}}"#.into(),
-    );
+    let (url, _) =
+        serve_always(r#"{"answers": {"conflict_1": {"noul": 0.95}, "conflict_2": {"noul": 0.1}}}"#);
     let text = "Uploads never retry 503 errors";
     let edit = ["update", "2", "--body", text];
     let similar = run(&url, &["similar", "2", "--body", text]);
@@ -1253,7 +1179,7 @@ fn an_edited_decision_and_a_rule_name_what_they_contradict() {
         "{out}"
     );
     // No answer to read: written, and said not to be checked.
-    let broken = serve_always("{}".into());
+    let (broken, _) = serve_always("{}");
     for (args, what) in [
         (
             &["update", "2", "--title", "Uploads hide 503 errors"][..],
@@ -1288,10 +1214,9 @@ fn add_refuses_what_is_already_recorded() {
             "The upload fails with 503 from the server: retry it three times.",
         ],
     );
-    let url = serve_always(
+    let (url, _) = serve_always(
         r##"{"answers": {"same": {"type": "choice", "choice": "#1",
-            "probabilities": {"#1": 0.93, "none": 0.07}}}}"##
-            .into(),
+            "probabilities": {"#1": 0.93, "none": 0.07}}}}"##,
     );
     let run = |args: &[&str]| {
         common::command(env!("CARGO_BIN_EXE_nomd"))
@@ -1381,7 +1306,7 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
             nomd_core::objective_version(objective)
         )
     );
-    let url = serve_always(r#"{"answers": {"objective": {"noul": 0.88}}}"#.into());
+    let (url, _) = serve_always(r#"{"answers": {"objective": {"noul": 0.88}}}"#);
     let run = |args: &[&str]| {
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -1451,7 +1376,7 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     ok(d, &db, &["init"]);
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     // An answer without the objective's reading: the check did not run.
-    let url = serve_always(r#"{"answers": {}}"#.into());
+    let (url, _) = serve_always(r#"{"answers": {}}"#);
     let run = |args: &[&str]| {
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -1854,7 +1779,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     assert!(ok(d, &db, &["show", "1"]).contains("Then dropped."));
     // With Jev: what it reads decides, as for a new decision.
     let judged = |body: &str, args: &[&str]| {
-        let url = serve_always(body.into());
+        let (url, _) = serve_always(body);
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
@@ -1907,7 +1832,7 @@ fn import_md_checks_each_decision_against_the_objective() {
     )
     .unwrap();
     let import = |db: &Path, body: &str| {
-        let url = serve_always(body.into());
+        let (url, _) = serve_always(body);
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("NOMD_RELEVANCE", "off")
@@ -2070,10 +1995,9 @@ fn add_checks_the_item_before_asking_the_judge() {
             "Push the release tag to GitHub with the deploy token.",
         ],
     );
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r#"{"answers": {"same": {"type": "choice", "choice": "none",
-            "probabilities": {"none": 0.99}}}}"#
-            .into(),
+            "probabilities": {"none": 0.99}}}}"#,
     );
     let run = |args: &[&str]| {
         common::command(env!("CARGO_BIN_EXE_nomd"))
@@ -2153,11 +2077,10 @@ fn add_names_what_to_link_and_the_topic_missing() {
             "net",
         ],
     ); // #1
-    let url = serve_always(
+    let (url, _) = serve_always(
         r#"{"answers": {"related_1": {"type": "noul", "noul": 0.97},
             "kind": {"choice": "bug", "probabilities": {"bug": 0.9}},
-            "topic": {"choice": "net", "probabilities": {"net": 0.88}}}}"#
-            .into(),
+            "topic": {"choice": "net", "probabilities": {"net": 0.88}}}}"#,
     );
     let out = common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -3139,10 +3062,10 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let url = serve_once(
+    let (url, _) = serve_once(
+        "200 OK",
         r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
-            "probabilities": {"P0": 0.01, "P1": 0.05, "P2": 0.2, "P3": 0.72, "P4": 0.02}}}}"#
-            .into(),
+            "probabilities": {"P0": 0.01, "P1": 0.05, "P2": 0.2, "P3": 0.72, "P4": 0.02}}}}"#,
     );
     let r = said(with_jev(
         &url,
@@ -3170,10 +3093,7 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
     );
 
     // A port nothing listens on: Jev fails, the return is written.
-    let gone = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/v1/systemone", l.local_addr().unwrap())
-    };
+    let gone = listen().1;
     let r = said(with_jev(
         &gone,
         &["status", "2", "open", "--reason", "no errors"],
@@ -3205,8 +3125,7 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
             "x",
         ],
     );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let (listener, url) = listen();
     let out = with_jev(
         &url,
         &[
@@ -3230,7 +3149,10 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
 
     // A bare choice, with no probability (the review of 919dece): Jev's
     // failure, the priority kept, never P4 with a made-up 0.00.
-    let url = serve_once(r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#.into());
+    let (url, _) = serve_once(
+        "200 OK",
+        r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#,
+    );
     let r = said(with_jev(
         &url,
         &["status", "2", "open", "--reason", "no recovery"],

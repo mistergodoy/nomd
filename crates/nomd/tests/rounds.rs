@@ -5,11 +5,13 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/fake_api.rs"]
+mod fake_api;
 
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
-use std::sync::{Arc, Mutex};
+
+use fake_api::{serve_always, serve_recorded};
 
 fn command(dir: &Path, db: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Command {
     let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
@@ -54,54 +56,6 @@ fn failed(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 
-/// A Jev that answers every request with `body`, keeping each request.
-fn judge(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
-    judge_then(body, || {})
-}
-
-/// [`judge`], with `meanwhile` run on each request before it answers: what
-/// another process does while Jev reads.
-fn judge_then(
-    body: &'static str,
-    meanwhile: impl Fn() + Send + 'static,
-) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    let got = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&got);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut req = vec![0; length];
-            reader.read_exact(&mut req).unwrap();
-            kept.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&req).into_owned());
-            meanwhile();
-            let mut stream = stream;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    (url, got)
-}
-
 /// A whole round from the command line, with a judge turned on: nothing
 /// before `promote` asks it (the dry run included), and nothing of the
 /// round shows where the items are read until it is promoted. The judge
@@ -124,7 +78,7 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
         ],
     );
     ok(d, &db, &["add", "Review the parser"]);
-    let (url, asked) = judge(
+    let (url, asked) = serve_always(
         r##"{"answers": {"same": {"type": "choice", "choice": "#1",
             "probabilities": {"#1": 0.93, "none": 0.07}}}}"##,
     );
@@ -345,7 +299,7 @@ fn a_decision_promoted_from_a_round_is_checked_against_the_objective() {
         ok(d, &db, &["round", "verdict", c, "confirmed"]);
     }
     // Jev does not answer the objective: the decisions wait, the bug goes.
-    let (url, _) = judge(r#"{"answers": {}}"#);
+    let (url, _) = serve_always(r#"{"answers": {}}"#);
     let jev = |url: &str| -> Vec<(String, String)> {
         vec![
             ("NOMD_KIND_JUDGE".into(), "jev".into()),
@@ -366,7 +320,7 @@ fn a_decision_promoted_from_a_round_is_checked_against_the_objective() {
     );
     assert!(out.contains("C2 -> #2 bug"), "{out}");
     // Jev reads a divergence: promoted with the question to the owner.
-    let (url, _) = judge(
+    let (url, _) = serve_always(
         r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}},
             "objective": {"noul": 0.9}}}"#,
     );
@@ -433,11 +387,12 @@ fn a_decision_jev_could_not_read_is_not_promoted_when_the_objective_is_cleared_m
     );
     ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
     let cleared = db.clone();
-    let (url, asked) = judge_then(r#"{"answers": {}}"#, move || {
+    let (url, asked) = serve_recorded(move |_| {
         nomd_core::Store::open(&cleared, nomd_core::Actor::default())
             .unwrap()
             .set_objective("")
             .unwrap();
+        ("200 OK", r#"{"answers": {}}"#.into())
     });
     let env = [
         ("NOMD_KIND_JUDGE", "jev"),
@@ -486,15 +441,14 @@ fn items_recorded_at_every_reading_stop_the_creation() {
     );
     ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
     let other = db.clone();
-    let (url, asked) = judge_then(
-        r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#,
-        move || {
-            nomd_core::Store::open(&other, nomd_core::Actor::default())
-                .unwrap()
-                .create_item(nomd_core::NewItem::new(nomd_core::Kind::Bug, title))
-                .unwrap();
-        },
-    );
+    let (url, asked) = serve_recorded(move |_| {
+        nomd_core::Store::open(&other, nomd_core::Actor::default())
+            .unwrap()
+            .create_item(nomd_core::NewItem::new(nomd_core::Kind::Bug, title))
+            .unwrap();
+        let none = r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#;
+        ("200 OK", none.into())
+    });
     let env = [
         ("NOMD_KIND_JUDGE", "jev"),
         ("NOMD_KIND_JUDGE_URL", url.as_str()),
@@ -559,8 +513,9 @@ fn a_search_that_fails_leaves_out_only_its_candidate() {
              DROP TABLE rules_fts;",
         )
         .unwrap();
-    let (url, asked) =
-        judge(r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#);
+    let (url, asked) = serve_always(
+        r#"{"answers": {"same": {"choice": "none", "probabilities": {"none": 0.99}}}}"#,
+    );
     let env = [
         ("NOMD_KIND_JUDGE", "jev"),
         ("NOMD_KIND_JUDGE_URL", url.as_str()),

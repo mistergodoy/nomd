@@ -3,11 +3,14 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/fake_api.rs"]
+mod fake_api;
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use common::{NO_GIT_CONFIG, without_callers_git_env};
+use fake_api::{Got, serve_recorded};
 use nomd_core::{Actor, Kind, NewItem, Store, process, session_holder};
 use serde_json::{Value, json};
 
@@ -3900,51 +3903,10 @@ fn a_start_takes_the_compactions_other_sessions_left() {
     assert!(!s.contains(BRIEF), "in its window, what is new only: {s}");
 }
 
-/// A Jev on a local port that answers every request with 503, as a
-/// TypeSafe that is down does.
-fn jev_down() -> String {
-    jev_down_recording().0
-}
-
-/// [`jev_down`], with the body of every request it got, kept before the
-/// answer goes.
-fn jev_down_recording() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let kept = std::sync::Arc::clone(&got);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut req = vec![0; length];
-            let _ = reader.read_exact(&mut req);
-            kept.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&req).into_owned());
-            let body = "down for maintenance";
-            let _ = write!(
-                stream,
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    (url, got)
+/// A Jev that answers every request with 503, as a TypeSafe that is down
+/// does.
+fn jev_down() -> (String, Got) {
+    serve_recorded(|_| ("503 Service Unavailable", "down for maintenance".into()))
 }
 
 /// #291: the relevance judge fails (here Jev answers 503). The mechanical
@@ -3969,7 +3931,7 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
     );
     ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
     let cwd = d.to_str().unwrap();
-    let url = jev_down();
+    let (url, _) = jev_down();
     let run = |event: &str, input: Value| -> (String, String) {
         let mut cmd = nomd_cmd();
         // The fake Jev is local: no proxy in the way (#393), and the
@@ -4231,7 +4193,7 @@ fn a_key_in_the_message_never_reaches_the_relevance_judge() {
     ok(d, &db, &["init"]);
     ok(d, &db, &["add", "Parser de configuração", "--kind", "note"]);
     let fake = fake_relevance_claude(d);
-    let (url, got) = jev_down_recording();
+    let (url, got) = jev_down();
     let read = d.join("prompt.txt");
     let message = "parser de configuração: postgres://app:Hunter22db@db/app e \
                    ghp_1234567890abcdefghijABCDEFGHIJ123456";
@@ -4798,7 +4760,7 @@ fn the_topic_judge_is_jev_by_default_and_claude_without_the_key() {
     let cwd = d.to_str().unwrap();
     ok(d, &db, &["init"]);
     let fake = fake_claude_answering(d, r#"{"same_as": null, "close": []}"#);
-    let (url, got) = jev_down_recording();
+    let (url, got) = jev_down();
     let read = d.join("prompt.txt");
     // Only the fakes: no judge, model or key from the user's environment,
     // no proxy in the way (#393), and the user's own ~/.claude settings

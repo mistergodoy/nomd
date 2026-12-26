@@ -2,13 +2,15 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/fake_api.rs"]
+mod fake_api;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::{Arc, Mutex};
 
+use fake_api::{serve, serve_always, serve_once};
 use nomd_core::context::GUIDE;
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
@@ -1898,72 +1900,6 @@ fn secrets_are_refused_without_echoing_them() {
     c.close();
 }
 
-/// A Jev that answers every request with `body`, keeping the body of each
-/// request it got before the answer goes.
-fn serve_recorded(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    let got = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&got);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let stream = stream.unwrap();
-            kept.lock().unwrap().push(read_request(&stream));
-            answer_request(stream, body);
-        }
-    });
-    (url, got)
-}
-
-/// The body of the HTTP request that came on `stream`.
-fn read_request(stream: &std::net::TcpStream) -> String {
-    use std::io::Read;
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut length = 0;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = v.trim().parse().unwrap();
-        }
-        if line == "\r\n" {
-            break;
-        }
-    }
-    let mut req = vec![0; length];
-    reader.read_exact(&mut req).unwrap();
-    String::from_utf8_lossy(&req).into_owned()
-}
-
-/// Answers the request on `stream` with the JSON `body`.
-fn answer_request(stream: std::net::TcpStream, body: &str) {
-    answer_as(&stream, "200 OK", body);
-}
-
-/// Answers the request on `stream` with `status` and `body`, whole (#748):
-/// written in pieces, since one write of megabytes may find no room in the
-/// system's buffers under load, and closed only once the client has read
-/// it and gone, since a reset drops what it has not read. Either left it
-/// with a piece of the answer (ureq's "Peer disconnected"). A client gone
-/// before, killed by its test, is no failure.
-fn answer_as(mut stream: &std::net::TcpStream, status: &str, body: &str) {
-    use std::io::Read;
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    for piece in std::iter::once(head.as_bytes()).chain(body.as_bytes().chunks(16 * 1024)) {
-        if let Err(e) = stream.write_all(piece) {
-            eprintln!("the fake Jev could not write its answer: {e}");
-            return;
-        }
-    }
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let _ = stream.read_to_end(&mut Vec::new());
-}
-
 /// How long a test waits for what always comes when nomd is right: only a
 /// failure takes it whole. Long, since the machine may be busy: at 10 s,
 /// a loaded one failed two tests whose judge was still to be asked (#804).
@@ -1982,19 +1918,15 @@ fn serve_held(
     std::sync::mpsc::Receiver<String>,
     std::sync::mpsc::Sender<()>,
 ) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
     let (arrived, arrivals) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
-            let stream = stream.unwrap();
-            let _ = arrived.send(read_request(&stream));
-            if n == 0 {
-                let _ = released.recv_timeout(LOADED);
-            }
-            answer_request(stream, body);
+    let mut first = true;
+    let url = serve(move |request| {
+        let _ = arrived.send(request.body.clone());
+        if std::mem::take(&mut first) {
+            let _ = released.recv_timeout(LOADED);
         }
+        ("200 OK", body.to_owned())
     });
     (url, arrivals, release)
 }
@@ -2029,7 +1961,7 @@ fn create_item_checks_the_item_before_asking_the_judge() {
         n.body = Some("Push the release tag to GitHub with the deploy token.".into());
         s.create_item(n).unwrap();
     }
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r#"{"answers": {"same": {"type": "choice", "choice": "none",
             "probabilities": {"none": 0.99}}}}"#,
     );
@@ -2114,7 +2046,7 @@ fn create_item_points_out_what_a_decision_contradicts() {
         )
         .unwrap();
     }
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r##"{"answers": {"same": {"type": "choice", "choice": "none",
             "probabilities": {"#1": 0.1, "none": 0.9}},
             "related_1": {"noul": 0.99},
@@ -2220,7 +2152,7 @@ fn an_edited_decision_a_note_and_a_rule_are_asked_what_they_contradict() {
         s.create_rule("project", "Uploads that get 503 errors are retried", true)
             .unwrap();
     }
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r##"{"answers": {"same": {"type": "choice", "choice": "none", "probabilities": {"none": 1.0}},
             "related_1": {"noul": 0.1}, "related_2": {"noul": 0.1}, "related_3": {"noul": 0.1},
             "conflict_1": {"noul": 0.97}, "conflict_2": {"noul": 0.2},
@@ -2357,7 +2289,7 @@ fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     drop(Store::open(&db, Actor::default()).unwrap());
-    let (url, got) = serve_recorded(r#"{"answers": {"objective": {"noul": 0.91}}}"#);
+    let (url, got) = serve_always(r#"{"answers": {"objective": {"noul": 0.91}}}"#);
     let mut c = Client::spawn_with(
         &db,
         None,
@@ -2459,7 +2391,7 @@ fn a_decision_unchecked_against_the_objective_is_not_created() {
         .set_objective("Never lose an upload.")
         .unwrap();
     // An answer without the objective's reading.
-    let (url, _) = serve_recorded(r#"{"answers": {}}"#);
+    let (url, _) = serve_always(r#"{"answers": {}}"#);
     let mut c = Client::spawn_with(
         &db,
         None,
@@ -4962,7 +4894,7 @@ fn jev_picks_the_priority_of_work_returned_over_mcp() {
         c
     };
 
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
             "probabilities": {"P0": 0.01, "P1": 0.05, "P2": 0.2, "P3": 0.72, "P4": 0.02}}}}"#,
     );
@@ -5118,7 +5050,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     };
 
     // The key in the body goes masked.
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
             "probabilities": {"P3": 0.7}}}}"#,
     );
@@ -5143,14 +5075,10 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     b.close();
 
     // An error that echoes a key: kept, and why, masked.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        let stream = listener.accept().unwrap().0;
-        read_request(&stream);
-        let body = format!("{{\"detail\": \"bad input:\n{KEY}\"}}");
-        answer_as(&stream, "500 Internal Server Error", &body);
-    });
+    let (url, _) = serve_once(
+        "500 Internal Server Error",
+        format!("{{\"detail\": \"bad input:\n{KEY}\"}}"),
+    );
     let mut b = jev(&url);
     b.ok("start", json!({"id": 2, "review": true}));
     let r = b.ok(
@@ -5177,8 +5105,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     b.close();
 
     // A bare choice: kept, no probability made up.
-    let (url, _) =
-        serve_recorded(r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#);
+    let (url, _) = serve_always(r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#);
     let mut b = jev(&url);
     b.ok("start", json!({"id": 3, "review": true}));
     let r = b.ok(
@@ -5306,7 +5233,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
     };
 
     // The password in JSON goes masked.
-    let (url, got) = serve_recorded(
+    let (url, got) = serve_always(
         r#"{"answers": {"priority": {"type": "choice", "choice": "P2",
             "probabilities": {"P2": 0.6}}}}"#,
     );
@@ -5327,30 +5254,14 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
     b.close();
 
     // An error that echoes the request's headers, the key with them.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let stream = listener.accept().unwrap().0;
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let (mut auth, mut length) = (String::new(), 0);
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let lower = line.to_ascii_lowercase();
-            if let Some(v) = lower.strip_prefix("content-length:") {
-                length = v.trim().parse().unwrap();
-            }
-            if lower.starts_with("authorization:") {
-                auth = line.trim().to_owned();
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        reader.read_exact(&mut vec![0; length]).unwrap();
+    let url = serve(|request| {
+        let auth = request
+            .head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+            .unwrap();
         let body = format!("{{\"error\": \"upstream failed\", \"echo\": \"{auth}\"}}");
-        answer_as(&stream, "500 Internal Server Error", &body);
+        ("500 Internal Server Error", body)
     });
     let mut b = jev(&url);
     b.ok("start", json!({"id": 2, "review": true}));
@@ -5374,14 +5285,10 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
     b.close();
 
     // An error page of many assignments: in time, masked, cut.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        let stream = listener.accept().unwrap().0;
-        read_request(&stream);
-        let body = "password=hunter22 ".repeat(400_000);
-        answer_as(&stream, "500 Internal Server Error", &body);
-    });
+    let (url, _) = serve_once(
+        "500 Internal Server Error",
+        "password=hunter22 ".repeat(400_000),
+    );
     let mut b = jev(&url);
     b.ok("start", json!({"id": 3, "review": true}));
     let start = std::time::Instant::now();
@@ -6420,7 +6327,7 @@ fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
     n.body = Some("The upload fails with 503 from the server: retry it three times.".into());
     s.create_item(n).unwrap();
     drop(s);
-    let (url, _) = serve_recorded(
+    let (url, _) = serve_always(
         r##"{"answers": {"same": {"type": "choice", "choice": "#1",
             "probabilities": {"#1": 0.93, "none": 0.07}},
             "kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"##,
@@ -6482,7 +6389,7 @@ fn create_item_says_when_the_judge_failed() {
     ))
     .unwrap();
     drop(s);
-    let (url, got) = serve_recorded(r#"{"answers": {}}"#);
+    let (url, got) = serve_always(r#"{"answers": {}}"#);
     let mut c = Client::spawn_with(
         &db,
         None,
@@ -6541,7 +6448,7 @@ fn the_related_decisions_say_when_the_judge_failed() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
         a_task_with_a_related_decision(&db);
-        let (url, _) = serve_recorded(r#"{"answers": {}}"#);
+        let (url, _) = serve_always(r#"{"answers": {}}"#);
         let mut c = Client::spawn_with(
             &db,
             None,

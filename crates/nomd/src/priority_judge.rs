@@ -229,7 +229,7 @@ fn parse(reply: &Value, key: &str) -> Result<(u8, f64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judge::jev::tests::serve;
+    use crate::fake_api::serve_once;
     use nomd_core::{Kind, Status};
 
     fn item() -> Item {
@@ -535,27 +535,27 @@ mod tests {
             model: jev::DEFAULT_MODEL.into(),
             url,
         };
-        let (url, server) = serve("500 Internal Server Error", format!("bad key {KEY}"));
+        let (url, server) = serve_once("500 Internal Server Error", format!("bad key {KEY}"));
         let e = judge(url).pick(&item(), "x").unwrap_err();
         server.join().unwrap();
         assert_eq!(
             e,
             "Jev answered 500: bad key [secret: the TypeSafe API key]"
         );
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "200 OK",
             format!(r#"{{"answers": {{"priority": {{"choice": "{KEY}"}}}}}}"#),
         );
         let e = judge(url).pick(&item(), "x").unwrap_err();
-        let req = server.join().unwrap();
-        assert!(req.contains(KEY), "the key was sent: {req}");
+        let head = server.join().unwrap().head;
+        assert!(head.contains(KEY), "the key was sent: {head}");
         assert_eq!(
             e,
             "Jev chose an unknown priority \"[secret: the TypeSafe API key]\""
         );
         // A password that starts with the key goes whole (the review of
         // 396484c: the key masked first left the rest of it).
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "200 OK",
             json!({"answers": {"priority": {"choice": format!("password={KEY}hunter22")}}})
                 .to_string(),
@@ -570,7 +570,7 @@ mod tests {
         // A short key of an endpoint of one's own is sent (the review of
         // 2a26637: it was refused), and masked in what echoes it, in why
         // the priority stayed too.
-        let (url, server) = serve("500 Internal Server Error", "bad key abc1 (abc1)".into());
+        let (url, server) = serve_once("500 Internal Server Error", "bad key abc1 (abc1)");
         let short = jev::Client {
             key: "abc1".into(),
             model: jev::DEFAULT_MODEL.into(),
@@ -579,15 +579,15 @@ mod tests {
         let ReturnPriority::Kept(Some(why)) = decide(Ok(&short), item(), "x") else {
             panic!("kept")
         };
-        assert!(server.join().unwrap().contains("Bearer abc1\r\n"));
+        assert!(server.join().unwrap().head.contains("Bearer abc1\r\n"));
         assert_eq!(
             why,
             "Jev did not pick it (Jev answered 500: bad key [secret: the TypeSafe API key] \
              ([secret: the TypeSafe API key]))"
         );
-        let (url, server) = serve(
+        let (url, server) = serve_once(
             "200 OK",
-            r#"{"answers": {"priority": {"choice": "P3", "probabilities": {"P3": 0.7}}}}"#.into(),
+            r#"{"answers": {"priority": {"choice": "P3", "probabilities": {"P3": 0.7}}}}"#,
         );
         let short = jev::Client {
             key: "abc1".into(),

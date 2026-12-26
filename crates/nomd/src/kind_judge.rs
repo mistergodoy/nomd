@@ -697,6 +697,7 @@ fn claude_parse(stdout: &str, ask: &Ask<'_>, model: &str) -> Result<Opinion, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_api::{serve, serve_once};
 
     struct Fake(Result<Opinion, String>);
 
@@ -1258,47 +1259,19 @@ mod tests {
     /// A Jev that answers every request: the kind with `kind`, and "yes" to
     /// the decision question only on a text holding `DECISION`.
     fn fake_jev(kind: &'static str) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = v.trim().parse().unwrap();
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut req = vec![0; length];
-                reader.read_exact(&mut req).unwrap();
-                let req: Value = serde_json::from_slice(&req).unwrap();
-                let yes = if req["state"].to_string().contains("DECISION") {
-                    0.95
-                } else {
-                    0.05
-                };
-                let mut answers =
-                    json!({"also_decision": {"noul": yes}, "also_bug": {"noul": 0.02}});
-                if req["questions"].get("kind").is_some() {
-                    answers["kind"] = json!({"choice": kind, "probabilities": {kind: 0.9}});
-                }
-                let body = json!({ "answers": answers }).to_string();
-                let mut stream = stream;
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+        serve(move |request| {
+            let request: Value = serde_json::from_str(&request.body).unwrap();
+            let yes = if request["state"].to_string().contains("DECISION") {
+                0.95
+            } else {
+                0.05
+            };
+            let mut answers = json!({"also_decision": {"noul": yes}, "also_bug": {"noul": 0.02}});
+            if request["questions"].get("kind").is_some() {
+                answers["kind"] = json!({"choice": kind, "probabilities": {kind: 0.9}});
             }
-        });
-        url
+            ("200 OK", json!({ "answers": answers }).to_string())
+        })
     }
 
     #[test]
@@ -1339,7 +1312,7 @@ mod tests {
     fn an_unknown_kind_does_not_hold_the_judges_key() {
         let k = "[secret: the TypeSafe API key]";
         for key in ["k9", "abc1", "tsk-riverstone-meadowlark-quartz-91"] {
-            let (url, server) = crate::judge::jev::tests::serve(
+            let (url, server) = serve_once(
                 "200 OK",
                 json!({"answers": {"kind": {"choice": key}}}).to_string(),
             );
@@ -1360,6 +1333,7 @@ mod tests {
                 server
                     .join()
                     .unwrap()
+                    .head
                     .contains(&format!("Bearer {key}\r\n"))
             );
             assert_eq!(e, format!("Jev chose an unknown kind \"{k}\""), "{key}");
