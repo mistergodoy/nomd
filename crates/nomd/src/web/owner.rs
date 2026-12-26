@@ -178,23 +178,25 @@ pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
     ))
 }
 
-/// Of `items`, those the owner told to wait (#664), by id, each with the
-/// link to where it is released: it goes under the item in the lists of
-/// what waits on something outside.
+/// A link to the card of item `id` on `/owner`.
+pub(super) fn owner_link(id: i64, label: &str) -> String {
+    format!("<a href=\"/owner#i{id}\">{label}</a>")
+}
+
+/// The link to where item `i` is released, if the owner told it to wait
+/// (#664).
+pub(super) fn release_link(i: &Item) -> Option<String> {
+    i.waits_for_owner_release()
+        .then(|| owner_link(i.id, t("Release it on Waiting on you →")))
+}
+
+/// Of `items`, those the owner told to wait (#664), by id, each with its
+/// [`release_link`]: it goes under the item in the lists of what waits on
+/// something outside.
 pub(super) fn release_links(items: &[&Item]) -> BTreeMap<i64, String> {
     items
         .iter()
-        .filter(|i| i.waits_for_owner_release())
-        .map(|i| {
-            (
-                i.id,
-                format!(
-                    "<a href=\"/owner#i{}\">{}</a>",
-                    i.id,
-                    t("Release it on Waiting on you →")
-                ),
-            )
-        })
+        .filter_map(|i| Some((i.id, release_link(i)?)))
         .collect()
 }
 

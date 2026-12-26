@@ -28,10 +28,12 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use nomd_core::{Error, Kind, LinkKind, RefKind, Status, Store, render, secrets};
+use nomd_core::{
+    Error, Item, ItemDetail, Kind, LinkInfo, LinkKind, RefKind, Status, Store, render, secrets,
+};
 
 use super::Res;
-use super::form::{Refused, done, item_form, refusal};
+use super::form::{Refused, done, hidden, item_form, refusal};
 use super::history::event_table;
 use super::i18n::{t, tf};
 use super::item_edit::{edit_form, edit_patch};
@@ -39,17 +41,48 @@ use super::item_status::{status_change, status_forms};
 use super::items::item_table;
 use super::layout::layout;
 use super::markdown::markdown;
+use super::owner::{owner_link, release_link};
 use super::pieces::{
     due_text, empty, esc, item_links, kind_badge, link_verb, note, reference, section_head,
     status_badge, tag_link,
 };
 use super::query::{Params, encode};
 
+/// The page of item `id`, its pieces in the order they are read.
 pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>) -> Res {
     let d = store.show(id)?;
     let i = &d.item;
+    let c = [
+        said(i, q, refused),
+        badges(&d),
+        facts(store, i),
+        change_section(store, &d, refused)?,
+        match &i.body {
+            Some(b) => format!("<div class=\"md\">{}</div>", markdown(b)),
+            None => empty(t("No body.")),
+        },
+        resolution(i),
+        loose_images(&d),
+        references(&d.refs),
+        links(&d),
+        children(store, &d.children)?,
+        section_head(t("History"), d.events.len()),
+        event_table(&d.events, i.id, &d.returns),
+        "</section>".to_owned(),
+    ]
+    .concat();
+    Ok(layout(
+        store,
+        &format!("#{} {}", i.id, i.title),
+        "item",
+        "",
+        &c,
+    ))
+}
+
+/// What the form just sent did (#667), or why it was refused.
+fn said(i: &Item, q: &Params, refused: Option<&Refused>) -> String {
     let mut c = String::new();
-    // What the form just sent did (#667), or why it was refused.
     if let Some(r) = refused {
         c.push_str(&refusal(t("Not changed:"), &r.why));
     }
@@ -79,10 +112,14 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
             &[&item_links(&cited)],
         )));
     }
-    c.push_str("<div class=\"meta\">");
-    let _ = write!(
-        c,
-        "{} {} <span class=\"badge\">P{}</span>",
+    c
+}
+
+/// Its kind, status and priority, what it is marked as, and its topics.
+fn badges(d: &ItemDetail) -> String {
+    let i = &d.item;
+    let mut c = format!(
+        "<div class=\"meta\">{} {} <span class=\"badge\">P{}</span>",
         kind_badge(i.kind),
         status_badge(i.status),
         i.priority
@@ -96,48 +133,28 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
     for tag in &d.tags {
         let _ = write!(c, " {}", tag_link(tag));
     }
-    c.push_str("</div><dl class=\"facts\">");
-    if let Some(r) = &i.blocked_reason {
-        if i.status == Status::AwaitingOwner {
-            let mut asked = esc(r);
-            for (n, ch) in i.choices.iter().enumerate() {
-                let _ = write!(asked, "<br>{}", esc(&nomd_core::choice_line(n, ch)));
-            }
-            let _ = write!(
-                asked,
-                "<br><a href=\"/owner#i{}\">{}</a>",
-                i.id,
-                t("Answer it →")
-            );
-            let _ = write!(c, "<dt>{}</dt><dd>{asked}</dd>", t("Asks the owner"));
-        } else {
-            let mut waits = esc(r);
-            // Released where the owner's answers are (#664).
-            if i.waits_for_owner_release() {
-                let _ = write!(
-                    waits,
-                    "<br><a href=\"/owner#i{}\">{}</a>",
-                    i.id,
-                    t("Release it on Waiting on you →")
-                );
-            }
-            let _ = write!(c, "<dt>{}</dt><dd>{waits}</dd>", t("Waiting on"));
-        }
+    c.push_str("</div>");
+    c
+}
+
+/// What holds it, what came back from its review, its parent, who has it,
+/// and its dates.
+fn facts(store: &Store, i: &Item) -> String {
+    let time = |at: &str| esc(&render::time(at));
+    let mut c = "<dl class=\"facts\">".to_owned();
+    if let Some(reason) = &i.blocked_reason {
+        c.push_str(&waits_on(i, reason));
     }
     if let Some(n) = &i.review_note {
-        let _ = write!(
-            c,
-            "<dt>{}</dt><dd>{}</dd>",
-            if i.status == Status::Discarded {
-                t("Why discarded")
-            } else {
-                t("Returned from review")
-            },
-            esc(n)
-        );
+        let label = if i.status == Status::Discarded {
+            t("Why discarded")
+        } else {
+            t("Returned from review")
+        };
+        c.push_str(&fact(label, &esc(n)));
     }
     if let Some(due) = due_text(i) {
-        let _ = write!(c, "<dt>{}</dt><dd>{due}</dd>", t("Due"));
+        c.push_str(&fact(t("Due"), &due));
     }
     if let Some(p) = i.parent_id {
         // As a link reads (#543), or the number alone if it cannot be read.
@@ -145,99 +162,95 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
             .get_item(p)
             .map(|p| linked_item(p.id, p.kind, &p.title))
             .unwrap_or_else(|_| format!("#{p}"));
-        let _ = write!(
-            c,
-            "<dt>{}</dt><dd><a href=\"/item/{p}\">{}</a></dd>",
-            t("Parent"),
-            esc(&shown)
-        );
+        let link = format!("<a href=\"/item/{p}\">{}</a>", esc(&shown));
+        c.push_str(&fact(t("Parent"), &link));
     }
-    if let Some(cl) = &i.claimed_by {
-        let since = i
-            .claimed_at
-            .as_deref()
-            .map(render::time)
-            .unwrap_or_default();
-        let _ = write!(
-            c,
-            "<dt>{}</dt><dd>{} {}</dd>",
-            t("Claimed by"),
-            esc(cl),
-            esc(&since)
-        );
+    if let Some(holder) = &i.claimed_by {
+        let since = i.claimed_at.as_deref().map(time).unwrap_or_default();
+        c.push_str(&fact(t("Claimed by"), &format!("{} {since}", esc(holder))));
     }
     if let Some(b) = &i.origin_branch {
-        let _ = write!(c, "<dt>{}</dt><dd>{}</dd>", t("Created on"), esc(b));
+        c.push_str(&fact(t("Created on"), &esc(b)));
     }
-    let _ = write!(
-        c,
-        "<dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd>",
-        t("Created"),
-        esc(&render::time(&i.created_at)),
-        t("Updated"),
-        esc(&render::time(&i.updated_at))
-    );
-    if let Some(cl) = &i.closed_at {
-        let _ = write!(
-            c,
-            "<dt>{}</dt><dd>{}</dd>",
-            t("Closed"),
-            esc(&render::time(cl))
-        );
+    c.push_str(&fact(t("Created"), &time(&i.created_at)));
+    c.push_str(&fact(t("Updated"), &time(&i.updated_at)));
+    if let Some(at) = &i.closed_at {
+        c.push_str(&fact(t("Closed"), &time(at)));
     }
     c.push_str("</dl>");
+    c
+}
 
-    // What the owner changes on the page (#667).
-    let review = store.review_kinds()?.contains(&i.kind);
-    let (buttons, forms) = status_forms(i, review);
-    let _ = write!(
-        c,
+/// One of the [`facts`]: its name, and what it is (HTML).
+fn fact(label: &str, html: &str) -> String {
+    format!("<dt>{label}</dt><dd>{html}</dd>")
+}
+
+/// The `reason` item `i` waits, as a fact: what it asks the owner, with the
+/// alternatives and the link to answer it, or what it is blocked on.
+fn waits_on(i: &Item, reason: &str) -> String {
+    let mut c = esc(reason);
+    if i.status == Status::AwaitingOwner {
+        for (n, ch) in i.choices.iter().enumerate() {
+            let _ = write!(c, "<br>{}", esc(&nomd_core::choice_line(n, ch)));
+        }
+        let _ = write!(c, "<br>{}", owner_link(i.id, t("Answer it →")));
+        return fact(t("Asks the owner"), &c);
+    }
+    // Released where the owner's answers are (#664).
+    if let Some(release) = release_link(i) {
+        let _ = write!(c, "<br>{release}");
+    }
+    fact(t("Waiting on"), &c)
+}
+
+/// What the owner changes on the page (#667): its status and its claim, and
+/// its fields, in a form shown open when it is the one just refused.
+fn change_section(store: &Store, d: &ItemDetail, refused: Option<&Refused>) -> Res {
+    let review = store.review_kinds()?.contains(&d.item.kind);
+    let (buttons, forms) = status_forms(&d.item, review);
+    let open = if refused.is_some_and(|r| r.form.get("do") == Some("edit")) {
+        " open"
+    } else {
+        ""
+    };
+    Ok(format!(
         "<section class=\"actions\" id=\"change\"><div class=\"buttons\">{buttons}</div>{forms}\
-         <details class=\"act\"{}><summary>{}</summary>{}</details>\
-         <p class=\"note\">{}</p></section>",
-        if refused.is_some_and(|r| r.form.get("do") == Some("edit")) {
-            " open"
-        } else {
-            ""
-        },
+         <details class=\"act\"{open}><summary>{}</summary>{}</details>{}</section>",
         t("Edit"),
-        edit_form(store, &d, refused)?,
-        t(
+        edit_form(store, d, refused)?,
+        note(t(
             "Written as you, with no session, as the CLI writes: each change goes in the \
              history below."
-        )
-    );
+        ))
+    ))
+}
 
-    match &i.body {
-        Some(b) => {
-            let _ = write!(c, "<div class=\"md\">{}</div>", markdown(b));
-        }
-        None => {
-            c.push_str(&empty(t("No body.")));
-        }
-    }
-    // What was done (#225), from the resolution given when it closed. A
-    // discarded item that carries one was done (or submitted) and then
-    // discarded, not reopened (#405); one that left the review without
-    // being approved never ended (#619).
-    if let Some(r) = &i.resolution {
-        let title = match i.status {
-            Status::Done => t("How it ended"),
-            Status::Review => t("Submitted for review"),
-            Status::Discarded => t("What was done (before it was discarded)"),
-            _ if i.unapproved => t("Submitted for review (not approved)"),
-            _ => t("How it ended (before it was reopened)"),
-        };
-        let _ = write!(
-            c,
-            "<section><h2>{title}</h2><div class=\"md\">{}</div></section>",
-            markdown(r)
-        );
-    }
+/// What was done (#225), from the resolution given when it closed. A
+/// discarded item that carries one was done (or submitted) and then
+/// discarded, not reopened (#405); one that left the review without
+/// being approved never ended (#619).
+fn resolution(i: &Item) -> String {
+    let Some(r) = &i.resolution else {
+        return String::new();
+    };
+    let title = match i.status {
+        Status::Done => t("How it ended"),
+        Status::Review => t("Submitted for review"),
+        Status::Discarded => t("What was done (before it was discarded)"),
+        _ if i.unapproved => t("Submitted for review (not approved)"),
+        _ => t("How it ended (before it was reopened)"),
+    };
+    format!(
+        "<section><h2>{title}</h2><div class=\"md\">{}</div></section>",
+        markdown(r)
+    )
+}
 
-    // Images the body does not show inline, below it; one whose name has a
-    // secret only among the references, masked (#498).
-    let body = i.body.as_deref().unwrap_or("");
+/// The images its body does not show inline; one whose name has a secret
+/// only among the [`references`], masked (#498).
+fn loose_images(d: &ItemDetail) -> String {
+    let body = d.item.body.as_deref().unwrap_or("");
     let loose: Vec<&String> = d
         .refs
         .iter()
@@ -248,64 +261,57 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
         })
         .map(|(_, v)| v)
         .collect();
-    if !loose.is_empty() {
-        let _ = write!(c, "<section><h2>{}</h2>", t("Images"));
-        for name in loose {
-            let _ = write!(
-                c,
-                "<figure><a href=\"/files/{0}\"><img src=\"/files/{0}\" alt=\"{0}\"></a>\
-                 <figcaption><code>{0}</code></figcaption></figure>",
-                esc(name)
-            );
-        }
-        c.push_str("</section>");
+    if loose.is_empty() {
+        return String::new();
     }
-
-    if !d.refs.is_empty() {
-        let _ = write!(c, "<section><h2>{}</h2><ul>", t("References"));
-        for (kind, value) in &d.refs {
-            let _ = write!(c, "<li>{}</li>", reference(*kind, value));
-        }
-        c.push_str("</ul></section>");
+    let mut c = format!("<section><h2>{}</h2>", t("Images"));
+    for name in loose {
+        let _ = write!(
+            c,
+            "<figure><a href=\"/files/{0}\"><img src=\"/files/{0}\" alt=\"{0}\"></a>\
+             <figcaption><code>{0}</code></figcaption></figure>",
+            esc(name)
+        );
     }
+    c.push_str("</section>");
+    c
+}
 
-    let _ = write!(c, "<section><h2 id=\"links\">{}</h2>", t("Links"));
+fn references(refs: &[(RefKind, String)]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let mut c = format!("<section><h2>{}</h2><ul>", t("References"));
+    for (kind, value) in refs {
+        let _ = write!(c, "<li>{}</li>", reference(*kind, value));
+    }
+    c.push_str("</ul></section>");
+    c
+}
+
+/// Its links, and the form that adds one: there with no link too.
+fn links(d: &ItemDetail) -> String {
+    let id = d.item.id;
+    let mut c = format!("<section><h2 id=\"links\">{}</h2>", t("Links"));
     if !d.links.is_empty() {
         c.push_str("<ul>");
         for l in &d.links {
-            let verb = link_verb(l.kind, l.outgoing);
-            let (src, dst) = if l.outgoing {
-                (i.id, l.other_id)
-            } else {
-                (l.other_id, i.id)
-            };
-            let _ = write!(
-                c,
-                "<li>{verb} <a href=\"/item/{other}\">{shown}</a> {badge} {form}\
-                 <input type=\"hidden\" name=\"src\" value=\"{src}\">\
-                 <input type=\"hidden\" name=\"kind\" value=\"{kind}\">\
-                 <input type=\"hidden\" name=\"dst\" value=\"{dst}\">\
-                 <button type=\"submit\" class=\"quiet\" title=\"{remove}\" \
-                 aria-label=\"{remove}\">×</button></form></li>",
-                other = l.other_id,
-                shown = esc(&linked_item(l.other_id, l.other_kind, &l.other_title)),
-                badge = status_badge(l.other_status),
-                form = item_form(i.id, "unlink", "inline"),
-                kind = l.kind.as_str(),
-                remove = t("Remove this link")
-            );
+            c.push_str(&link_row(id, l));
         }
         c.push_str("</ul>");
     }
     let _ = write!(
         c,
-        "<details class=\"act\"><summary>{}</summary>{}<label>#{} <select name=\"rel\">",
+        "<details class=\"act\"><summary>{}</summary>{}<label>#{id} <select name=\"rel\">",
         t("Add a link"),
-        item_form(i.id, "link", "act"),
-        i.id
+        item_form(id, "link", "act")
     );
-    for (value, label) in RELATIONS {
-        let _ = write!(c, "<option value=\"{value}\">{}</option>", t(label));
+    for (rel, kind, outgoing) in RELATIONS {
+        let _ = write!(
+            c,
+            "<option value=\"{rel}\">{}</option>",
+            link_verb(*kind, *outgoing)
+        );
     }
     let _ = write!(
         c,
@@ -314,138 +320,30 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
         t("item #"),
         t("Add")
     );
-
-    if !d.children.is_empty() {
-        let tags = store.tags_by_item()?;
-        let _ = write!(c, "<section><h2>{}</h2>", t("Children"));
-        c.push_str(&item_table(
-            &d.children.iter().collect::<Vec<_>>(),
-            &tags,
-            false,
-        ));
-        c.push_str("</section>");
-    }
-
-    c.push_str(&section_head(t("History"), d.events.len()));
-    c.push_str(&event_table(&d.events, i.id, &d.returns));
-    c.push_str("</section>");
-
-    Ok(layout(
-        store,
-        &format!("#{} {}", i.id, i.title),
-        "item",
-        "",
-        &c,
-    ))
+    c
 }
 
-/// The link the add form of an item's page makes (#667), by the words of
-/// its links (`this blocks #N`, `this is blocked by #N`): the value it
-/// sends and its label. [`item_change`] reads the value.
-const RELATIONS: &[(&str, &str)] = &[
-    ("related", "related to"),
-    ("blocks", "blocks"),
-    ("blocked_by", "blocked by"),
-    ("supersedes", "supersedes"),
-    ("superseded_by", "superseded by"),
-    ("duplicates", "duplicates"),
-    ("duplicated_by", "duplicated by"),
-];
-
-/// Writes what a form of item `id`'s page sent (#667) through `w`, the
-/// store opened for it, and says what it did as the query of the page it
-/// goes back to (`done=…`). Each is what the CLI's command does, through
-/// the same call of the store: `update` ([`edit_patch`]), `status`
-/// ([`status_change`]), `link`, `unlink` and `release`. Run inside
-/// [`Store::atomically`]: what it reads to check the form against is what
-/// it writes over, and a refusal anywhere writes nothing.
-pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
-    let number = |key: &str| {
-        form.get(key)
-            .map(|v| v.trim_start_matches('#'))
-            .and_then(|v| v.parse::<i64>().ok())
-            .ok_or_else(|| Error::Invalid(format!("the form gives no item number in {key}")))
+/// A link of item `id`, with the button that removes it.
+fn link_row(id: i64, l: &LinkInfo) -> String {
+    let (src, dst) = if l.outgoing {
+        (id, l.other_id)
+    } else {
+        (l.other_id, id)
     };
-    match form.get("do").unwrap_or_default() {
-        "edit" => {
-            let d = w.show(id)?;
-            let mut patch = edit_patch(&d, form)?;
-            // The files as the CLI records them (#722), from the root of the
-            // worktree the page was started in.
-            let root = w.actor().worktree.clone().map(PathBuf::from);
-            if let Some(root) = root.or_else(|| std::env::current_dir().ok()) {
-                w.place_files(id, &mut patch, &root, None)?;
-            }
-            let text = patch.title.is_some() || patch.body.is_some();
-            if patch.is_empty() || !w.update_item(id, patch)? {
-                return Ok("done=same".to_owned());
-            }
-            if !text {
-                return Ok("done=edit".to_owned());
-            }
-            // What the new text cites with no link (#239).
-            let cited = w.unlinked_citations(id, &w.get_item(id)?.text(), &d.item.text())?;
-            Ok(if cited.is_empty() {
-                "done=edit".to_owned()
-            } else {
-                let ids: Vec<String> = cited.iter().map(|i| i.id.to_string()).collect();
-                format!("done=edit&cites={}", encode(&ids.join(",")))
-            })
-        }
-        "status" => status_change(w, id, form).map(|()| "done=status".to_owned()),
-        "link" => {
-            let other = number("other")?;
-            let (src, kind, dst) = match form.get("rel").unwrap_or_default() {
-                "related" => (id, LinkKind::Related, other),
-                "blocks" => (id, LinkKind::Blocks, other),
-                "blocked_by" => (other, LinkKind::Blocks, id),
-                "supersedes" => (id, LinkKind::Supersedes, other),
-                "superseded_by" => (other, LinkKind::Supersedes, id),
-                "duplicates" => (id, LinkKind::Duplicates, other),
-                "duplicated_by" => (other, LinkKind::Duplicates, id),
-                rel => return Err(Error::Invalid(format!("no link {rel:?}"))),
-            };
-            w.link(src, kind, dst)?;
-            Ok("done=link#links".to_owned())
-        }
-        "unlink" => {
-            let (src, dst) = (number("src")?, number("dst")?);
-            let kind: LinkKind = form.get("kind").unwrap_or_default().parse()?;
-            if src != id && dst != id {
-                return Err(Error::Invalid(format!(
-                    "the link {src} {kind} {dst} is not #{id}'s"
-                )));
-            }
-            w.unlink(src, kind, dst)?;
-            Ok("done=unlink#links".to_owned())
-        }
-        // The claim the page showed, that holder's exactly: refused if
-        // another holds it now, a subagent of the same session included.
-        "release" => {
-            let Some(holder) = form.get("holder") else {
-                return Err(Error::Invalid(
-                    "the form does not say whose claim it saw: reload the page and send it \
-                     again"
-                        .into(),
-                ));
-            };
-            match w.get_item(id)?.claimed_by {
-                Some(now) if now == holder => {}
-                Some(now) => {
-                    return Err(Error::Invalid(format!(
-                        "#{id} is claimed by {now} now, not {holder} as this page showed it: \
-                         it is shown as it is now"
-                    )));
-                }
-                None => return Err(Error::Invalid(format!("#{id} is not claimed now"))),
-            }
-            w.release(id, Some(holder))?;
-            Ok("done=release".to_owned())
-        }
-        what => Err(Error::Invalid(format!(
-            "the form asks for {what:?}, which this page does not do"
-        ))),
-    }
+    let remove = t("Remove this link");
+    format!(
+        "<li>{} <a href=\"/item/{}\">{}</a> {} {}{}{}{}\
+         <button type=\"submit\" class=\"quiet\" title=\"{remove}\" aria-label=\"{remove}\">\
+         ×</button></form></li>",
+        link_verb(l.kind, l.outgoing),
+        l.other_id,
+        esc(&linked_item(l.other_id, l.other_kind, &l.other_title)),
+        status_badge(l.other_status),
+        item_form(id, "unlink", "inline"),
+        hidden("src", src),
+        hidden("kind", l.kind.as_str()),
+        hidden("dst", dst)
+    )
 }
 
 /// A linked item as its link reads (#543): `#508 Note: title`, the kind
@@ -459,6 +357,132 @@ fn linked_item(id: i64, kind: Kind, title: &str) -> String {
         Kind::Note => t("Note"),
     };
     format!("#{id} {kind}: {title}")
+}
+
+/// The links the form of an item's page adds (#667): the value it sends, and
+/// the kind of the link, from this item (`true`: this blocks #N) or to it
+/// (this is blocked by #N). Its label is how the page reads such a link
+/// ([`link_verb`]).
+const RELATIONS: &[(&str, LinkKind, bool)] = &[
+    ("related", LinkKind::Related, true),
+    ("blocks", LinkKind::Blocks, true),
+    ("blocked_by", LinkKind::Blocks, false),
+    ("supersedes", LinkKind::Supersedes, true),
+    ("superseded_by", LinkKind::Supersedes, false),
+    ("duplicates", LinkKind::Duplicates, true),
+    ("duplicated_by", LinkKind::Duplicates, false),
+];
+
+fn children(store: &Store, children: &[Item]) -> Res {
+    if children.is_empty() {
+        return Ok(String::new());
+    }
+    let tags = store.tags_by_item()?;
+    let children: Vec<&Item> = children.iter().collect();
+    Ok(format!(
+        "<section><h2>{}</h2>{}</section>",
+        t("Children"),
+        item_table(&children, &tags, false)
+    ))
+}
+
+/// Writes what a form of item `id`'s page sent (#667) through `w`, the
+/// store opened for it, and says what it did as the query of the page it
+/// goes back to (`done=…`). Each is what the CLI's command does, through
+/// the same call of the store: `update` ([`edit`]), `status`
+/// ([`status_change`]), `link`, `unlink` and `release`. Run inside
+/// [`Store::atomically`]: what it reads to check the form against is what
+/// it writes over, and a refusal anywhere writes nothing.
+pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
+    match form.get("do").unwrap_or_default() {
+        "edit" => edit(w, id, form),
+        "status" => status_change(w, id, form).map(|()| "done=status".to_owned()),
+        "link" => add_link(w, id, form),
+        "unlink" => remove_link(w, id, form),
+        "release" => release(w, id, form),
+        what => Err(Error::Invalid(format!(
+            "the form asks for {what:?}, which this page does not do"
+        ))),
+    }
+}
+
+/// The fields the owner changed ([`edit_patch`]).
+fn edit(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
+    let d = w.show(id)?;
+    let mut patch = edit_patch(&d, form)?;
+    // The files as the CLI records them (#722), from the root of the
+    // worktree the page was started in.
+    let root = w.actor().worktree.clone().map(PathBuf::from);
+    if let Some(root) = root.or_else(|| std::env::current_dir().ok()) {
+        w.place_files(id, &mut patch, &root, None)?;
+    }
+    let text = patch.title.is_some() || patch.body.is_some();
+    if patch.is_empty() || !w.update_item(id, patch)? {
+        return Ok("done=same".to_owned());
+    }
+    // What the new text cites with no link (#239).
+    let cited = if text {
+        w.unlinked_citations(id, &w.get_item(id)?.text(), &d.item.text())?
+    } else {
+        Vec::new()
+    };
+    if cited.is_empty() {
+        return Ok("done=edit".to_owned());
+    }
+    let ids: Vec<String> = cited.iter().map(|i| i.id.to_string()).collect();
+    Ok(format!("done=edit&cites={}", encode(&ids.join(","))))
+}
+
+fn add_link(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
+    let other = item_number(form, "other")?;
+    let rel = form.get("rel").unwrap_or_default();
+    let Some((_, kind, outgoing)) = RELATIONS.iter().find(|(value, ..)| *value == rel) else {
+        return Err(Error::Invalid(format!("no link {rel:?}")));
+    };
+    let (src, dst) = if *outgoing { (id, other) } else { (other, id) };
+    w.link(src, *kind, dst)?;
+    Ok("done=link#links".to_owned())
+}
+
+fn remove_link(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
+    let (src, dst) = (item_number(form, "src")?, item_number(form, "dst")?);
+    let kind: LinkKind = form.get("kind").unwrap_or_default().parse()?;
+    if src != id && dst != id {
+        return Err(Error::Invalid(format!(
+            "the link {src} {kind} {dst} is not #{id}'s"
+        )));
+    }
+    w.unlink(src, kind, dst)?;
+    Ok("done=unlink#links".to_owned())
+}
+
+/// The claim the page showed, that holder's exactly: refused if another
+/// holds it now, a subagent of the same session included.
+fn release(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
+    let Some(holder) = form.get("holder") else {
+        return Err(Error::Invalid(
+            "the form does not say whose claim it saw: reload the page and send it again".into(),
+        ));
+    };
+    match w.get_item(id)?.claimed_by {
+        Some(now) if now == holder => {}
+        Some(now) => {
+            return Err(Error::Invalid(format!(
+                "#{id} is claimed by {now} now, not {holder} as this page showed it: \
+                 it is shown as it is now"
+            )));
+        }
+        None => return Err(Error::Invalid(format!("#{id} is not claimed now"))),
+    }
+    w.release(id, Some(holder))?;
+    Ok("done=release".to_owned())
+}
+
+/// The number of an item the form gives in `key`, with its `#` or not.
+fn item_number(form: &Params, key: &str) -> nomd_core::Result<i64> {
+    form.get(key)
+        .and_then(|v| v.trim_start_matches('#').parse().ok())
+        .ok_or_else(|| Error::Invalid(format!("the form gives no item number in {key}")))
 }
 
 #[cfg(test)]
