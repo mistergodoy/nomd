@@ -3,6 +3,36 @@ use super::*;
 use crate::model::{NewItem, Status};
 use crate::{AskOwner, Store};
 
+/// What a test compares of an item: its title, its body, whether it is done,
+/// and its parent.
+type Item<'a> = (&'a str, Option<&'a str>, bool, Option<usize>);
+
+fn item(e: &Entry) -> Item<'_> {
+    match e {
+        Entry::Item {
+            title,
+            body,
+            done,
+            parent,
+            ..
+        } => (title.as_str(), body.as_deref(), *done, *parent),
+        _ => panic!("{e:?}"),
+    }
+}
+
+/// The file `source`, of content `md`, read as `class`, gives `items` and
+/// nothing else.
+#[track_caller]
+fn assert_items<const N: usize>(class: FileClass, source: &str, md: &str, items: [Item<'_>; N]) {
+    let e = parse(class, source, md);
+    let got: Vec<_> = e.iter().map(item).collect();
+    assert_eq!(got, items);
+}
+
+fn rule(text: &str) -> Entry {
+    Entry::Rule { text: text.into() }
+}
+
 #[test]
 fn classify_by_name() {
     assert_eq!(classify("CLAUDE.md"), FileClass::Rules);
@@ -109,28 +139,17 @@ fn a_brief_file_becomes_the_brief_unless_too_long() {
 #[test]
 fn todo_list_with_nesting_and_done_section() {
     let md = "# TODO\n\n- [ ] Parser\n  - [x] Lexer\n  - [ ] AST\n- plain bullet\n\n## Done\n\n- Setup CI\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let items: Vec<(&str, bool, Option<usize>)> = e
-        .iter()
-        .map(|e| match e {
-            Entry::Item {
-                title,
-                done,
-                parent,
-                ..
-            } => (title.as_str(), *done, *parent),
-            _ => panic!("{e:?}"),
-        })
-        .collect();
-    assert_eq!(
-        items,
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
         [
-            ("Parser", false, None),
-            ("Lexer", true, Some(0)),
-            ("AST", false, Some(0)),
-            ("plain bullet", false, None),
-            ("Setup CI", true, None),
-        ]
+            ("Parser", None, false, None),
+            ("Lexer", None, true, Some(0)),
+            ("AST", None, false, Some(0)),
+            ("plain bullet", None, false, None),
+            ("Setup CI", None, true, None),
+        ],
     );
 }
 
@@ -160,32 +179,23 @@ const ADRS: &str = "# ADR-001: Use SQLite\n\n## Context\n\nOne file.\n\n## Decis
 /// one ADR has keeps its own.
 #[test]
 fn a_repeated_section_heading_is_titled_with_the_heading_above_it() {
-    let e = parse(FileClass::Sections(Kind::Decision), "decisions", ADRS);
-    let titles: Vec<(&str, &str)> = e
-        .iter()
-        .map(|e| match e {
-            Entry::Item {
-                title,
-                body: Some(b),
-                ..
-            } => (title.as_str(), b.as_str()),
-            _ => panic!("{e:?}"),
-        })
-        .collect();
-    assert_eq!(
-        titles,
+    let section = |title, text| (title, Some(text), false, None);
+    assert_items(
+        FileClass::Sections(Kind::Decision),
+        "decisions",
+        ADRS,
         [
-            ("ADR-001: Use SQLite > Context", "One file."),
-            ("ADR-001: Use SQLite > Decision", "SQLite with WAL."),
-            ("ADR-001: Use SQLite > Consequences", "No server."),
-            ("ADR-002: Use FTS5 > Context", "Search speed matters."),
-            ("ADR-002: Use FTS5 > Decision", "FTS5."),
-            (
+            section("ADR-001: Use SQLite > Context", "One file."),
+            section("ADR-001: Use SQLite > Decision", "SQLite with WAL."),
+            section("ADR-001: Use SQLite > Consequences", "No server."),
+            section("ADR-002: Use FTS5 > Context", "Search speed matters."),
+            section("ADR-002: Use FTS5 > Decision", "FTS5."),
+            section(
                 "ADR-002: Use FTS5 > Consequences",
-                "Triggers keep it in sync."
+                "Triggers keep it in sync.",
             ),
-            ("Alternatives", "Tantivy."),
-        ]
+            section("Alternatives", "Tantivy."),
+        ],
     );
 }
 
@@ -685,20 +695,12 @@ fn only_an_item_of_the_same_file_is_already_there() {
 #[test]
 fn rules_per_bullet_and_paragraph() {
     let md = "# Regras\n\nResponda em português.\nSempre.\n\n- Rode os testes\n- Sem unwrap\n";
-    let e = parse(FileClass::Rules, "CLAUDE", md);
-    let texts: Vec<&str> = e
-        .iter()
-        .map(|e| match e {
-            Entry::Rule { text } => text.as_str(),
-            _ => panic!(),
-        })
-        .collect();
     assert_eq!(
-        texts,
+        parse(FileClass::Rules, "CLAUDE", md),
         [
-            "Responda em português. Sempre.",
-            "Rode os testes",
-            "Sem unwrap"
+            rule("Responda em português. Sempre."),
+            rule("Rode os testes"),
+            rule("Sem unwrap")
         ]
     );
 }
@@ -710,37 +712,16 @@ fn a_wrapped_bullet_is_one_rule() {
     let md = "# Regras\n\n- Sempre rode os testes antes do commit,\n  inclusive os de \
                   integração.\n- Sem unwrap\nTexto solto.\n\n1. Numerado que\n   continua.\n  \
                   - Aninhado\n    que continua\n";
-    let e = parse(FileClass::Rules, "CLAUDE", md);
-    let texts: Vec<&str> = e
-        .iter()
-        .map(|e| match e {
-            Entry::Rule { text } => text.as_str(),
-            _ => panic!("{e:?}"),
-        })
-        .collect();
     assert_eq!(
-        texts,
+        parse(FileClass::Rules, "CLAUDE", md),
         [
-            "Sempre rode os testes antes do commit, inclusive os de integração.",
-            "Sem unwrap",
-            "Texto solto.",
-            "Numerado que continua.",
-            "Aninhado que continua",
+            rule("Sempre rode os testes antes do commit, inclusive os de integração."),
+            rule("Sem unwrap"),
+            rule("Texto solto."),
+            rule("Numerado que continua."),
+            rule("Aninhado que continua"),
         ]
     );
-}
-
-fn item(e: &Entry) -> (&str, Option<&str>, bool, Option<usize>) {
-    match e {
-        Entry::Item {
-            title,
-            body,
-            done,
-            parent,
-            ..
-        } => (title.as_str(), body.as_deref(), *done, *parent),
-        _ => panic!("{e:?}"),
-    }
 }
 
 /// #277: a task wrapped onto the next lines keeps its whole title, and
@@ -752,28 +733,28 @@ fn a_wrapped_task_keeps_its_title_and_what_is_under_it() {
                   The grammar is in docs/grammar.md.\n  Keep it LL(1).\n\n  ```sh\n  \
                   cargo test parser\n\n  cargo test lexer\n  ```\n  - [ ] Error\n    \
                   messages\n\n    With the line and column.\n\n  Parent again.\n- [x] Next\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
         [
             (
                 "Implement the parser for the new syntax of rules",
                 Some(
                     "The grammar is in docs/grammar.md.\nKeep it LL(1).\n\n```sh\n\
-                         cargo test parser\n\ncargo test lexer\n```\n\nParent again."
+                         cargo test parser\n\ncargo test lexer\n```\n\nParent again.",
                 ),
                 false,
-                None
+                None,
             ),
             (
                 "Error messages",
                 Some("With the line and column."),
                 false,
-                Some(0)
+                Some(0),
             ),
             ("Next", None, true, None),
-        ]
+        ],
     );
 
     // Too long for a title: the whole text opens the body.
@@ -793,19 +774,19 @@ fn a_wrapped_task_keeps_its_title_and_what_is_under_it() {
 fn the_lines_of_a_checkbox_are_not_the_section_s() {
     let md = "## Banco\n\nUsa WAL.\n\n- [ ] medir o checkpoint\n  com 1000 páginas\n\n  \
                   Anotar o tempo.\n\nDepois do item.\n";
-    let e = parse(FileClass::Sections(Kind::Note), "MEMORY", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::Sections(Kind::Note),
+        "MEMORY",
+        md,
         [
             (
                 "medir o checkpoint com 1000 páginas",
                 Some("Anotar o tempo."),
                 false,
-                None
+                None,
             ),
             ("Banco", Some("Usa WAL.\n\nDepois do item."), false, None),
-        ]
+        ],
     );
 }
 
@@ -815,38 +796,41 @@ fn the_lines_of_a_checkbox_are_not_the_section_s() {
 #[test]
 fn an_example_in_a_code_fence_is_neither_an_item_nor_a_heading() {
     let md = "## Example\n\n~~~md\n- [ ] not a task\n# not a heading\n~~~\n";
-    let e = parse(FileClass::Sections(Kind::Note), "notes", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::Sections(Kind::Note),
+        "notes",
+        md,
         [(
             "Example",
             Some("~~~md\n- [ ] not a task\n# not a heading\n~~~"),
             false,
-            None
-        )]
+            None,
+        )],
     );
 
     let md = "````md\n```\n- [ ] inside four\n````\n- [ ] after\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(got, [("after", None, false, None)]);
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
+        [("after", None, false, None)],
+    );
 
     // A `#` line in code cuts no section, with backticks too.
     let md = "## Setup\n\n```sh\n# install\ncargo build\n```\n\n## Run\n\ncargo run\n";
-    let e = parse(FileClass::Sections(Kind::Note), "notes", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::Sections(Kind::Note),
+        "notes",
+        md,
         [
             (
                 "Setup",
                 Some("```sh\n# install\ncargo build\n```"),
                 false,
-                None
+                None,
             ),
             ("Run", Some("cargo run"), false, None),
-        ]
+        ],
     );
 
     let md = "# Handoff\n\nFiz o parser.\n\n~~~\n## Próximos passos\n~~~\n\n\
@@ -860,7 +844,6 @@ fn an_example_in_a_code_fence_is_neither_an_item_nor_a_heading() {
     );
 
     let md = "# Regras\n\n- Use o formato:\n\n  ~~~\n  - [ ] x\n  ~~~\n- Sem unwrap\n";
-    let rule = |t: &str| Entry::Rule { text: t.into() };
     assert_eq!(
         parse(FileClass::Rules, "CLAUDE", md),
         [
@@ -878,31 +861,31 @@ fn an_example_in_a_code_fence_is_neither_an_item_nor_a_heading() {
 fn a_fence_counts_its_indentation_from_its_list_item() {
     let md = "- [ ] Parent\n  - [ ] Child\n\n    ~~~sh\n    # comment\n    \
                   - [ ] not a task\n    ~~~\n- [ ] Next\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
         [
             ("Parent", None, false, None),
             (
                 "Child",
                 Some("~~~sh\n# comment\n- [ ] not a task\n~~~"),
                 false,
-                Some(0)
+                Some(0),
             ),
             ("Next", None, false, None),
-        ]
+        ],
     );
 
     let md = "Exemplo:\n\n    ```rust\n\n- [ ] real task\n";
-    let e = parse(FileClass::Sections(Kind::Note), "notes", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::Sections(Kind::Note),
+        "notes",
+        md,
         [
             ("real task", None, false, None),
             ("notes", Some("Exemplo:\n\n    ```rust"), false, None),
-        ]
+        ],
     );
 }
 
@@ -912,40 +895,42 @@ fn a_fence_counts_its_indentation_from_its_list_item() {
 #[test]
 fn an_example_in_indented_code_is_no_item() {
     let md = "Formato:\n\n    - [ ] exemplo\n    - outro\n\n- [ ] real\n";
-    let e = parse(FileClass::Sections(Kind::Note), "notes", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::Sections(Kind::Note),
+        "notes",
+        md,
         [
             ("real", None, false, None),
             (
                 "notes",
                 Some("Formato:\n\n    - [ ] exemplo\n    - outro"),
                 false,
-                None
+                None,
             ),
-        ]
+        ],
     );
     // Under a task, its body; four columns past the margin and two past
     // the text of the item, a subtask.
     let md = "- [ ] a\n\n      - [ ] b\n- [ ] c\n\n    - [ ] d\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
         [
             ("a", Some("- [ ] b"), false, None),
             ("c", None, false, None),
             ("d", None, false, Some(1)),
-        ]
+        ],
     );
     let md = "Tarefas:\n    - [ ] a\n    - [ ] b\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(got, [("a", None, false, None), ("b", None, false, None)]);
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
+        [("a", None, false, None), ("b", None, false, None)],
+    );
 
     let md = "- Use o formato:\n\n      - um\n      - dois\n- Sem unwrap\n";
-    let rule = |t: &str| Entry::Rule { text: t.into() };
     assert_eq!(
         parse(FileClass::Rules, "CLAUDE", md),
         [
@@ -964,22 +949,22 @@ fn an_example_in_indented_code_is_no_item() {
 fn a_hash_line_in_indented_code_is_no_heading() {
     let md = "## Setup\n\nTexto.\n\n    # instale as dependências\n    npm i\n\n\
                   Depois.\n    # não é título\n\n## Run\n\ncargo run\n";
-    let e = parse(FileClass::Sections(Kind::Note), "notes", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::Sections(Kind::Note),
+        "notes",
+        md,
         [
             (
                 "Setup",
                 Some(
                     "Texto.\n\n    # instale as dependências\n    npm i\n\n\
-                         Depois.\n    # não é título"
+                         Depois.\n    # não é título",
                 ),
                 false,
-                None
+                None,
             ),
             ("Run", Some("cargo run"), false, None),
-        ]
+        ],
     );
 
     let md = "# Handoff\n\nFiz o parser:\n\n\t# Próximos passos\n\tcargo test\n\n\
@@ -993,7 +978,6 @@ fn a_hash_line_in_indented_code_is_no_heading() {
     );
 
     let md = "# Regras\n\n- Rode antes:\n\n      # formata\n      cargo fmt\n- Sem unwrap\n";
-    let rule = |t: &str| Entry::Rule { text: t.into() };
     assert_eq!(
         parse(FileClass::Rules, "CLAUDE", md),
         [
@@ -1007,18 +991,21 @@ fn a_hash_line_in_indented_code_is_no_heading() {
     // heading (the plain bullet under it is done); four, indented code,
     // the task's body.
     let md = "- [ ] a\n    ## Feito\n- b\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(got, [("a", None, false, None), ("b", None, true, None)]);
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
+        [("a", None, false, None), ("b", None, true, None)],
+    );
     let md = "- [ ] a\n\n      ## Feito\n- b\n";
-    let e = parse(FileClass::List(Kind::Task), "TODO", md);
-    let got: Vec<_> = e.iter().map(item).collect();
-    assert_eq!(
-        got,
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO",
+        md,
         [
             ("a", Some("## Feito"), false, None),
-            ("b", None, false, None)
-        ]
+            ("b", None, false, None),
+        ],
     );
 }
 
@@ -1031,35 +1018,23 @@ fn a_byte_order_mark_hides_neither_the_first_heading_nor_the_first_bullet() {
         "CLAUDE",
         "\u{feff}# Regras\n\n- Rode os testes\n",
     );
-    assert_eq!(
-        e,
-        [Entry::Rule {
-            text: "Rode os testes".into()
-        }]
-    );
+    assert_eq!(e, [rule("Rode os testes")]);
 
-    let e = parse(
+    assert_items(
         FileClass::List(Kind::Task),
         "TODO",
         "\u{feff}- [ ] Migrar o banco\n- [ ] Segunda tarefa\n",
+        [
+            ("Migrar o banco", None, false, None),
+            ("Segunda tarefa", None, false, None),
+        ],
     );
-    let titles: Vec<&str> = e
-        .iter()
-        .map(|e| match e {
-            Entry::Item { title, .. } => title.as_str(),
-            _ => panic!("{e:?}"),
-        })
-        .collect();
-    assert_eq!(titles, ["Migrar o banco", "Segunda tarefa"]);
 
-    let e = parse(
+    assert_items(
         FileClass::Sections(Kind::Note),
         "MEMORY",
         "\u{feff}# Banco\n\nUsa WAL.\n",
-    );
-    assert!(
-        matches!(&e[..], [Entry::Item { title, body: Some(b), .. }] if title == "Banco" && b == "Usa WAL."),
-        "{e:?}"
+        [("Banco", Some("Usa WAL."), false, None)],
     );
 
     let e = parse(FileClass::Brief, "projectbrief", "\u{feff}# Project\n");
