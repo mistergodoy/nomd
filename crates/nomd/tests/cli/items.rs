@@ -294,32 +294,10 @@ fn todo_by_topic_and_the_focus() {
 /// the work in review of a topic.
 #[test]
 fn start_by_topic_and_the_focus() {
-    use nomd_core::topics::{NewTopic, NoJudge};
     let (dir, db) = new_project();
     let d = dir.path();
     let mut s = common::open(&db);
-    for (name, description, aliases) in [
-        (
-            "parser",
-            "Lexer, parser and syntax errors of the input",
-            vec!["grammar".to_owned()],
-        ),
-        (
-            "cli",
-            "Command line flags, exit codes and terminal output",
-            vec![],
-        ),
-    ] {
-        let seen = s.list_topics().unwrap().0;
-        let new = NewTopic {
-            name: name.into(),
-            description: description.into(),
-            aliases,
-            seen_version: Some(seen),
-            ..Default::default()
-        };
-        s.create_topic(new, &NoJudge).unwrap();
-    }
+    common::parser_and_cli(&mut s);
     drop(s);
     ok(d, &db, &["add", "Write the README"]);
     ok(d, &db, &["add", "Add --json", "--tag", "cli"]);
@@ -436,18 +414,7 @@ fn file_adds_and_removes_references() {
 fn tag_refused_keeps_the_tag_removed_before() {
     let (dir, db) = new_project();
     let d = dir.path();
-    ok(
-        d,
-        &db,
-        &[
-            "topic",
-            "add",
-            "net",
-            "Networking: uploads, retries, HTTP errors and timeouts.",
-            "--seen",
-            "1",
-        ],
-    );
+    add_net(d, &db);
     ok(d, &db, &["add", "Retry uploads", "--tag", "net"]);
 
     let out = nomd(d, &db, &["tag", "1", "--remove", "net", "--add", "lexer"]);
@@ -841,18 +808,7 @@ fn update_changes_an_item_as_update_item_does() {
     use nomd_core::{Kind, Store};
     let (dir, db) = new_project();
     let d = dir.path();
-    ok(
-        d,
-        &db,
-        &[
-            "topic",
-            "add",
-            "net",
-            "Networking: uploads, retries, HTTP errors and timeouts.",
-            "--seen",
-            "1",
-        ],
-    );
+    add_net(d, &db);
     ok(
         d,
         &db,

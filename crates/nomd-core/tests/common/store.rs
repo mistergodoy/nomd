@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use nomd_core::context::{DEFAULT_COUNTER, HookLimit, START_BUDGET, START_CHARS};
-use nomd_core::topics::{NewTopic, NoJudge};
+use nomd_core::topics::{NewTopic, NoJudge, TopicPatch};
 use nomd_core::{
     Actor, Compaction, Error, ItemPatch, Kept, Kind, NewItem, RefKind, Result, Status, Store,
 };
@@ -82,6 +82,18 @@ pub fn topic(s: &mut Store, name: &str, description: &str) {
         ..NewTopic::default()
     };
     s.create_topic(new, &NoJudge).unwrap();
+}
+
+/// The topics `parser`, also called `grammar`, and `cli`.
+pub fn parser_and_cli(s: &mut Store) {
+    topic(s, "parser", "Lexer, parser and syntax errors of the input");
+    let also = TopicPatch {
+        add_aliases: vec!["grammar".into()],
+        ..TopicPatch::default()
+    };
+    s.update_topic("parser", also, &NoJudge).unwrap();
+    let cli = "Command line flags, exit codes and terminal output";
+    topic(s, "cli", cli);
 }
 
 /// Puts topic `tag` on item `id`; whether it was not there.

@@ -11,18 +11,7 @@ fn each_harness_brings_the_rules_of_its_own_shell_tools() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &[]);
-    ok(
-        d,
-        &db,
-        &[
-            "rule",
-            "add",
-            "Tag only from main",
-            "--when-cmd",
-            "git tag*",
-        ],
-        &[],
-    );
+    add_tag_rule(d, &db);
     for (n, (harness, tool, brings)) in [
         (None, "Bash", true),
         (None, "PowerShell", true),

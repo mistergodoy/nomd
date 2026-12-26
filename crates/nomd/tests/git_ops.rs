@@ -91,13 +91,8 @@ fn ok_env(dir: &Path, args: &[&str], session: Option<&str>, env: GitEnv<'_>) -> 
 
 /// A repository on `main` with one commit, and nomd initialized in it.
 fn repo() -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    new_repo(d, "main");
-    std::fs::write(d.join("a.txt"), "a").unwrap();
-    git(d, &["add", "-A"]);
-    git(d, &["commit", "-qm", "a"]);
-    ok(d, &["init"]);
+    let tmp = common::repo_of_one_commit();
+    ok(tmp.path(), &["init"]);
     tmp
 }
 

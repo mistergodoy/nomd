@@ -36,6 +36,21 @@ fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// As [`nomd`], with Jev as the judge: the server at `url` answers for it.
+fn nomd_with_jev(dir: &Path, db: &Path, url: &str, args: &[&str]) -> Output {
+    common::command(env!("CARGO_BIN_EXE_nomd"))
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "jev")
+        .env("NOMD_KIND_JUDGE_URL", url)
+        .env("TYPESAFE_API_KEY", "test-key")
+        .env("NOMD_RELEVANCE", "off")
+        .args(args)
+        .current_dir(dir)
+        .env("NOMD_DB", db)
+        .output()
+        .unwrap()
+}
+
 fn ok(dir: &Path, db: &Path, args: &[&str]) -> String {
     let out = nomd(dir, db, args);
     assert!(
@@ -44,6 +59,12 @@ fn ok(dir: &Path, db: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+/// Adds `net`, the first topic of the project.
+fn add_net(dir: &Path, db: &Path) {
+    let what = "Networking: uploads, retries, HTTP errors and timeouts.";
+    ok(dir, db, &["topic", "add", "net", what, "--seen", "1"]);
 }
 
 /// A folder with a new database in it, made by `nomd init`, and its path.

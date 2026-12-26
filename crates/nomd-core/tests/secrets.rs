@@ -14,6 +14,21 @@ fn refused(r: nomd_core::Result<impl std::fmt::Debug>, field: &str) {
     assert!(!err.contains("ghp_") && !err.contains("hunter"), "{err}");
 }
 
+/// The user's message `prompt`, as the session keeps it.
+fn recorded(s: &mut Store, prompt: &str) -> String {
+    s.note_activity(&Activity {
+        prompt: Some(prompt),
+        files: &[],
+        head: None,
+        branch: None,
+        transcript: None,
+    })
+    .unwrap();
+    s.connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap()
+}
+
 fn count(s: &Store, sql: &str) -> i64 {
     s.connection().query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -112,32 +127,10 @@ fn what_is_captured_is_masked() {
     s.start_session(Some("cc-1")).unwrap();
     // The user's message.
     let prompt = format!("deploy with {GH} now");
-    s.note_activity(&Activity {
-        prompt: Some(&prompt),
-        files: &[],
-        head: None,
-        branch: None,
-        transcript: None,
-    })
-    .unwrap();
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = recorded(&mut s, &prompt);
     assert_eq!(last, "deploy with [secret: a GitHub token] now");
     // #690: a name after a prefix with `:`.
-    s.note_activity(&Activity {
-        prompt: Some("deploy with config:senha=hunter22 now"),
-        files: &[],
-        head: None,
-        branch: None,
-        transcript: None,
-    })
-    .unwrap();
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = recorded(&mut s, "deploy with config:senha=hunter22 now");
     assert_eq!(
         last,
         "deploy with config:senha=[secret: a password or token assigned to a name] now"
@@ -259,18 +252,7 @@ fn a_service_account_json_is_caught() {
     refused(s.create_item(new), "the body");
 
     s.start_session(Some("cc-1")).unwrap();
-    s.note_activity(&Activity {
-        prompt: Some(&format!("use this: {json}")),
-        files: &[],
-        head: None,
-        branch: None,
-        transcript: None,
-    })
-    .unwrap();
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = recorded(&mut s, &format!("use this: {json}"));
     assert_eq!(
         last,
         r#"use this: {"type": "service_account", "private_key": "[secret: a private key]\n", "client_id": "1"}"#
@@ -297,18 +279,7 @@ fn code_that_gives_a_secret_name_something_is_kept() {
     assert_eq!(body, code);
 
     s.start_session(Some("cc-1")).unwrap();
-    s.note_activity(&Activity {
-        prompt: Some(code),
-        files: &[],
-        head: None,
-        branch: None,
-        transcript: None,
-    })
-    .unwrap();
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = recorded(&mut s, code);
     assert_eq!(last, code);
 }
 
@@ -363,18 +334,10 @@ fn a_password_with_spaces_or_brackets_is_whole() {
     refused(s.create_item(new), "the body");
 
     s.start_session(Some("cc-1")).unwrap();
-    s.note_activity(&Activity {
-        prompt: Some(r#"connect with password="mesa azul cadeira" please"#),
-        files: &[],
-        head: None,
-        branch: None,
-        transcript: None,
-    })
-    .unwrap();
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = recorded(
+        &mut s,
+        r#"connect with password="mesa azul cadeira" please"#,
+    );
     assert_eq!(last, format!(r#"connect with password="{a}" please"#));
 
     // Masked by an older nomd up to the first space: the rest stayed.
@@ -873,18 +836,7 @@ fn caught_everywhere_beside_a_slug(key: &str, kind: &str, slug: &str) {
     let id = s.create_item(new).unwrap();
 
     s.start_session(Some("cc-1")).unwrap();
-    s.note_activity(&Activity {
-        prompt: Some(&format!("{url} and {slug}")),
-        files: &[],
-        head: None,
-        branch: None,
-        transcript: None,
-    })
-    .unwrap();
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = recorded(&mut s, &format!("{url} and {slug}"));
     assert_eq!(last, format!("{masked} and {slug}"));
 
     // As an older nomd recorded them: the key and the slug, each whole.

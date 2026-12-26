@@ -627,6 +627,34 @@ fn the_kind_judge_notes_name_the_claude_model_that_read() {
     assert!(args.contains("--model claude-sonnet-4-5"), "{args}");
 }
 
+/// Adds the topic `new` (its name, what it covers, the version of the list
+/// read) with `judge` as the judge, `claude` run for Claude: whether it was
+/// created, and what nomd said.
+fn add_topic(d: &Path, db: &Path, new: [&str; 3], judge: &str, claude: &Path) -> (bool, String) {
+    let [name, covers, seen] = new;
+    let home = d.to_str().unwrap();
+    let out = nomd_env(
+        d,
+        db,
+        &["topic", "add", name, covers, "--seen", seen],
+        "",
+        None,
+        &[
+            ("NOMD_JUDGE", judge),
+            ("NOMD_JUDGE_CMD", claude.to_str().unwrap()),
+            // The user's own ~/.claude settings stay out.
+            ("USERPROFILE", home),
+            ("HOME", home),
+        ],
+    );
+    let said = format!(
+        "{}{}",
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap()
+    );
+    (out.status.success(), said)
+}
+
 /// #386: on Windows a broken `claude.cmd` says why in the OEM code page
 /// (`ã` is 0xC6 in CP850). The topic judge's note carries that reason, read
 /// with losses, instead of `claude exited with exit code: 1: ` and
@@ -637,32 +665,9 @@ fn claude_output_that_is_not_utf8_is_read_not_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
-    let cwd = d.to_str().unwrap();
     ok(d, &db, &["init"]);
-    let topic = |name: &str, desc: &str, seen: &str, judge: &str, fake: &Path| {
-        let out = nomd_env(
-            d,
-            &db,
-            &["topic", "add", name, desc, "--seen", seen],
-            "",
-            None,
-            &[
-                ("NOMD_JUDGE", judge),
-                ("NOMD_JUDGE_CMD", fake.to_str().unwrap()),
-                // The user's own ~/.claude settings stay out.
-                ("USERPROFILE", cwd),
-                ("HOME", cwd),
-            ],
-        );
-        let text = format!(
-            "{}{}",
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap()
-        );
-        (out.status.success(), text)
-    };
     let rede = "Networking: uploads, retries, HTTP errors and timeouts.";
-    let (created, out) = topic("rede", rede, "1", "off", d);
+    let (created, out) = add_topic(d, &db, ["rede", rede, "1"], "off", d);
     assert!(created, "{out}");
 
     // The failure says why.
@@ -670,13 +675,8 @@ fn claude_output_that_is_not_utf8_is_read_not_dropped() {
         d,
         b"O sistema n\xc6o pode encontrar o caminho especificado.",
     );
-    let (created, out) = topic(
-        "lexer",
-        "Tokenizer of the configuration language: BOM, escapes.",
-        "2",
-        "claude",
-        &fake,
-    );
+    let lexer = "Tokenizer of the configuration language: BOM, escapes.";
+    let (created, out) = add_topic(d, &db, ["lexer", lexer, "2"], "claude", &fake);
     assert!(created, "{out}");
     assert!(
         out.contains("the semantic check did not run (claude exited with ")
@@ -693,13 +693,8 @@ fn claude_output_that_is_not_utf8_is_read_not_dropped() {
     ]
     .concat();
     let fake = fake_claude_printing(d, &answer);
-    let (created, out) = topic(
-        "conexoes",
-        "Connections to remote servers: sockets, proxies and handshakes.",
-        "3",
-        "claude",
-        &fake,
-    );
+    let conexoes = "Connections to remote servers: sockets, proxies and handshakes.";
+    let (created, out) = add_topic(d, &db, ["conexoes", conexoes, "3"], "claude", &fake);
     assert!(!created, "{out}");
     assert!(
         out.contains("judged 'conexoes' the same subject as the topic 'rede'"),
@@ -716,44 +711,14 @@ fn keys_written_in_a_topic_reach_the_topic_judge_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
-    let cwd = d.to_str().unwrap();
     ok(d, &db, &["init"]);
     let fake = fake_claude_answering(d, r#"{"same_as": null, "close": []}"#);
-    let topic = |name: &str, desc: &str, seen: &str, judge: &str| {
-        let out = nomd_env(
-            d,
-            &db,
-            &["topic", "add", name, desc, "--seen", seen],
-            "",
-            None,
-            &[
-                ("NOMD_JUDGE", judge),
-                ("NOMD_JUDGE_CMD", fake.to_str().unwrap()),
-                // The user's own ~/.claude settings stay out.
-                ("USERPROFILE", cwd),
-                ("HOME", cwd),
-            ],
-        );
-        let text = format!(
-            "{}{}",
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap()
-        );
-        assert!(out.status.success(), "{text}");
-        text
-    };
-    topic(
-        "modelos",
-        "Prompt templates: {name}, {desc} and {pool} are filled in one pass.",
-        "1",
-        "off",
-    );
-    let out = topic(
-        "lexer",
-        "Tokenizer of the configuration language: BOM, escapes.",
-        "2",
-        "claude",
-    );
+    let modelos = "Prompt templates: {name}, {desc} and {pool} are filled in one pass.";
+    let (created, out) = add_topic(d, &db, ["modelos", modelos, "1"], "off", &fake);
+    assert!(created, "{out}");
+    let lexer = "Tokenizer of the configuration language: BOM, escapes.";
+    let (created, out) = add_topic(d, &db, ["lexer", lexer, "2"], "claude", &fake);
+    assert!(created, "{out}");
     assert!(!out.contains("did not run"), "{out}");
     let prompt = std::fs::read_to_string(d.join("prompt.txt")).unwrap();
     assert!(

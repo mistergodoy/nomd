@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tempfile::TempDir;
+
 use super::command;
 
 pub fn git_cmd() -> Command {
@@ -29,6 +31,17 @@ pub fn new_repo(dir: &Path, branch: &str) {
     git(dir, &["init", "-q", "-b", branch]);
     git(dir, &["config", "user.name", "t"]);
     git(dir, &["config", "user.email", "t@example.invalid"]);
+}
+
+/// A new repository on `main`, `a.txt` in its one commit.
+pub fn repo_of_one_commit() -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    new_repo(dir, "main");
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "a"]);
+    tmp
 }
 
 /// A worktree of `repo` at `at`, on a new branch `branch`.

@@ -152,18 +152,7 @@ fn zcodes_files_hooks_and_server() {
     assert!(out.contains("ZCode hooks already installed"), "{out}");
     assert!(!out.contains("note: ZCode ignores"), "{out}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
-    let added = ok(
-        d,
-        &db,
-        &[
-            "rule",
-            "add",
-            "Tag only from main",
-            "--when-cmd",
-            "git tag*",
-        ],
-        &[],
-    );
+    let added = add_tag_rule(d, &db);
     assert!(added.contains("nomd added it: ZCode"), "{added}");
     let out = init();
     assert!(out.contains("ZCode hooks already installed"), "{out}");
@@ -435,14 +424,7 @@ fn opencodes_command_is_read_as_the_shell_its_plugin_names() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &[]);
-    let rule = [
-        "rule",
-        "add",
-        "Tag only from main",
-        "--when-cmd",
-        "git tag*",
-    ];
-    ok(d, &db, &rule, &[]);
+    add_tag_rule(d, &db);
     for (shell, brings) in [("bash", false), ("pwsh", true), ("powershell", true)] {
         let input = json!({"session_id": shell, "cwd": d.to_str().unwrap()});
         hook(d, &db, Some("opencode"), "session-start", &input);

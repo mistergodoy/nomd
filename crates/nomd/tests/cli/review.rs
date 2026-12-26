@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Begins work on task `id`, and submits it for review.
+fn submit(d: &Path, db: &Path, id: &str) {
+    ok(d, db, &["start", id]);
+    let to_review = ["review", "--summary", "written", "--no-notes", "x"];
+    ok(d, db, &[&["status", id][..], &to_review].concat());
+}
+
 /// #553, #554 from the command line (decision #591): review turned on
 /// for a kind refuses a direct done; the owner, at a terminal, approves
 /// work in review; a question for the owner takes its alternatives as
@@ -216,17 +223,7 @@ fn work_leaving_review_from_the_cli_says_where_it_went() {
     ok(d, &db, &["add", "Pick a grammar"]); // #4
     ok(d, &db, &["review", "on", "task"]);
     for id in ["1", "2", "3"] {
-        ok(d, &db, &["start", id]);
-        let submit = [
-            "status",
-            id,
-            "review",
-            "--summary",
-            "written",
-            "--no-notes",
-            "x",
-        ];
-        ok(d, &db, &submit);
+        submit(d, &db, id);
     }
     ok(d, &db, &["link", "4", "blocks", "1"]);
     ok(d, &db, &["update", "4", "--parent", "1"]);
@@ -326,17 +323,7 @@ fn a_return_from_review_takes_the_priority_from_the_cli() {
     ok(d, &db, &["add", "Write the tests", "-p", "1"]); // #4
     ok(d, &db, &["review", "on", "task"]);
     for id in ["1", "2", "4"] {
-        ok(d, &db, &["start", id]);
-        let submit = [
-            "status",
-            id,
-            "review",
-            "--summary",
-            "written",
-            "--no-notes",
-            "x",
-        ];
-        ok(d, &db, &submit);
+        submit(d, &db, id);
     }
     let refused = |args: &[&str]| {
         let out = nomd(d, &db, args);
@@ -484,31 +471,9 @@ fn jev_picks_the_priority_of_work_returned_from_the_cli() {
     ok(d, &db, &["add", "Write the parser", "-p", "1"]); // #2
     ok(d, &db, &["review", "on", "task"]);
     for id in ["1", "2"] {
-        ok(d, &db, &["start", id]);
-        let submit = [
-            "status",
-            id,
-            "review",
-            "--summary",
-            "written",
-            "--no-notes",
-            "x",
-        ];
-        ok(d, &db, &submit);
+        submit(d, &db, id);
     }
-    let with_jev = |url: &str, args: &[&str]| {
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let with_jev = |url: &str, args: &[&str]| nomd_with_jev(d, &db, url, args);
     let said = |out: Output| {
         assert!(
             out.status.success(),

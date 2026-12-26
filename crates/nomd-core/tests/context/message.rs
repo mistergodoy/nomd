@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// Why each entry came, as recorded: what it is, and its signals.
+fn recorded_signals(s: &Store) -> Vec<(String, String)> {
+    s.connection()
+        .prepare(
+            "SELECT target_type, signals FROM injections
+              WHERE target_type <> 'text' ORDER BY target_type",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 #[test]
 fn prompt_selects_by_citation_path_and_text() {
     let mut s = store();
@@ -68,19 +82,8 @@ fn changed_files_and_path_rules() {
         .context_prompt("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
         .unwrap();
     assert!(c.text.contains("Parser drops BOM"), "{}", c.text);
-    let signals: Vec<(String, String)> = s
-        .connection()
-        .prepare(
-            "SELECT target_type, signals FROM injections
-              WHERE target_type <> 'text' ORDER BY target_type",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
     assert_eq!(
-        signals,
+        recorded_signals(&s),
         [
             ("item".to_owned(), "path_changed".to_owned()),
             ("rule".to_owned(), "path_changed".to_owned())
@@ -119,19 +122,8 @@ fn path_with_line_and_column_is_the_file() {
         .unwrap();
     assert!(c.text.contains("Signals with points"), "{}", c.text);
     assert!(c.text.contains("need clippy"), "{}", c.text);
-    let signals: Vec<(String, String)> = s
-        .connection()
-        .prepare(
-            "SELECT target_type, signals FROM injections
-              WHERE target_type <> 'text' ORDER BY target_type",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
     assert_eq!(
-        signals,
+        recorded_signals(&s),
         [
             ("item".to_owned(), "path_in_prompt".to_owned()),
             ("rule".to_owned(), "path_in_prompt".to_owned())

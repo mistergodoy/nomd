@@ -476,31 +476,9 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
 /// with review, which does not follow the focus.
 #[test]
 fn start_by_topic_over_mcp() {
-    use nomd_core::topics::{NewTopic, NoJudge};
     let (dir, db) = common::new_db();
     let mut s = common::open(&db);
-    for (name, description, aliases) in [
-        (
-            "parser",
-            "Lexer, parser and syntax errors of the input",
-            vec!["grammar".to_owned()],
-        ),
-        (
-            "cli",
-            "Command line flags, exit codes and terminal output",
-            vec![],
-        ),
-    ] {
-        let seen = s.list_topics().unwrap().0;
-        let new = NewTopic {
-            name: name.into(),
-            description: description.into(),
-            aliases,
-            seen_version: Some(seen),
-            ..Default::default()
-        };
-        s.create_topic(new, &NoJudge).unwrap();
-    }
+    common::parser_and_cli(&mut s);
     for (title, tags) in [
         ("Write the README", vec![]),
         ("Add --json", vec!["cli"]),

@@ -127,6 +127,18 @@ fn project(dir: &Path, titles: &[&str]) -> std::path::PathBuf {
     db
 }
 
+/// Adds a rule that comes with the command `git tag`: what nomd said.
+fn add_tag_rule(dir: &Path, db: &Path) -> String {
+    let rule = [
+        "rule",
+        "add",
+        "Tag only from main",
+        "--when-cmd",
+        "git tag*",
+    ];
+    ok(dir, db, &rule, &[])
+}
+
 /// The base of every Kimi Code hook's input, as its documentation shows it,
 /// with `more`.
 fn kimi(event: &str, session: &str, dir: &Path, more: Value) -> Value {

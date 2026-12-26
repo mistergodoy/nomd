@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{add_tag, nothing, remove_tag, topic};
+use common::{add_tag, nothing, parser_and_cli, remove_tag, topic};
 use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
 use nomd_core::topics::NoJudge;
 use nomd_core::{Actor, Kind, NewItem, Store, render};
@@ -29,16 +29,7 @@ fn todo_by_topic_and_focus_per_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let mut s = Store::open(&db, actor("/repo/main")).unwrap();
-    topic(
-        &mut s,
-        "parser",
-        "Lexer, parser and syntax errors of the input",
-    );
-    topic(
-        &mut s,
-        "cli",
-        "Command line flags, exit codes and terminal output",
-    );
+    parser_and_cli(&mut s);
     let p = item(&mut s, "Fix the lexer", &["parser"]);
     let c = item(&mut s, "Add --json", &["cli"]);
     let both = item(&mut s, "Parse the flags", &["parser", "cli"]);
@@ -256,16 +247,7 @@ fn start_takes_the_first_of_the_list_todo_shows() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
         let mut s = Store::open(&db, actor("/repo/main")).unwrap();
-        topic(
-            &mut s,
-            "parser",
-            "Lexer, parser and syntax errors of the input",
-        );
-        topic(
-            &mut s,
-            "cli",
-            "Command line flags, exit codes and terminal output",
-        );
+        parser_and_cli(&mut s);
         // The most urgent two, of both topics, wait: one on a blocker,
         // the other on open work under it.
         let blocker = s

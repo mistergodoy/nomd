@@ -9,17 +9,7 @@ fn add_brings_the_second_opinion_on_the_kind() {
     let (dir, db) = new_project();
     let d = dir.path();
     let add = |url: &str, args: &[&str]| {
-        let out = common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = nomd_with_jev(d, &db, url, args);
         assert!(
             out.status.success(),
             "{}",
@@ -113,17 +103,7 @@ fn an_edited_decision_and_a_rule_name_what_they_contradict() {
         ok(d, &db, &["add", title, "--kind", "decision"]);
     }
     let run = |url: &str, args: &[&str]| {
-        let out = common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_DB", &db)
-            .env("NOMD_RELEVANCE", "off")
-            .current_dir(d)
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .args(args)
-            .output()
-            .unwrap();
+        let out = nomd_with_jev(d, &db, url, args);
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -199,19 +179,7 @@ fn add_refuses_what_is_already_recorded() {
         r##"{"answers": {"same": {"type": "choice", "choice": "#1",
             "probabilities": {"#1": 0.93, "none": 0.07}}}}"##,
     );
-    let run = |args: &[&str]| {
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", &url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| nomd_with_jev(d, &db, &url, args);
     let again = [
         "add",
         "Retry uploads when the server answers 503",
@@ -340,19 +308,7 @@ fn add_checks_the_item_before_asking_the_judge() {
         r#"{"answers": {"same": {"type": "choice", "choice": "none",
             "probabilities": {"none": 0.99}}}}"#,
     );
-    let run = |args: &[&str]| {
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", &url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| nomd_with_jev(d, &db, &url, args);
     let body = "Push the release tag to GitHub with ghp_1234567890abcdefghijABCDEFGHIJ123456.";
     for (args, msg) in [
         (
@@ -392,18 +348,7 @@ fn add_checks_the_item_before_asking_the_judge() {
 fn add_names_what_to_link_and_the_topic_missing() {
     let (dir, db) = new_project();
     let d = dir.path();
-    ok(
-        d,
-        &db,
-        &[
-            "topic",
-            "add",
-            "net",
-            "Networking: uploads, retries, HTTP errors and timeouts.",
-            "--seen",
-            "1",
-        ],
-    );
+    add_net(d, &db);
     ok(
         d,
         &db,
@@ -421,17 +366,8 @@ fn add_names_what_to_link_and_the_topic_missing() {
             "kind": {"choice": "bug", "probabilities": {"bug": 0.9}},
             "topic": {"choice": "net", "probabilities": {"net": 0.88}}}}"#,
     );
-    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_RELEVANCE", "off")
-        .env("NOMD_KIND_JUDGE", "jev")
-        .env("NOMD_KIND_JUDGE_URL", &url)
-        .env("TYPESAFE_API_KEY", "test-key")
-        .env("NOMD_DB", &db)
-        .current_dir(d)
-        .args(["add", "Upload retry on 503 errors loops", "--kind", "bug"])
-        .output()
-        .unwrap();
+    let add = ["add", "Upload retry on 503 errors loops", "--kind", "bug"];
+    let out = nomd_with_jev(d, &db, &url, &add);
     assert!(
         out.status.success(),
         "{}",

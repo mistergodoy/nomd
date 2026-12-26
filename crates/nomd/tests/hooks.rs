@@ -418,6 +418,19 @@ impl Compacting {
             )
             .unwrap()
     }
+
+    /// What the log of session `session` says of its one start.
+    fn logged_start(&self, session: &str) -> String {
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .query_row(
+                "SELECT c.args FROM calls c JOIN sessions s ON s.id = c.session_id
+                  WHERE s.external_id = ?1 AND c.name LIKE 'SessionStart%'",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
 }
 
 /// A stand-in for the `claude` CLI as the relevance judge: saves its

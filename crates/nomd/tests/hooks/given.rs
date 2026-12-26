@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// The message recorded as the last one of the one session.
+fn last_prompt(s: &nomd_core::Store) -> String {
+    s.connection()
+        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
+        .unwrap()
+}
+
 /// A message Claude Code writes itself (a subagent's report, a task's
 /// notification) reaches UserPromptSubmit like the user's, but picks no
 /// context and is not the session's last request (#147).
@@ -40,10 +47,7 @@ fn an_automatic_message_gets_no_context() {
         assert_eq!(prompt(text), Value::Null, "{text}");
     }
     let s = open(&db);
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = last_prompt(&s);
     assert_eq!(last, "look at #1");
     // The user's own message still gets it.
     assert!(context(&prompt("and #2?")).contains("seen on big files"));
@@ -181,10 +185,7 @@ fn a_secret_in_the_message_is_masked_and_in_an_item_refused() {
         )
         .unwrap();
     assert_eq!(stored, 0);
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = last_prompt(&s);
     assert!(last.contains("[secret: a GitHub token]"), "{last}");
     drop(s);
 
@@ -225,10 +226,7 @@ fn an_sk_key_with_short_runs_is_masked_and_a_slug_kept() {
         json!({"session_id": "cc-1", "cwd": d, "prompt": format!("{url} and {slug} via {gateway}")}),
     );
     let s = open(&db);
-    let last: String = s
-        .connection()
-        .query_row("SELECT last_prompt FROM sessions", [], |r| r.get(0))
-        .unwrap();
+    let last = last_prompt(&s);
     assert_eq!(
         last,
         format!(

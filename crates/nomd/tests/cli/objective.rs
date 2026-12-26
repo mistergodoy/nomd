@@ -26,19 +26,7 @@ fn a_decision_against_the_objective_goes_to_the_owner() {
         )
     );
     let (url, _) = serve_always(r#"{"answers": {"objective": {"noul": 0.88}}}"#);
-    let run = |args: &[&str]| {
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", &url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| nomd_with_jev(d, &db, &url, args);
     let out = run(&[
         "add",
         "Only Claude Code is supported",
@@ -94,19 +82,7 @@ fn a_decision_unchecked_against_the_objective_is_not_recorded() {
     ok(d, &db, &["objective", "--set", "Never lose an upload."]);
     // An answer without the objective's reading: the check did not run.
     let (url, _) = serve_always(r#"{"answers": {}}"#);
-    let run = |args: &[&str]| {
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", &url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| nomd_with_jev(d, &db, &url, args);
     let out = run(&["add", "Uploads are never retried", "-k", "decision"]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
@@ -495,17 +471,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     // With Jev: what it reads decides, as for a new decision.
     let judged = |body: &str, args: &[&str]| {
         let (url, _) = serve_always(body);
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", &url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", &db)
-            .current_dir(d)
-            .args(args)
-            .output()
-            .unwrap()
+        nomd_with_jev(d, &db, &url, args)
     };
     ok(d, &db, &["add", "Uploads skip the retry", "-k", "note"]);
     let out = judged(
@@ -548,17 +514,7 @@ fn import_md_checks_each_decision_against_the_objective() {
     .unwrap();
     let import = |db: &Path, body: &str| {
         let (url, _) = serve_always(body);
-        common::command(env!("CARGO_BIN_EXE_nomd"))
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_RELEVANCE", "off")
-            .env("NOMD_KIND_JUDGE", "jev")
-            .env("NOMD_KIND_JUDGE_URL", &url)
-            .env("TYPESAFE_API_KEY", "test-key")
-            .env("NOMD_DB", db)
-            .current_dir(d)
-            .args(["import-md", "decisions.md", "--apply"])
-            .output()
-            .unwrap()
+        nomd_with_jev(d, db, &url, &["import-md", "decisions.md", "--apply"])
     };
     let db = d.join("state.db");
     ok(d, &db, &["init"]);

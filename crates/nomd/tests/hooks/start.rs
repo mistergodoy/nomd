@@ -234,15 +234,7 @@ fn a_start_the_message_waited_for_no_more_gives_nothing_and_leaves_the_turn() {
     assert!(err.contains("[stale work]"), "said on stderr: {err}");
     assert_eq!(context_of(&late), "", "nothing at all");
     assert_eq!(p.guides("s"), 0, "not given: todo brings it");
-    let logged: String = rusqlite::Connection::open(&p.db)
-        .unwrap()
-        .query_row(
-            "SELECT c.args FROM calls c JOIN sessions s ON s.id = c.session_id
-              WHERE s.external_id = 's' AND c.name LIKE 'SessionStart%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let logged = p.logged_start("s");
     assert!(logged.starts_with("late:"), "{logged}");
     assert!(p.turn_open("s"), "the message's turn stays open");
     assert!(start_marks("73").is_empty(), "{:?}", start_marks("73"));
@@ -391,15 +383,7 @@ fn a_start_that_finds_the_notice_given_gives_nothing() {
     assert!(err.contains("[stale work]"), "said on stderr: {err}");
     assert_eq!(context_of(&late), "", "nothing at all");
     assert_eq!(p.guides("s"), 0, "not given: todo brings it");
-    let logged: String = rusqlite::Connection::open(&p.db)
-        .unwrap()
-        .query_row(
-            "SELECT c.args FROM calls c JOIN sessions s ON s.id = c.session_id
-              WHERE s.external_id = 's' AND c.name LIKE 'SessionStart%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let logged = p.logged_start("s");
     assert!(
         logged.starts_with("late:") && logged.contains("told"),
         "{logged}"

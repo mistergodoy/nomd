@@ -218,18 +218,7 @@ fn codexs_apply_patch_runs_no_rule_of_the_shell() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &[]);
-    ok(
-        d,
-        &db,
-        &[
-            "rule",
-            "add",
-            "Tag only from main",
-            "--when-cmd",
-            "git tag*",
-        ],
-        &[],
-    );
+    add_tag_rule(d, &db);
     let session = "019b2f3c-patch";
     let cx = |event: &str, name: &str, more: Value| {
         hook(d, &db, Some("codex"), event, &codex(name, session, d, more))
@@ -304,18 +293,7 @@ fn codexs_bash_is_read_as_the_shell_that_runs_it() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &[]);
-    ok(
-        d,
-        &db,
-        &[
-            "rule",
-            "add",
-            "Tag only from main",
-            "--when-cmd",
-            "git tag*",
-        ],
-        &[],
-    );
+    add_tag_rule(d, &db);
     let command = "cat <<EOF\ngit tag v1.2\nEOF";
     for (n, (harness, tool, brings)) in [
         (None, "Bash", false),
@@ -603,18 +581,7 @@ fn init_keeps_a_codex_hook_the_user_gave_more_than_nomds() {
     let hooks: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(hooks["hooks"]["PreToolUse"], json!([theirs]), "{raw}");
 
-    let note = ok(
-        d,
-        &db,
-        &[
-            "rule",
-            "add",
-            "Tag only from main",
-            "--when-cmd",
-            "git tag*",
-        ],
-        &[],
-    );
+    let note = add_tag_rule(d, &db);
     assert!(!note.contains("note:"), "{note}");
     let out = ok(d, &db, &["init", "--harness", "codex"], &[]);
     assert!(out.contains("Codex hooks already installed"), "{out}");

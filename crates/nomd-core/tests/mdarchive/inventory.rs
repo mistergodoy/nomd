@@ -259,21 +259,27 @@ fn inventory_archive_read_convert_and_put_back() {
     );
 }
 
-#[test]
-fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
-    common::out_of_git_env!();
-    // #273: AGENTS.md -> CLAUDE.md, the common case. The link came first
-    // and was moved; from the archive it pointed to a CLAUDE.md not there
-    // yet, and the archive stopped with the link gone and no row.
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+/// A repository at `root` whose AGENTS.md is a link to its CLAUDE.md, the
+/// common case (#273); whether the link can be made here.
+fn with_a_link(root: &Path) -> bool {
     git(root, &["init", "-q"]);
     write(
         root,
         "CLAUDE.md",
         "# Rules\n\n- Run the tests before a commit.\n",
     );
-    if !symlink(Path::new("CLAUDE.md"), &root.join("AGENTS.md"), false) {
+    symlink(Path::new("CLAUDE.md"), &root.join("AGENTS.md"), false)
+}
+
+#[test]
+fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
+    common::out_of_git_env!();
+    // The link came first and was moved; from the archive it pointed to a
+    // CLAUDE.md not there yet, and the archive stopped with the link gone
+    // and no row.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if !with_a_link(root) {
         return;
     }
     // A link to a live file out of the project.
@@ -371,13 +377,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
     // nothing in the archive or in md_files.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    git(root, &["init", "-q"]);
-    write(
-        root,
-        "CLAUDE.md",
-        "# Rules\n\n- Run the tests before a commit.\n",
-    );
-    if !symlink(Path::new("CLAUDE.md"), &root.join("AGENTS.md"), false) {
+    if !with_a_link(root) {
         return;
     }
     let (mut s, archive) = in_memory(root);
