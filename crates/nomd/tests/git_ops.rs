@@ -8,41 +8,17 @@ mod common;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::without_callers_git_env;
-use nomd_core::process;
+use common::{git, git_cmd, new_repo};
 
 /// The nomd binary, out of the git environment of whoever runs the tests
-/// (`without_callers_git_env`). Every nomd of these tests comes from here
+/// ([`common::command`]). Every nomd of these tests comes from here
 /// (#420, from its fourth review): given no database (`NOMD_DB`), it finds
 /// the one of the repository its git reads lead to, and a `GIT_DIR` that
 /// reached it would lead them to another repository, whose database it
 /// would write in.
 fn nomd_cmd() -> Command {
-    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
-    without_callers_git_env(&mut cmd);
-    cmd.env("NOMD_STATE_DIR", state_dir());
-    cmd.env("NOMD_UPKEEP", "wait");
-    cmd
-}
-
-/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
-/// thread, gone with it): the databases each session works in are noted
-/// there, and tests running at the same time with the same session ids
-/// would mark each other's databases at a compaction. Nor do the tests
-/// write in the user's own.
-fn state_dir() -> std::path::PathBuf {
-    thread_local! {
-        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
-    }
-    DIR.with(|d| d.path().to_owned())
-}
-
-/// A git command for a test's own use, its fixture and its checks, out of
-/// the git environment of whoever runs the tests. The machine's git
-/// configuration still reaches it (#340).
-fn git_cmd() -> Command {
-    let mut cmd = process::command("git");
-    without_callers_git_env(&mut cmd);
+    let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
+    cmd.env("NOMD_STATE_DIR", common::state_dir());
     cmd
 }
 
@@ -95,22 +71,11 @@ fn ok_env(dir: &Path, args: &[&str], session: Option<&str>, env: GitEnv<'_>) -> 
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let out = git_cmd().args(args).current_dir(dir).output().unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// A repository on `main` with one commit, and nomd initialized in it.
 fn repo() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    git(d, &["init", "-q", "-b", "main"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     std::fs::write(d.join("a.txt"), "a").unwrap();
     git(d, &["add", "-A"]);
     git(d, &["commit", "-qm", "a"]);
@@ -250,9 +215,7 @@ fn renaming_a_branch_with_pending_writes() {
 fn repo_on_master(commits: usize) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    git(d, &["init", "-q", "-b", "master"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "master");
     for n in 0..commits {
         commit(d, &format!("{n}.txt"));
     }
@@ -497,7 +460,7 @@ impl Denied {
             } else {
                 &["/deny", "*S-1-1-0:(OI)(CI)(F)"]
             };
-            process::command("icacls")
+            nomd_core::process::command("icacls")
                 .arg(&self.0)
                 .args(change)
                 .output()
@@ -1841,9 +1804,7 @@ fn a_session_inside_a_nested_repository_keeps_its_database() {
     std::fs::create_dir_all(&lib).unwrap();
     // Not the project's: its commits leave it out.
     std::fs::write(d.join(".git").join("info").join("exclude"), "vendor/\n").unwrap();
-    git(&lib, &["init", "-q", "-b", "main"]);
-    git(&lib, &["config", "user.name", "t"]);
-    git(&lib, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&lib, "main");
     commit(&lib, "l.txt");
     hook(d, "session-start", "cc-a");
     hook(d, "prompt", "cc-a");
@@ -2100,9 +2061,7 @@ fn the_agents_nomd_inside_a_nested_repository_finds_its_sessions_database() {
     // On a branch of its own: a write that took it would show.
     let nested_repo = |dir: &Path| {
         std::fs::create_dir_all(dir).unwrap();
-        git(dir, &["init", "-q", "-b", "trunk"]);
-        git(dir, &["config", "user.name", "t"]);
-        git(dir, &["config", "user.email", "t@example.invalid"]);
+        new_repo(dir, "trunk");
         commit(dir, "l.txt");
     };
     // A clone in vendor/, out of the project's commits.
@@ -2608,9 +2567,7 @@ fn a_repository_without_a_database_does_not_use_one_above_it() {
     let app = outer.join("app");
     let src = app.join("src");
     std::fs::create_dir_all(&src).unwrap();
-    git(&app, &["init", "-q", "-b", "main"]);
-    git(&app, &["config", "user.name", "t"]);
-    git(&app, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&app, "main");
     commit(&app, "a.txt");
 
     for dir in [&app, &src] {
@@ -2666,9 +2623,7 @@ fn a_database_made_before_git_init_serves_every_worktree() {
     std::fs::create_dir(&d).unwrap();
     ok(&d, &["init"]);
     ok(&d, &["add", "Before git"]);
-    git(&d, &["init", "-q", "-b", "main"]);
-    git(&d, &["config", "user.name", "t"]);
-    git(&d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&d, "main");
     std::fs::write(d.join(".gitignore"), ".nomd/\n.claude/\n").unwrap();
     commit(&d, "a.txt");
     let sub = d.join("src");
@@ -2711,9 +2666,7 @@ fn a_database_made_before_git_init_serves_every_worktree() {
 
     let lib = d.join("vendor").join("lib");
     std::fs::create_dir_all(&lib).unwrap();
-    git(&lib, &["init", "-q", "-b", "main"]);
-    git(&lib, &["config", "user.name", "t"]);
-    git(&lib, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&lib, "main");
     commit(&lib, "l.txt");
     assert!(
         !run(&lib, &["ls"]).status.success(),
@@ -3202,9 +3155,7 @@ fn submodules_and_sparse_checkout() {
     let side = tempfile::tempdir().unwrap();
     let lib = side.path().join("lib");
     std::fs::create_dir(&lib).unwrap();
-    git(&lib, &["init", "-q", "-b", "main"]);
-    git(&lib, &["config", "user.name", "t"]);
-    git(&lib, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&lib, "main");
     std::fs::write(lib.join("NOTES.md"), "# Lib notes\n").unwrap();
     git(&lib, &["add", "-A"]);
     git(&lib, &["commit", "-qm", "lib"]);
@@ -3697,31 +3648,27 @@ fn the_agents_nomd_in_codexs_sandbox_reads_and_says_where_to_write() {
 }
 
 /// #420, from its fourth review: this file makes its nomd only in
-/// `nomd_cmd` and its git only in `git_cmd`, both out of the git
-/// environment of whoever runs the tests. Every command made (by
-/// `process::command`, the one way, #657: any call of a `command` counts,
-/// and std's `Command` made directly or either by another name is
-/// refused) and every binary of the package named counts, not only the two
-/// literals; the strings sought are split, so their own do not count. The
-/// one other command, Windows' `icacls` in `Denied` (#455), reads no git.
+/// `nomd_cmd`, and its git only by `common` (`git_cmd`), both out of the
+/// git environment of whoever runs the tests. Every command made (by
+/// `common::command` or `process::command`, the one way, #657: any call of
+/// a `command` counts, and std's `Command` made directly or either by
+/// another name is refused) and every binary of the package named counts,
+/// not only the literal; the strings sought are split, so their own do not
+/// count. The one other command, Windows' `icacls` in `Denied` (#455),
+/// reads no git.
 #[test]
 fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
     let source = include_str!("git_ops.rs");
     let count = |s: &str| source.matches(s).count();
     let made = [
-        concat!("process::comm", "and(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
-        concat!("process::comm", "and(\"git\")"),
+        concat!("common::comm", "and(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
         concat!("process::comm", "and(\"icacls\")"),
     ];
     for one in made {
         assert_eq!(count(one), 1, "{one}");
     }
     let new = concat!("command", "(");
-    assert_eq!(
-        count(new),
-        made.len(),
-        "a {new} out of nomd_cmd and git_cmd"
-    );
+    assert_eq!(count(new), made.len(), "a {new} out of nomd_cmd");
     let binary = concat!("CARGO_BIN_", "EXE_");
     assert_eq!(count(binary), 1, "a {binary} out of nomd_cmd");
     for other in [

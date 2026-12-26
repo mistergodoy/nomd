@@ -1,21 +1,31 @@
 //! Shared by the integration tests of both crates (`nomd`'s take it by its
 //! path): processes and git reads out of the git configuration of the
-//! machine and of the git environment the tests were run with (#340), and
-//! what several ask of the store (`store.rs`). `tests/git_env.rs` requires
-//! every test to go through it for the processes.
+//! machine and of the git environment the tests were run with (#340), the
+//! git of their fixtures (`repo.rs`), the proof that none of it comes back
+//! (`callers_env.rs`), and what several ask of the store (`store.rs`).
+//! `tests/git_env.rs` requires every test to go through it for the
+//! processes.
 
 // Each test binary uses its own part of it.
 #![allow(dead_code, unused_imports, unused_macros)]
 
+mod callers_env;
 mod git_env;
+mod repo;
 mod store;
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Write as _};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 
+pub use callers_env::{
+    CallersGitEnvironment, Seen, callers_git_environments, each_shows_where_it_says, make_outside,
+    reaches_no_test, to_slashes,
+};
 pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::process;
+pub use repo::{IndexWatch, git, git_cmd, new_repo, stat_changed};
 pub use store::{add_tag, compact, done, pull, remove_file, remove_tag, resume, topic};
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
@@ -25,6 +35,18 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     without_callers_git_env(&mut cmd);
     cmd.env("NOMD_UPKEEP", "wait");
     cmd
+}
+
+/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
+/// thread, gone with it): the databases each session works in are noted
+/// there, and tests running at the same time with the same session ids
+/// would mark each other's databases at a compaction. Nor do the tests
+/// write in the user's own.
+pub fn state_dir() -> PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIR.with(|d| d.path().to_owned())
 }
 
 /// Writes `input` to the piped stdin of `child` and closes it. A command
@@ -50,8 +72,8 @@ pub const CHILD_WITHOUT_GIT_CONFIG: &str = "NOMD_TEST_CHILD_WITHOUT_GIT_CONFIG";
 /// `.git/fsmonitor--daemon` (#420); and so would a `GIT_DIR` or a
 /// `GIT_INDEX_FILE`. Out of such a process, it runs the test again in a
 /// child of this binary out of both, requires it passed, and says no.
-/// Every test that reads git with nomd in its own process starts with it,
-/// or with `out_of_git_env!`, which finds the name.
+/// Every test that reads git with nomd in its own process starts with
+/// `out_of_git_env!`, which finds the name.
 pub fn runs_without_git_config(name: &str) -> bool {
     if std::env::var_os(CHILD_WITHOUT_GIT_CONFIG).is_some() {
         return true;

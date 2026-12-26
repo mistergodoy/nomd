@@ -3,6 +3,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use common::{git, new_repo};
 use nomd_core::mdarchive::{self, Action, PART_CHARS, split_parts};
 use nomd_core::{Actor, Store};
 
@@ -872,17 +873,6 @@ fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
         "{:?}",
         f.action
     );
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let ok = common::command("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git {args:?}");
 }
 
 fn write(root: &Path, path: &str, text: &str) {
@@ -2875,9 +2865,7 @@ fn verify_compares_the_inventory_with_the_archive() {
 /// one commit, for worktrees (#421).
 fn repo_with_rules(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
-    git(root, &["init", "-q", "-b", "main"]);
-    git(root, &["config", "user.name", "t"]);
-    git(root, &["config", "user.email", "t@example.invalid"]);
+    new_repo(root, "main");
     write(
         root,
         "CLAUDE.md",

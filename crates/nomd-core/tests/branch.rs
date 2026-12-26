@@ -977,18 +977,18 @@ fn merge_keeps_everything() {
     assert!(s.merge_branch("nope").is_err());
 }
 
+/// [`common::git`], noted for the test's limit ([`time_limit`]).
 fn git(dir: &Path, args: &[&str]) {
     note_git(args);
-    let out = common::command("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    common::git(dir, args);
+}
+
+/// Makes `repo` a repository on `main` ([`common::new_repo`]), noted too.
+fn new_repo(repo: &Path) {
+    std::fs::create_dir(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "user.email", "t@example.invalid"]);
 }
 
 fn commit(dir: &Path, file: &str) {
@@ -1021,10 +1021,7 @@ fn a_session_that_left_its_branch_does_not_merge_it() {
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
-    std::fs::create_dir(repo).unwrap();
-    git(repo, &["init", "-q", "-b", "main"]);
-    git(repo, &["config", "user.name", "t"]);
-    git(repo, &["config", "user.email", "t@example.invalid"]);
+    new_repo(repo);
     commit(repo, "a");
     let wt = repo.display().to_string();
     let mut s = Store::open(
@@ -1088,10 +1085,7 @@ fn review_reads_the_repository() {
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
-    std::fs::create_dir(repo).unwrap();
-    git(repo, &["init", "-q", "-b", "main"]);
-    git(repo, &["config", "user.name", "t"]);
-    git(repo, &["config", "user.email", "t@example.invalid"]);
+    new_repo(repo);
     commit(repo, "a");
 
     let db = tmp.path().join("state.db");
@@ -1171,10 +1165,7 @@ fn review_reads_the_repository() {
 /// as the base. Returns the folder, the store and the first commit.
 fn repository(tmp: &tempfile::TempDir) -> (std::path::PathBuf, Store, String) {
     let repo = tmp.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&repo);
     commit(&repo, "a");
     let mut s = Store::open(
         &tmp.path().join("state.db"),
@@ -1200,10 +1191,7 @@ fn a_branch_before_the_first_commit_is_tracked_without_a_start() {
     let _limit = time_limit(LIMIT);
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
-    std::fs::create_dir(repo).unwrap();
-    git(repo, &["init", "-q", "-b", "main"]);
-    git(repo, &["config", "user.name", "t"]);
-    git(repo, &["config", "user.email", "t@example.invalid"]);
+    new_repo(repo);
     let write_branch = || {
         let info = nomd_core::git::read(repo).unwrap().unwrap();
         nomd_core::git::write_branch(repo, &info).unwrap()
@@ -1778,10 +1766,7 @@ fn the_base_is_never_a_branch_to_resolve() {
 
     let tmp = tempfile::tempdir().unwrap();
     let repo = &tmp.path().join("repo");
-    std::fs::create_dir(repo).unwrap();
-    git(repo, &["init", "-q", "-b", "main"]);
-    git(repo, &["config", "user.name", "t"]);
-    git(repo, &["config", "user.email", "t@example.invalid"]);
+    new_repo(repo);
     commit(repo, "a");
     let db = tmp.path().join("state.db");
     let actor = Actor {

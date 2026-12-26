@@ -12,7 +12,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
-use nomd_core::{Actor, Kind, NewItem, Store, process};
+use nomd_core::{Actor, Kind, NewItem, Store};
 use serde_json::{Value, json};
 
 /// Every variable a harness puts its session in, the ones nomd reads
@@ -27,22 +27,12 @@ const SESSION_VARS: [&str; 6] = [
     "DSH_SESSION_ID",
 ];
 
-/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
-/// thread, gone with it), as in the other tests.
-fn state_dir() -> std::path::PathBuf {
-    thread_local! {
-        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
-    }
-    DIR.with(|d| d.path().to_owned())
-}
-
 /// The nomd binary in `dir` on the database `db`: out of the git
 /// environment and the sessions of whoever runs the tests, of their
 /// `~/.claude` settings and Codex's home (the home is `dir`), and with no
 /// judge or summary. Every nomd of these tests comes from here.
 fn nomd_cmd(dir: &Path, db: &Path) -> Command {
-    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
-    common::without_callers_git_env(&mut cmd);
+    let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
     for var in SESSION_VARS {
         cmd.env_remove(var);
     }
@@ -50,8 +40,7 @@ fn nomd_cmd(dir: &Path, db: &Path) -> Command {
         .env_remove("CODEX_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("CODEX_THREAD_ID")
-        .env("NOMD_STATE_DIR", state_dir())
-        .env("NOMD_UPKEEP", "wait")
+        .env("NOMD_STATE_DIR", common::state_dir())
         .env("NOMD_SUMMARY", "off")
         .env("NOMD_RELEVANCE", "off")
         .env("NOMD_KIND_JUDGE", "off")
@@ -2430,7 +2419,9 @@ fn init_sets_up_each_harness_given() {
     assert!(out.contains("/plugins install "), "{out}");
     let mcp = std::fs::read_to_string(d.join(".kimi-code").join("mcp.json")).unwrap();
     assert!(mcp.contains("\"kimi\""), "{mcp}");
-    let plugin = state_dir().join("kimi-plugin").join("kimi.plugin.json");
+    let plugin = common::state_dir()
+        .join("kimi-plugin")
+        .join("kimi.plugin.json");
     assert!(plugin.is_file(), "{out}");
     assert!(!d.join(".claude").exists(), "{out}");
     assert!(db.is_file());
@@ -2904,13 +2895,14 @@ fn init_says_a_codex_subagent_hook_under_an_expression_it_cannot_tell() {
 
 /// Every nomd of these tests comes from [`nomd_cmd`], out of the caller's
 /// git environment and sessions, as in the other tests: any call of a
-/// `command` (`process::command`, the one way to make one, #657) counts.
+/// `command` (`common::command`, or `process::command`, the one way to
+/// make one, #657) counts.
 #[test]
 fn every_nomd_of_these_tests_comes_from_nomd_cmd() {
     let source = include_str!("harness.rs");
     let count = |s: &str| source.matches(s).count();
     assert_eq!(count(concat!("command", "(")), 1);
-    assert_eq!(count(concat!("process::comm", "and(env!(")), 1);
+    assert_eq!(count(concat!("common::comm", "and(env!(")), 1);
     assert_eq!(count(concat!("CARGO_BIN_", "EXE_")), 1);
     for other in [
         concat!("Command", "::new"),

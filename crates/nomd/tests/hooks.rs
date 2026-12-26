@@ -9,9 +9,13 @@ mod fake_api;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use common::{NO_GIT_CONFIG, without_callers_git_env};
+use common::{
+    CallersGitEnvironment, IndexWatch, NO_GIT_CONFIG, Seen, callers_git_environments,
+    each_shows_where_it_says, git, make_outside, new_repo, reaches_no_test, stat_changed,
+    to_slashes,
+};
 use fake_api::{Got, serve_recorded};
-use nomd_core::{Actor, Kind, NewItem, Store, process, session_holder};
+use nomd_core::{Actor, Kind, NewItem, Store, session_holder};
 use serde_json::{Value, json};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
@@ -19,36 +23,20 @@ fn nomd(dir: &Path, db: &Path, args: &[&str], stdin: &str) -> Output {
 }
 
 /// The nomd binary, out of the git environment of whoever runs the tests
-/// (`without_callers_git_env`). Every nomd of these tests comes from here
+/// ([`common::command`]). Every nomd of these tests comes from here
 /// (#420, from its third review), as
 /// `every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment`
 /// requires: a `GIT_DIR` that reached one would send its git reads to
 /// another repository, and a hook given no database (`NOMD_DB`) would find
 /// the one of that repository and write in it.
 fn nomd_cmd() -> Command {
-    let mut cmd = process::command(env!("CARGO_BIN_EXE_nomd"));
-    without_callers_git_env(&mut cmd);
-    let own = state_dir();
+    let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
+    let own = common::state_dir();
     cmd.env("NOMD_STATE_DIR", &own);
     // The user's `~/.claude/settings.json`, where the hooks are looked for
     // too (#202), is not the developer's (#419).
     cmd.env("USERPROFILE", &own).env("HOME", &own);
-    // The start's slow checks run in it, not in a process left running
-    // (#706), but where a test is about that.
-    cmd.env("NOMD_UPKEEP", "wait");
     cmd
-}
-
-/// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
-/// thread, gone with it): the databases each session works in are noted
-/// there, and tests running at the same time with the same session ids
-/// would mark each other's databases at a compaction. Nor do the tests
-/// write in the user's own.
-fn state_dir() -> std::path::PathBuf {
-    thread_local! {
-        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
-    }
-    DIR.with(|d| d.path().to_owned())
 }
 
 /// Runs nomd as Claude Code runs the agent's commands: with its session id
@@ -991,80 +979,11 @@ fn input_the_hook_cannot_read_never_bars_the_message() {
     }
 }
 
-/// A git command for a test's own use, its fixture and its checks: out of
-/// the git environment of whoever runs the tests and of the machine's git
-/// configuration.
-fn git_cmd() -> Command {
-    let mut cmd = process::command("git");
-    without_callers_git_env(&mut cmd);
-    cmd
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let ok = git_cmd()
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git {args:?}");
-}
-
-/// 2001: a time no file of a repository made by a test has.
-fn in_2001() -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
-}
-
-/// Takes the modification time of the directory `dir` back to 2001, and
-/// gives it as the filesystem keeps it. A file created or removed in it
-/// moves it again: `.git/index.lock` taken and let go moves the one of
-/// `.git` even when git writes nothing (#420).
-fn dir_back_to_2001(dir: &Path) -> std::time::SystemTime {
-    #[cfg(windows)]
-    let handle = {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_WRITE_ATTRIBUTES, to set its times; FILE_FLAG_BACKUP_SEMANTICS,
-        // without which Windows opens no directory.
-        std::fs::File::options()
-            .access_mode(0x100)
-            .custom_flags(0x0200_0000)
-            .open(dir)
-    };
-    #[cfg(not(windows))]
-    let handle = std::fs::File::open(dir);
-    handle.unwrap().set_modified(in_2001()).unwrap();
-    modified(dir)
-}
-
-fn modified(path: &Path) -> std::time::SystemTime {
-    std::fs::metadata(path).unwrap().modified().unwrap()
-}
-
-/// Puts the modification time of the index `index` a day ahead, and gives
-/// it as the filesystem keeps it. No file is then as new as the index, so
-/// none of its entries is "racy", which makes `git status` with the locks
-/// write it again with the same bytes (2.43, 2.52 and 2.55 do, with the
-/// index no newer than a file); and an index written again, `index.lock`
-/// renamed over it, has the time of the write.
-fn index_ahead(index: &Path) -> std::time::SystemTime {
-    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
-    std::fs::File::options()
-        .write(true)
-        .open(index)
-        .unwrap()
-        .set_modified(ahead)
-        .unwrap();
-    modified(index)
-}
-
 /// A repository with work of a branch that is gone, unmerged, which only
 /// the slow checks find (#706); and its database.
 fn repo_with_a_gone_branch(d: &Path) -> std::path::PathBuf {
     let db = d.join("state.db");
-    git(d, &["init", "-q", "-b", "main"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
     ok(d, &db, &["init"]);
     git(d, &["switch", "-q", "-c", "gone"]);
@@ -1357,29 +1276,21 @@ fn what_the_slow_checks_found_is_neither_lost_nor_said_once_settled() {
 
 /// #420: no hook takes `.git/index.lock`, so a `git add` or a `git commit`
 /// beside one never finds it taken; and a message's hook runs `git status`
-/// once, its context taking the files the session's draft got. A file
-/// whose stat no longer matches the index makes `git status` write it
-/// back unless optional locks are off; a lock taken and let go with
-/// nothing written moves the modification time of `.git`, where git
-/// creates and removes it. `GIT_TRACE` lists the git commands each hook
-/// runs. nomd runs here without the machine's git configuration too
-/// (`NO_GIT_CONFIG`), and, as every nomd and git of these tests, without
-/// the git environment they were run with (`nomd_cmd`, `git_cmd`,
-/// `the_callers_git_environment_reaches_no_git_of_these_tests`). The two
-/// `git status` at the end, with the locks,
-/// show the test sees both: the first writes the index; the second, with
-/// nothing left to refresh and the index newer than every file
-/// (`index_ahead`), only takes the lock, as the modification time of the
-/// index, which does not move, shows.
+/// once, its context taking the files the session's draft got. A file whose
+/// stat no longer matches the index makes `git status` write it back unless
+/// optional locks are off. `GIT_TRACE` lists the git commands each hook runs.
+/// nomd runs here without the machine's git configuration too
+/// (`NO_GIT_CONFIG`), and, as every nomd and git of these tests, without the
+/// git environment they were run with (`nomd_cmd`, `git_cmd`,
+/// `the_callers_git_environment_reaches_no_git_of_these_tests`). What it would
+/// have seen is shown at the end (`IndexWatch::sees_the_locks`).
 #[test]
 fn hooks_read_git_without_taking_the_index_lock() {
     let dir = tempfile::tempdir().unwrap();
     let d = &dir.path().join("repo");
     std::fs::create_dir_all(d.join("src/parser")).unwrap();
     let db = d.join("state.db");
-    git(d, &["init", "-q", "-b", "main"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     git(d, &["config", "core.autocrlf", "false"]);
     std::fs::write(d.join("a.txt"), "a\n").unwrap();
     std::fs::write(d.join("src/parser/lex.rs"), "fn lex() {}\n").unwrap();
@@ -1398,16 +1309,8 @@ fn hooks_read_git_without_taking_the_index_lock() {
     }
     std::fs::write(d.join("src/parser/lex.rs"), "fn lex() { todo!() }\n").unwrap();
     // Its content as committed, its stat not.
-    std::fs::File::options()
-        .write(true)
-        .open(d.join("a.txt"))
-        .unwrap()
-        .set_modified(in_2001())
-        .unwrap();
-    let index = || std::fs::read(d.join(".git/index")).unwrap();
-    let before = index();
-    let git_dir = d.join(".git");
-    let at = dir_back_to_2001(&git_dir);
+    stat_changed(&d.join("a.txt"));
+    let watch = IndexWatch::new(d);
 
     let input = json!({"session_id": "cc-locks", "cwd": d.to_str().unwrap()});
     // The git commands a hook ran, by GIT_TRACE's lines.
@@ -1432,11 +1335,7 @@ fn hooks_read_git_without_taking_the_index_lock() {
             let v: Value = serde_json::from_str(&stdout).unwrap();
             assert!(context(&v).contains("Parsers never panic"), "{v}");
         }
-        assert!(index() == before, "hook {event} wrote the index");
-        assert!(
-            modified(&git_dir) == at,
-            "hook {event} created or removed a file in .git: took .git/index.lock"
-        );
+        watch.untouched(&format!("hook {event}"));
         std::fs::read_to_string(&trace)
             .unwrap()
             .lines()
@@ -1454,221 +1353,7 @@ fn hooks_read_git_without_taking_the_index_lock() {
     assert_eq!(status.len(), 1, "{ran:#?}");
     traced("stop", input);
 
-    let locked_status = || {
-        let status = git_cmd()
-            .args(["status", "--porcelain"])
-            .env_remove("GIT_OPTIONAL_LOCKS")
-            .current_dir(d)
-            .output()
-            .unwrap();
-        assert!(status.status.success());
-    };
-    locked_status();
-    assert!(
-        index() != before,
-        "git status with its locks did not write the index: nothing above was tested"
-    );
-    let index_at = index_ahead(&git_dir.join("index"));
-    let at = dir_back_to_2001(&git_dir);
-    locked_status();
-    assert!(
-        modified(&git_dir.join("index")) == index_at,
-        "the second git status wrote the index: .git moved by that write, not only the lock"
-    );
-    assert!(
-        modified(&git_dir) != at,
-        "a lock taken and let go did not move .git: nothing above was tested"
-    );
-}
-
-/// What `callers_git_environments` points at, made before the tests run
-/// (#420, from its second and third reviews): `index`, a file that is no
-/// index; `fsmonitor-count.sh` and `fsmonitor-parameters.sh`, hooks for
-/// `core.fsmonitor` that, run, write `fsmonitor-count-ran` and
-/// `fsmonitor-parameters-ran`; and `project`, a repository with a nomd
-/// database (in `.git/nomd`, where a hook given no database looks for it).
-fn make_outside(outside: &Path) {
-    std::fs::write(outside.join("index"), "no index\n").unwrap();
-    for by in ["count", "parameters"] {
-        let hook = outside.join(format!("fsmonitor-{by}.sh"));
-        let ran = sq(&to_slashes(&outside.join(format!("fsmonitor-{by}-ran"))));
-        std::fs::write(&hook, format!("#!/bin/sh\necho \"$@\" >> {ran}\nexit 1\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-    let project = outside.join("project");
-    std::fs::create_dir(&project).unwrap();
-    git(&project, &["init", "-q", "-b", "main"]);
-    let db = project.join(".git/nomd/state.db");
-    let out = nomd(&project, &db, &["init"], "");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(db.is_file(), "no database in {}", project.display());
-}
-
-/// `path` with `/` for `\`: git runs a `core.fsmonitor` hook through the
-/// shell, which takes a `\` as an escape.
-fn to_slashes(path: &Path) -> String {
-    path.to_str().unwrap().replace('\\', "/")
-}
-
-/// `s` in single quotes, each `'` in it as `'\''`: one word for the shell
-/// that runs a `core.fsmonitor` hook (the path of the hook as it is, or a
-/// space in it splits it, and git, the hook failed, reads as if there were
-/// none: #420, from its fourth review), and the quoting
-/// `GIT_CONFIG_PARAMETERS` reads.
-fn sq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// Where a git environment of whoever runs the tests shows when a git
-/// command, or a nomd, runs with it (`callers_git_environments`).
-enum Seen {
-    /// The git command fails.
-    Fails,
-    /// Something is written in `outside`, under that name.
-    Writes(&'static str),
-}
-
-/// A git environment of whoever runs the tests
-/// (`callers_git_environments`).
-struct CallersGitEnvironment {
-    env: Vec<(&'static str, String)>,
-    /// The tests that run in it.
-    tests: &'static [&'static str],
-    seen: Seen,
-}
-
-/// The git environments `cargo test` can come with that would reach a
-/// test (#420, from its second and third reviews), each pointing out of
-/// the test's repository, into `outside` (`make_outside`), and each seen
-/// by `outside` or by the test as soon as one git command runs with it:
-/// `GIT_DIR` at a repository not there (`git init` would make it, any
-/// other command fails) and at `project`, a repository with a nomd
-/// database (a hook given none would find that one, and write in it);
-/// `GIT_INDEX_FILE` at `index`, a file that is no index (every command
-/// that reads it fails); `core.ignoreStat` (which `git add` and `git
-/// commit` would follow) with `core.fsmonitor` at a hook that writes in
-/// `outside` (which `git status` and `git diff-index` would run), by
-/// `GIT_CONFIG_COUNT` and by `GIT_CONFIG_PARAMETERS`, each its own hook,
-/// its path quoted (`sq`); and `GIT_TRACE`, which every git command
-/// writes to (`trace`), whatever it reads. Each comes with the tests it
-/// would be seen in (`EVERY_GIT_COMMAND`, `READS_THE_WORKTREE`).
-fn callers_git_environments(outside: &Path) -> [CallersGitEnvironment; 6] {
-    let at = |name: &str| to_slashes(&outside.join(name));
-    let fsmonitor = |by: &str| sq(&at(&format!("fsmonitor-{by}.sh")));
-    let probe = |env, tests, seen| CallersGitEnvironment { env, tests, seen };
-    let worktree = &READS_THE_WORKTREE[..];
-    let every = &EVERY_GIT_COMMAND[..];
-    [
-        probe(vec![("GIT_DIR", at("repo.git"))], worktree, Seen::Fails),
-        probe(
-            vec![("GIT_DIR", at("project/.git"))],
-            every,
-            Seen::Writes("project/.git/nomd/"),
-        ),
-        probe(vec![("GIT_INDEX_FILE", at("index"))], worktree, Seen::Fails),
-        probe(
-            vec![
-                ("GIT_CONFIG_COUNT", "2".to_owned()),
-                ("GIT_CONFIG_KEY_0", "core.ignoreStat".to_owned()),
-                ("GIT_CONFIG_VALUE_0", "true".to_owned()),
-                ("GIT_CONFIG_KEY_1", "core.fsmonitor".to_owned()),
-                ("GIT_CONFIG_VALUE_1", fsmonitor("count")),
-            ],
-            worktree,
-            Seen::Writes("fsmonitor-count-ran"),
-        ),
-        probe(
-            vec![(
-                "GIT_CONFIG_PARAMETERS",
-                format!(
-                    "{} {}",
-                    sq("core.ignoreStat=true"),
-                    sq(&format!("core.fsmonitor={}", fsmonitor("parameters")))
-                ),
-            )],
-            worktree,
-            Seen::Writes("fsmonitor-parameters-ran"),
-        ),
-        probe(
-            vec![("GIT_TRACE", at("trace"))],
-            every,
-            Seen::Writes("trace"),
-        ),
-    ]
-}
-
-/// Every file and folder under `dir`, each file with its bytes.
-fn everything_under(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
-    let mut found = std::collections::BTreeMap::new();
-    let mut folders = vec![dir.to_owned()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).unwrap() {
-            let path = entry.unwrap().path();
-            let name = to_slashes(path.strip_prefix(dir).unwrap());
-            if path.is_dir() {
-                found.insert(name, None);
-                folders.push(path);
-            } else {
-                found.insert(name, Some(std::fs::read(&path).unwrap()));
-            }
-        }
-    }
-    found
-}
-
-/// What changed in a folder from `before` to `after` (`everything_under`).
-fn changes(
-    before: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
-    after: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
-) -> std::collections::BTreeSet<String> {
-    after
-        .keys()
-        .chain(before.keys())
-        .filter(|name| after.get(*name) != before.get(*name))
-        .cloned()
-        .collect()
-}
-
-/// The positive control of
-/// `the_callers_git_environment_reaches_no_git_of_these_tests` (#420, from
-/// its fourth review): without the isolation, the probe fires. `probe`'s
-/// environment given back to the `git status` nomd's hooks run
-/// (`git_cmd`, which takes it off, then the environment), in `repo`, a
-/// repository with a commit and a file changed since, and to a hook given
-/// no database (`hook_without_database`) there, shows where it says
-/// (`Seen`): with a hook of `core.fsmonitor`, its file written, which a
-/// path the shell splits (a space in `outside`) would not write, the
-/// status passing all the same.
-fn shows_where_it_says(outside: &Path, repo: &Path, probe: &CallersGitEnvironment) {
-    let before = everything_under(outside);
-    let status = git_cmd()
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .envs(probe.env.iter().map(|(k, v)| (k, v)))
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    hook_without_database(repo, "prompt", &probe.env);
-    let changed = changes(&before, &everything_under(outside));
-    let shown = match probe.seen {
-        Seen::Fails => !status.status.success(),
-        Seen::Writes(name) => changed.iter().any(|c| c.starts_with(name)),
-    };
-    assert!(
-        shown,
-        "{:?}, given to a git status and a hook, did not show (changed: {changed:?}): \
-         the probe sees nothing\n{}",
-        probe.env,
-        String::from_utf8_lossy(&status.stderr)
-    );
+    watch.sees_the_locks();
 }
 
 /// The tests the git environment of whoever runs them must not reach, in
@@ -1696,102 +1381,57 @@ const READS_THE_WORKTREE: [&str; 1] = ["hooks_read_git_without_taking_the_index_
 
 /// #420, from its second, third and fourth reviews: the git environment
 /// `cargo test` comes with reaches no git command of the tests in
-/// `EVERY_GIT_COMMAND`, neither their fixtures' (`git_cmd`) nor the ones
-/// of the nomd they run (`nomd_cmd`). Each of `callers_git_environments`
-/// is set in a child of this binary that runs its tests, one at a time
-/// (`the_summary_left_running_does_not_hold_the_hooks_output` times a
-/// hook beside them), the six children at once: they pass, and nothing in
-/// `outside` changed, nothing made there (`repo.git`, `trace`,
-/// `fsmonitor-count-ran`, `fsmonitor-parameters-ran`) and the database of
-/// `project` as it was. Then each environment, given to a git status and a
-/// hook, shows where it says (`shows_where_it_says`): nothing seen above
-/// is nothing there. `outside` has a space and a `'` in its name, which
-/// every path to it in a configuration the shell reads has to survive
-/// (`sq`).
+/// `EVERY_GIT_COMMAND`, neither their fixtures' (`git_cmd`) nor the ones of
+/// the nomd they run (`nomd_cmd`), in any of `callers_git_environments`;
+/// nor, with a `GIT_DIR` at `project`, a repository outside with a nomd
+/// database (in `.git/nomd`), does a hook given no database find that one
+/// and write in it. Each of them would have shown, the last by a hook. The
+/// tests run one at a time
+/// (`the_summary_left_running_does_not_hold_the_hooks_output` times a hook
+/// beside them).
 #[test]
 fn the_callers_git_environment_reaches_no_git_of_these_tests() {
-    let outside = tempfile::Builder::new()
-        .prefix("nomd's outside ")
-        .tempdir()
-        .unwrap();
+    let outside = make_outside();
     let o = outside.path();
-    make_outside(o);
-    let before = everything_under(o);
-    let children: Vec<_> = callers_git_environments(o)
-        .into_iter()
-        .map(|probe| {
-            let child = process::command(std::env::current_exe().unwrap())
-                .args(probe.tests)
-                .args(["--exact", "--test-threads=1", "--nocapture"])
-                .envs(probe.env.iter().map(|(k, v)| (k, v)))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            (probe, child)
-        })
-        .collect();
-    let mut failed = String::new();
-    for (probe, child) in children {
-        let child = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        let passed = format!("test result: ok. {} passed", probe.tests.len());
-        if !(child.status.success() && stdout.contains(&passed)) {
-            let stderr = String::from_utf8_lossy(&child.stderr);
-            failed += &format!("\n== with {:?}:\n{stdout}\n{stderr}", probe.env);
-        }
-    }
-    let changed = changes(&before, &everything_under(o));
-    assert!(
-        failed.is_empty() && changed.is_empty(),
-        "changed out of the tests: {changed:?}{failed}"
-    );
+    let project = o.join("project");
+    std::fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    let db = project.join(".git/nomd/state.db");
+    ok(&project, &db, &["init"]);
+    assert!(db.is_file(), "no database in {}", project.display());
 
-    let repo = tempfile::tempdir().unwrap();
-    let r = repo.path();
-    git(r, &["init", "-q", "-b", "main"]);
-    git(r, &["config", "user.name", "t"]);
-    git(r, &["config", "user.email", "t@example.invalid"]);
-    std::fs::write(r.join("a.txt"), "a\n").unwrap();
-    git(r, &["add", "-A"]);
-    git(r, &["commit", "-qm", "first"]);
-    std::fs::write(r.join("a.txt"), "b\n").unwrap();
-    for probe in callers_git_environments(o) {
-        shows_where_it_says(o, r, &probe);
-    }
+    let mut probes = callers_git_environments(o, &READS_THE_WORKTREE, &EVERY_GIT_COMMAND);
+    probes.push(CallersGitEnvironment {
+        env: vec![("GIT_DIR", to_slashes(&project.join(".git")))],
+        tests: &EVERY_GIT_COMMAND,
+        seen: Seen::Writes("project/.git/nomd/"),
+    });
+    reaches_no_test(o, &probes, &["--test-threads=1"]);
+    each_shows_where_it_says(o, &probes, |repo, probe| {
+        hook_without_database(repo, "prompt", &probe.env);
+    });
 }
 
 /// #420, from its third and fourth reviews: this file makes its nomd only
-/// in `nomd_cmd` and its git only in `git_cmd`, both out of the git
-/// environment of whoever runs the tests, and runs nothing else but this
-/// binary, in the children of
-/// `the_callers_git_environment_reaches_no_git_of_these_tests`, whose
-/// tests make theirs in those two. A command made elsewhere, as the test
-/// with no database and the judges' tests made theirs, would get it, and
-/// so would one made from a name or a path kept elsewhere, or by the
-/// whole path of the type or another name: every command made (by
+/// in `nomd_cmd`, and its git and the children of
+/// `the_callers_git_environment_reaches_no_git_of_these_tests` only by
+/// `common`; the nomd and the git out of the git environment of whoever
+/// runs the tests. A command made elsewhere, as the test with no database
+/// and the judges' tests made theirs, would get it, and so would one made
+/// from a name or a path kept elsewhere, or by the whole path of the type
+/// or another name: every command made (by `common::command` or
 /// `process::command`, the one way, #657: any call of a `command` counts,
 /// and std's `Command` made directly is refused) and every binary of the
-/// package named counts, not only the two literals. The strings sought
-/// are split, so their own do not count.
+/// package named counts, not only the literal. The strings sought are
+/// split, so their own do not count.
 #[test]
 fn every_nomd_and_git_of_these_tests_is_made_out_of_the_callers_git_environment() {
     let source = include_str!("hooks.rs");
     let count = |s: &str| source.matches(s).count();
-    let made = [
-        concat!("process::comm", "and(env!(\"CARGO_BIN_", "EXE_nomd\"))"),
-        concat!("process::comm", "and(\"git\")"),
-        concat!("process::comm", "and(std::env::current_exe().unwrap())"),
-    ];
-    for one in made {
-        assert_eq!(count(one), 1, "{one}");
-    }
+    let made = concat!("common::comm", "and(env!(\"CARGO_BIN_", "EXE_nomd\"))");
+    assert_eq!(count(made), 1, "{made}");
     let new = concat!("command", "(");
-    assert_eq!(
-        count(new),
-        made.len(),
-        "a {new} out of nomd_cmd, git_cmd and the children of the proof"
-    );
+    assert_eq!(count(new), 1, "a {new} out of nomd_cmd");
     let binary = concat!("CARGO_BIN_", "EXE_");
     assert_eq!(count(binary), 1, "a {binary} out of nomd_cmd");
     for other in [
@@ -1812,9 +1452,7 @@ fn stop_asks_for_a_handoff_after_a_commit() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
-    git(d, &["init", "-q", "-b", "main"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
     ok(d, &db, &["init"]);
     let input = json!({"session_id": "cc-commit", "cwd": d.to_str().unwrap()});
@@ -2879,7 +2517,7 @@ impl Compacting {
 
     /// [`Compacting::run_on`] with more environment: nomd's folder of the
     /// user (`NOMD_STATE_DIR`) of the test's thread, for a hook run from
-    /// another thread, whose [`state_dir`] is another.
+    /// another thread, whose [`common::state_dir`] is another.
     fn run_on_env(
         &self,
         db: &Path,
@@ -3125,7 +2763,7 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     // Under the gates, with the start's open, no message gives up waiting
     // for it by the clock, which would silence it, and none gives up on
     // the database before the hooks' own time limit (#728).
-    let state = state_dir();
+    let state = common::state_dir();
     let gates = Gates::new();
     gates.open("start-decides");
     gates.open("start-ends");
@@ -3517,7 +3155,7 @@ impl Compacting {
 /// this thread's folder of the user (#700): `start.<id>` and
 /// `decided.<id>`, sorted. The notes of its databases are not among them.
 fn start_marks(hex: &str) -> Vec<String> {
-    let dir = state_dir().join("sessions").join(hex);
+    let dir = common::state_dir().join("sessions").join(hex);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -3566,7 +3204,7 @@ fn a_message_waits_until_its_sessions_start_has_given_its_context() {
         marks.len() == 2 && marks[0].starts_with("decided.") && marks[1].starts_with("start."),
         "{marks:?}"
     );
-    let dir = state_dir().join("sessions").join("73");
+    let dir = common::state_dir().join("sessions").join("73");
     assert_eq!(
         std::fs::read_to_string(dir.join(&marks[0])).unwrap(),
         "give"
@@ -3589,7 +3227,7 @@ fn a_message_waits_until_its_sessions_start_has_given_its_context() {
     assert!(p.turn_open("s"));
 
     // Session "k" ("6b"): a mark left by a start killed a minute ago.
-    let dir = state_dir().join("sessions").join("6b");
+    let dir = common::state_dir().join("sessions").join("6b");
     std::fs::create_dir_all(&dir).unwrap();
     let file = std::fs::File::create(dir.join("start.999999")).unwrap();
     file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
@@ -5547,9 +5185,7 @@ fn hooks_and_commands_go_into_the_sessions_log() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = d.join("state.db");
-    git(d, &["init", "-q", "-b", "main"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
     ok(d, &db, &["init"]);
     let cwd = d.to_str().unwrap();

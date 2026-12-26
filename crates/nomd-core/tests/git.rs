@@ -1,37 +1,20 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use common::{CHILD_WITHOUT_GIT_CONFIG, runs_without_git_config, without_callers_git_env};
+use common::{
+    CHILD_WITHOUT_GIT_CONFIG, IndexWatch, callers_git_environments, each_shows_where_it_says,
+    git as sh, git_cmd, make_outside, new_repo, out_of_git_env, reaches_no_test, stat_changed,
+    without_callers_git_env,
+};
 use nomd_core::{git, location, process};
-
-/// A git command for a test's own use: its fixture and its checks.
-fn git_cmd() -> Command {
-    common::command("git")
-}
-
-fn sh(dir: &Path, args: &[&str]) {
-    let ok = git_cmd()
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git {args:?}");
-}
 
 #[test]
 fn changed_files_keep_their_full_path() {
-    if !runs_without_git_config("changed_files_keep_their_full_path") {
-        return;
-    }
+    out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    sh(d, &["init", "-q", "-b", "main"]);
-    sh(d, &["config", "user.name", "t"]);
-    sh(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     std::fs::create_dir_all(d.join("src")).unwrap();
     std::fs::write(d.join("src/parser.rs"), "a\n").unwrap();
     std::fs::write(d.join("old.rs"), "b\n").unwrap();
@@ -57,14 +40,10 @@ fn changed_files_keep_their_full_path() {
 /// set in the repository so the machine's configuration does not hide it).
 #[test]
 fn accented_paths_come_as_they_are() {
-    if !runs_without_git_config("accented_paths_come_as_they_are") {
-        return;
-    }
+    out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    sh(d, &["init", "-q", "-b", "main"]);
-    sh(d, &["config", "user.name", "t"]);
-    sh(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     sh(d, &["config", "core.quotepath", "true"]);
     std::fs::create_dir_all(d.join("docs")).unwrap();
     std::fs::write(d.join("docs/decisão.md"), "a\n").unwrap();
@@ -118,20 +97,14 @@ fn accented_paths_come_as_they_are() {
     assert_eq!(git::file_moved_to(d, "docs/decisão.md"), None);
 }
 
-fn out(dir: &Path, args: &[&str]) -> String {
-    let out = git_cmd().args(args).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "git {args:?}");
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
 /// Commits the index with a signature no one can check: with
 /// `log.showSignature` on, git writes "No signature" (without
 /// `gpg.ssh.allowedSignersFile`) before it in each log, without running
 /// any signing program.
 fn signed_commit(d: &Path, message: &str) -> String {
     use std::io::Write as _;
-    let tree = out(d, &["write-tree"]);
-    let parent = out(d, &["rev-parse", "HEAD"]);
+    let tree = sh(d, &["write-tree"]);
+    let parent = sh(d, &["rev-parse", "HEAD"]);
     let object = format!(
         "tree {tree}\nparent {parent}\n\
          author t <t@example.invalid> 1700000000 +0000\n\
@@ -168,14 +141,10 @@ fn signed_commit(d: &Path, message: &str) -> String {
 /// commits; with `log.follow`, the log that finds a committed rename fails.
 #[test]
 fn the_users_log_configuration_does_not_change_what_is_read() {
-    if !runs_without_git_config("the_users_log_configuration_does_not_change_what_is_read") {
-        return;
-    }
+    out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    sh(d, &["init", "-q", "-b", "main"]);
-    sh(d, &["config", "user.name", "t"]);
-    sh(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     for (key, value) in [
         ("log.abbrevCommit", "true"),
         ("format.pretty", "format:%h %s"),
@@ -189,7 +158,7 @@ fn the_users_log_configuration_does_not_change_what_is_read() {
     std::fs::write(d.join("old.rs"), "fn main() {\n    println!(\"old\");\n}\n").unwrap();
     sh(d, &["add", "-A"]);
     sh(d, &["commit", "-qm", "init"]);
-    let start = out(d, &["rev-parse", "HEAD"]);
+    let start = sh(d, &["rev-parse", "HEAD"]);
     // The commits past `base` are the ones not pushed.
     sh(d, &["branch", "-q", "base"]);
     sh(d, &["branch", "-q", "--set-upstream-to=base"]);
@@ -226,86 +195,19 @@ fn the_users_log_configuration_does_not_change_what_is_read() {
     );
 }
 
-/// 2001: a time no file of a repository made by a test has.
-fn in_2001() -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
-}
-
-/// Takes the modification time of `path` back to 2001: its stat no longer
-/// matches the index, so the next refresh of the index rewrites it.
-fn stat_changed(path: &Path) {
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(in_2001())
-        .unwrap();
-}
-
-/// Takes the modification time of the directory `dir` back to 2001, and
-/// gives it as the filesystem keeps it. A file created or removed in it
-/// moves it again: `.git/index.lock` taken and let go moves the one of
-/// `.git` even when git writes nothing (#420).
-fn dir_back_to_2001(dir: &Path) -> std::time::SystemTime {
-    #[cfg(windows)]
-    let handle = {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_WRITE_ATTRIBUTES, to set its times; FILE_FLAG_BACKUP_SEMANTICS,
-        // without which Windows opens no directory.
-        std::fs::File::options()
-            .access_mode(0x100)
-            .custom_flags(0x0200_0000)
-            .open(dir)
-    };
-    #[cfg(not(windows))]
-    let handle = std::fs::File::open(dir);
-    handle.unwrap().set_modified(in_2001()).unwrap();
-    modified(dir)
-}
-
-fn modified(path: &Path) -> std::time::SystemTime {
-    std::fs::metadata(path).unwrap().modified().unwrap()
-}
-
-/// Puts the modification time of the index `index` a day ahead, and gives
-/// it as the filesystem keeps it. No file is then as new as the index, so
-/// none of its entries is "racy", which makes `git status` with the locks
-/// write it again with the same bytes (2.43, 2.52 and 2.55 do, with the
-/// index no newer than a file); and an index written again, `index.lock`
-/// renamed over it, has the time of the write.
-fn index_ahead(index: &Path) -> std::time::SystemTime {
-    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
-    std::fs::File::options()
-        .write(true)
-        .open(index)
-        .unwrap()
-        .set_modified(ahead)
-        .unwrap();
-    modified(index)
-}
-
-/// #420: reading git never takes `.git/index.lock`, so a `git add` or a
-/// `git commit` running beside a hook never finds it taken. With a file
-/// whose stat no longer matches the index, `git status` refreshes the
-/// index and writes it back under the lock unless optional locks are off
-/// (`changed_files`), and `git diff HEAD` writes it even then
-/// (`file_moved_to`, which reads with `git diff-index`). A lock taken and let
-/// go with nothing written leaves the index as it was, but moves the
-/// modification time of `.git`, where git creates and removes it. The two
-/// `git status` at the end, with the locks, show the test sees both: the
-/// first writes the index; the second, with nothing left to refresh and
-/// the index newer than every file (`index_ahead`), only takes the lock,
-/// as the modification time of the index, which does not move, shows.
+/// #420: reading git never takes `.git/index.lock`, so a `git add` or a `git
+/// commit` running beside a hook never finds it taken. With a file whose stat
+/// no longer matches the index, `git status` refreshes the index and writes it
+/// back under the lock unless optional locks are off (`changed_files`), and
+/// `git diff HEAD` writes it even then (`file_moved_to`, which reads with `git
+/// diff-index`). What it would have seen is shown at the end
+/// (`IndexWatch::sees_the_locks`).
 #[test]
 fn reading_git_never_takes_the_index_lock() {
-    if !runs_without_git_config("reading_git_never_takes_the_index_lock") {
-        return;
-    }
+    out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    sh(d, &["init", "-q", "-b", "main"]);
-    sh(d, &["config", "user.name", "t"]);
-    sh(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     sh(d, &["config", "core.autocrlf", "false"]);
     std::fs::write(d.join("a.txt"), "a\n").unwrap();
     let lines: String = (1..=50).map(|n| format!("line {n}\n")).collect();
@@ -317,23 +219,13 @@ fn reading_git_never_takes_the_index_lock() {
     sh(d, &["mv", "old.txt", "new.txt"]);
     std::fs::write(d.join("new.txt"), format!("{lines}one more\n")).unwrap();
     stat_changed(&d.join("a.txt"));
-    let index = || std::fs::read(d.join(".git/index")).unwrap();
-    let before = index();
-    let git_dir = d.join(".git");
-    let at = dir_back_to_2001(&git_dir);
-    let untouched = |what: &str| {
-        assert!(index() == before, "{what} wrote the index");
-        assert!(
-            modified(&git_dir) == at,
-            "{what} created or removed a file in .git: took .git/index.lock"
-        );
-    };
+    let watch = IndexWatch::new(d);
 
     assert_eq!(git::file_moved_to(d, "old.txt").as_deref(), Some("new.txt"));
-    untouched("file_moved_to");
+    watch.untouched("file_moved_to");
     // a.txt has its content: not changed.
     assert_eq!(git::changed_files(d), ["new.txt"]);
-    untouched("changed_files");
+    watch.untouched("changed_files");
     assert!(git::info(d).is_some());
     assert!(git::head_and_branch(d).is_some());
     assert_eq!(git::list_files(d).unwrap().unwrap(), ["a.txt", "new.txt"]);
@@ -347,33 +239,9 @@ fn reading_git_never_takes_the_index_lock() {
     assert!(git::branch_renames(d).is_empty());
     assert!(git::amended_from(d).is_empty());
     assert_eq!(git::default_branch(d).as_deref(), Some("main"));
-    untouched("a read");
+    watch.untouched("a read");
 
-    let locked_status = || {
-        let status = git_cmd()
-            .args(["status", "--porcelain"])
-            .env_remove("GIT_OPTIONAL_LOCKS")
-            .current_dir(d)
-            .output()
-            .unwrap();
-        assert!(status.status.success());
-    };
-    locked_status();
-    assert!(
-        index() != before,
-        "git status with its locks did not write the index: nothing above was tested"
-    );
-    let index_at = index_ahead(&git_dir.join("index"));
-    let at = dir_back_to_2001(&git_dir);
-    locked_status();
-    assert!(
-        modified(&git_dir.join("index")) == index_at,
-        "the second git status wrote the index: .git moved by that write, not only the lock"
-    );
-    assert!(
-        modified(&git_dir) != at,
-        "a lock taken and let go did not move .git: nothing above was tested"
-    );
+    watch.sees_the_locks();
 }
 
 /// #420, from its review: `file_moved_to` compares HEAD with the worktree
@@ -386,14 +254,10 @@ fn reading_git_never_takes_the_index_lock() {
 /// shows.
 #[test]
 fn file_moved_to_finds_a_rename_only_the_worktree_holds() {
-    if !runs_without_git_config("file_moved_to_finds_a_rename_only_the_worktree_holds") {
-        return;
-    }
+    out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    sh(d, &["init", "-q", "-b", "main"]);
-    sh(d, &["config", "user.name", "t"]);
-    sh(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     sh(d, &["config", "core.autocrlf", "false"]);
     let lines = |word: &str| -> String { (1..=50).map(|n| format!("{word} {n}\n")).collect() };
     std::fs::write(d.join("old.txt"), lines("line")).unwrap();
@@ -424,177 +288,6 @@ fn file_moved_to_finds_a_rename_only_the_worktree_holds() {
     );
 }
 
-/// What `callers_git_environments` points at, made before the tests run
-/// (#420, from its second and third reviews): `index`, a file that is no
-/// index, and `fsmonitor-count.sh` and `fsmonitor-parameters.sh`, hooks
-/// for `core.fsmonitor` that, run, write `fsmonitor-count-ran` and
-/// `fsmonitor-parameters-ran`.
-fn make_outside(outside: &Path) {
-    std::fs::write(outside.join("index"), "no index\n").unwrap();
-    for by in ["count", "parameters"] {
-        let hook = outside.join(format!("fsmonitor-{by}.sh"));
-        let ran = sq(&to_slashes(&outside.join(format!("fsmonitor-{by}-ran"))));
-        std::fs::write(&hook, format!("#!/bin/sh\necho \"$@\" >> {ran}\nexit 1\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-}
-
-/// `path` with `/` for `\`: git runs a `core.fsmonitor` hook through the
-/// shell, which takes a `\` as an escape.
-fn to_slashes(path: &Path) -> String {
-    path.to_str().unwrap().replace('\\', "/")
-}
-
-/// `s` in single quotes, each `'` in it as `'\''`: one word for the shell
-/// that runs a `core.fsmonitor` hook (the path of the hook as it is, or a
-/// space in it splits it, and git, the hook failed, reads as if there were
-/// none: #420, from its fourth review), and the quoting
-/// `GIT_CONFIG_PARAMETERS` reads.
-fn sq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// Where a git environment of whoever runs the tests shows when a git
-/// command runs with it (`callers_git_environments`).
-enum Seen {
-    /// The command fails.
-    Fails,
-    /// The command writes in `outside`, in the file or folder of that name.
-    Writes(&'static str),
-}
-
-/// A git environment of whoever runs the tests
-/// (`callers_git_environments`).
-struct CallersGitEnvironment {
-    env: Vec<(&'static str, String)>,
-    /// The tests of this file that run in it; `None`, every other one.
-    tests: Option<&'static [&'static str]>,
-    seen: Seen,
-}
-
-/// The git environments `cargo test` can come with that would reach a
-/// test (#420, from its second and third reviews), each pointing out of
-/// the test's repository, into `outside` (`make_outside`), and each seen
-/// by `outside` or by the test as soon as one git command runs with it,
-/// the fixture's or one of nomd's reads: `GIT_DIR` at a repository not
-/// there (`git init` would make it, any other command fails);
-/// `GIT_INDEX_FILE` at `index`, a file that is no index (every command
-/// that reads it fails); `core.ignoreStat` (which `git add` and `git
-/// commit` would follow) with `core.fsmonitor` at a hook that writes in
-/// `outside` (which `git status` and `git diff-index` would run), by
-/// `GIT_CONFIG_COUNT` and by `GIT_CONFIG_PARAMETERS`, each its own hook,
-/// its path quoted (`sq`); and `GIT_TRACE`, which every git command
-/// writes to (`trace`), whatever it reads. `GIT_TRACE` comes with every
-/// test of this file, and would be seen in any of them; the others, to
-/// keep the load down, with the ones whose git commands write and read the
-/// worktree and the index (`READS_THE_WORKTREE`), where each would be seen
-/// on its own.
-fn callers_git_environments(outside: &Path) -> [CallersGitEnvironment; 5] {
-    let at = |name: &str| to_slashes(&outside.join(name));
-    let fsmonitor = |by: &str| sq(&at(&format!("fsmonitor-{by}.sh")));
-    let probe = |env, tests, seen| CallersGitEnvironment { env, tests, seen };
-    let worktree = Some(&READS_THE_WORKTREE[..]);
-    [
-        probe(vec![("GIT_DIR", at("repo.git"))], worktree, Seen::Fails),
-        probe(vec![("GIT_INDEX_FILE", at("index"))], worktree, Seen::Fails),
-        probe(
-            vec![
-                ("GIT_CONFIG_COUNT", "2".to_owned()),
-                ("GIT_CONFIG_KEY_0", "core.ignoreStat".to_owned()),
-                ("GIT_CONFIG_VALUE_0", "true".to_owned()),
-                ("GIT_CONFIG_KEY_1", "core.fsmonitor".to_owned()),
-                ("GIT_CONFIG_VALUE_1", fsmonitor("count")),
-            ],
-            worktree,
-            Seen::Writes("fsmonitor-count-ran"),
-        ),
-        probe(
-            vec![(
-                "GIT_CONFIG_PARAMETERS",
-                format!(
-                    "{} {}",
-                    sq("core.ignoreStat=true"),
-                    sq(&format!("core.fsmonitor={}", fsmonitor("parameters")))
-                ),
-            )],
-            worktree,
-            Seen::Writes("fsmonitor-parameters-ran"),
-        ),
-        probe(
-            vec![("GIT_TRACE", at("trace"))],
-            None,
-            Seen::Writes("trace"),
-        ),
-    ]
-}
-
-/// What changed in `outside` from `before` to `after` (`everything_under`).
-fn changes(
-    before: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
-    after: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
-) -> std::collections::BTreeSet<String> {
-    after
-        .keys()
-        .chain(before.keys())
-        .filter(|name| after.get(*name) != before.get(*name))
-        .cloned()
-        .collect()
-}
-
-/// The positive control of
-/// `the_callers_git_environment_reaches_no_git_of_these_tests` (#420, from
-/// its fourth review): without the isolation, the probe fires. `probe`'s
-/// environment given back to the `git status` nomd's `changed_files` runs
-/// (`git_cmd`, which takes it off, then the environment), in a repository
-/// with a commit and a file changed since, shows where it says (`Seen`):
-/// with a hook of `core.fsmonitor`, its file written, which a path the
-/// shell splits (a space in `outside`) would not write, the status
-/// passing all the same.
-fn shows_where_it_says(outside: &Path, repo: &Path, probe: &CallersGitEnvironment) {
-    let before = everything_under(outside);
-    let status = git_cmd()
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .envs(probe.env.iter().map(|(k, v)| (k, v)))
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    let changed = changes(&before, &everything_under(outside));
-    let shown = match probe.seen {
-        Seen::Fails => !status.status.success(),
-        Seen::Writes(name) => changed.iter().any(|c| c.starts_with(name)),
-    };
-    assert!(
-        shown,
-        "{:?}, given to a git status, did not show (changed: {changed:?}): the probe sees nothing\n{}",
-        probe.env,
-        String::from_utf8_lossy(&status.stderr)
-    );
-}
-
-/// Every file and folder under `dir`, each file with its bytes.
-fn everything_under(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
-    let mut found = std::collections::BTreeMap::new();
-    let mut folders = vec![dir.to_owned()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).unwrap() {
-            let path = entry.unwrap().path();
-            let name = to_slashes(path.strip_prefix(dir).unwrap());
-            if path.is_dir() {
-                found.insert(name, None);
-                folders.push(path);
-            } else {
-                found.insert(name, Some(std::fs::read(&path).unwrap()));
-            }
-        }
-    }
-    found
-}
-
 /// #420, from its second review: a fixture's git commands make and fill
 /// the test's own repository whatever git environment the tests were run
 /// with (`without_callers_git_env`): its `.git`, its index, and no entry
@@ -606,15 +299,13 @@ fn everything_under(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec
 fn fixtures_are_made_out_of_the_callers_git_environment() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    sh(d, &["init", "-q", "-b", "main"]);
-    sh(d, &["config", "user.name", "t"]);
-    sh(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     std::fs::write(d.join("a.txt"), "a\n").unwrap();
     sh(d, &["add", "-A"]);
     sh(d, &["commit", "-qm", "init"]);
-    assert_eq!(out(d, &["rev-parse", "--git-dir"]), ".git");
+    assert_eq!(sh(d, &["rev-parse", "--git-dir"]), ".git");
     assert!(d.join(".git/index").is_file());
-    assert_eq!(out(d, &["ls-files", "-v"]), "H a.txt");
+    assert_eq!(sh(d, &["ls-files", "-v"]), "H a.txt");
 }
 
 /// The tests whose git commands write and read the worktree and the
@@ -628,91 +319,36 @@ const READS_THE_WORKTREE: [&str; 3] = [
 
 /// #420, from its second, third and fourth reviews: the git environment
 /// `cargo test` comes with reaches no git command of the other tests of
-/// this file, neither their fixtures' (`git_cmd`) nor nomd's reads (in
-/// the child `runs_without_git_config` runs each of them in). Each of
-/// `callers_git_environments` is set in a child of this binary that runs
-/// its tests, the five children at once: every test named is one `--list`
-/// gives, they all pass, and nothing in `outside` changed, nothing made
-/// there (`repo.git`, `trace`, `fsmonitor-count-ran`,
-/// `fsmonitor-parameters-ran`). Then each environment, given to a git
-/// status, shows where it says (`shows_where_it_says`): nothing seen
-/// above is nothing there. `outside` has a space and a `'` in its name,
-/// which every path to it in a configuration the shell reads has to
-/// survive (`sq`).
+/// this file, neither their fixtures' (`git_cmd`) nor nomd's reads (in the
+/// child `out_of_git_env!` runs each of them in), in any of
+/// `callers_git_environments`; and each of them would have shown.
 #[test]
 fn the_callers_git_environment_reaches_no_git_of_these_tests() {
     const THIS: &str = "the_callers_git_environment_reaches_no_git_of_these_tests";
-    let this = || process::command(std::env::current_exe().unwrap());
-    let listed = this().arg("--list").output().unwrap();
+    let listed = process::command(std::env::current_exe().unwrap())
+        .arg("--list")
+        .output()
+        .unwrap();
     assert!(listed.status.success());
-    let every_test: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let others: Vec<&str> = listed
         .lines()
         .filter_map(|l| l.strip_suffix(": test"))
-        .map(str::to_owned)
+        .filter(|t| *t != THIS)
         .collect();
-    let outside = tempfile::Builder::new()
-        .prefix("nomd's outside ")
-        .tempdir()
-        .unwrap();
+    for t in READS_THE_WORKTREE {
+        assert!(others.contains(&t), "no test {t} in this file");
+    }
+    let outside = make_outside();
     let o = outside.path();
-    make_outside(o);
-    let before = everything_under(o);
-    let children: Vec<_> = callers_git_environments(o)
-        .into_iter()
-        .map(|probe| {
-            let tests: Vec<String> = match probe.tests {
-                Some(named) => named.iter().map(|t| (*t).to_owned()).collect(),
-                None => every_test.iter().filter(|t| *t != THIS).cloned().collect(),
-            };
-            let unknown: Vec<&String> = tests.iter().filter(|t| !every_test.contains(t)).collect();
-            assert!(unknown.is_empty(), "no test {unknown:?} in this file");
-            let child = this()
-                .args(&tests)
-                .args(["--exact", "--nocapture"])
-                .env_remove(CHILD_WITHOUT_GIT_CONFIG)
-                .envs(probe.env.iter().map(|(k, v)| (k, v)))
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            (probe, tests.len(), child)
-        })
-        .collect();
-    let mut failed = String::new();
-    for (probe, tests, child) in children {
-        let child = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        let passed = format!("test result: ok. {tests} passed");
-        if !(child.status.success() && stdout.contains(&passed)) {
-            let stderr = String::from_utf8_lossy(&child.stderr);
-            failed += &format!("\n== with {:?}:\n{stdout}\n{stderr}", probe.env);
-        }
-    }
-    let changed = changes(&before, &everything_under(o));
-    assert!(
-        failed.is_empty() && changed.is_empty(),
-        "changed out of the tests: {changed:?}{failed}"
-    );
-
-    let repo = tempfile::tempdir().unwrap();
-    let r = repo.path();
-    sh(r, &["init", "-q", "-b", "main"]);
-    sh(r, &["config", "user.name", "t"]);
-    sh(r, &["config", "user.email", "t@example.invalid"]);
-    std::fs::write(r.join("a.txt"), "a\n").unwrap();
-    sh(r, &["add", "-A"]);
-    sh(r, &["commit", "-qm", "init"]);
-    std::fs::write(r.join("a.txt"), "b\n").unwrap();
-    for probe in callers_git_environments(o) {
-        shows_where_it_says(o, r, &probe);
-    }
+    let probes = callers_git_environments(o, &READS_THE_WORKTREE, &others);
+    reaches_no_test(o, &probes, &[]);
+    each_shows_where_it_says(o, &probes, |_, _| {});
 }
 
 #[test]
 fn outside_git_nothing_changed() {
-    if !runs_without_git_config("outside_git_nothing_changed") {
-        return;
-    }
+    out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     assert!(git::changed_files(dir.path()).is_empty());
     assert_eq!(git::head_commit(dir.path()), None);
@@ -737,15 +373,11 @@ fn find_by_entries(cwd: &Path) -> Option<PathBuf> {
 /// root of the main worktree (#194), which every worktree shares.
 #[test]
 fn finding_without_git_gives_what_find_gives() {
-    if !runs_without_git_config("finding_without_git_gives_what_find_gives") {
-        return;
-    }
+    out_of_git_env!();
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("repo");
     std::fs::create_dir(&d).unwrap();
-    sh(&d, &["init", "-q", "-b", "main"]);
-    sh(&d, &["config", "user.name", "t"]);
-    sh(&d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(&d, "main");
     std::fs::write(d.join("a.txt"), "a\n").unwrap();
     sh(&d, &["add", "-A"]);
     sh(&d, &["commit", "-qm", "init"]);
@@ -810,9 +442,7 @@ fn finding_without_git_gives_what_find_gives() {
 /// database of its own has none, whatever is above it (#290).
 #[test]
 fn every_place_on_the_way_up_comes_in_the_order_find_takes_them() {
-    if !runs_without_git_config("every_place_on_the_way_up_comes_in_the_order_find_takes_them") {
-        return;
-    }
+    out_of_git_env!();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let outer = t.join("repo");
@@ -931,10 +561,7 @@ fn a_database_comes_once_however_the_folder_is_spelled() {
 /// against what git says.
 #[test]
 fn a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder() {
-    if !runs_without_git_config("a_git_folder_git_does_not_take_for_a_repository_is_a_plain_folder")
-    {
-        return;
-    }
+    out_of_git_env!();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let outer = t.join("repo");

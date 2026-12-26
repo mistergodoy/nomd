@@ -7,19 +7,16 @@ use std::path::Path;
 
 use nomd_core::process;
 
-/// Every test file makes its git and its nomd with `common::command`. The
-/// files not read here make each in one place, and say so in a test of
-/// their own.
+/// Every test file makes its git and its nomd with `common::command`.
 #[test]
 fn every_git_and_nomd_of_the_tests_comes_from_common() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let own = ["hooks.rs", "git_ops.rs", "harness.rs"];
     let mut read = 0;
     for dir in ["nomd-core/tests", "nomd/tests"] {
         for entry in std::fs::read_dir(crates.join(dir)).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-            if path.is_dir() || own.contains(&name.as_str()) {
+            if path.is_dir() {
                 continue;
             }
             read += 1;
@@ -50,6 +47,7 @@ fn every_test_that_reads_git_in_its_process_is_run_out_of_the_environment() {
             let test = test.replace("\r\n", "\n");
             let test = test.split("\n}\n").next().unwrap();
             let reads = [
+                "new_repo(",
                 "git(&",
                 "git(root",
                 "git(repo",

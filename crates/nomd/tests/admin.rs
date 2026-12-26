@@ -8,6 +8,7 @@ mod fake_api;
 use std::path::Path;
 use std::process::Output;
 
+use common::{git, new_repo};
 use fake_api::serve_recorded;
 
 fn run(dir: &Path, args: &[&str]) -> Output {
@@ -32,21 +33,10 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let out = common::command("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}");
-}
-
 fn repo() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    git(d, &["init", "-q", "-b", "main"]);
-    git(d, &["config", "user.name", "t"]);
-    git(d, &["config", "user.email", "t@example.invalid"]);
+    new_repo(d, "main");
     std::fs::write(d.join("a.txt"), "a").unwrap();
     git(d, &["add", "-A"]);
     git(d, &["commit", "-qm", "a"]);
