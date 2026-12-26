@@ -121,7 +121,9 @@ fn a_folder_moved_or_made_a_link_while_the_file_goes_back_leaves_nothing_out_of_
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let archive_dir = root.join(".git").join("nomd").join("archive");
     let found = scan(&s, &root, &[]).unwrap();
-    let id = archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+    let id = archive(&mut s, &root, &archive_dir, &found).unwrap()[0]
+        .row
+        .id;
     // Beside the worktree, on its file system: a folder moved there
     // carries what is in it.
     let outside = dir.path().join("outside");
@@ -342,7 +344,7 @@ fn the_worktree_moved_or_made_a_link_while_a_file_goes_back_leaves_nothing_out_o
         let found = scan(&s, w, &[]).unwrap();
         rows.extend(archive(&mut s, w, &archive_dir, &found).unwrap());
     }
-    let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
+    let id = |p: &str| rows.iter().find(|a| a.row.path == p).unwrap().row.id;
     let (notes, notas, top) = (id("notes.md"), id("docs/notas.md"), id("top.md"));
     // Other trees, with the same folders, where a link would lead.
     let other = dir.path().join("other");
@@ -668,10 +670,8 @@ fn two_put_backs_at_once_never_write_over_each_other() {
     }
     let id = |p: &str, text: &str| {
         let sha = sha256_hex(text.as_bytes());
-        rows.iter()
-            .find(|r| r.path == p && r.sha256 == sha)
-            .unwrap()
-            .id
+        let of = rows.iter().find(|a| a.row.path == p && a.row.sha256 == sha);
+        of.unwrap().row.id
     };
     let same = id("same.md", "# Same\n");
     let first = id("notes.md", "# Notes, first\n");
@@ -788,7 +788,7 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
         *said.borrow(),
         "notes.md (it was there already, as archived)"
     );
-    assert_eq!(rows[0].status, "restored");
+    assert_eq!(rows[0].row.status, "restored");
     assert_eq!(
         std::fs::read_to_string(root.join("notes.md")).unwrap(),
         "# Notes\n"
@@ -837,7 +837,7 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
     let rows = archive(&mut s, &root, &archive_dir, &found).unwrap();
     let thread = asking.borrow_mut().take().expect("the hook ran");
     assert_eq!(thread.join().unwrap().unwrap(), "todo.md");
-    assert_eq!(s.md_file(rows[0].id).unwrap().status, "restored");
+    assert_eq!(s.md_file(rows[0].row.id).unwrap().status, "restored");
     assert_eq!(
         std::fs::read_to_string(root.join("todo.md")).unwrap(),
         "# Todo\n"
@@ -930,7 +930,9 @@ fn a_file_put_back_while_it_is_closed_ends_put_back() {
     let (db, mut s, archive_dir) = store_in(dir.path());
     std::fs::write(root.join("notes.md"), "# Notes\n").unwrap();
     let found = scan(&s, &root, &[]).unwrap();
-    let id = archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+    let id = archive(&mut s, &root, &archive_dir, &found).unwrap()[0]
+        .row
+        .id;
 
     type Asking = std::thread::JoinHandle<std::result::Result<String, String>>;
     let asking: Rc<RefCell<Option<Asking>>> = Rc::new(RefCell::new(None));
@@ -1033,11 +1035,10 @@ fn a_file_put_back_by_either_of_two_rows_of_its_path_stays_put_back() {
                             .unwrap();
                     });
                 }
-                *theirs.borrow_mut() =
-                    archive_files(&mut other, &root, &archive_dir, &found).unwrap();
+                *theirs.borrow_mut() = archive(&mut other, &root, &archive_dir, &found).unwrap();
             });
         }
-        let ours = archive_files(&mut s, &root, &archive_dir, &found).unwrap();
+        let ours = archive(&mut s, &root, &archive_dir, &found).unwrap();
         assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
         let theirs = theirs.borrow();
         let (first, second) = (&ours[0].row, &theirs[0].row);
@@ -1112,7 +1113,7 @@ fn two_scans_of_one_path_and_content_never_share_a_copy() {
             let mut other = Store::open(&db, Actor::default()).unwrap();
             let found = scan(&other, &two, &[]).unwrap();
             let rows = archive(&mut other, &two, &archive_dir, &found).unwrap();
-            assert_eq!(rows[0].status, "pending");
+            assert_eq!(rows[0].row.status, "pending");
             std::fs::write(one.join("notes.md"), "# Notes, edited\n").unwrap();
         });
     }

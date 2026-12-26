@@ -10,7 +10,7 @@
 //! The body names an image as `![alt](name)`. The context injected into the
 //! agent carries only that text; the web page (`nomd web`) shows the image.
 //! Only PNG, JPEG, GIF and WebP are taken, recognized by their first bytes
-//! (never SVG, which can carry scripts), up to [`MAX_BYTES`].
+//! (never SVG, which can carry scripts), up to `MAX_BYTES`.
 //!
 //! Backups (`VACUUM INTO`) copy the database only: `files/` is not in them.
 //! Stored files are never changed or removed, so an older backup still
@@ -27,7 +27,7 @@ use crate::store::get_item;
 use crate::{Error, Result, Store, db};
 
 /// Largest image taken.
-pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// First bytes [`kind_of`] needs to tell every kind.
 const HEAD_BYTES: usize = 12;

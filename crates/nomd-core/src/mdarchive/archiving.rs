@@ -55,9 +55,8 @@ use super::{MdFile, md_row, meanwhile};
 use crate::folder::{self, Folder, Removed, Sub};
 use crate::{Error, Result, Store};
 
-/// A file the archive recorded ([`archive_files`]): its row, as it stood
-/// under the database's lock when the file left the worktree, or was left
-/// there (#474).
+/// A file the archive recorded ([`archive`]): its row, as it stood under the
+/// database's lock when the file left the worktree, or was left there (#474).
 #[derive(Debug, Clone)]
 pub struct Archived {
     pub row: MdFile,
@@ -65,19 +64,6 @@ pub struct Archived {
     /// back, this one (then `restored`) or another of its path and content
     /// (then this one stays archived with its copy, to convert as it says).
     pub left: Option<i64>,
-}
-
-/// [`archive_files`], the rows alone.
-pub fn archive(
-    store: &mut Store,
-    root: &Path,
-    archive_root: &Path,
-    found: &[Found],
-) -> Result<Vec<MdFile>> {
-    Ok(archive_files(store, root, archive_root, found)?
-        .into_iter()
-        .map(|a| a.row)
-        .collect())
 }
 
 /// Archives the files `found` marks to archive into `archive_root` and
@@ -100,7 +86,7 @@ pub fn archive(
 /// recorded; the files archived before it stay archived. A symbolic link is
 /// archived by the content it points to, read before anything moves
 /// (#273).
-pub fn archive_files(
+pub fn archive(
     store: &mut Store,
     root: &Path,
     archive_root: &Path,
@@ -503,7 +489,6 @@ fn remove(root: &Path, f: &Found, is_link: bool) -> std::result::Result<(), Stri
         });
     }
     let dir = held.last().expect("the worktree's folder");
-    meanwhile("reached");
     if is_link {
         return match dir.unlink(name).map_err(cannot)? {
             true => Ok(()),

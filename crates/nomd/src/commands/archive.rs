@@ -110,7 +110,7 @@ fn scan(
         );
         return Ok(());
     }
-    let rows = mdarchive::archive_files(store, root, archive, &found)?;
+    let rows = mdarchive::archive(store, root, archive, &found)?;
     let pending = rows.iter().filter(|a| a.row.status == "pending").count();
     let moved = rows
         .iter()
@@ -181,12 +181,12 @@ fn and_copies(copying: usize) -> String {
     }
 }
 
-/// The files archived otherwise than the scan said (#474), one line each:
-/// each row is decided again as it is written (a duplicate of another row,
-/// or to convert), and a file may be put back meanwhile, by its row or by
-/// another of its path and content, and left in the worktree. `rows` are
-/// what `archive_files` returned, each as it stood under the database's
-/// lock, in the order of the files of `found` it archived.
+/// The files archived otherwise than the scan said (#474), one line each: each
+/// row is decided again as it is written (a duplicate of another row, or to
+/// convert), and a file may be put back meanwhile, by its row or by another of
+/// its path and content, and left in the worktree. `rows` are what `archive`
+/// returned, each as it stood under the database's lock, in the order of the
+/// files of `found` it archived.
 fn changed_since_scan(found: &[Found], rows: &[Archived]) -> Vec<String> {
     let archived = found.iter().filter(|f| f.to_archive());
     let id_of = |path: &str| rows.iter().find(|a| a.row.path == path).map(|a| a.row.id);
@@ -254,11 +254,9 @@ mod tests {
             id,
             path: path.to_owned(),
             sha256: "0".repeat(64),
-            bytes: 1,
             lines: 1,
             parts: 1,
             archive_path: String::new(),
-            archived_at: String::new(),
             status: status.to_owned(),
             parts_read: Vec::new(),
             duplicate_of,

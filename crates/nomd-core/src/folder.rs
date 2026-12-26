@@ -508,6 +508,7 @@ mod sys {
 #[cfg(windows)]
 mod sys {
     use super::{Folder, Id, Kind, Meta, Reached, Removed};
+    use crate::location::absent;
     use nomd_win::At;
     use std::ffi::OsStr;
     use std::fs::File;
@@ -562,14 +563,7 @@ mod sys {
             .open(path);
         match entry {
             Ok(entry) => Ok(Some(meta(&entry)?)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(e) if absent(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -645,14 +639,7 @@ mod sys {
             .open(path)
         {
             Ok(file) => file,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
+            Err(e) if absent(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let now = meta(&file)?;

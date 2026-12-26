@@ -627,7 +627,7 @@ impl Store {
 }
 
 /// Who is converting `f`, for the lists of pending files (#422).
-pub(super) fn held(f: &MdFile) -> String {
+fn held(f: &MdFile) -> String {
     f.held_by
         .map(|s| format!(", session-{s} is converting it"))
         .unwrap_or_default()

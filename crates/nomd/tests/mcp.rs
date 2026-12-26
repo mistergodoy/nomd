@@ -5979,7 +5979,7 @@ fn archived_markdown_is_converted_over_mcp() {
     let found = nomd_core::mdarchive::scan(&s, dir.path(), &[]).unwrap();
     let archive = s.md_archive_dir().unwrap();
     let rows = nomd_core::mdarchive::archive(&mut s, dir.path(), &archive, &found).unwrap();
-    let id = |path: &str| rows.iter().find(|r| r.path == path).unwrap().id;
+    let id = |path: &str| rows.iter().find(|a| a.row.path == path).unwrap().row.id;
     let (rules, people) = (id("RULES.md"), id("GUIDE.md"));
     let file = |id: i64| {
         let f = Store::open(&db, Actor::default())

@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use super::{MdFile, meanwhile};
 use crate::folder::{self, Folder, Id, Kind, Meta};
 use crate::git;
+use crate::location::absent;
 
 /// Where archived file `f` goes back when the worktree at `root` asks for
 /// it (#421), and what the answer adds to its path when that is not
@@ -196,7 +197,6 @@ impl Entry {
             Ok(Some(m)) if m.kind != Kind::Folder => Entry::NoFolder,
             // A folder that cannot be opened (closed to this user).
             Ok(Some(_)) => Entry::Unreadable(e),
-            Err(e) if is_missing(&e) => Entry::Missing,
             Err(e) => Entry::Unreadable(e),
         }
     }
@@ -208,15 +208,6 @@ impl Entry {
             _ => "a link (symbolic link or junction) or a file is where its folder was".into(),
         })
     }
-}
-
-/// Whether `e` says there is nothing at the path: neither the entry nor,
-/// for a folder above it that is a file, a way to it.
-fn is_missing(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
 }
 
 /// What `dir`, the worktree a file was archived from, is now (#421), as
@@ -414,9 +405,7 @@ fn git_on_disk(dir: &Path) -> bool {
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (Id::of_path(a), Id::of_path(b)) {
         (Ok(x), Ok(y)) => x == y,
-        (Err(x), Err(y)) if is_missing(&x) && is_missing(&y) => {
-            same_path(&canonical(a), &canonical(b))
-        }
+        (Err(x), Err(y)) if absent(&x) && absent(&y) => same_path(&canonical(a), &canonical(b)),
         _ => false,
     }
 }

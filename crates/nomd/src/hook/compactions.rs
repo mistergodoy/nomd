@@ -146,14 +146,7 @@ fn waiting_marks(db: &Path, session: Option<&str>) -> Result<Vec<Mark>> {
         Ok(entries) => entries,
         // No folder, or something that is no folder on the way to it:
         // nothing below it.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
+        Err(e) if nomd_core::location::absent(&e) => return Ok(Vec::new()),
         Err(e) => return Err(unreadable(e)),
     };
     let only = session.map(session_hex);

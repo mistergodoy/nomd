@@ -572,7 +572,7 @@ pub fn is_file(path: &Path) -> io::Result<bool> {
 
 /// Whether `e`, from reading a path, says it is not there: neither it, nor
 /// a folder on the way to it (or what is on the way is no folder).
-fn absent(e: &io::Error) -> bool {
+pub fn absent(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory

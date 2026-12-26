@@ -39,7 +39,7 @@ mod put_back;
 mod tests;
 mod text;
 
-pub use archiving::{Archived, archive, archive_files};
+pub use archiving::{Archived, archive};
 pub use convert::{CONVERT_GUIDE, inventory_text};
 pub use inventory::{Action, Found, scan};
 pub(crate) use inventory::{is_markdown, markdown_files};
@@ -56,12 +56,10 @@ pub struct MdFile {
     pub id: i64,
     pub path: String,
     pub sha256: String,
-    pub bytes: i64,
     pub lines: i64,
     pub parts: i64,
     /// Relative to [`Store::md_archive_dir`].
     pub archive_path: String,
-    pub archived_at: String,
     pub status: String,
     /// Parts read so far (1-based).
     pub parts_read: Vec<i64>,
@@ -112,31 +110,29 @@ fn meanwhile(_: &str) {}
 
 // ------------------------------------------------------------ the store
 
-const MD_COLUMNS: &str = "id, path, sha256, bytes, lines, parts, archive_path, archived_at, \
-    status, parts_read, duplicate_of, done_at, note, category, summary, worktree, \
+const MD_COLUMNS: &str = "id, path, sha256, lines, parts, archive_path, status, \
+    parts_read, duplicate_of, done_at, note, category, summary, worktree, \
     (SELECT s.id FROM sessions s WHERE s.id = md_files.reader_session AND s.ended_at IS NULL
         AND md_files.status = 'pending')";
 
 fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
-    let read: String = r.get(9)?;
+    let read: String = r.get(7)?;
     Ok(MdFile {
         id: r.get(0)?,
         path: r.get(1)?,
         sha256: r.get(2)?,
-        bytes: r.get(3)?,
-        lines: r.get(4)?,
-        parts: r.get(5)?,
-        archive_path: r.get(6)?,
-        archived_at: r.get(7)?,
-        status: r.get(8)?,
+        lines: r.get(3)?,
+        parts: r.get(4)?,
+        archive_path: r.get(5)?,
+        status: r.get(6)?,
         parts_read: read.split(',').filter_map(|p| p.parse().ok()).collect(),
-        duplicate_of: r.get(10)?,
-        done_at: r.get(11)?,
-        note: r.get(12)?,
-        category: r.get(13)?,
-        summary: r.get(14)?,
-        worktree: r.get(15)?,
-        held_by: r.get(16)?,
+        duplicate_of: r.get(8)?,
+        done_at: r.get(9)?,
+        note: r.get(10)?,
+        category: r.get(11)?,
+        summary: r.get(12)?,
+        worktree: r.get(13)?,
+        held_by: r.get(14)?,
     })
 }
 

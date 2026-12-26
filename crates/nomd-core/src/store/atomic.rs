@@ -991,7 +991,9 @@ mod tests {
         .unwrap();
         let archive_dir = root.join(".git").join("nomd").join("archive");
         let found = crate::mdarchive::scan(&s, &root, &[]).unwrap();
-        let md = crate::mdarchive::archive(&mut s, &root, &archive_dir, &found).unwrap()[0].id;
+        let md = crate::mdarchive::archive(&mut s, &root, &archive_dir, &found).unwrap()[0]
+            .row
+            .id;
         s.md_classify(md, "decisions", "the notes").unwrap();
         let last = s.md_file(md).unwrap().parts;
         assert!(last >= 2, "{last} part(s)");

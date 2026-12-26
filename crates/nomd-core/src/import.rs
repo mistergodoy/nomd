@@ -131,7 +131,7 @@ pub enum Entry {
 
 impl Entry {
     /// The entry with every secret in its text masked (#169).
-    pub fn masked(&self) -> Entry {
+    fn masked(&self) -> Entry {
         let m = |t: &str| crate::secrets::mask(t).into_owned();
         match self {
             Entry::Item {
