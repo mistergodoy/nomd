@@ -37,14 +37,14 @@ use serde_json::json;
 
 use super::Event;
 use super::input::BadInput;
+use super::start_marks::StartMark;
 use super::starts::gate;
 
 /// What a hook leaves to do once its output is written ([`finished`]).
 #[derive(Default)]
 pub(super) struct Pending {
-    /// A SessionStart hook's mark that it runs (#700,
-    /// `session_dbs::StartMark`).
-    pub(super) start: Option<crate::session_dbs::StartMark>,
+    /// A SessionStart hook's mark that it runs (#700).
+    pub(super) start: Option<StartMark>,
     /// The store of a message hook that says the start did not come
     /// ([`missed_start`](super::starts::missed_start)), to record that it was written (#707).
     pub(super) missed_start: Option<Store>,

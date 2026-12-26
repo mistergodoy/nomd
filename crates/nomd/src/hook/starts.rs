@@ -1,5 +1,5 @@
-//! The wait of a message for the starts of its session still running (#700), and
-//! what is said of a start that did not come (#257).
+//! The wait of a message for the starts of its session still running (#700),
+//! and what is said of a start that did not come (#257).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use nomd_core::{Store, location};
 
 use super::TIMEOUT;
+use super::start_marks::{mark_late, starts};
 use crate::harness::Harness;
 
 /// What the message hook says when the start never reached the
@@ -21,7 +22,7 @@ start).\n";
 
 /// What the session's log says of a start that its message hook waited
 /// for no more before it decided to give its context (#700,
-/// `session_dbs::mark_late`): built for no one.
+/// [`mark_late`]): built for no one.
 pub(super) const LATE_START: &str = "late: the message hook waited for this start no more, so it was not \
 built, nor its notes given (Claude Code would have given them a turn late)";
 
@@ -33,15 +34,13 @@ pub(super) const TOLD_START: &str = "late: the message hook found no start runni
 conversation this start did not come, so it was not built, nor its notes given";
 
 /// What the session's log says of a start whose decision could not be
-/// made (#700, `session_dbs::Decided::Failed`, said on stderr): it gives
-/// nothing either.
+/// made (#700, `Decided::Failed`, said on stderr): it gives nothing either.
 pub(super) const UNDECIDED_START: &str = "late: this start could not record its decision to give its \
 context, so it was not built, nor its notes given";
 
-/// The most a message waits for the starts of its session still running
-/// to decide whether they give their context (#700, [`wait_for_start`]).
-/// Claude Code already waited about 5 s for them before it sent the
-/// message on.
+/// The most a message waits for the starts of its session still running to
+/// decide whether they give their context (#700, [`wait_for_start`]). Claude
+/// Code already waited about 5 s for them before it sent the message on.
 pub(crate) const START_WAIT: Duration = Duration::from_secs(10);
 
 /// The most a message waits more, past [`START_WAIT`], for a start that
@@ -53,23 +52,21 @@ pub(crate) const START_TAIL: Duration = Duration::from_secs(3);
 const START_POLL: Duration = Duration::from_millis(50);
 
 /// Waits for the SessionStart hooks of Claude Code session `session` still
-/// running (#700, `session_dbs::starts`): a session that opens with a
-/// message in Claude Code's desktop app gets it while a start slower than
-/// about 5 s still runs, and a start that ends after this hook is held back
-/// to the next turn. At most [`START_WAIT`] for them to decide whether they
-/// give their context; then those that have not are marked late
-/// (`session_dbs::mark_late`) and give nothing, and those giving it are
-/// waited for [`START_TAIL`] more. One whose decision this hook cannot
-/// make (said on stderr, once) is tried again at each look until then.
-/// None of it past `latest`, which leaves the relevance judge its least.
-/// Where the tests hold the hooks ([`GATES_ENV`]), the message gives up
-/// when they say, never by the clock (#728): on a loaded machine a start
-/// can take longer than all of it.
-/// Whether a start that decided to give its context still runs when the
-/// wait ends: it comes a turn late, recorded as given. One still undecided
-/// then, its decision never made here, is not: it may yet give its
-/// context, or give nothing (its own decision failed too), and only the
-/// second is likely, its folder failing both.
+/// running (#700, [`starts`]): a session that opens with a message in Claude
+/// Code's desktop app gets it while a start slower than about 5 s still runs,
+/// and a start that ends after this hook is held back to the next turn. At
+/// most [`START_WAIT`] for them to decide whether they give their context;
+/// then those that have not are marked late ([`mark_late`]) and give nothing,
+/// and those giving it are waited for [`START_TAIL`] more. One whose decision
+/// this hook cannot make (said on stderr, once) is tried again at each look
+/// until then. None of it past `latest`, which leaves the relevance judge its
+/// least. Where the tests hold the hooks ([`GATES_ENV`]), the message gives up
+/// when they say, never by the clock (#728): on a loaded machine a start can
+/// take longer than all of it. Whether a start that decided to give its
+/// context still runs when the wait ends: it comes a turn late, recorded as
+/// given. One still undecided then, its decision never made here, is not: it
+/// may yet give its context, or give nothing (its own decision failed too),
+/// and only the second is likely, its folder failing both.
 pub(super) fn wait_for_start(session: &str, latest: Instant) -> bool {
     let from = Instant::now();
     let decide_by = (from + START_WAIT).min(latest.checked_sub(START_TAIL).unwrap_or(from));
@@ -78,8 +75,8 @@ pub(super) fn wait_for_start(session: &str, latest: Instant) -> bool {
     // The starts whose decision could not be made, said once each.
     let mut told: Vec<String> = Vec::new();
     loop {
-        let starts = crate::session_dbs::starts(session, TIMEOUT);
-        if starts.is_empty() {
+        let found = starts(session);
+        if found.is_empty() {
             return false;
         }
         if !waits {
@@ -92,8 +89,8 @@ pub(super) fn wait_for_start(session: &str, latest: Instant) -> bool {
             None => now >= decide_by,
         };
         if gives_up {
-            for id in starts.running {
-                if let Err(e) = crate::session_dbs::mark_late(session, &id)
+            for id in found.running {
+                if let Err(e) = mark_late(session, &id)
                     && !told.contains(&id)
                 {
                     eprintln!(
@@ -105,22 +102,19 @@ pub(super) fn wait_for_start(session: &str, latest: Instant) -> bool {
             }
             let by = *tail_by.get_or_insert_with(|| (now + START_TAIL).min(latest));
             if now >= by {
-                return !crate::session_dbs::starts(session, TIMEOUT)
-                    .giving
-                    .is_empty();
+                return !starts(session).giving.is_empty();
             }
         }
         std::thread::sleep(START_POLL);
     }
 }
 
-/// Set to an absolute folder, where the tests meet a start and its
-/// message hook at the points where they wait for each other (#700,
-/// [`gate`]), instead of guessing with the clock which one gets there
-/// first. Unset, as outside the tests, nothing waits there; nor in a
-/// release build, whatever its environment (review of 0ec07c7): one that
-/// inherited the variable would hold its start up to [`TIMEOUT`]. The
-/// tests run debug builds.
+/// Set to an absolute folder, where the tests meet a start and its message
+/// hook at the points where they wait for each other (#700, [`gate`]), instead
+/// of guessing with the clock which one gets there first. Unset, as outside
+/// the tests, nothing waits there; nor in a release build, whatever its
+/// environment (review of 0ec07c7): one that inherited the variable would hold
+/// its start up to [`TIMEOUT`]. The tests run debug builds.
 const GATES_ENV: &str = "NOMD_TEST_GATES";
 
 /// The folder of [`GATES_ENV`]; never in a release build.
@@ -158,19 +152,18 @@ pub(super) fn gate_open(name: &str) -> bool {
 /// [`MISSED_START`] when nomd's SessionStart hook is installed for the
 /// worktree, in the `harness` the hook runs in
 /// ([`Harness::start_hook_installed`]), and its start did not reach this
-/// conversation in its current
-/// epoch (#257): it failed or timed out (it fails without blocking, #53),
-/// or this hook waited for it no more ([`wait_for_start`], #700), and
-/// this hook opened the session. Known by what was delivered: the
-/// guide that opens every start ([`Store::guide_given`]), which `todo`
-/// also brings. Once per epoch: the conversation keeps the line. `None`
-/// otherwise. One recorded by a hook that ended before writing it is told
-/// again (`Store::missed_start_told`, #707): the start that found it gave
+/// conversation in its current epoch (#257): it failed or timed out (it fails
+/// without blocking, #53), or this hook waited for it no more
+/// ([`wait_for_start`], #700), and this hook opened the session. Known by what
+/// was delivered: the guide that opens every start ([`Store::guide_given`]),
+/// which `todo` also brings. Once per epoch: the conversation keeps the line.
+/// `None` otherwise. One recorded by a hook that ended before writing it is
+/// told again (`Store::missed_start_told`, #707): the start that found it gave
 /// nothing. Without the start hook nothing was meant to start the
-/// conversation, and the MCP server's instructions are the guide itself.
-/// A start waited for no more does not build its context ([`LATE_START`]):
-/// it would come a turn late. Nor does one this hook did not find running,
-/// that gets to record its context after the notice ([`TOLD_START`],
+/// conversation, and the MCP server's instructions are the guide itself. A
+/// start waited for no more does not build its context ([`LATE_START`]): it
+/// would come a turn late. Nor does one this hook did not find running, that
+/// gets to record its context after the notice ([`TOLD_START`],
 /// #707). The guide then is given only by a start that ended before this
 /// hook asks, by one that began after the notice, or by `todo`.
 pub(super) fn missed_start(

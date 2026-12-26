@@ -22,13 +22,13 @@
 //!   whose conversation still has its start (the guide in its current
 //!   epoch) gets only what is new (`Store::context_start_within` with
 //!   `resume`). While it runs, the session's folder of nomd's own holds its
-//!   mark (`session_dbs::start_begins`, #700), for the first message to
-//!   wait for, until its output is written ([`finished`]). Before it builds
-//!   its context it decides, against that message, whether it gives it
-//!   (`session_dbs::StartMark::decide`): one the message waited for no
-//!   more builds and gives nothing, its notes included ([`LATE_START`]),
-//!   which Claude Code would hold back to the next turn, and `todo` brings
-//!   it then. Whatever it decides, it ends only a turn opened before it
+//!   mark (`start_marks`, #700), for the first message to wait for, until
+//!   its output is written ([`finished`]). Before it builds its context it
+//!   decides, against that message, whether it gives it
+//!   (`StartMark::decide`): one the message waited for no more builds and
+//!   gives nothing, its notes included ([`LATE_START`]), which Claude Code
+//!   would hold back to the next turn, and `todo` brings it then. Whatever
+//!   it decides, it ends only a turn opened before it
 //!   began, never that message's (`Store::close_turn_before`, #716). One
 //!   that gives records its context and its notes as given in one
 //!   transaction, or nothing: never a guide recorded and not written. Nor
@@ -196,6 +196,7 @@ mod input;
 mod notes;
 mod outcome;
 mod place;
+mod start_marks;
 mod starts;
 mod tool_calls;
 
@@ -352,7 +353,7 @@ fn handle(
     // A start of the session running, for its first message to wait for
     // (#700): marked before anything can wait.
     if event == Event::SessionStart {
-        pending.start = crate::session_dbs::start_begins(session);
+        pending.start = start_marks::start_begins(session);
     }
     // Before every shell command or nomd tool call: without git.
     if event == Event::PreToolUse {

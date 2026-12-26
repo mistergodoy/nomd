@@ -19,10 +19,10 @@ use super::notes::{
     STOP_REASON, attention, judge_failed, maintenance, owner_notice, subagent_guide,
 };
 use super::outcome::{GIT_CUT_SHORT, context_output};
+use super::start_marks::{Decided, StartMark};
 use super::starts::{LATE_START, TOLD_START, UNDECIDED_START, gate, missed_start, wait_for_start};
 use crate::harness::Harness;
 use crate::relevance;
-use crate::session_dbs::{Decided, StartMark};
 use crate::summary;
 
 /// A hook of `event` at work in the database of its session.
