@@ -83,7 +83,7 @@ fn todo_by_topic_and_focus_per_worktree() {
 
     // The start of a session says it, counting what the focus left out from
     // the same read of the list as what it kept (#417; with another session
-    // changing the list between reads: the unit test in context.rs).
+    // changing the list between reads: the unit test in context/titles.rs).
     let (view, total) = s.start_todo().unwrap();
     assert_eq!(
         (ids(&view), total, view.focus.clone(), view.outside),

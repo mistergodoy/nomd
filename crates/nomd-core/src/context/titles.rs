@@ -14,6 +14,38 @@ const START_TODO_MIN: usize = 5;
 /// its budget, past it if need be (#98).
 pub(super) const START_TITLES_MIN_PERCENT: usize = 25;
 
+/// The sections of the work that is started or waits, in their order: the
+/// status of its items, and the heading, `what` and `list` of the
+/// [`TitleSection`].
+const WORK_SECTIONS: [(Status, &str, &str, &str); 4] = [
+    (
+        Status::InProgress,
+        "in progress (titles only: call show for an item's details)",
+        "item(s) in progress",
+        "list_items with status in_progress lists them",
+    ),
+    (
+        Status::Review,
+        "awaiting review (another conversation approves or returns each: start with review takes \
+         one)",
+        "item(s) awaiting review",
+        "list_items with status review lists them",
+    ),
+    (
+        Status::AwaitingOwner,
+        "waiting on the owner (show the question and its alternatives to the owner, and record \
+         the answer)",
+        "item(s) waiting on the owner",
+        "list_items with status awaiting_owner lists them",
+    ),
+    (
+        Status::Blocked,
+        "waiting on something outside",
+        "item(s) waiting on something outside",
+        "list_items with status blocked lists them",
+    ),
+];
+
 /// A title line of the start of a session.
 pub(super) enum TitleLine {
     /// One entry's line, recorded as `title_only`.
@@ -98,22 +130,26 @@ impl Store {
     /// The title sections of the start of a session, with their headings and
     /// lines: the rules that are not `always` (#170); the items in progress,
     /// awaiting review, waiting on the owner and waiting on something outside
-    /// (#591), each line with how long it has been so (#119); then
-    /// `start_todo`, one line on how many items the focus leaves out (#167)
-    /// and one on those waiting on another item (#120).
+    /// (#591); then the to-do items.
     pub(super) fn start_titles(&self) -> Result<Vec<TitleSection>> {
-        let by_status = |status: Status| -> Result<Vec<TitleLine>> {
-            self.list_items(&ItemFilter {
-                statuses: vec![status],
-                ..ItemFilter::default()
-            })?
-            .iter()
-            .map(|i| {
-                let line = format!("{}  ({})", render::item_line(i), self.status_since(i)?);
-                Ok(TitleLine::Entry(Target::Item(i.id), line))
-            })
-            .collect()
-        };
+        let todo = self.todo_titles()?;
+        let mut sections = vec![self.rule_titles()?];
+        for (status, heading, what, list) in WORK_SECTIONS {
+            sections.push(TitleSection {
+                heading: heading.to_owned(),
+                lines: self.titles_by_status(status)?,
+                what,
+                list,
+            });
+        }
+        sections.push(todo);
+        Ok(sections)
+    }
+
+    /// The to-do items ([`Store::start_todo`]), one line on how many items
+    /// the focus leaves out (#167) and one on those waiting on another item
+    /// (#120).
+    fn todo_titles(&self) -> Result<TitleSection> {
         let (view, total) = self.start_todo()?;
         let shown = view.items.len();
         let what = if view.focus.is_empty() {
@@ -129,78 +165,66 @@ impl Store {
                  call todo for the rest)"
             )
         };
-        let mut todo: Vec<TitleLine> = view
+        let mut lines: Vec<TitleLine> = view
             .items
             .iter()
             .map(|i| TitleLine::Entry(Target::Item(i.id), render::item_line(i)))
             .collect();
         if view.outside > 0 {
             let outside = view.outside;
-            todo.push(TitleLine::Summary(
+            lines.push(TitleLine::Summary(
                 format!("outside the focus: {outside} more (todo with all topics lists them)"),
                 "the line of the to-do items outside the focus: todo with all topics lists them",
             ));
         }
         let waiting = render::waiting_line(&self.waiting_on_items()?);
         if !waiting.is_empty() {
-            todo.push(TitleLine::Summary(
+            lines.push(TitleLine::Summary(
                 waiting.trim_end().to_owned(),
                 "the line of the items waiting on another item: todo ends with it",
             ));
         }
-        // Rules that are not `always` come whole only when a message points
-        // at them, which misses most of the moments they are for (#170): one
-        // line each at the start says they exist.
-        let rules: Vec<TitleLine> = self
+        Ok(TitleSection {
+            heading,
+            lines,
+            what: "to-do item(s)",
+            list: "call todo to list them",
+        })
+    }
+
+    /// The rules that are not `always`: they come whole only when a message
+    /// points at them, which misses most of the moments they are for (#170),
+    /// so one line each at the start says they exist.
+    fn rule_titles(&self) -> Result<TitleSection> {
+        let lines = self
             .list_rules(false)?
             .iter()
             .filter(|r| !r.always)
             .map(|r| TitleLine::Entry(Target::Rule(r.id), rule_index_line(r)))
             .collect();
-        Ok(vec![
-            TitleSection {
-                heading: "other rules (the start of each: list_rules for the whole text; a \
-                          message about one brings it)"
-                    .into(),
-                lines: rules,
-                what: "other rule(s)",
-                list: "list_rules has them",
-            },
-            TitleSection {
-                heading: "in progress (titles only: call show for an item's details)".into(),
-                lines: by_status(Status::InProgress)?,
-                what: "item(s) in progress",
-                list: "list_items with status in_progress lists them",
-            },
-            TitleSection {
-                heading: "awaiting review (another conversation approves or returns each: \
-                          start with review takes one)"
-                    .into(),
-                lines: by_status(Status::Review)?,
-                what: "item(s) awaiting review",
-                list: "list_items with status review lists them",
-            },
-            TitleSection {
-                heading: "waiting on the owner (show the question and its alternatives to the \
-                          owner, and record the answer)"
-                    .into(),
-                lines: by_status(Status::AwaitingOwner)?,
-                what: "item(s) waiting on the owner",
-                list: "list_items with status awaiting_owner lists them",
-            },
-            TitleSection {
-                heading: "waiting on something outside".into(),
-                lines: by_status(Status::Blocked)?,
-                what: "item(s) waiting on something outside",
-                list: "list_items with status blocked lists them",
-            },
-            TitleSection {
-                heading,
-                lines: todo,
-                what: "to-do item(s)",
-                list: "call todo to list them",
-            },
-        ])
+        Ok(TitleSection {
+            heading: "other rules (the start of each: list_rules for the whole text; a message \
+                      about one brings it)"
+                .to_owned(),
+            lines,
+            what: "other rule(s)",
+            list: "list_rules has them",
+        })
+    }
+
+    /// The items with `status`, each line with how long it has been so
+    /// (#119).
+    fn titles_by_status(&self, status: Status) -> Result<Vec<TitleLine>> {
+        self.list_items(&ItemFilter {
+            statuses: vec![status],
+            ..ItemFilter::default()
+        })?
+        .iter()
+        .map(|i| {
+            let line = format!("{}  ({})", render::item_line(i), self.status_since(i)?);
+            Ok(TitleLine::Entry(Target::Item(i.id), line))
+        })
+        .collect()
     }
 
     /// When the item got its current status, and how long ago:
