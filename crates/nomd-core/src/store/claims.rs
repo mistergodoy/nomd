@@ -160,7 +160,7 @@ impl Writer<'_> {
     ///
     /// Each event's old value is the holder the item had, a subagent's
     /// included (#324): the history says who held it.
-    pub(crate) fn release_claims(&self, holder: &str) -> Result<()> {
+    pub(super) fn release_claims(&self, holder: &str) -> Result<()> {
         let claimed: Vec<(i64, String)> = db::rows(
             self.conn,
             "SELECT id, claimed_by FROM items

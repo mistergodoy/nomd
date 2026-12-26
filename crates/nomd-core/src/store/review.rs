@@ -786,7 +786,7 @@ fn returned_to(conn: &Connection, submitter: &str) -> Result<Option<String>> {
 const REVIEW_KINDS: &str = "review_kinds";
 
 /// The kinds whose done needs review (#553).
-pub(crate) fn review_kinds(conn: &Connection) -> Result<Vec<Kind>> {
+pub(super) fn review_kinds(conn: &Connection) -> Result<Vec<Kind>> {
     Ok(db::meta(conn, REVIEW_KINDS)?
         .unwrap_or_default()
         .split(',')

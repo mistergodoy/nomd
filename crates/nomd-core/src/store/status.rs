@@ -380,7 +380,7 @@ impl Writer<'_> {
     /// [`Store::change_status`] in the write's transaction: the item is
     /// read under its lock, as the write finds it. Of several refusals, the
     /// first in the order here is the one told.
-    pub(crate) fn change_status(
+    pub(super) fn change_status(
         &self,
         id: i64,
         status: Status,
@@ -673,37 +673,37 @@ fn wait_of(id: i64, status: Status, reason: Option<&str>, returning: bool) -> Re
 /// What goes with a change of status, written with it
 /// ([`Writer::change_status`]).
 #[derive(Debug, Default)]
-pub(crate) struct StatusChange<'a> {
+pub(super) struct StatusChange<'a> {
     /// The reason: of a wait (`blocked`), the question for the owner
     /// (`awaiting_owner`), why it is discarded (`discarded`, #711), or what
     /// a review found missing (returning work from `review`).
-    pub(crate) reason: Option<&'a str>,
+    pub(super) reason: Option<&'a str>,
     /// The new resolution; the item's stays without one.
-    pub(crate) resolution: Option<&'a str>,
+    pub(super) resolution: Option<&'a str>,
     /// `items.choices` with `awaiting_owner` ([`Choice::stored`]).
-    pub(crate) choices: Option<String>,
+    pub(super) choices: Option<String>,
     /// The new body; the item's stays without one.
-    pub(crate) body: Option<String>,
+    pub(super) body: Option<String>,
     /// What a return from review leaves to the priority (#659, #691):
     /// only returning work; without it, a return keeps the item's, no one
     /// having decided ([`ReturnPriority::Kept`] with no reason).
-    pub(crate) priority: Option<ReturnPriority>,
+    pub(super) priority: Option<ReturnPriority>,
     /// The submission a return was checked on ([`Store::return_checked`],
     /// #691): refused for an item submitted again since.
-    pub(crate) submission: Option<i64>,
+    pub(super) submission: Option<i64>,
     /// Checked as no return from review ([`Store::set_status_not_returning`],
     /// #691): refused for an item that is in review now.
-    pub(crate) not_returning: bool,
-    pub(crate) claim: ClaimTo,
+    pub(super) not_returning: bool,
+    pub(super) claim: ClaimTo,
     /// The owner's answer: the claim of another session does not stop it.
-    pub(crate) over_claim: bool,
+    pub(super) over_claim: bool,
     /// Left blocked by the owner's choice to wait (#664,
     /// [`Item::owner_wait`](crate::model::Item::owner_wait)): only the answer
     /// that picked an alternative deferring the item. Any other change takes
     /// the mark off.
-    pub(crate) owner_wait: bool,
+    pub(super) owner_wait: bool,
     /// Done without the review the kind requires (an import).
-    pub(crate) unreviewed: bool,
+    pub(super) unreviewed: bool,
 }
 
 /// What `closed_at` becomes with the status, in SQL: kept while the item
@@ -718,7 +718,7 @@ pub(crate) fn closed_at_after(old: Status, new: Status) -> &'static str {
 
 /// Where the claim goes with a change of status.
 #[derive(Debug, Default, Clone)]
-pub(crate) enum ClaimTo {
+pub(super) enum ClaimTo {
     /// Kept while the status holds one; whoever moves work to in progress
     /// takes it when no one holds it.
     #[default]
