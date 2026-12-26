@@ -5,7 +5,7 @@
 //! schema refuses the invalid (CHECK, foreign keys, triggers), the single
 //! write path in [`crate::Store`] dates, checks cycles and records events,
 //! migrations are versioned by `PRAGMA user_version`, and this module
-//! catches what got past them. Backups (`VACUUM INTO`, in `db.rs`) and
+//! catches what got past them. Backups (`VACUUM INTO`, `db/copies.rs`) and
 //! hygiene (`PRAGMA optimize`) come after.
 //!
 //! Checks: `integrity_check` (`quick_check` with `--quick`),

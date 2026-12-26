@@ -318,7 +318,7 @@ fn said(opened: &[(nomd_core::Result<()>, Duration)]) -> String {
 /// "database is locked" after a millisecond or two. They wait for it now
 /// (with the lock held by another connection, which failed every time:
 /// the unit test `a_new_file_goes_to_wal_once_the_connection_holding_it_lets_go`
-/// in db.rs).
+/// in db/tests.rs).
 #[test]
 fn two_connections_creating_a_new_file_both_open_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -350,8 +350,7 @@ fn two_connections_creating_a_new_file_both_open_it() {
 /// database and of one whose search index another nomd built: `open`
 /// waits for it a whole busy timeout (5 s) to migrate or to reindex, this
 /// one until its deadline. How it waits while another connection's
-/// migration moves, and gives up when it stops, is in the unit tests of
-/// db.rs.
+/// migration moves, and gives up when it stops, is in db/tests.rs.
 #[test]
 fn an_open_with_a_deadline_waits_no_longer_than_it() {
     let tmp = tempfile::tempdir().unwrap();
