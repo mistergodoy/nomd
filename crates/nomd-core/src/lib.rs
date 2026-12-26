@@ -36,9 +36,9 @@ pub mod verify;
 
 pub use error::{Error, Result};
 pub use model::{
-    Choice, Event, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind, NewItem,
-    OwnerAnswer, PriorityBy, RefKind, ReturnedPriority, Rule, RulePatch, RuleTrigger, Session,
-    Status, Waiting,
+    Choice, Event, EventTarget, Item, ItemDetail, ItemFilter, ItemPatch, Kind, LinkInfo, LinkKind,
+    NewItem, OwnerAnswer, PriorityBy, RefKind, ReturnedPriority, Rule, RulePatch, RuleTrigger,
+    Session, Status, Waiting,
 };
 pub use store::{
     Actor, Answered, AskOwner, BRIEF_MAX_CHARS, CHANGED_WHILE_READ, CallOrigin, Compaction,

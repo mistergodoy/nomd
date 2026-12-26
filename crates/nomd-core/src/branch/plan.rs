@@ -60,7 +60,7 @@ use rusqlite::{Connection, params};
 
 use super::undo::{field_value, put_back, reopened_while_replaced, under_closed_parent};
 use super::{DISCARD, DiscardPlan, FieldChange, LinkChange, not_restored, resolved_mark};
-use crate::model::{Event, Item, Kind, LinkKind, Status};
+use crate::model::{Event, EventTarget, Item, Kind, LinkKind, Status};
 use crate::store::{
     EVENT_COLUMNS, event_from_row, get_item, link_exists, link_id, mirrored, refuse_mirrored,
     refuse_open_replaced, replaced_by_link,
@@ -90,27 +90,15 @@ fn goes_with_branch(item: &Item) -> bool {
     matches!(item.kind, Kind::Task | Kind::Debt) && !item.permanent
 }
 
-fn parse_link(id: &str) -> Option<(i64, i64, LinkKind)> {
-    let mut parts = id.splitn(3, ':');
-    let src = parts.next()?.parse().ok()?;
-    let dst = parts.next()?.parse().ok()?;
-    let kind = parts.next()?.parse().ok()?;
-    Some((src, dst, kind))
-}
-
 /// What discarding `branch` does now.
 pub(super) fn of(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
     let events = written(conn, branch)?;
     let mut by_item: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
     let mut by_link: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
     for e in &events {
-        match e.target_type.as_str() {
-            "item" => {
-                if let Ok(id) = e.target_id.parse() {
-                    by_item.entry(id).or_default().push(e);
-                }
-            }
-            "link" => by_link.entry(&e.target_id).or_default().push(e),
+        match e.target() {
+            Some(EventTarget::Item(id)) => by_item.entry(id).or_default().push(e),
+            Some(EventTarget::Link { .. }) => by_link.entry(&e.target_id).or_default().push(e),
             _ => {}
         }
     }
@@ -378,7 +366,7 @@ impl Planner<'_> {
 
     /// The link of id `lid`, which the branch made or removed by `evs`.
     fn link(&mut self, lid: &str, evs: &[&Event]) -> Result<()> {
-        let Some((src, dst, kind)) = parse_link(lid) else {
+        let Some(EventTarget::Link { src, dst, kind }) = EventTarget::parse("link", lid) else {
             return Ok(());
         };
         let change = LinkChange {

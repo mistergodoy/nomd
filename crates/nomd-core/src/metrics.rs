@@ -90,6 +90,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::context::{Piece, Signal};
+use crate::model::EventTarget;
 use crate::session_log::{JUDGE_COLUMNS, JudgeOutcome, JudgeRun, judge_run};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -440,9 +441,8 @@ enum Message {
 struct ItemEvent {
     id: i64,
     target_type: String,
-    /// The item's id, alone or before what the tag or reference is
-    /// (`id:name`, `id:kind:value`); the topic's name for a merge.
-    target: String,
+    /// The topic's name for a merge.
+    target_id: String,
     action: String,
     /// For a merge, its first event (`None` in those recorded before it was
     /// kept, #756).
@@ -454,16 +454,19 @@ struct ItemEvent {
 }
 
 impl ItemEvent {
+    fn target(&self) -> Option<EventTarget<'_>> {
+        EventTarget::parse(&self.target_type, &self.target_id)
+    }
+
     /// The item it changes.
     fn item(&self) -> Option<i64> {
-        self.target.split(':').next()?.parse().ok()
+        self.target().map(EventTarget::item)
     }
 
     /// Whether it is the event `action` of the tag `name`.
     fn is_tag(&self, action: &str, name: &str) -> bool {
-        self.target_type == "tag"
-            && self.action == action
-            && self.target.split_once(':').is_some_and(|(_, n)| n == name)
+        self.action == action
+            && matches!(self.target(), Some(EventTarget::Tag { name: n, .. }) if n == name)
     }
 }
 
@@ -486,7 +489,7 @@ fn without_merges(changes: Vec<ItemEvent>) -> Vec<ItemEvent> {
             keep[begin..m].fill(false);
             continue;
         }
-        let from = merge.target.as_str();
+        let from = merge.target_id.as_str();
         let into = merge.new_value.as_deref().unwrap_or_default();
         // Whether `i` is the merge's, its next one being so.
         let follows = |i: usize| changes[i].id + 1 == changes[i + 1].id;
@@ -664,7 +667,7 @@ impl Changes {
                 Ok(ItemEvent {
                     id: r.get(0)?,
                     target_type: r.get(1)?,
-                    target: r.get(2)?,
+                    target_id: r.get(2)?,
                     action: r.get(3)?,
                     old_value: r.get(4)?,
                     new_value: r.get(5)?,

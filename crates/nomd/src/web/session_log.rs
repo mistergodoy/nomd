@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use nomd_core::metrics::{Injection, MissEntry, SessionStats};
 use nomd_core::session_log::{Call, CallVia, Change, Entry};
-use nomd_core::{Event, Rule, Store, render};
+use nomd_core::{Event, EventTarget, Rule, Store, render};
 use serde_json::Value;
 
 use super::Res;
@@ -267,24 +267,12 @@ fn about_item(e: &Entry, n: i64) -> bool {
     }
 }
 
-/// The items an event is about (`events.target_id`: `N`, `src:dst:kind`,
-/// `N:value`).
+/// The items an event is about: of a link, both ends.
 fn event_items(e: &Event) -> Vec<i64> {
-    let id = &e.target_id;
-    match e.target_type.as_str() {
-        "item" => id.parse().ok().into_iter().collect(),
-        "ref" | "tag" => id
-            .split(':')
-            .next()
-            .and_then(|n| n.parse().ok())
-            .into_iter()
-            .collect(),
-        "link" => id
-            .split(':')
-            .take(2)
-            .filter_map(|n| n.parse().ok())
-            .collect(),
-        _ => Vec::new(),
+    match e.target() {
+        Some(EventTarget::Link { src, dst, .. }) => vec![src, dst],
+        Some(target) => vec![target.item()],
+        None => Vec::new(),
     }
 }
 
@@ -534,30 +522,15 @@ fn change_row(ch: &Change, miss: bool) -> String {
     // A link, file or topic: what it is about, which says more than its
     // value before and after (#498). A link's goes in its name.
     let object = event_object(e, None);
-    // A target shown as written, masked: a reference's or a topic's that
-    // event_object could not read still holds its value (#498), masked
-    // apart from the number and kind before it.
-    let raw = || esc(&render::masked_target(&e.target_type, &e.target_id));
-    let target = match e.target_type.as_str() {
-        "item" => item_link(esc(&e.target_id)),
-        "link" => format!("{} {}", t("link"), object.clone().unwrap_or_else(raw)),
-        // The number is the item's, read by event_object.
-        "ref" | "tag" if object.is_some() => {
-            let n = e.target_id.split(':').next().unwrap_or_default();
-            format!("{} {}", item_link(n), esc(&e.target_type))
+    let target = match e.target() {
+        Some(EventTarget::Item(id)) => item_link(id),
+        Some(EventTarget::Link { .. }) => {
+            format!("{} {}", t("link"), object.as_deref().unwrap_or_default())
         }
-        "rule" => tf("rule R{}", &[&esc(&e.target_id)]),
-        // A review round's writes (#431): the round has a page; a batch and
-        // a candidate are named as the round's commands name them.
-        "round" => format!(
-            "<a href=\"/round/{0}\">{1}</a>",
-            esc(&e.target_id),
-            tf("review round {}", &[&esc(&e.target_id)])
-        ),
-        "round_batch" => tf("batch B{}", &[&esc(&e.target_id)]),
-        "round_candidate" => tf("candidate C{}", &[&esc(&e.target_id)]),
-        "session" => session_link(esc(&e.target_id)),
-        other => format!("{} {}", esc(other), raw()),
+        Some(EventTarget::Ref { item, .. } | EventTarget::Tag { item, .. }) => {
+            format!("{} {}", item_link(item), esc(&e.target_type))
+        }
+        None => other_target(e),
     };
     let how = if ch.by_nomd {
         format!(
@@ -595,6 +568,30 @@ fn change_row(ch: &Change, miss: bool) -> String {
             None => before_after(e.old_value.as_deref(), e.new_value.as_deref()),
         }
     )
+}
+
+/// What a change of something else than an item is about. A review round's
+/// writes (#431): the round has a page; a batch and a candidate are named as
+/// the round's commands name them. Any other is shown as it is written,
+/// masked: a reference or a topic nomd does not read still holds its value
+/// (#498), masked apart from the number and kind before it.
+fn other_target(e: &Event) -> String {
+    let id = esc(&e.target_id);
+    match e.target_type.as_str() {
+        "rule" => tf("rule R{}", &[&id]),
+        "round" => format!(
+            "<a href=\"/round/{id}\">{}</a>",
+            tf("review round {}", &[&id])
+        ),
+        "round_batch" => tf("batch B{}", &[&id]),
+        "round_candidate" => tf("candidate C{}", &[&id]),
+        "session" => session_link(id),
+        other => format!(
+            "{} {}",
+            esc(other),
+            esc(&render::masked_target(other, &e.target_id))
+        ),
+    }
 }
 
 /// An entry of context's row in the session's log.

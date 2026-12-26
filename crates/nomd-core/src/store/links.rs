@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 
 use super::items::{find_item, get_item};
 use super::{Store, Writer};
-use crate::model::{Item, LinkKind, Status};
+use crate::model::{EventTarget, Item, LinkKind, Status};
 use crate::{Error, Result, db};
 
 impl Store {
@@ -133,8 +133,9 @@ pub(crate) fn check_reparent(conn: &Connection, id: i64, parent: i64) -> Result<
     Ok(())
 }
 
+/// A link as the events name it ([`EventTarget::Link`]).
 pub(crate) fn link_id(src: i64, kind: LinkKind, dst: i64) -> String {
-    format!("{src}:{dst}:{kind}")
+    EventTarget::Link { src, dst, kind }.to_string()
 }
 
 /// The item a link says is replaced: the superseded one, or the duplicate.

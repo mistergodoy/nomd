@@ -1,5 +1,4 @@
-use super::*;
-use nomd_core::{Actor, Choice, ItemPatch, Kind, NewItem, OwnerAnswer, Store};
+use nomd_core::{Actor, Choice, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, RefKind, Store};
 
 use crate::web::tests::{get, legacy_ref, store};
 

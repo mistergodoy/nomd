@@ -456,6 +456,7 @@ pub struct LinkInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: i64,
+    /// What it is about, with `target_id`: [`Event::target`] reads the two.
     pub target_type: String,
     pub target_id: String,
     pub action: String,
@@ -466,6 +467,75 @@ pub struct Event {
     pub branch: Option<String>,
     pub at: String,
     pub reverted_at: Option<String>,
+}
+
+/// What an event of an item is about, as `events.target_type` and
+/// `target_id` hold it. Its [`Display`](std::fmt::Display) is the
+/// `target_id` the store writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventTarget<'a> {
+    /// `N`.
+    Item(i64),
+    /// `src:dst:kind`.
+    Link { src: i64, dst: i64, kind: LinkKind },
+    /// `N:kind:value`, whose value may hold a `:` too.
+    Ref {
+        item: i64,
+        kind: RefKind,
+        value: &'a str,
+    },
+    /// `N:topic`.
+    Tag { item: i64, name: &'a str },
+}
+
+impl<'a> EventTarget<'a> {
+    /// `None` for an event of something else (a rule, a session, a topic),
+    /// or a target written otherwise.
+    pub fn parse(target_type: &str, target_id: &'a str) -> Option<Self> {
+        let mut parts = target_id.splitn(3, ':');
+        Some(match target_type {
+            "item" => Self::Item(target_id.parse().ok()?),
+            "link" => Self::Link {
+                src: parts.next()?.parse().ok()?,
+                dst: parts.next()?.parse().ok()?,
+                kind: parts.next()?.parse().ok()?,
+            },
+            "ref" => Self::Ref {
+                item: parts.next()?.parse().ok()?,
+                kind: parts.next()?.parse().ok()?,
+                value: parts.next()?,
+            },
+            "tag" => {
+                let (item, name) = target_id.split_once(':')?;
+                Self::Tag {
+                    item: item.parse().ok()?,
+                    name,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The item it changes: of a link, the one it goes from.
+    pub fn item(self) -> i64 {
+        match self {
+            Self::Item(item)
+            | Self::Link { src: item, .. }
+            | Self::Ref { item, .. }
+            | Self::Tag { item, .. } => item,
+        }
+    }
+}
+
+impl std::fmt::Display for EventTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Item(item) => write!(f, "{item}"),
+            Self::Link { src, dst, kind } => write!(f, "{src}:{dst}:{kind}"),
+            Self::Ref { item, kind, value } => write!(f, "{item}:{kind}:{value}"),
+            Self::Tag { item, name } => write!(f, "{item}:{name}"),
+        }
+    }
 }
 
 /// What the owner did at a terminal, by [`Event::at_terminal`].
@@ -501,6 +571,12 @@ impl Event {
     pub(crate) const REVIEWED: &'static str = "Reviewed by the owner (";
     pub(crate) const ANSWERED: &'static str = "Owner's answer (";
     pub(crate) const RELEASED: &'static str = "Released by the owner (";
+
+    /// What it is about, when that is an item, or a link, reference or topic
+    /// of one.
+    pub fn target(&self) -> Option<EventTarget<'_>> {
+        EventTarget::parse(&self.target_type, &self.target_id)
+    }
 
     /// Whether this status change is an approval or an owner's answer
     /// given at a terminal, with no session (#593). Read from what the same
@@ -755,4 +831,40 @@ pub struct Session {
     /// Who wrote the handoff: `None` the agent; `draft` nomd, when the
     /// session ended without one; `model` a model, from the transcript.
     pub handoff_source: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_is_read_as_it_is_written() {
+        let link = EventTarget::Link {
+            src: 3,
+            dst: 12,
+            kind: LinkKind::Blocks,
+        };
+        let address = EventTarget::Ref {
+            item: 12,
+            kind: RefKind::Url,
+            value: "https://example.com/a:b",
+        };
+        let topic = EventTarget::Tag {
+            item: 12,
+            name: "parser",
+        };
+        for (kind, target, written) in [
+            ("item", EventTarget::Item(12), "12"),
+            ("link", link, "3:12:blocks"),
+            ("ref", address, "12:url:https://example.com/a:b"),
+            ("tag", topic, "12:parser"),
+        ] {
+            assert_eq!(target.to_string(), written);
+            assert_eq!(EventTarget::parse(kind, written), Some(target));
+        }
+        assert_eq!(link.item(), 3);
+        for (kind, other) in [("ref", "1:gone:x"), ("tag", "parser"), ("rule", "1")] {
+            assert_eq!(EventTarget::parse(kind, other), None, "{kind} {other}");
+        }
+    }
 }

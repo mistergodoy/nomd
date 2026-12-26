@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use crate::model::{Event, Item, ItemDetail, Rule, RuleTrigger, Session, Status, Waiting};
+use crate::model::{
+    Event, EventTarget, Item, ItemDetail, Rule, RuleTrigger, Session, Status, Waiting,
+};
 use crate::secrets;
 use crate::text::ids;
 
@@ -525,66 +527,51 @@ struct NetMember {
 /// What `events` did to item `id` in the end: its fields, in the order they
 /// first changed, and its tags, files and links.
 fn net(id: i64, events: &[Event]) -> (Vec<NetChange>, Vec<NetMember>) {
-    let id = id.to_string();
     let mut fields: Vec<NetChange> = Vec::new();
     let mut members: Vec<NetMember> = Vec::new();
     for e in events {
-        match (e.target_type.as_str(), &e.field) {
-            ("item", Some(f)) => match fields.iter_mut().find(|c| c.field == *f) {
-                Some(change) => {
-                    change.new = e.new_value.clone();
-                    change.by = e.session_id;
-                }
-                None => fields.push(NetChange {
-                    field: f.clone(),
-                    old: e.old_value.clone(),
-                    new: e.new_value.clone(),
-                    by: e.session_id,
-                }),
-            },
-            (kind @ ("tag" | "ref" | "link"), _) => {
-                let name = match kind {
-                    "link" => {
-                        let mut p = e.target_id.splitn(3, ':');
-                        let (src, dst, k) = (p.next(), p.next(), p.next());
-                        match (src, dst, k) {
-                            (Some(s), Some(d), Some(k)) if s == id => format!("this {k} #{d}"),
-                            (Some(s), Some(_), Some(k)) => format!("#{s} {k} this"),
-                            _ => e.target_id.clone(),
-                        }
+        let Some(target) = e.target() else { continue };
+        // Masked as in the history (#498), and here, so that one recorded
+        // whole and taken off masked (#325) is the same.
+        let (of, name) = match target {
+            EventTarget::Item(_) => {
+                let Some(field) = &e.field else { continue };
+                match fields.iter_mut().find(|c| c.field == *field) {
+                    Some(change) => {
+                        change.new = e.new_value.clone();
+                        change.by = e.session_id;
                     }
-                    // Masked as in the history (#498): a reference's name is
-                    // its value, after its kind (`url:…`). Here, so that one
-                    // recorded whole and taken off masked (#325) is the same.
-                    _ => {
-                        let name = e.target_id.strip_prefix(&format!("{id}:"));
-                        secrets::mask_after(
-                            usize::from(kind == "ref"),
-                            name.unwrap_or(&e.target_id),
-                        )
-                        .into_owned()
-                    }
-                };
-                let of = match kind {
-                    "tag" => "tags",
-                    "ref" => "files",
-                    _ => "links",
-                };
-                let step = match e.action.as_str() {
-                    "create" => 1,
-                    "delete" => -1,
-                    _ => 0,
-                };
-                match members.iter_mut().find(|m| m.of == of && m.name == name) {
-                    Some(member) => member.times += step,
-                    None => members.push(NetMember {
-                        of,
-                        name,
-                        times: step,
+                    None => fields.push(NetChange {
+                        field: field.clone(),
+                        old: e.old_value.clone(),
+                        new: e.new_value.clone(),
+                        by: e.session_id,
                     }),
                 }
+                continue;
             }
-            _ => {}
+            EventTarget::Tag { name, .. } => ("tags", secrets::mask(name).into_owned()),
+            EventTarget::Ref { kind, value, .. } => {
+                let name = format!("{kind}:{value}");
+                ("files", secrets::mask_after(1, &name).into_owned())
+            }
+            EventTarget::Link { src, dst, kind } if src == id => {
+                ("links", format!("this {kind} #{dst}"))
+            }
+            EventTarget::Link { src, kind, .. } => ("links", format!("#{src} {kind} this")),
+        };
+        let step = match e.action.as_str() {
+            "create" => 1,
+            "delete" => -1,
+            _ => 0,
+        };
+        match members.iter_mut().find(|m| m.of == of && m.name == name) {
+            Some(member) => member.times += step,
+            None => members.push(NetMember {
+                of,
+                name,
+                times: step,
+            }),
         }
     }
     (fields, members)

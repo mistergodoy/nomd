@@ -8,7 +8,8 @@ use super::lists::ORDER;
 use super::project::version_of;
 use super::{NOW, Store, Writer, flag};
 use crate::model::{
-    Choice, Event, Item, ItemDetail, ItemPatch, Kind, LinkInfo, NewItem, RefKind, Status,
+    Choice, Event, EventTarget, Item, ItemDetail, ItemPatch, Kind, LinkInfo, NewItem, RefKind,
+    Status,
 };
 use crate::search::{search_body, search_text};
 use crate::{Error, Result, db, secrets};
@@ -584,7 +585,11 @@ impl Writer<'_> {
         if n == 1 {
             self.event(
                 "ref",
-                format!("{id}:{kind}:{value}"),
+                EventTarget::Ref {
+                    item: id,
+                    kind,
+                    value,
+                },
                 "create",
                 None,
                 None,
@@ -606,7 +611,11 @@ impl Writer<'_> {
         if n == 1 {
             self.event(
                 "ref",
-                format!("{id}:{kind}:{}", secrets::mask(value)),
+                EventTarget::Ref {
+                    item: id,
+                    kind,
+                    value: &secrets::mask(value),
+                },
                 "delete",
                 None,
                 Some(value),
@@ -647,14 +656,11 @@ impl Writer<'_> {
             params![id, tag],
         )?;
         if n == 1 {
-            self.event(
-                "tag",
-                format!("{id}:{tag}"),
-                "create",
-                None,
-                None,
-                Some(tag),
-            )?;
+            let target = EventTarget::Tag {
+                item: id,
+                name: tag,
+            };
+            self.event("tag", target, "create", None, None, Some(tag))?;
         }
         Ok(n == 1)
     }
@@ -681,14 +687,11 @@ impl Writer<'_> {
             "DELETE FROM tags WHERE item_id = ?1 AND name = ?2",
             params![id, tag],
         )?;
-        self.event(
-            "tag",
-            format!("{id}:{tag}"),
-            "delete",
-            None,
-            Some(tag),
-            None,
-        )
+        let target = EventTarget::Tag {
+            item: id,
+            name: tag,
+        };
+        self.event("tag", target, "delete", None, Some(tag), None)
     }
 }
 

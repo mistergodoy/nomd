@@ -80,7 +80,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::context::{DEFAULT_COUNTER, START_BUDGET, TokenCounter};
-use crate::model::Session;
+use crate::model::{EventTarget, Session};
 use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row, start_budget_used};
 use crate::text::{cut, cut_chars, ids};
 use crate::verify::SEEN;
@@ -397,13 +397,7 @@ impl Touched {
         })?;
         for row in rows {
             let (target, tid, action, field, new) = row?;
-            let item = match target.as_str() {
-                "item" | "tag" | "ref" | "link" => {
-                    tid.split(':').next().and_then(|n| n.parse().ok())
-                }
-                _ => None,
-            };
-            let Some(item) = item else {
+            let Some(item) = EventTarget::parse(&target, &tid).map(EventTarget::item) else {
                 touched.other_writes += 1;
                 continue;
             };

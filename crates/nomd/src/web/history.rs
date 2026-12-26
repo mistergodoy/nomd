@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use nomd_core::{Event, LinkKind, PriorityBy, RefKind, ReturnedPriority, render, secrets};
+use nomd_core::{Event, EventTarget, PriorityBy, ReturnedPriority, render, secrets};
 
 use super::i18n::{t, tf};
 use super::markdown::text;
@@ -103,48 +103,31 @@ fn return_said(r: &ReturnedPriority) -> String {
     format!("{}{by}", esc(&change))
 }
 
-/// What a link, file or topic event is about (#498), from its
-/// `events.target_id` as the store writes it (`src:dst:kind`,
-/// `N:kind:value`, `N:topic`): the link as the links of item `item`'s page
-/// read it (`blocked by #3`), or `#src kind #dst` with no item or one at
-/// neither end; the file, commit, address or image with its kind; the
-/// topic. A reference or topic with a secret comes masked, as text
-/// ([`masked_value`]). `None` for an event of another kind, or a target
-/// written otherwise.
+/// What a link, file or topic event is about (#498), from its target: the
+/// link as the links of item `item`'s page read it (`blocked by #3`), or
+/// `#src kind #dst` with no item or one at neither end; the file, commit,
+/// address or image with its kind; the topic. A reference or topic with a
+/// secret comes masked, as text ([`masked_value`]). `None` for an event of
+/// another kind, or a target written otherwise.
 pub(super) fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
-    match e.target_type.as_str() {
-        "link" => {
-            let mut parts = e.target_id.splitn(3, ':');
-            let src: i64 = parts.next()?.parse().ok()?;
-            let dst: i64 = parts.next()?.parse().ok()?;
-            let kind: LinkKind = parts.next()?.parse().ok()?;
-            Some(match item {
-                Some(i) if i == src => format!("{} {}", link_verb(kind, true), item_link(dst)),
-                Some(i) if i == dst => format!("{} {}", link_verb(kind, false), item_link(src)),
-                _ => format!(
-                    "{} {} {}",
-                    item_link(src),
-                    esc(kind.as_str()),
-                    item_link(dst)
-                ),
-            })
-        }
-        "ref" => {
-            let mut parts = e.target_id.splitn(3, ':');
-            parts.next()?.parse::<i64>().ok()?;
-            let kind: RefKind = parts.next()?.parse().ok()?;
-            Some(reference(kind, parts.next()?))
-        }
-        "tag" => {
-            let (n, topic) = e.target_id.split_once(':')?;
-            n.parse::<i64>().ok()?;
-            Some(match secrets::mask(topic) {
-                Cow::Borrowed(_) => tag_link(topic),
-                Cow::Owned(masked) => masked_value(&masked),
-            })
-        }
-        _ => None,
-    }
+    Some(match e.target()? {
+        EventTarget::Item(_) => return None,
+        EventTarget::Link { src, dst, kind } => match item {
+            Some(i) if i == src => format!("{} {}", link_verb(kind, true), item_link(dst)),
+            Some(i) if i == dst => format!("{} {}", link_verb(kind, false), item_link(src)),
+            _ => format!(
+                "{} {} {}",
+                item_link(src),
+                esc(kind.as_str()),
+                item_link(dst)
+            ),
+        },
+        EventTarget::Ref { kind, value, .. } => reference(kind, value),
+        EventTarget::Tag { name, .. } => match secrets::mask(name) {
+            Cow::Borrowed(_) => tag_link(name),
+            Cow::Owned(masked) => masked_value(&masked),
+        },
+    })
 }
 
 /// A value before and after, each as [`text`]: `old → new`, with `∅` for
