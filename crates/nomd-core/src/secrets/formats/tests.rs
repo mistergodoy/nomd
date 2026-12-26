@@ -2,7 +2,7 @@ use super::*;
 use std::borrow::Cow;
 
 use crate::secrets::masking::mask;
-use crate::secrets::tests::{GH, kind, pem};
+use crate::secrets::tests::{GH, assert_linear, kind, pem, timed};
 use crate::secrets::{refuse, scan};
 
 /// A GitLab token built at run time, so that the source holds nothing
@@ -799,4 +799,196 @@ fn words_with_separators_are_not_keys() {
 fn random_strings() {
     let s = "the value Zx9Qm2Lp7Rt4Vb8Nc1Hy6Kd3Wf5Gs0Ja2Ue7Io4Pz is long";
     assert_eq!(kind(s), Some("a long random-looking string"));
+}
+
+/// #825: the escapes of a break, a quote or a `/` written in two
+/// characters, as JSON or a log pasted has them, also with their `\`
+/// doubled (JSON inside JSON).
+const WRITTEN: [&str; 12] = [
+    r"\n", r"\r", r"\t", r#"\""#, r"\/", r"\r\n", r"\\n", r"\\r\\n", r"\\t", r#"\\\""#, r"\\/",
+    r"\u0022",
+];
+
+#[test]
+fn a_key_glued_to_a_written_escape_is_found() {
+    // #825: before the key, after it and on both sides, the escape stays as
+    // it was written and the mask takes the key alone.
+    let classic = glpat(false);
+    let routable = glpat(true);
+    let jwt = format!(
+        "eyJ{}.{}.{}",
+        body(1, 20, B62),
+        body(2, 20, B62),
+        body(3, 40, B62)
+    );
+    let slack = format!("xoxb-{}", body(4, 24, B62));
+    let mut keys = vec![
+        (GH, "a GitHub token"),
+        (classic.as_str(), "a GitLab token"),
+        (routable.as_str(), "a GitLab token"),
+        (jwt.as_str(), "a JWT"),
+        (slack.as_str(), "a Slack token"),
+        ("AKIAIOSFODNN7EXAMPLE", "an AWS access key"),
+        ("npm_abcdefghijklmnopqrstuvwxyz0123456789", "an npm token"),
+        (RANDOM, LONG_RANDOM),
+    ];
+    let sk = sk_keys();
+    keys.extend(sk.iter().map(|(key, kind)| (key.as_str(), *kind)));
+    for (key, kind) in keys {
+        let m = format!("[secret: {kind}]");
+        for e in WRITTEN {
+            // A `\/` is a `/`, which base64 has: glued to other letters, the
+            // word may be one key and is masked whole, as with a `/`.
+            let (done, next) = if e.ends_with('/') {
+                ("done:", " next")
+            } else {
+                ("done", "next")
+            };
+            for (before, after) in [
+                ("", e.to_owned()),
+                ("done", format!("{e}{next}")),
+                ("", format!("{e}{e}")),
+                ("", format!(".{e}{next}")),
+            ] {
+                let text = format!(r#"{{"stdout":"{before} {key}{after}"}}"#);
+                let want = format!(r#"{{"stdout":"{before} {m}{after}"}}"#);
+                assert_eq!(mask(&text), want, "{text}");
+            }
+            for after in ["", e, ".", " next"] {
+                let text = format!(r#"{{"stdout":"{done}{e}{key}{after}"}}"#);
+                let want = format!(r#"{{"stdout":"{done}{e}{m}{after}"}}"#);
+                assert_eq!(mask(&text), want, "{text}");
+                assert!(scan(&mask(&text)).is_empty(), "{text}");
+                assert!(refuse("the body", &text).is_err(), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn written_escapes_around_keys_in_real_shapes() {
+    let gh = "[secret: a GitHub token]";
+    let rnd = "[secret: a long random-looking string]";
+    // Base64 as PHP's `json_encode` writes it, each `/` as `\/`.
+    let base64 = format!(r"{}\/{}\/{}", &RANDOM[..14], &RANDOM[14..28], &RANDOM[28..]);
+    for (text, want) in [
+        // Two keys on two lines.
+        (format!(r"{GH}\n{GH}"), format!(r"{gh}\n{gh}")),
+        // A URL with its slashes escaped.
+        (
+            format!(r"https:\/\/{GH}@github.com\/o\/r.git"),
+            format!(r"https:\/\/{gh}@github.com\/o\/r.git"),
+        ),
+        // .NET writes a quote as `\u0022`, Go a `&` as `\u0026`.
+        (
+            format!(r"{{\u0022t\u0022:\u0022{GH}\u0022}}"),
+            format!(r"{{\u0022t\u0022:\u0022{gh}\u0022}}"),
+        ),
+        (
+            format!(r"/hook?t={GH}\u0026x=1"),
+            format!(r"/hook?t={gh}\u0026x=1"),
+        ),
+        (
+            format!(r"MY_KEY={RANDOM}\nOTHER=1"),
+            format!(r"MY_KEY={rnd}\nOTHER=1"),
+        ),
+        (format!(r"done\n{base64}\n"), format!(r"done\n{rnd}\n")),
+        (format!(r"done\/{GH}\/next"), rnd.to_owned()),
+        (format!("done/{GH}/next"), rnd.to_owned()),
+        // A log that ends a line in a path, then a key on the next one.
+        (
+            format!(r"C:\app\run.log\n{GH}\nok"),
+            format!(r"C:\app\run.log\n{gh}\nok"),
+        ),
+        (
+            format!(r"C:\app\run.log:\n{RANDOM}"),
+            format!(r"C:\app\run.log:\n{rnd}"),
+        ),
+        // With letters of more than one byte around.
+        (format!(r"não\n{GH}\té"), format!(r"não\n{gh}\té")),
+    ] {
+        assert_eq!(mask(&text), want, "{text}");
+    }
+}
+
+#[test]
+fn windows_paths_are_not_cut_into_keys() {
+    // #825: `\n`, `\r`, `\t` and `\u` start the names of folders too.
+    let id = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGh";
+    assert!(random_looking(id));
+    for path in [
+        r"C:\notas\token_de_acesso_2024.txt".to_owned(),
+        r"C:\notas\tokens\renovar\notas.md".to_owned(),
+        r"C:\new\temp".to_owned(),
+        r"C:\new\temp\readme.txt".to_owned(),
+        r"C:\Users\dono\nomd\target\release\nomd.exe".to_owned(),
+        r"D:\repos\nomd\tests\up2date\u00e7\report.txt".to_owned(),
+        r"\\server\new\temp\reports".to_owned(),
+        // A folder whose name after its first letter reads as `sk-` and a
+        // slug, or as a random string.
+        r"C:\work\tsk-1234-implement-login-page\readme.md".to_owned(),
+        r"..\work\nsk-bearings-2024-catalogue".to_owned(),
+        format!(r"C:\cache\n{id}\index.json"),
+        format!(r"C:\notes\t{id}"),
+        format!(r"..\cache\r{id}\t{id}"),
+        format!(r"file=C:\new\t{id}"),
+        format!(r"C:\Temp\{id}\new"),
+    ] {
+        for text in [
+            path.clone(),
+            format!("open {path} now"),
+            // As JSON writes the path.
+            format!(r#"{{"file":"{}"}}"#, path.replace('\\', r"\\")),
+        ] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+        }
+    }
+}
+
+#[test]
+fn paths_next_to_written_escapes_are_not_keys() {
+    // #825: with an id in it, a long path has the letters, the digits and the
+    // entropy of a random string.
+    let id = uuid(7);
+    for path in [
+        format!("/c/Users/dono/AppData/Local/Temp/claude/0ce94f057bdb7500/{id}/tasks"),
+        format!("C:/Users/dono/AppData/Local/Claude-Data/side-session-notes/local_{id}"),
+        format!("C--Users-dono-AppData-Local-Claude-Data-scratch-workspaces-{id}"),
+    ] {
+        assert!(random_looking(path.trim_start_matches("C:/")), "{path}");
+        for text in [
+            format!(r#"{{"command":"cp \"{path}\" x"}}"#),
+            format!(r"done\n{path}\nnext"),
+            format!(r"done\n{}\n", path.replace('/', r"\/")),
+        ] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+        }
+    }
+    // A key with words before its random part is one.
+    let rnd = "[secret: a long random-looking string]";
+    assert_eq!(
+        mask(&format!(r"done\nprod_live_service_{RANDOM}\n")),
+        format!(r"done\n{rnd}\n")
+    );
+}
+
+/// #825: a word of many escapes, or of many `\`, is read once.
+#[test]
+fn many_written_escapes_take_linear_time() {
+    for unit in [
+        r"\n",
+        r"ab\n",
+        r"k=a\n",
+        r"C:\new\x",
+        r"\\\\",
+        r"\/",
+        r"\u0022a",
+    ] {
+        assert_linear(unit, 40_000, |times| {
+            let text = unit.repeat(times);
+            let (found, took) = timed(|| scan(&text));
+            assert!(found.is_empty(), "{unit:?}");
+            took
+        });
+    }
 }

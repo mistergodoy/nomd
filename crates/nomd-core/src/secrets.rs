@@ -135,9 +135,10 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
             });
             continue;
         }
-        // A key inside the word (`KEY=…`) leaves the name visible; else the
-        // whole word may be one (base64 with `=` in the middle).
-        if t.contains(INNER_SEPS) {
+        // A key inside the word (`KEY=…`, or glued to a `\n` written in two
+        // characters, #825) leaves the name visible; else the whole word may
+        // be one (base64 with `=` in the middle).
+        if t.contains(INNER_SEPS) || t.contains('\\') {
             inside(t, pos, &mut found);
         }
         if found.len() == before && random_looking(t) {

@@ -194,6 +194,7 @@ fn any_text_is_read_without_panicking() {
         ")",
         "<",
         "\\",
+        "\\n",
         "`",
         "\n",
         "&",

@@ -86,6 +86,23 @@ pub(super) fn escape(t: &str) -> Option<(usize, u8)> {
     (slashes > 0).then_some((slashes + 1, c))
 }
 
+/// How long the escape `t` starts with is, if it is one that text glues to
+/// a word (#825): `\n`, `\r`, `\t` or `\u` and four hex digits (some JSON
+/// writes a quote as `\u0022`), after one or more backslashes, as [`escape`]
+/// reads them. Not `\b` nor `\f`, which no log has and which start folders
+/// (`\bin`, `\backend`, `\frontend`).
+pub(super) fn written_break(t: &str) -> Option<usize> {
+    match escape(t)? {
+        (len, b'n' | b'r' | b't') => Some(len),
+        (len, b'u') => t
+            .as_bytes()
+            .get(len..len + 4)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .then_some(len + 4),
+        _ => None,
+    }
+}
+
 /// Whether `text` ends with an escape of JSON written with a letter or with
 /// digits: `\n`, `\r`, `\t`, `\b`, `\f` or `\u` and four hex digits, after
 /// one or more backslashes, as [`escape`] reads them (a JSON string inside

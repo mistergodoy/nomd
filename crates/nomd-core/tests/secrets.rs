@@ -121,6 +121,47 @@ fn what_is_written_on_purpose_is_refused() {
     );
 }
 
+/// #825: a token glued to an escape written in two characters, as in any JSON
+/// or log pasted, is refused, masked and reported as one apart is.
+#[test]
+fn a_token_glued_to_a_written_escape_is_seen_everywhere() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.start_session(Some("cc-1")).unwrap();
+    let id = s.create_item(NewItem::new(Kind::Note, "Log")).unwrap();
+    for e in [r"\n", r"\r", r"\t", r#"\""#, r"\/"] {
+        for (text, masked) in [
+            (
+                format!(r#"{{"stdout":"{GH}{e}"}}"#),
+                format!(r#"{{"stdout":"[secret: a GitHub token]{e}"}}"#),
+            ),
+            (
+                format!(r#"{{"stdout":"done:{e}{GH}"}}"#),
+                format!(r#"{{"stdout":"done:{e}[secret: a GitHub token]"}}"#),
+            ),
+        ] {
+            let mut new = NewItem::new(Kind::Note, "Output");
+            new.body = Some(text.clone());
+            refused(s.create_item(new), "the body");
+            assert_eq!(recorded(&mut s, &text), masked);
+            // As an older nomd stored it.
+            s.connection()
+                .execute("UPDATE items SET body = ?1 WHERE id = ?2", (&text, id))
+                .unwrap();
+            let opts = VerifyOptions {
+                full: false,
+                fix: false,
+            };
+            let found = s.verify(None, opts).unwrap();
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.check == "secrets" && f.message.contains("a GitHub token")),
+                "{text}: {found:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn what_is_captured_is_masked() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
