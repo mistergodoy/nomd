@@ -44,7 +44,7 @@ pub fn objective_version(text: &str) -> String {
 /// What a reading of `text` names it by: the first 8 hex digits of its
 /// SHA-256.
 pub(super) fn version_of(text: &str) -> String {
-    let mut hex = crate::mdarchive::sha256_hex(text.as_bytes());
+    let mut hex = crate::text::sha256_hex(text.as_bytes());
     hex.truncate(8);
     hex
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use nomd_core::Kind;
-use nomd_core::mdarchive::{self, Text};
+use nomd_core::encoding::{Text, decode};
 use nomd_core::rounds::{Confidence, NewCandidate, Severity};
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,7 +60,7 @@ fn read_input(input: Option<&Path>) -> Result<String> {
     std::io::stdin()
         .read_to_end(&mut raw)
         .context("reading the candidates from the standard input")?;
-    let Text { text, lost } = mdarchive::decode(&raw);
+    let Text { text, lost } = decode(&raw);
     if let Some(why) = lost {
         bail!("the standard input: {why}; send it as UTF-8");
     }

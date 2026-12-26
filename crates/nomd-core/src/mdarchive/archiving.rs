@@ -50,10 +50,13 @@ use rusqlite::{OptionalExtension, params};
 
 use super::inventory::{Action, Found, is_symlink, put_back_row};
 use super::origin::canonical;
-use super::text::{EMPTY_NOTE, sha256_hex};
 use super::{MdFile, MdStatus, md_row, meanwhile};
 use crate::folder::{self, Folder, Removed, Sub};
+use crate::text::sha256_hex;
 use crate::{Error, Result, Store};
+
+/// The note of an empty file, archived as converted (#354).
+pub const EMPTY_NOTE: &str = "empty: nothing to convert";
 
 /// A file the archive recorded ([`archive`]): its row, as it stood under the
 /// database's lock when the file left the worktree, or was left there (#474).

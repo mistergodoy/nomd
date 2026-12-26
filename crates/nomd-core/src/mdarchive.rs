@@ -38,16 +38,14 @@ mod parts;
 mod put_back;
 #[cfg(test)]
 mod tests;
-mod text;
 
-pub use archiving::{Archived, archive};
+pub use archiving::{Archived, EMPTY_NOTE, archive};
 pub use convert::{CONVERT_GUIDE, inventory_text};
 pub use inventory::{Action, Found, scan};
 pub(crate) use inventory::{is_markdown, markdown_files};
 pub use memory::scan_memory;
 pub use order::{MdCategory, is_agent_file};
 pub use parts::{PART_CHARS, Part, split_parts};
-pub use text::{EMPTY_NOTE, Text, decode, sha256_hex};
 
 use memory::MEMORY_ROOT;
 

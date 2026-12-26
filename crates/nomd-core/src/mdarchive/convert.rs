@@ -37,10 +37,11 @@ use std::path::Path;
 use rusqlite::params;
 
 use super::order::{MdCategory, Step, is_agent_file, queue, step_label};
-use super::parts::{PART_CHARS, split_parts};
-use super::text::{EMPTY_NOTE, Text, decode, is_empty_text, sha256_hex};
-use super::{MdFile, MdStatus, meanwhile};
+use super::parts::{PART_CHARS, is_empty_text, split_parts};
+use super::{EMPTY_NOTE, MdFile, MdStatus, meanwhile};
+use crate::encoding::{Text, decode};
 use crate::markdown::Fences;
+use crate::text::sha256_hex;
 use crate::{Error, Result, Store, db};
 
 /// How to convert, for the agent: said with the inventory (#136).

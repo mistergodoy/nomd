@@ -1,6 +1,8 @@
-//! Pieces of text more than one module writes, or reads, the same way: a
-//! text on one line, cut short, without its byte order mark, and a list of
-//! ids.
+//! Pieces of text more than one module writes, or reads, the same way: a text
+//! on one line, cut short, without its byte order mark, a list of ids and a
+//! SHA-256.
+
+use sha2::{Digest, Sha256};
 
 /// `text` on one line: its words, one space between two of them.
 pub fn flat(text: &str) -> String {
@@ -35,6 +37,14 @@ pub fn ids(prefix: &str, ids: &[i64]) -> String {
         .map(|id| format!("{prefix}{id}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

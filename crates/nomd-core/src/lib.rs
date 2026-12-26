@@ -9,6 +9,7 @@ pub mod branch;
 pub mod context;
 pub mod db;
 pub mod draft;
+pub mod encoding;
 mod error;
 pub mod export;
 pub mod file_refs;

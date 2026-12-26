@@ -27,7 +27,6 @@
 //! whole but was archived anyway, by a version before #351, is read with a
 //! warning first.
 
-use super::text::is_empty_text;
 use crate::markdown::{Fenced, Fences};
 
 /// About how many characters a part holds (~2 700 tokens).
@@ -378,6 +377,12 @@ fn cut_block(b: &Block, max: usize) -> Vec<Block> {
             }
         })
         .collect()
+}
+
+/// Whether `text` has nothing to read: nothing but blank space, or
+/// nothing (#354). It has no part.
+pub(super) fn is_empty_text(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 /// `text` in parts of about `max` characters (see the module docs).

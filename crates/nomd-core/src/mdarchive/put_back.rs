@@ -57,9 +57,9 @@ use rusqlite::params;
 
 use super::archiving::hand_over;
 use super::origin::{Root, home};
-use super::text::sha256_hex;
 use super::{MdStatus, meanwhile};
 use crate::folder::{self, Folder, Id, Kind, Meta, Removed, Sub};
+use crate::text::sha256_hex;
 use crate::{Error, Result, Store};
 
 /// Why a file was not put back ([`write_back`]).

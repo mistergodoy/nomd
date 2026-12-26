@@ -4,9 +4,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{git, new_repo};
+use nomd_core::encoding::decode;
 use nomd_core::mdarchive::{
     self, Action, Found, MdCategory, MdFile, MdStatus, PART_CHARS, split_parts,
 };
+use nomd_core::text::sha256_hex;
 use nomd_core::{Actor, Store};
 
 /// The files `found` in `root` archived: their rows.
@@ -1966,7 +1968,7 @@ fn utf16(text: &str, little: bool) -> Vec<u8> {
 #[test]
 fn decode_reads_utf16_and_says_what_is_not_text() {
     let whole = |raw: &[u8]| {
-        let t = mdarchive::decode(raw);
+        let t = decode(raw);
         assert_eq!(t.lost, None, "{raw:?}");
         t.text
     };
@@ -1980,7 +1982,7 @@ fn decode_reads_utf16_and_says_what_is_not_text() {
 
     // CP1252: "ação" on line 3.
     let cp = b"# Notes\n\n- a\xe7\xe3o\n";
-    let t = mdarchive::decode(cp);
+    let t = decode(cp);
     assert_eq!(t.text, "# Notes\n\n- a\u{fffd}\u{fffd}o\n");
     assert_eq!(
         t.lost.as_deref(),
@@ -1992,7 +1994,7 @@ fn decode_reads_utf16_and_says_what_is_not_text() {
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let t = mdarchive::decode(&no_bom);
+    let t = decode(&no_bom);
     assert!(
         t.lost
             .as_deref()
@@ -2005,7 +2007,7 @@ fn decode_reads_utf16_and_says_what_is_not_text() {
     let mut bad = utf16("a\nb", true);
     bad.extend_from_slice(&0xD800u16.to_le_bytes());
     bad.push(b'c');
-    let t = mdarchive::decode(&bad);
+    let t = decode(&bad);
     assert_eq!(t.text, "a\nb\u{fffd}\u{fffd}");
     assert_eq!(
         t.lost.as_deref(),
@@ -2436,7 +2438,7 @@ fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
 /// The copies of `path` (content `text`) in `archive`: each in a folder of
 /// its own under the first 12 of its SHA-256 (#474).
 fn copies_of(archive: &Path, path: &str, text: &str) -> Vec<std::path::PathBuf> {
-    let top = archive.join(&mdarchive::sha256_hex(text.as_bytes())[..12]);
+    let top = archive.join(&sha256_hex(text.as_bytes())[..12]);
     let Ok(own) = top.read_dir() else {
         return Vec::new();
     };

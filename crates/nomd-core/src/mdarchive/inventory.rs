@@ -32,8 +32,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 
 use super::archiving::first_copy;
-use super::parts::{PART_CHARS, split_parts};
-use super::text::{Text, decode, is_empty_text, sha256_hex};
+use super::parts::{PART_CHARS, is_empty_text, split_parts};
+use crate::encoding::{Text, decode};
+use crate::text::sha256_hex;
 use crate::{Error, Result, Store, git};
 
 // ------------------------------------------------------------- inventory
@@ -51,7 +52,7 @@ pub enum Action {
     /// (none is left), is decided again as its row is written (#474).
     Duplicate(String),
     /// Nothing but blank space, or nothing: archived as converted, with
-    /// [`EMPTY_NOTE`](super::text::EMPTY_NOTE) (#354).
+    /// [`EMPTY_NOTE`](super::EMPTY_NOTE) (#354).
     Empty,
 }
 

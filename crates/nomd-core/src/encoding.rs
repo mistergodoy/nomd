@@ -1,28 +1,8 @@
-//! A markdown file's bytes read as text (#351): UTF-8 or UTF-16, and the lines
-//! that do not read.
+//! Bytes read as text (#351): UTF-8, or UTF-16 with its byte order mark, and
+//! what in them is no text. Read so are the markdown files archived and
+//! imported, a body given as a file and the candidates of a round.
 
-use sha2::{Digest, Sha256};
-
-/// The note of an empty file, archived as converted (#354).
-pub const EMPTY_NOTE: &str = "empty: nothing to convert";
-
-/// Whether `text` has nothing to read: nothing but blank space, or
-/// nothing (#354). It has no part.
-pub(super) fn is_empty_text(text: &str) -> bool {
-    text.trim().is_empty()
-}
-
-/// Lowercase hex SHA-256 of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-// -------------------------------------------------------------- encoding
-
-/// The text of a markdown file, from its bytes (#351).
+/// The text of a file, from its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text {
     /// Without the byte order mark at its start (#275).
@@ -32,15 +12,15 @@ pub struct Text {
     pub lost: Option<String>,
 }
 
-/// Reads `raw`, the bytes of a markdown file, as text (#351). UTF-8 is
-/// read whole, and UTF-16 with its byte order mark too: the `>` of
-/// Windows PowerShell 5.1 and `Out-File -Encoding unicode` write it. Two
-/// cases are not text, and [`Text::lost`] says which and where: bytes that
-/// are not UTF-8 (a file saved in CP1252 or Latin-1: `ação` would read
-/// `a��o`), and NUL characters (UTF-16 without a byte order mark: every
-/// other byte of ASCII text is NUL, and it passes for UTF-8). Not guessed:
-/// CP1252 read as such would turn a file in any other legacy encoding
-/// into other letters with nothing to show it.
+/// Reads `raw`, the bytes of a file or of the standard input, as text. UTF-8
+/// is read whole, and UTF-16 with its byte order mark too: the `>` of Windows
+/// PowerShell 5.1 and `Out-File -Encoding unicode` write it. Two cases are not
+/// text, and [`Text::lost`] says which and where: bytes that are not UTF-8 (a
+/// file saved in CP1252 or Latin-1: `ação` would read `a��o`), and NUL
+/// characters (UTF-16 without a byte order mark: every other byte of ASCII
+/// text is NUL, and it passes for UTF-8). Not guessed: CP1252 read as such
+/// would turn a file in any other legacy encoding into other letters with
+/// nothing to show it.
 pub fn decode(raw: &[u8]) -> Text {
     let (text, mut lost) = if raw.starts_with(&[0xFF, 0xFE]) {
         utf16(raw, u16::from_le_bytes, "UTF-16LE")

@@ -776,7 +776,7 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
                               note, category, summary)
          VALUES (1, 'docs/notas.md', ?1, 21, 3, 1,
                  'abcdef012345/docs/notas.md', 'converted', 'note #9', 'other', 'Notas.')",
-        [nomd_core::mdarchive::sha256_hex(text.as_bytes())],
+        [nomd_core::text::sha256_hex(text.as_bytes())],
     )
     .unwrap();
     drop(conn);

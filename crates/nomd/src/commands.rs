@@ -7,8 +7,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use nomd_core::Store;
+use nomd_core::encoding::{Text, decode};
 use nomd_core::render::History;
-use nomd_core::{Store, mdarchive};
 
 use crate::cli::Command;
 use crate::hook::Place;
@@ -34,7 +35,7 @@ mod work;
 /// whole is refused, never recorded with letters lost (#351).
 pub(crate) fn read_whole(path: &Path) -> Result<String> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let mdarchive::Text { text, lost } = mdarchive::decode(&raw);
+    let Text { text, lost } = decode(&raw);
     if let Some(why) = lost {
         bail!("{}: {why}; save it as UTF-8", path.display());
     }

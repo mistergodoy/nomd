@@ -8,6 +8,7 @@ use super::origin::Root;
 use super::put_back::{Back, NotBack, write_back};
 #[cfg(windows)]
 use crate::process::command;
+use crate::text::sha256_hex;
 use crate::{Actor, git};
 
 /// What a test runs at a step of [`write_back`] or of the archive, by

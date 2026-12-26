@@ -20,8 +20,9 @@ use rusqlite::{OptionalExtension, params};
 
 use super::archiving::first_copy;
 use super::inventory::{Action, Found, exclusions, is_markdown};
-use super::parts::{PART_CHARS, split_parts};
-use super::text::{Text, decode, is_empty_text, sha256_hex};
+use super::parts::{PART_CHARS, is_empty_text, split_parts};
+use crate::encoding::{Text, decode};
+use crate::text::sha256_hex;
 use crate::{Result, Store, git};
 
 /// Where Claude Code keeps what it knows of each project, as the inventory
