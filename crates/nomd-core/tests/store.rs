@@ -1,6 +1,6 @@
 mod common;
 
-use common::{done, pull, remove_file};
+use common::{done, pull, remove_file, topic};
 use nomd_core::{
     Actor, Error, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store, db,
 };
@@ -98,17 +98,7 @@ fn a_new_item_is_checked_before_it_is_written() {
             "Claude Code hooks: session start, prompt submit, tool calls",
         ),
     ] {
-        let version = s.list_topics().unwrap().0;
-        s.create_topic(
-            nomd_core::topics::NewTopic {
-                name: name.into(),
-                description: description.into(),
-                seen_version: Some(version),
-                ..Default::default()
-            },
-            &nomd_core::topics::NoJudge,
-        )
-        .unwrap();
+        topic(&mut s, name, description);
     }
     let closed = task(&mut s, "closed work");
     done(&mut s, closed).unwrap();

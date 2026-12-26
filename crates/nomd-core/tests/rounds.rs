@@ -2,9 +2,11 @@
 //! items until promoted, batches two reviewers never share, one write per
 //! verdict, and a promotion that never makes an item twice.
 
+mod common;
+
+use common::topic;
 use nomd_core::context::DEFAULT_COUNTER;
 use nomd_core::rounds::{NewCandidate, Next, Severity, Verdict, VerdictGiven};
-use nomd_core::topics::{NewTopic, NoJudge};
 use nomd_core::{Actor, Error, Kind, LinkKind, NewItem, RefKind, Store};
 
 fn store() -> Store {
@@ -475,17 +477,7 @@ fn verdicts_say_what_they_may() {
 #[test]
 fn a_promotion_makes_its_item_once_with_its_links() {
     let mut s = store();
-    let (v, _) = s.list_topics().unwrap();
-    s.create_topic(
-        NewTopic {
-            name: "parser".into(),
-            description: "Reading source files into a tree.".into(),
-            seen_version: Some(v),
-            ..NewTopic::default()
-        },
-        &NoJudge,
-    )
-    .unwrap();
+    topic(&mut s, "parser", "Reading source files into a tree.");
     let mut old = NewItem::new(Kind::Bug, "Lexer breaks on tabs");
     old.refs = vec![(RefKind::File, "src/lexer.rs".into())];
     old.tags = vec!["parser".into()];
@@ -847,17 +839,7 @@ fn every_write_of_a_round_is_an_event() {
     })
     .unwrap();
     s.set_base_branch("main").unwrap();
-    let (version, _) = s.list_topics().unwrap();
-    s.create_topic(
-        NewTopic {
-            name: "parser".into(),
-            description: "Reading source files into a tree.".into(),
-            seen_version: Some(version),
-            ..NewTopic::default()
-        },
-        &NoJudge,
-    )
-    .unwrap();
+    topic(&mut s, "parser", "Reading source files into a tree.");
     let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
     let start: i64 = s
         .connection()

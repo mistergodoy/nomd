@@ -1,8 +1,7 @@
 use super::*;
-use nomd_core::topics::{NewTopic, NoJudge};
 
 use crate::web::i18n;
-use crate::web::tests::{get, pull, store};
+use crate::web::tests::{get, pull, store, topic};
 
 /// The rows of the session's log about item `id`, in order.
 fn log_rows(body: &str, id: i64) -> Vec<&str> {
@@ -287,17 +286,7 @@ fn every_recorded_piece_has_its_own_label() {
 #[test]
 fn a_topic_merge_in_the_session_log_shows_no_event_id() {
     let mut s = store();
-    let (v, _) = s.list_topics().unwrap();
-    s.create_topic(
-        NewTopic {
-            name: "network".into(),
-            description: "Sockets, retries and timeouts.".into(),
-            seen_version: Some(v),
-            ..NewTopic::default()
-        },
-        &NoJudge,
-    )
-    .unwrap();
+    topic(&mut s, "network", "Sockets, retries and timeouts.");
     s.merge_topic("network", "parser").unwrap();
     let sid = s.actor().session_id.unwrap();
     let b = get(&s, &format!("/session/{sid}")).body;

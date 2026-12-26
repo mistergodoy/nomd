@@ -259,9 +259,6 @@ mod tests {
     /// reads (`tests/focus.rs`) tells neither apart from one read.
     #[test]
     fn start_titles_counts_outside_the_focus_from_the_same_read() {
-        use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        use std::sync::{Arc, Mutex};
-
         let actor = crate::Actor {
             worktree: Some("/repo/main".into()),
             ..crate::Actor::default()
@@ -297,36 +294,19 @@ mod tests {
                 s.set_status(moved, Status::InProgress, None).unwrap();
             }
 
-            // The other session, and what its write gave (once).
+            // The other session, and what its write gave.
             let mut other = Store::open(&db, actor.clone()).unwrap();
             let to = if leaves {
                 Status::InProgress
             } else {
                 Status::Open
             };
-            let wrote: Arc<Mutex<Vec<String>>> = Arc::default();
-            let log = Arc::clone(&wrote);
-            let mut read = false;
-            s.connection_mut()
-                .trace_v2(
-                    TraceEventCodes::SQLITE_TRACE_STMT,
-                    Some(move |event: TraceEvent<'_>| {
-                        let TraceEvent::Stmt(_, sql) = event else {
-                            return;
-                        };
-                        let mut log = log.lock().unwrap();
-                        if read && log.is_empty() {
-                            log.push(format!("{:?}", other.set_status(moved, to, None)));
-                        }
-                        read |= sql.contains("FROM todo i WHERE i.status = 'open'");
-                    }),
-                )
-                .unwrap();
-            let sections = s.start_titles().unwrap();
-            s.connection_mut()
-                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
-                .unwrap();
-            assert_eq!(*wrote.lock().unwrap(), ["Ok(())"], "leaves: {leaves}");
+            let (sections, wrote) = s.run_with_meanwhile(
+                "FROM todo i WHERE i.status = 'open'",
+                move || format!("{:?}", other.set_status(moved, to, None)),
+                |s| s.start_titles().unwrap(),
+            );
+            assert_eq!(wrote.as_deref(), Some("Ok(())"), "leaves: {leaves}");
             assert_eq!(s.get_item(moved).unwrap().status, to, "leaves: {leaves}");
 
             // The titles are those of the read before the change, and no

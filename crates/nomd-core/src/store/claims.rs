@@ -360,9 +360,6 @@ mod tests {
     /// it, the next one, not a refusal.
     #[test]
     fn nothing_lands_between_reading_the_list_and_claiming_its_first_item() {
-        use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        use std::sync::{Arc, Mutex};
-
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
         let mut s = Store::open(&db, Actor::default()).unwrap();
@@ -395,42 +392,24 @@ mod tests {
             .connection_mut()
             .busy_timeout(std::time::Duration::ZERO)
             .unwrap();
-        let tried: Arc<Mutex<Vec<String>>> = Arc::default();
-        let log = Arc::clone(&tried);
         let topic = parser.clone();
-        let mut read = false;
-        s.connection_mut()
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(move |event: TraceEvent<'_>| {
-                    let TraceEvent::Stmt(_, sql) = event else {
-                        return;
-                    };
-                    let mut log = log.lock().unwrap();
-                    if read && log.is_empty() {
-                        log.push(format!(
-                            "{:?}",
-                            other.start_next("session-2", &topic, false, false)
-                        ));
-                        let untag = ItemPatch {
-                            remove_tags: topic.clone(),
-                            ..ItemPatch::default()
-                        };
-                        log.push(format!("{:?}", other.update_item(first, untag)));
-                    }
-                    read |= sql.contains("FROM tags ORDER BY item_id, name");
-                }),
-            )
-            .unwrap();
-        let taken = s.start_next("session-1", &parser, false, false);
-        s.connection_mut()
-            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
-            .unwrap();
+        let (taken, tried) = s.run_with_meanwhile(
+            "FROM tags ORDER BY item_id, name",
+            move || {
+                let start = other.start_next("session-2", &topic, false, false);
+                let untag = ItemPatch {
+                    remove_tags: topic.clone(),
+                    ..ItemPatch::default()
+                };
+                let untag = other.update_item(first, untag);
+                [format!("{start:?}"), format!("{untag:?}")]
+            },
+            |s| s.start_next("session-1", &parser, false, false),
+        );
 
-        let tried = tried.lock().unwrap();
         assert_eq!(taken.unwrap(), first, "{tried:?}");
-        assert_eq!(tried.len(), 2, "{tried:?}");
-        for t in tried.iter() {
+        let tried = tried.expect("the second session tried both");
+        for t in &tried {
             assert!(t.contains("DatabaseBusy"), "{t}");
         }
         let i = s.get_item(first).unwrap();

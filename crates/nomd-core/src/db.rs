@@ -1237,6 +1237,16 @@ mod tests {
             .unwrap();
     }
 
+    /// A database at version 10, in a folder of its own, that another
+    /// connection is migrating, the lock held.
+    fn being_migrated() -> (tempfile::TempDir, PathBuf, Rc<Migrating>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        old_database(&path, 10);
+        let other = Migrating::at(&path);
+        (tmp, path, other)
+    }
+
     /// Waits of `ms` milliseconds, none past `until`.
     fn patience(ms: u64, until: Option<Instant>) -> Patience {
         Patience {
@@ -1608,10 +1618,7 @@ mod tests {
     /// version a step up.
     #[test]
     fn an_open_waits_while_the_version_goes_up() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state.db");
-        old_database(&path, 10);
-        let other = Migrating::at(&path);
+        let (_tmp, path, other) = being_migrated();
         let met = Rc::new(Cell::new(0));
         let _steps = {
             let met = met.clone();
@@ -1636,10 +1643,7 @@ mod tests {
     /// "database is locked".
     #[test]
     fn an_open_gives_up_after_a_window_in_which_the_version_stood_still() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state.db");
-        old_database(&path, 10);
-        let other = Migrating::at(&path);
+        let (_tmp, path, other) = being_migrated();
         let met = Rc::new(Cell::new(0));
         let _steps = {
             let met = met.clone();
@@ -1662,10 +1666,7 @@ mod tests {
     /// up as when it stands still.
     #[test]
     fn a_version_gone_back_is_no_migration_getting_on() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state.db");
-        old_database(&path, 10);
-        let other = Migrating::at(&path);
+        let (_tmp, path, other) = being_migrated();
         let met = Rc::new(Cell::new(0));
         let _steps = {
             let met = met.clone();
@@ -1689,10 +1690,7 @@ mod tests {
     /// connection let go, a window a step.
     #[test]
     fn a_deadline_ends_the_wait_however_the_version_goes_up() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("state.db");
-        old_database(&path, 10);
-        let other = Migrating::at(&path);
+        let (_tmp, path, other) = being_migrated();
         let met = Rc::new(Cell::new(0));
         let _steps = {
             let met = met.clone();

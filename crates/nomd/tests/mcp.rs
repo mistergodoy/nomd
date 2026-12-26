@@ -5677,7 +5677,6 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
 /// the oldest of it.
 #[test]
 fn work_returned_out_of_a_worktrees_focus_says_so() {
-    use nomd_core::topics::{NewTopic, NoJudge};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let mut s = Store::open(&db, Actor::default()).unwrap();
@@ -5685,14 +5684,7 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
         ("parser", "Lexer, parser and syntax errors of the input"),
         ("cli", "Command line flags, exit codes and terminal output"),
     ] {
-        let seen = s.list_topics().unwrap().0;
-        let new = NewTopic {
-            name: name.into(),
-            description: description.into(),
-            seen_version: Some(seen),
-            ..Default::default()
-        };
-        s.create_topic(new, &NoJudge).unwrap();
+        common::topic(&mut s, name, description);
     }
     for (title, tags) in [
         ("Write the lexer", vec!["parser"]),
@@ -6153,7 +6145,6 @@ fn a_rule_is_turned_off_and_on_over_mcp() {
 /// topic that stays.
 #[test]
 fn a_topic_is_changed_and_merged_over_mcp() {
-    use nomd_core::topics::{NewTopic, NoJudge};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let mut s = Store::open(&db, Actor::default()).unwrap();
@@ -6161,13 +6152,7 @@ fn a_topic_is_changed_and_merged_over_mcp() {
         ("parser", "Lexer, parser and syntax errors of the input"),
         ("cli", "Command line flags, exit codes and terminal output"),
     ] {
-        let new = NewTopic {
-            name: name.into(),
-            description: description.into(),
-            seen_version: Some(s.list_topics().unwrap().0),
-            ..Default::default()
-        };
-        s.create_topic(new, &NoJudge).unwrap();
+        common::topic(&mut s, name, description);
     }
     let mut item = nomd_core::NewItem::new(nomd_core::Kind::Task, "Write the lexer");
     item.tags = vec!["parser".into()];
@@ -6540,17 +6525,7 @@ fn another_call_is_answered_while_a_judge_reads() {
         let db = dir.path().join("state.db");
         a_task_with_a_related_decision(&db);
         let mut s = Store::open(&db, Actor::default()).unwrap();
-        let seen = s.list_topics().unwrap().0;
-        s.create_topic(
-            nomd_core::topics::NewTopic {
-                name: "storage".into(),
-                description: "SQLite database, migrations, backups".into(),
-                seen_version: Some(seen),
-                ..Default::default()
-            },
-            &nomd_core::topics::NoJudge,
-        )
-        .unwrap();
+        common::topic(&mut s, "storage", "SQLite database, migrations, backups");
         assert_eq!(s.list_topics().unwrap().0, 2, "create_topic's seen_version");
         drop(s);
         let (url, arrivals, release) = serve_held(NO);

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{add_tag, compact, done, pull, remove_file, remove_tag, resume};
+use common::{add_tag, compact, done, pull, remove_file, remove_tag, resume, topic};
 use nomd_core::context::{
     CharRatio, DEFAULT_COUNTER, GUIDE, HookLimit, LEFT_OUT_IDS, PROMPT_BUDGET, RelevanceAsk,
     RelevanceJudge, START_BUDGET, START_CHARS, Shell, TokenCounter, utf16_len,
@@ -277,17 +277,7 @@ fn title_lines_that_do_not_fit_are_counted_per_section_with_where_to_list_them()
         ("parser", "Lexer, parser and syntax errors of the input"),
         ("cli", "Command line flags, exit codes and terminal output"),
     ] {
-        let seen = s.list_topics().unwrap().0;
-        s.create_topic(
-            nomd_core::topics::NewTopic {
-                name: name.into(),
-                description: description.into(),
-                seen_version: Some(seen),
-                ..Default::default()
-            },
-            &nomd_core::topics::NoJudge,
-        )
-        .unwrap();
+        topic(&mut s, name, description);
     }
     let tagged = |s: &mut Store, title: &str, tag: &str| {
         let mut n = NewItem::new(Kind::Task, title);
@@ -1716,17 +1706,7 @@ fn a_rewritten_body_and_the_tags_and_files_come_as_changes() {
         ("cli", "Command line flags, exit codes and terminal output"),
         ("backup", "Copies of the database and how to restore them"),
     ] {
-        let seen = s.list_topics().unwrap().0;
-        s.create_topic(
-            nomd_core::topics::NewTopic {
-                name: name.into(),
-                description: description.into(),
-                seen_version: Some(seen),
-                ..Default::default()
-            },
-            &nomd_core::topics::NoJudge,
-        )
-        .unwrap();
+        topic(&mut s, name, description);
     }
     let id = item(
         &mut s,

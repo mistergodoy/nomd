@@ -194,12 +194,45 @@ impl Store {
         &self.conn
     }
 
-    /// The connection, for the unit tests that hook into it (a trace that
-    /// writes from another connection between two statements of this one,
-    /// #417): rusqlite takes the hooks only with `&mut`.
+    /// The connection, for the unit tests that hook into it: rusqlite takes
+    /// the hooks only with `&mut`.
     #[cfg(test)]
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Runs `run`, and `meanwhile` in the middle of it: before the statement
+    /// that follows the first that holds `sql`, as another process would write
+    /// between two reads (#417). Gives what each gave, no second one if `run`
+    /// never came to that point.
+    #[cfg(test)]
+    pub(crate) fn run_with_meanwhile<T, M: Send + 'static>(
+        &mut self,
+        sql: &'static str,
+        meanwhile: impl FnOnce() -> M + Send + 'static,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Option<M>) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let (tell, told) = std::sync::mpsc::channel();
+        let mut meanwhile = Some(meanwhile);
+        let mut read = false;
+        let trace = move |event: TraceEvent<'_>| {
+            let TraceEvent::Stmt(_, statement) = event else {
+                return;
+            };
+            if read && let Some(meanwhile) = meanwhile.take() {
+                tell.send(meanwhile()).unwrap();
+            }
+            read |= statement.contains(sql);
+        };
+        self.conn
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
+        let ran = run(self);
+        self.conn
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        (ran, told.try_recv().ok())
     }
 
     /// What this store writes comes from a form of `nomd web`: an approval

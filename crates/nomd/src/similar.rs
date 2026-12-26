@@ -85,7 +85,7 @@ mod jev;
 mod objective;
 mod retype;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use candidates::{Candidates, candidates};
 pub use conflicts::{ConflictCheck, ConflictsRead, edited, new_rule};

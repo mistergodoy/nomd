@@ -1,7 +1,7 @@
 use super::*;
 use nomd_core::{Item, Rule};
 
-pub(super) fn item(id: i64, kind: Kind, title: &str) -> Item {
+pub(crate) fn item(id: i64, kind: Kind, title: &str) -> Item {
     Item {
         id,
         kind,

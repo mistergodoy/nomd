@@ -378,6 +378,22 @@ mod tests {
     /// (5 s). A loaded machine went past a limit of 2 s (#755).
     const UNDER_A_BUSY_TIMEOUT: Duration = Duration::from_millis(4900);
 
+    /// The deadline of a wait that begins now.
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_millis(300)
+    }
+
+    /// `err`, of `what`, which began at `started`: the database is locked, and
+    /// the wait ended by its deadline.
+    fn quick(what: &str, started: Instant, err: anyhow::Error) {
+        let took = started.elapsed();
+        assert!(
+            format!("{err:#}").contains("database is locked"),
+            "{what}: {err:#}"
+        );
+        assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
+    }
+
     /// #476: a hook waits for the locks on its database no longer than
     /// its deadline ([`DB_WAIT`] from its start, in a hook), opening it and
     /// finding it: here another connection holds it the whole time, and
@@ -385,15 +401,6 @@ mod tests {
     #[test]
     fn a_hook_waits_for_its_database_no_longer_than_its_deadline() {
         let tmp = tempfile::tempdir().unwrap();
-        let soon = || Instant::now() + Duration::from_millis(300);
-        let quick = |what: &str, started: Instant, err: anyhow::Error| {
-            let took = started.elapsed();
-            assert!(
-                format!("{err:#}").contains("database is locked"),
-                "{what}: {err:#}"
-            );
-            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
-        };
 
         // An old database, whose write lock another connection holds, as
         // one migrating it would.
@@ -532,15 +539,6 @@ mod tests {
         drop(store);
         let holder = rusqlite::Connection::open(&path).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let soon = || Instant::now() + Duration::from_millis(300);
-        let quick = |what: &str, started: Instant, err: anyhow::Error| {
-            let took = started.elapsed();
-            assert!(
-                format!("{err:#}").contains("database is locked"),
-                "{what}: {err:#}"
-            );
-            assert!(took < UNDER_A_BUSY_TIMEOUT, "{what}: {took:?}");
-        };
 
         let place = Place {
             db: path.clone(),

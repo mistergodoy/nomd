@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::{add_tag, remove_tag};
+use common::{add_tag, remove_tag, topic};
 use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
-use nomd_core::topics::{NewTopic, NoJudge};
+use nomd_core::topics::NoJudge;
 use nomd_core::{Actor, Kind, NewItem, Store, render};
 
 fn actor(worktree: &str) -> Actor {
@@ -12,20 +12,6 @@ fn actor(worktree: &str) -> Actor {
         worktree: Some(worktree.to_owned()),
         ..Actor::default()
     }
-}
-
-fn topic(s: &mut Store, name: &str, description: &str) {
-    let seen = s.list_topics().unwrap().0;
-    s.create_topic(
-        NewTopic {
-            name: name.into(),
-            description: description.into(),
-            seen_version: Some(seen),
-            ..Default::default()
-        },
-        &NoJudge,
-    )
-    .unwrap();
 }
 
 fn item(s: &mut Store, title: &str, tags: &[&str]) -> i64 {

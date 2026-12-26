@@ -1,11 +1,10 @@
 mod common;
 
-use common::{add_tag, compact, pull, remove_file, remove_tag};
+use common::{add_tag, compact, pull, remove_file, remove_tag, topic};
 use nomd_core::context::{
     DEFAULT_COUNTER, PROMPT_BUDGET, Piece, RelevanceAsk, RelevanceJudge, START_BUDGET, Signal,
 };
 use nomd_core::metrics::{ItemOutcome, SignalCounts};
-use nomd_core::topics::{NewTopic, NoJudge};
 use nomd_core::{Actor, ItemPatch, Kind, LinkKind, NewItem, RefKind, Status, Store};
 
 #[test]
@@ -735,20 +734,6 @@ fn what_the_judge_did_on_each_message_is_counted() {
         Some("no answer")
     );
     assert_eq!(calls[5].judge, None);
-}
-
-fn topic(s: &mut Store, name: &str, description: &str) {
-    let seen = s.list_topics().unwrap().0;
-    s.create_topic(
-        NewTopic {
-            name: name.into(),
-            description: description.into(),
-            seen_version: Some(seen),
-            ..Default::default()
-        },
-        &NoJudge,
-    )
-    .unwrap();
 }
 
 /// #304: a tag or a file reference put on or taken off an item is a change

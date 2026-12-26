@@ -232,32 +232,14 @@ mod tests {
     use crate::fake_api::serve_once;
     use nomd_core::{Kind, Status};
 
+    /// Work back from review.
     fn item() -> Item {
         Item {
-            id: 7,
-            kind: Kind::Bug,
-            title: "Upload fails on 503".into(),
             body: Some("Retry with backoff.".into()),
             status: Status::Review,
-            blocked_reason: None,
             priority: 1,
-            parent_id: None,
-            archived: false,
-            permanent: false,
-            origin_branch: None,
-            claimed_by: None,
-            claimed_at: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-            closed_at: None,
-            due: None,
-            every: None,
             resolution: Some("Retries three times (abc1234)".into()),
-            review_note: None,
-            choices: Vec::new(),
-            owner_wait: false,
-            pending_on: Vec::new(),
-            unapproved: false,
+            ..crate::similar::tests::item(7, Kind::Bug, "Upload fails on 503")
         }
     }
 

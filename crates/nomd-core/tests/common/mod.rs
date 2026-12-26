@@ -16,7 +16,7 @@ use std::process::{Child, Command};
 
 pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::process;
-pub use store::{add_tag, compact, done, pull, remove_file, remove_tag, resume};
+pub use store::{add_tag, compact, done, pull, remove_file, remove_tag, resume, topic};
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
 /// slow checks itself (`NOMD_UPKEEP`, #706): no process outlives the test.

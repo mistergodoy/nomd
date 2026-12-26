@@ -1,6 +1,6 @@
 mod common;
 
-use common::{done, pull, resume};
+use common::{done, pull, resume, topic};
 use nomd_core::{Actor, Error, Kind, NewItem, Store};
 
 fn store() -> Store {
@@ -1260,17 +1260,7 @@ fn a_decision_written_unchecked_reads_the_objective_it_was_written_under() {
 fn an_item_is_created_with_a_question_to_the_owner() {
     use nomd_core::{Choice, LinkKind, OwnerQuestion, Status};
     let mut s = store();
-    let seen = s.list_topics().unwrap().0;
-    s.create_topic(
-        nomd_core::topics::NewTopic {
-            name: "storage".into(),
-            description: "Where the data lives".into(),
-            seen_version: Some(seen),
-            ..Default::default()
-        },
-        &nomd_core::topics::NoJudge,
-    )
-    .unwrap();
+    topic(&mut s, "storage", "Where the data lives");
     let mut new = NewItem::new(Kind::Decision, "The database moves to a hosted service");
     new.priority = 1;
     new.tags = vec!["storage".into()];

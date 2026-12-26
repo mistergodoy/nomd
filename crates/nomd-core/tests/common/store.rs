@@ -1,6 +1,7 @@
 //! What several tests ask of the store in the same words.
 
 use nomd_core::context::{DEFAULT_COUNTER, HookLimit, START_BUDGET, START_CHARS};
+use nomd_core::topics::{NewTopic, NoJudge};
 use nomd_core::{Compaction, ItemPatch, Kept, RefKind, Result, Status, Store};
 
 /// Closes work as the rules ask (#229): through in_progress, with a
@@ -12,6 +13,17 @@ pub fn done(s: &mut Store, id: i64) -> Result<()> {
     }
     let nothing = Kept::Nothing("nothing to keep in a test".into());
     s.finish_item(id, Some("done in a test"), Some(&nothing))
+}
+
+/// Creates topic `name`, the list read just before, with no judge.
+pub fn topic(s: &mut Store, name: &str, description: &str) {
+    let new = NewTopic {
+        name: name.into(),
+        description: description.into(),
+        seen_version: Some(s.list_topics().unwrap().0),
+        ..NewTopic::default()
+    };
+    s.create_topic(new, &NoJudge).unwrap();
 }
 
 /// Puts topic `tag` on item `id`; whether it was not there.

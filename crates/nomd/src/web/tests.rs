@@ -48,6 +48,17 @@ pub(super) fn store() -> Store {
     s
 }
 
+/// Creates topic `name`, the list read just before, with no judge.
+pub(super) fn topic(s: &mut Store, name: &str, description: &str) {
+    let new = NewTopic {
+        name: name.into(),
+        description: description.into(),
+        seen_version: Some(s.list_topics().unwrap().0),
+        ..NewTopic::default()
+    };
+    s.create_topic(new, &NoJudge).unwrap();
+}
+
 /// The conversation reads item `id` itself through `via` (`MCP show`), and
 /// gets `text`.
 pub(super) fn pull(s: &mut Store, id: i64, via: &str, text: &str) {
@@ -422,17 +433,7 @@ pub(super) fn form_db(items: &[&str]) -> (tempfile::TempDir, PathBuf) {
         ("parser", "Reading source files into a tree."),
         ("search", "Finding items by words, ranked by relevance."),
     ] {
-        let (v, _) = w.list_topics().unwrap();
-        w.create_topic(
-            NewTopic {
-                name: name.into(),
-                description: description.into(),
-                seen_version: Some(v),
-                ..NewTopic::default()
-            },
-            &NoJudge,
-        )
-        .unwrap();
+        topic(&mut w, name, description);
     }
     for title in items {
         w.create_item(NewItem::new(Kind::Task, *title)).unwrap();

@@ -425,6 +425,46 @@ mod tests {
         Nomd::new(store, db.to_owned(), dir.clone(), dir, Harness::OpenCode)
     }
 
+    /// Server A of these tests, and what it left in `db`: session `ses_a`
+    /// (`id`), which it opened under the id of a call's `_meta`, and two
+    /// tasks, the first claimed by it.
+    struct ServerA {
+        store: Store,
+        id: i64,
+        holder: String,
+        first: i64,
+        second: i64,
+    }
+
+    fn server_a(db: &Path) -> ServerA {
+        let mut store = Store::open(db, Actor::default()).unwrap();
+        let first = store.create_item(NewItem::new(Kind::Task, "A's")).unwrap();
+        let second = store.create_item(NewItem::new(Kind::Task, "B's")).unwrap();
+        let id = store
+            .open_session(Some("ses_a"), Harness::OpenCode.mcp_opener())
+            .unwrap();
+        let holder = nomd_core::session_holder(id);
+        store.claim(first, &holder).unwrap();
+        ServerA {
+            store,
+            id,
+            holder,
+            first,
+            second,
+        }
+    }
+
+    /// How server B comes to session `ses_a`, whose row is `id`: by the
+    /// environment, by the `_meta` of its call, or by the record of the
+    /// PreToolUse hook.
+    fn way(by: &str, id: i64) -> Way<'static> {
+        match by {
+            "env" => Way::Env("ses_a"),
+            "meta" => Way::Meta("ses_a"),
+            _ => Way::Found(id),
+        }
+    }
+
     /// Session `id` of `db`: whether it is open, what opened it and what
     /// ended it.
     fn seen(db: &Path, id: i64) -> (bool, Option<SessionBy>, Option<SessionBy>) {
@@ -463,14 +503,13 @@ mod tests {
         for by in ["env", "meta", "record"] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("state.db");
-            let mut a = Store::open(&db, Actor::default()).unwrap();
-            let first = a.create_item(NewItem::new(Kind::Task, "A's")).unwrap();
-            let second = a.create_item(NewItem::new(Kind::Task, "B's")).unwrap();
-            let id = a
-                .open_session(Some("ses_a"), Harness::OpenCode.mcp_opener())
-                .unwrap();
-            let holder = nomd_core::session_holder(id);
-            a.claim(first, &holder).unwrap();
+            let ServerA {
+                store: mut a,
+                id,
+                holder,
+                first,
+                second,
+            } = server_a(&db);
             let path = db.clone();
             on("seen", move || {
                 let owners = Owners::of(&path).unwrap();
@@ -478,15 +517,10 @@ mod tests {
                 assert!(!owners.owned(&held, id).unwrap());
                 assert!(a.close_session_opened_by(id, None, SessionBy::Mcp).unwrap());
             });
-            let way = match by {
-                "env" => Way::Env("ses_a"),
-                "meta" => Way::Meta("ses_a"),
-                _ => Way::Found(id),
-            };
             let b = server(&db);
             {
                 let mut state = b.state.lock().unwrap();
-                let entered = state.enter(way, Harness::OpenCode);
+                let entered = state.enter(way(by, id), Harness::OpenCode);
                 assert!(
                     MEANWHILE.with(|m| m.borrow().is_empty()),
                     "A ended it (by {by})"
@@ -545,14 +579,13 @@ mod tests {
             for by in ["env", "meta", "record"] {
                 let dir = tempfile::tempdir().unwrap();
                 let db = dir.path().join("state.db");
-                let mut a = Store::open(&db, Actor::default()).unwrap();
-                let first = a.create_item(NewItem::new(Kind::Task, "A's")).unwrap();
-                let second = a.create_item(NewItem::new(Kind::Task, "B's")).unwrap();
-                let id = a
-                    .open_session(Some("ses_a"), Harness::OpenCode.mcp_opener())
-                    .unwrap();
-                let holder = nomd_core::session_holder(id);
-                a.claim(first, &holder).unwrap();
+                let ServerA {
+                    store: mut a,
+                    id,
+                    holder,
+                    first,
+                    second,
+                } = server_a(&db);
                 on("seen", move || {
                     if end == "hook" {
                         // As the SessionEnd hook does (`hook.rs`).
@@ -564,16 +597,11 @@ mod tests {
                         a.close_session(id, None).unwrap();
                     }
                 });
-                let way = match by {
-                    "env" => Way::Env("ses_a"),
-                    "meta" => Way::Meta("ses_a"),
-                    _ => Way::Found(id),
-                };
                 let ended_by = (end == "hook").then_some(SessionBy::Hook);
                 let case = format!("ended by {end}, by {by}");
                 let b = server(&db);
                 let mut state = b.state.lock().unwrap();
-                let entered = state.enter(way, Harness::OpenCode);
+                let entered = state.enter(way(by, id), Harness::OpenCode);
                 assert!(MEANWHILE.with(|m| m.borrow().is_empty()), "{case}");
                 assert_eq!(holders(&db, &[first]), [None], "{case}");
                 let claimed = state.store.claim(second, &holder);
