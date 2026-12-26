@@ -70,7 +70,7 @@ pub(super) fn command_rules(
 
 /// PreToolUse on nomd's MCP tools: records which conversation makes the
 /// call (`tool_calls`, by its id `call`: Claude Code's `tool_use_id`, or
-/// where the harness puts it, [`Harness::call_id`]): the session, and
+/// where the harness puts it, [`Harness::call_id_field`]): the session, and
 /// the subagent when one makes it (#146). The MCP server reads it back
 /// from the call's `_meta`: after a `/clear` its process goes on in
 /// another session than the one it started in, and only the call says

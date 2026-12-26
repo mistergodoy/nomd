@@ -105,7 +105,7 @@
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
 //!   `tool_use_id`, or the field the harness puts it in,
-//!   [`Harness::call_id`]): its session, its subagent when one makes it,
+//!   [`Harness::call_id_field`]): its session, its subagent when one makes it,
 //!   and the folder it is made from. The MCP server reads the call's id in its
 //!   `_meta` and works in that conversation, on the branch of that folder's
 //!   worktree, not of the one the server started in (#454). Its process
@@ -277,7 +277,7 @@ impl Event {
     }
 
     /// Claude Code's, which `init --hooks` installs.
-    pub const ALL: [Event; 8] = [
+    pub const CLAUDE_CODE: [Event; 8] = [
         Event::SessionStart,
         Event::Prompt,
         Event::Stop,

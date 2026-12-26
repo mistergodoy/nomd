@@ -26,8 +26,8 @@ use serde_json::Value;
 use crate::background;
 
 const DEFAULT_MODEL: &str = "haiku";
-/// How much of the conversation the model reads (about 8k tokens).
-const TRANSCRIPT_CHARS: usize = 24_000;
+/// How much of the conversation the model reads, in bytes (about 8k tokens).
+const TRANSCRIPT_BYTES: usize = 24_000;
 /// How much of one message.
 const MESSAGE_CHARS: usize = 1_200;
 const DONE_CHARS: usize = 1_000;
@@ -75,12 +75,7 @@ pub fn run(store: &mut Store, db: &Path, id: i64) -> Result<String> {
         Ok(msg) => format!("session {id}: {msg}"),
         Err(e) => format!("session {id}: failed: {e:#}"),
     };
-    let at: String = store
-        .connection()
-        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [], |r| {
-            r.get(0)
-        })
-        .unwrap_or_default();
+    let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     log(db, &format!("{at} {line}"));
     result.map(|m| format!("session {id}: {m}"))
 }
@@ -94,7 +89,7 @@ fn summarize(store: &mut Store, id: i64) -> Result<String> {
     };
     let raw = std::fs::read_to_string(&job.transcript)
         .with_context(|| format!("reading the transcript {}", job.transcript))?;
-    let conversation = transcript_text(&raw, TRANSCRIPT_CHARS);
+    let conversation = transcript_text(&raw, TRANSCRIPT_BYTES);
     if conversation.trim().is_empty() {
         bail!("the transcript has no messages");
     }
@@ -146,79 +141,73 @@ not show.
 Answer with JSON only, no prose: {\"done\": \"<what the session did and decided, at most 700 \
 characters>\", \"next\": \"<the concrete next step, at most 300 characters>\"}";
 
-/// The conversation from Claude Code's transcript (JSON lines): user and
-/// assistant text, tool calls as one bracketed line, no tool results, no
-/// thinking, no subagents. The first message and as many of the last as
-/// fit in `max` characters. Keys are masked (`[secret: <kind>]`), as in
-/// what nomd records and what goes to the relevance judge (#389).
-pub fn transcript_text(raw: &str, max: usize) -> String {
-    let mut msgs: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let who = match v["type"].as_str() {
-            Some("user") => "user",
-            Some("assistant") => "assistant",
-            _ => continue,
-        };
-        if v["isMeta"].as_bool() == Some(true) || v["isSidechain"].as_bool() == Some(true) {
-            continue;
-        }
-        let mut parts = Vec::new();
-        match &v["message"]["content"] {
-            Value::String(s) => parts.push(s.clone()),
-            Value::Array(blocks) => {
-                for b in blocks {
-                    match b["type"].as_str() {
-                        Some("text") => {
-                            if let Some(t) = b["text"].as_str() {
-                                parts.push(t.to_owned());
-                            }
-                        }
-                        Some("tool_use") => parts.push(tool_line(b)),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        let text = parts
-            .into_iter()
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty() && !is_noise(p))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !text.is_empty() {
-            // Masked whole, then cut (#311): a key across the cut would
-            // lose its shape and go out in part.
-            let text = nomd_core::secrets::mask(&text);
-            msgs.push(format!("{who}: {}", cut(&text, MESSAGE_CHARS)));
-        }
-    }
-    let Some(first) = msgs.first().cloned() else {
+/// The conversation from Claude Code's transcript (JSON lines): the first message
+/// and as many of the last as fit in `max` bytes.
+fn transcript_text(raw: &str, max: usize) -> String {
+    let messages: Vec<String> = raw
+        .lines()
+        .filter_map(|line| message(&serde_json::from_str(line).ok()?))
+        .collect();
+    let Some((first, rest)) = messages.split_first() else {
         return String::new();
     };
     let mut used = first.len();
-    let mut tail = Vec::new();
-    for m in msgs[1..].iter().rev() {
-        if used + m.len() + 1 > max {
-            break;
-        }
-        used += m.len() + 1;
-        tail.push(m.as_str());
-    }
-    tail.reverse();
-    let left_out = msgs.len() - 1 - tail.len();
-    let mut out = first;
+    let last = rest
+        .iter()
+        .rev()
+        .take_while(|m| {
+            used += m.len() + 1;
+            used <= max
+        })
+        .count();
+    let left_out = rest.len() - last;
+    let mut out = first.clone();
     if left_out > 0 {
         out.push_str(&format!("\n[… {left_out} message(s) left out …]"));
     }
-    for m in tail {
+    for m in &rest[left_out..] {
         out.push('\n');
         out.push_str(m);
     }
     out
+}
+
+/// A message of the transcript, after who wrote it: user and assistant text, tool
+/// calls as one bracketed line, no tool results, no thinking, no subagents. Keys are
+/// masked (`[secret: <kind>]`), as in what nomd records and what goes to the
+/// relevance judge (#389). `None` for a line that is no message, or an empty one.
+fn message(line: &Value) -> Option<String> {
+    let who = line["type"]
+        .as_str()
+        .filter(|who| ["user", "assistant"].contains(who))?;
+    if line["isMeta"].as_bool() == Some(true) || line["isSidechain"].as_bool() == Some(true) {
+        return None;
+    }
+    let parts: Vec<String> = match &line["message"]["content"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b["type"].as_str()? {
+                "text" => b["text"].as_str().map(str::to_owned),
+                "tool_use" => Some(tool_line(b)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let text = parts
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && !is_noise(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    // Masked whole, then cut (#311): a key across the cut would
+    // lose its shape and go out in part.
+    let text = nomd_core::secrets::mask(&text);
+    Some(format!("{who}: {}", cut(&text, MESSAGE_CHARS)))
 }
 
 /// Text Claude Code adds to the user's side that is not the user's.

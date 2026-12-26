@@ -1575,42 +1575,41 @@ fn help_text(e: &Entry) -> String {
     out
 }
 
-/// Splits an example command line into its arguments: spaces separate,
-/// double quotes group (no escapes inside: the examples need none).
-#[cfg(test)]
-fn split(line: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let (mut quoted, mut any) = (false, false);
-    for c in line.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                any = true;
-            }
-            ' ' if !quoted => {
-                if any {
-                    args.push(std::mem::take(&mut cur));
-                    any = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                any = true;
-            }
-        }
-    }
-    if any {
-        args.push(cur);
-    }
-    args
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
     use serde_json::Value;
+
+    /// Splits an example command line into its arguments: spaces separate,
+    /// double quotes group (no escapes inside: the examples need none).
+    fn split(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut cur = String::new();
+        let (mut quoted, mut any) = (false, false);
+        for c in line.chars() {
+            match c {
+                '"' => {
+                    quoted = !quoted;
+                    any = true;
+                }
+                ' ' if !quoted => {
+                    if any {
+                        args.push(std::mem::take(&mut cur));
+                        any = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            args.push(cur);
+        }
+        args
+    }
 
     /// Every visible command path, groups included.
     fn paths() -> Vec<(String, bool)> {

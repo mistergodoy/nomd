@@ -172,15 +172,15 @@ fn in_cargo_target(exe: &Path) -> bool {
     })
 }
 
-/// Branch and worktree of `cwd`, as recorded on writes: none outside git.
+/// Branch and worktree of `dir`, as recorded on writes: none outside git.
 /// An error when git does not answer in a repository (#341): a write with
 /// no branch is definitive.
-pub(crate) fn location_of(cwd: &Path) -> Result<(Option<String>, Option<String>), git::Failed> {
-    let Some(g) = git::read(cwd)? else {
+pub(crate) fn location_of(dir: &Path) -> Result<(Option<String>, Option<String>), git::Failed> {
+    let Some(g) = git::read(dir)? else {
         return Ok((None, None));
     };
     // With a detached HEAD, the branch the write belongs to (#184).
-    let branch = git::write_branch(cwd, &g)?;
+    let branch = git::write_branch(dir, &g)?;
     Ok((Some(branch), Some(g.toplevel.display().to_string())))
 }
 

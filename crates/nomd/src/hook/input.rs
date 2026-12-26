@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 
-use crate::harness::{CallId, Harness};
+use crate::harness::{CallIdField, Harness};
 
 /// The fields nomd reads; Claude Code sends more. Each one is read on its
 /// own ([`lenient`]): a field in a shape nomd does not expect is absent.
@@ -36,7 +36,7 @@ pub(super) struct Input {
     #[serde(default, deserialize_with = "lenient")]
     tool_use_id: Option<String>,
     /// PreToolUse: the call's id where Kimi Code puts it
-    /// ([`Harness::call_id`]).
+    /// ([`Harness::call_id_field`]).
     #[serde(default, deserialize_with = "lenient")]
     tool_call_id: Option<String>,
     /// PreToolUse: the tool called (`Bash`, `PowerShell`, `mcp__nomd__show`).
@@ -91,9 +91,9 @@ where
 impl Input {
     /// The PreToolUse call's id, from the field `harness` puts it in.
     pub(super) fn call_id(&self, harness: Harness) -> Option<&str> {
-        match harness.call_id() {
-            CallId::ToolUseId => self.tool_use_id.as_deref(),
-            CallId::ToolCallId => self.tool_call_id.as_deref(),
+        match harness.call_id_field() {
+            CallIdField::ToolUseId => self.tool_use_id.as_deref(),
+            CallIdField::ToolCallId => self.tool_call_id.as_deref(),
         }
     }
 }

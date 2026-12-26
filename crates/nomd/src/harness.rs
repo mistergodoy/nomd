@@ -27,7 +27,7 @@
 //! - which shell writes that command ([`Harness::command_shell`]): Codex's
 //!   `Bash` runs PowerShell on Windows, as Claude Code's `PowerShell` does,
 //!   and OpenCode's `shell` the one its plugin names;
-//! - where the PreToolUse input has the call's id ([`Harness::call_id`]):
+//! - where the PreToolUse input has the call's id ([`Harness::call_id_field`]):
 //!   `tool_use_id`, or `tool_call_id` in Kimi Code; and where the MCP
 //!   server gets it back, in the call's `_meta` ([`Harness::meta_call_id`]):
 //!   `claudecode/toolUseId`, or Codex's `callId`. OpenCode sends no call
@@ -164,9 +164,9 @@ pub enum Harness {
     Dsh,
 }
 
-/// Where the PreToolUse input has the call's id ([`Harness::call_id`]).
+/// Where the PreToolUse input has the call's id ([`Harness::call_id_field`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallId {
+pub enum CallIdField {
     /// `tool_use_id`, Claude Code's name, which the MCP server gets in
     /// `_meta` (`claudecode/toolUseId`, #254).
     ToolUseId,
@@ -268,10 +268,10 @@ impl Harness {
     }
 
     /// Where the PreToolUse input has the call's id.
-    pub fn call_id(self) -> CallId {
+    pub fn call_id_field(self) -> CallIdField {
         match self {
-            Harness::Kimi => CallId::ToolCallId,
-            _ => CallId::ToolUseId,
+            Harness::Kimi => CallIdField::ToolCallId,
+            _ => CallIdField::ToolUseId,
         }
     }
 
@@ -369,7 +369,7 @@ impl Harness {
             _ => {}
         }
         let subagents = self != Harness::ZCode;
-        Event::ALL
+        Event::CLAUDE_CODE
             .into_iter()
             .filter(|e| match e {
                 Event::PreCompact => self.pre_compact_instructs(),
@@ -1064,7 +1064,7 @@ pub(crate) mod tests {
     /// summary; no subagent events nor SessionEnd where there are none.
     #[test]
     fn each_harness_has_its_events() {
-        assert_eq!(Harness::ClaudeCode.events(), Event::ALL);
+        assert_eq!(Harness::ClaudeCode.events(), Event::CLAUDE_CODE);
         let core = [
             Event::SessionStart,
             Event::Prompt,

@@ -183,7 +183,7 @@ mod tests {
     /// and every one they cover, the plugin runs.
     #[test]
     fn the_plugin_runs_the_harnesss_events() {
-        for event in crate::hook::Event::ALL {
+        for event in crate::hook::Event::CLAUDE_CODE {
             assert_eq!(
                 TEMPLATE.contains(&format!("\"{}\"", event.arg())),
                 crate::harness::Harness::OpenCode.events().contains(&event),

@@ -36,8 +36,8 @@ pub(super) fn run(
             let id = store.create_rule_with(&scope, &text, always, &triggers)?;
             outln!("created rule R{id}");
             out!("{}", read.notes(id, (&text, None), Via::Cli));
-            unused_words_note(store, id)?;
-            ensure_shell_hook(&root(), db, &triggers);
+            say_unused_words(store, id)?;
+            say_shell_hook(&root(), db, &triggers);
         }
         RuleCommand::Edit {
             id,
@@ -60,7 +60,7 @@ pub(super) fn run(
                 outln!("R{id}: nothing changed");
             }
             if always == Some(true) {
-                unused_words_note(store, id)?;
+                say_unused_words(store, id)?;
             }
         }
         RuleCommand::When {
@@ -71,8 +71,8 @@ pub(super) fn run(
             let triggers = RuleTrigger::list(&words, &commands);
             store.set_rule_triggers(id, &triggers)?;
             outln!("{}", triggers_line(id, &triggers));
-            unused_words_note(store, id)?;
-            ensure_shell_hook(&root(), db, &store.active_triggers(id)?);
+            say_unused_words(store, id)?;
+            say_shell_hook(&root(), db, &store.active_triggers(id)?);
         }
         RuleCommand::Ls { all } => out!("{}", render::rule_list(&store.list_rules(all)?)),
         RuleCommand::Off { id } => {
@@ -82,14 +82,14 @@ pub(super) fn run(
         RuleCommand::On { id } => {
             store.set_rule_active(id, true)?;
             outln!("R{id} activated");
-            ensure_shell_hook(&root(), db, &store.active_triggers(id)?);
+            say_shell_hook(&root(), db, &store.active_triggers(id)?);
         }
     }
     Ok(())
 }
 
 /// Says that the words of `always` rule `id` change nothing (#604).
-fn unused_words_note(store: &Store, id: i64) -> Result<()> {
+fn say_unused_words(store: &Store, id: i64) -> Result<()> {
     if let Some(note) = store.unused_words_note(id)? {
         outln!("{note}");
     }
@@ -98,7 +98,7 @@ fn unused_words_note(store: &Store, id: i64) -> Result<()> {
 
 /// A command trigger needs the hook on shell commands: added where nomd's
 /// hooks are, and the note about it ([`shell_hook::ensure`]).
-fn ensure_shell_hook(root: &Path, db: &Path, triggers: &[RuleTrigger]) {
+fn say_shell_hook(root: &Path, db: &Path, triggers: &[RuleTrigger]) {
     if let Some(note) = shell_hook::ensure(root, db, triggers) {
         outln!("{note}");
     }

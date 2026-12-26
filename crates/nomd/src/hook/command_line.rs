@@ -171,7 +171,7 @@ pub fn bare(e: &clap::Error, db: Option<PathBuf>) -> Option<ExitCode> {
         .as_ref()
         .ok()
         .and_then(|i| i.hook_event_name.as_deref())
-        .and_then(|name| Event::ALL.into_iter().find(|e| e.name() == name));
+        .and_then(|name| Event::CLAUDE_CODE.into_iter().find(|e| e.name() == name));
     let Some(event) = event else {
         let _ = e.print();
         if let Err(e) = &input {
