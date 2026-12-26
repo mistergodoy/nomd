@@ -8,14 +8,16 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use mcp_client::Client;
 
 /// What the Portuguese README translates inside code.
 const TRANSLATED: [(&str, &str); 4] = [
@@ -150,46 +152,25 @@ fn the_readmes_show_the_same_diagrams() {
 
 /// The answer of `nomd mcp` to `tools/list`.
 fn tools_list() -> Value {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(common::open(&db));
-    let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
-        .arg("--db")
-        .arg(&db)
-        .arg("mcp")
-        .current_dir(dir.path())
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
-        .env("NOMD_JUDGE", "off")
-        .env("NOMD_RELEVANCE", "off")
-        .env("USERPROFILE", dir.path())
-        .env("HOME", dir.path())
-        .env("NOMD_STATE_DIR", dir.path().join("state"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin
-        .write_all(
-            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
-"#,
-        )
-        .unwrap();
-    // The server stops when its input ends, and may do so before it answers:
-    // the input stays open until the answer comes.
-    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
-    let answer = std::iter::from_fn(|| {
-        let mut line = String::new();
-        let read = std::io::BufRead::read_line(&mut out, &mut line).unwrap();
-        (read > 0).then(|| serde_json::from_str::<Value>(&line).unwrap())
-    })
-    .find(|v| v["id"] == 2);
-    drop(stdin);
-    child.wait().unwrap();
-    answer.expect("no answer to tools/list")["result"].clone()
+    let (dir, db) = common::new_db();
+    let mut mcp = Client::of(
+        common::command(env!("CARGO_BIN_EXE_nomd"))
+            .arg("--db")
+            .arg(&db)
+            .arg("mcp")
+            .current_dir(dir.path())
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("NOMD_KIND_JUDGE", "off")
+            .env("NOMD_JUDGE", "off")
+            .env("NOMD_RELEVANCE", "off")
+            .env("USERPROFILE", dir.path())
+            .env("HOME", dir.path())
+            .env("NOMD_STATE_DIR", dir.path().join("state")),
+    );
+    mcp.initialize();
+    let answer = mcp.request("tools/list", json!({}));
+    mcp.close();
+    answer["result"].clone()
 }
 
 #[test]

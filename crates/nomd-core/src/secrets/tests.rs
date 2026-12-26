@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::Cell;
+use std::path::Path;
 use std::time::Duration;
 
 use super::formats::PRIVATE_KEY;
@@ -241,27 +242,30 @@ fn this_module_s_documentation_holds_no_secret() {
     // #361: the examples of what counts as a secret in the module's
     // documentation are written so as to be none, as a note or a
     // README that cites them.
-    let doc = [
-        include_str!("../secrets.rs"),
-        include_str!("assign.rs"),
-        include_str!("escapes.rs"),
-        include_str!("formats.rs"),
-        include_str!("json.rs"),
-        include_str!("literal.rs"),
-        include_str!("markdown.rs"),
-        include_str!("masking.rs"),
-        include_str!("names.rs"),
-        include_str!("nesting.rs"),
-        include_str!("value.rs"),
-    ]
-    .concat();
-    let doc = doc
-        .lines()
-        .filter_map(|l| l.strip_prefix("//!"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let found: Vec<&str> = scan(&doc).iter().map(|s| &doc[s.start..s.end]).collect();
-    assert!(found.is_empty(), "{found:?}");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src.join("secrets.rs")];
+    let mut folders = vec![src.join("secrets")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.len() > 10, "{files:?}");
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let doc = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let found: Vec<&str> = scan(&doc).iter().map(|s| &doc[s.start..s.end]).collect();
+        assert!(found.is_empty(), "{}: {found:?}", file.display());
+    }
 }
 
 #[test]

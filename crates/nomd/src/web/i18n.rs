@@ -700,6 +700,7 @@ fn pt(en: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// The literal of every `t("…")` and `tf("…")` call in `src`, as Rust
     /// reads it (a `\` at a line end drops the break and the indentation),
@@ -752,13 +753,19 @@ mod tests {
 
     #[test]
     fn every_text_of_the_page_has_portuguese() {
-        // Every file of the page, this one apart.
-        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-        let mut all = keys(&std::fs::read_to_string(format!("{src}/web.rs")).unwrap());
-        for entry in std::fs::read_dir(format!("{src}/web")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() && path.file_name().unwrap() != "i18n.rs" {
-                all.extend(keys(&std::fs::read_to_string(path).unwrap()));
+        // Every file of the page, at any depth, but for this one and the
+        // tests.
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = keys(&std::fs::read_to_string(src.join("web.rs")).unwrap());
+        let mut folders = vec![src.join("web")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if !path.ends_with("i18n.rs") && !path.ends_with("tests.rs") {
+                    all.extend(keys(&std::fs::read_to_string(path).unwrap()));
+                }
             }
         }
         assert!(all.len() > 150, "{}", all.len());
