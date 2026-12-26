@@ -107,6 +107,30 @@ pub struct TopicPatch {
     pub seen_version: Option<i64>,
 }
 
+impl TopicPatch {
+    /// The new description, as it is stored, if there is one, once what can
+    /// be checked without the topics is.
+    fn checked_description(&self) -> Result<Option<String>> {
+        let description = self
+            .description
+            .as_deref()
+            .map(check_description)
+            .transpose()?;
+        check_reasons(&self.distinct_from)?;
+        Ok(description)
+    }
+}
+
+/// Refuses a new item with more topics than it takes.
+pub(crate) fn check_how_many(topics: usize) -> Result<()> {
+    if topics > MAX_TAGS_PER_ITEM {
+        return Err(Error::invalid(format!(
+            "{topics} topics given: an item is about one to {MAX_TAGS_PER_ITEM} subjects"
+        )));
+    }
+    Ok(())
+}
+
 /// A result and, when the semantic check did not run, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judged<T> {
@@ -154,6 +178,38 @@ impl Writer<'_> {
             params![alias, topic],
         )?;
         self.changed("topic", topic, "alias", None, Some(alias))
+    }
+
+    fn remove_alias(&self, alias: &str, topic: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "DELETE FROM topic_aliases WHERE alias = ?1 AND topic = ?2",
+            params![alias, topic],
+        )?;
+        if n == 0 {
+            return Err(Error::invalid(format!(
+                "'{alias}' is not an alias of '{topic}'"
+            )));
+        }
+        self.changed("topic", topic, "alias", Some(alias), None)
+    }
+
+    /// Gives `topic` the description `new`; its distinctions stay where
+    /// `distinctions` has none.
+    fn describe_topic(&self, topic: &Known, new: &str, distinctions: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE topics SET description = ?1,
+                    distinctions = coalesce(?2, distinctions),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+              WHERE name = ?3",
+            params![new, distinctions, topic.name],
+        )?;
+        self.changed(
+            "topic",
+            &topic.name,
+            "description",
+            Some(&topic.description),
+            Some(new),
+        )
     }
 }
 
@@ -304,12 +360,7 @@ impl Store {
     /// the lexical checks let them through.
     pub fn topic_update_ask(&self, name: &str, patch: &TopicPatch) -> Result<TopicAsk> {
         let name = slug(name);
-        let description = patch
-            .description
-            .as_deref()
-            .map(check_description)
-            .transpose()?;
-        check_reasons(&patch.distinct_from)?;
+        let description = patch.checked_description()?;
         // What the aliases are checked against. Read before the topics: one
         // created between the two reads leaves the version old, and the
         // write refuses.
@@ -349,13 +400,7 @@ impl Store {
         reading: &TopicReading,
     ) -> Result<Judged<bool>> {
         let name = slug(name);
-        let description = patch
-            .description
-            .as_deref()
-            .map(check_description)
-            .transpose()?;
-        check_reasons(&patch.distinct_from)?;
-
+        let description = patch.checked_description()?;
         let changed = self.write(|w| {
             let all = known(w.conn)?;
             let Some(cur) = all.iter().find(|k| k.name == name) else {
@@ -376,20 +421,7 @@ impl Store {
                     &patch.distinct_from,
                     &reading.semantic,
                 )?;
-                w.conn.execute(
-                    "UPDATE topics SET description = ?1,
-                            distinctions = coalesce(?2, distinctions),
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
-                      WHERE name = ?3",
-                    params![d, distinctions, name],
-                )?;
-                w.changed(
-                    "topic",
-                    &name,
-                    "description",
-                    Some(&cur.description),
-                    Some(&d),
-                )?;
+                w.describe_topic(cur, &d, distinctions.as_deref())?;
                 changed = true;
             }
             // Each slug once, as the aliases added: removed twice, the
@@ -397,18 +429,10 @@ impl Store {
             let mut removed = BTreeSet::new();
             for a in &patch.remove_aliases {
                 let a = slug(a);
-                if !removed.insert(a.clone()) {
-                    continue;
+                if removed.insert(a.clone()) {
+                    w.remove_alias(&a, &name)?;
+                    changed = true;
                 }
-                let n = w.conn.execute(
-                    "DELETE FROM topic_aliases WHERE alias = ?1 AND topic = ?2",
-                    params![a, name],
-                )?;
-                if n == 0 {
-                    return Err(Error::invalid(format!("'{a}' is not an alias of '{name}'")));
-                }
-                w.changed("topic", &name, "alias", Some(&a), None)?;
-                changed = true;
             }
             for a in new_aliases(&patch.add_aliases, &name, &all)? {
                 w.insert_alias(&a, &name)?;

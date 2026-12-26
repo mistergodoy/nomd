@@ -131,13 +131,7 @@ impl Store {
             }
             topics.insert(crate::topics::resolve_tag(&self.conn, tag)?);
         }
-        if topics.len() > crate::topics::MAX_TAGS_PER_ITEM {
-            return Err(Error::invalid(format!(
-                "{} topics given: an item is about one to {} subjects",
-                topics.len(),
-                crate::topics::MAX_TAGS_PER_ITEM
-            )));
-        }
+        crate::topics::check_how_many(topics.len())?;
         for (_, value) in &new.refs {
             checked_reference(value)?;
         }

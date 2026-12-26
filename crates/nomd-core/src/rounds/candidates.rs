@@ -296,14 +296,7 @@ fn check_candidate(c: &NewCandidate) -> Result<()> {
     if tags.contains("") {
         return Err(Error::invalid("tag is empty"));
     }
-    if tags.len() > crate::topics::MAX_TAGS_PER_ITEM {
-        return Err(Error::invalid(format!(
-            "{} topics given: an item is about one to {} subjects",
-            tags.len(),
-            crate::topics::MAX_TAGS_PER_ITEM
-        )));
-    }
-    Ok(())
+    crate::topics::check_how_many(tags.len())
 }
 
 /// The topics of `c` as the project names them (an alias, as its topic),
