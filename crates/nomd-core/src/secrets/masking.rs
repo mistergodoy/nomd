@@ -18,7 +18,7 @@ pub fn mask(text: &str) -> Cow<'_, str> {
 
 /// `text` with each of `found` (in order, without overlaps) replaced by
 /// `[secret: <kind>]`.
-pub(super) fn masked(text: &str, found: Vec<Secret>) -> Cow<'_, str> {
+fn masked(text: &str, found: Vec<Secret>) -> Cow<'_, str> {
     if found.is_empty() {
         return Cow::Borrowed(text);
     }

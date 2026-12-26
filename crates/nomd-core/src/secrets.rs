@@ -25,8 +25,8 @@
 //! - known formats, by prefix and shape (`formats`);
 //! - assignments to a secret-sounding name (`assign`, with the names in
 //!   `names`), whose value is a real one (`value`): with `:`, which prose uses
-//!   too, what is open around the value tells a literal from a word (`braces`,
-//!   and `markdown` for the code spans);
+//!   too, what is open around the value tells a literal from a word
+//!   (`nesting`, and `markdown` for the code spans);
 //! - long random-looking strings (`formats`).
 //!
 //! Not secrets: commit hashes, UUIDs and other hex strings (session ids,
@@ -44,12 +44,12 @@ use std::collections::HashSet;
 use crate::{Error, Result};
 
 mod assign;
-mod braces;
 mod formats;
 mod json;
 mod markdown;
 mod masking;
 mod names;
+mod nesting;
 #[cfg(test)]
 mod tests;
 mod value;
@@ -59,8 +59,8 @@ pub(crate) use masking::mask_opt;
 pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with};
 
 use assign::{Pair, assignments, named_pairs};
-use braces::Braces;
-use formats::{INNER_SEPS, inside, known, private_keys, random_looking, url_password};
+use formats::{INNER_SEPS, LONG_RANDOM, inside, known, private_keys, random_looking, url_password};
+use nesting::Nesting;
 
 /// A secret found in a text: its byte range and what kind it looks like.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,12 +72,12 @@ pub struct Secret {
 
 /// Every secret in `text`, in order, without overlaps.
 pub fn scan(text: &str) -> Vec<Secret> {
-    scan_with(text, &Braces::new(text))
+    scan_with(text, &Nesting::new(text))
 }
 
-/// [`scan`] with where braces stand open in `text` read in `braces`, which
-/// reads them only when a name asks (`key_at`).
-fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
+/// [`scan`] with what is open around each byte of `text` in `nesting`, which
+/// reads the text only when a name or a value asks.
+fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
     #[cfg(test)]
     tests::SCANNED.with(|bytes| bytes.set(bytes.get() + text.len()));
     let mut found = Vec::new();
@@ -120,7 +120,7 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
         pairs = rest;
         // A private key as the value keeps its kind and its block: the
         // string of `"private_key": "-----BEGIN …"` is whole now (#360).
-        for (start, end) in assignments(text, &toks, i, braces, own, &assigning) {
+        for (start, end) in assignments(text, &toks, i, nesting, own, &assigning) {
             if pem.contains(&start) {
                 continue;
             }
@@ -158,7 +158,7 @@ fn scan_with(text: &str, braces: &Braces<'_>) -> Vec<Secret> {
             found.push(Secret {
                 start: pos,
                 end: pos + t.len(),
-                kind: "a long random-looking string",
+                kind: LONG_RANDOM,
             });
         }
     }

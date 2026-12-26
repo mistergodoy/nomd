@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 /// Where the runs of backticks of `text` start that a run as long follows
 /// in their block, in order: those that open a code span of markdown, as
-/// CommonMark has it (`depths`). A run is read whole. The blocks are those
+/// CommonMark has it (`read_nesting`). A run is read whole. The blocks are those
 /// of text, where a span may be (a paragraph, a heading, a row of a table),
 /// read line by line as CommonMark lays them out ([`Blocks`]); a line of
 /// code, in a fence or indented, is in none, and its backticks open nothing.
@@ -427,12 +427,12 @@ impl<'a> Cursor<'a> {
 }
 
 /// How many bytes `c` starts `s` with.
-pub(super) fn lead(s: &[u8], c: u8) -> usize {
+fn lead(s: &[u8], c: u8) -> usize {
     s.iter().take_while(|&&b| b == c).count()
 }
 
 /// Whether `s` is empty or starts with a space or a tab.
-pub(super) fn apart(s: &[u8]) -> bool {
+fn apart(s: &[u8]) -> bool {
     s.first().is_none_or(|b| matches!(b, b' ' | b'\t'))
 }
 

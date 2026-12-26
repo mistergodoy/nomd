@@ -3,12 +3,12 @@
 
 use std::cell::OnceCell;
 
-use super::assign::{Value, literal_by_line, test_result};
-use super::braces::Braces;
+use super::assign::{Assignment, literal_by_line, test_result};
 use super::formats::known;
 use super::is_delim;
 use super::masking::{MASK_MAX, MASK_PREFIX};
 use super::names::{SECRET_NAMES, secret_name, snake_case};
+use super::nesting::Nesting;
 
 /// A value that stands for the secret instead of holding it: `$VAR`,
 /// `<x>`, `***`, `${X}`, `your_…`, a word like `example` or `changeme`, or
@@ -46,14 +46,14 @@ pub(super) fn placeholder(v: &str) -> bool {
 /// secret.
 pub(super) fn value_span(
     text: &str,
-    after: Value<'_>,
-    braces: &Braces<'_>,
+    after: Assignment<'_>,
+    nesting: &Nesting<'_>,
 ) -> Option<(usize, usize)> {
     // A blank line ends a label's value in prose, not one of code: after a
     // name in quotes (JSON takes any space between `:` and the value) or a
     // `=` (an argument of Python across lines).
     let paragraphs = after.quoted_name || after.sep == b'=';
-    let (start, end, quote, ran_on) = extent(text, after, paragraphs, braces)?;
+    let (start, end, quote, ran_on) = extent(text, after, paragraphs, nesting)?;
     let quoted = quote.is_some();
     let raw = &text[start..end];
     let v = if quoted { raw.trim() } else { trim_value(raw) };
@@ -74,12 +74,12 @@ pub(super) fn value_span(
     // the whole word is judged, as a password with a `&` in it.
     if quote.is_none() && !after.amp && after.sep == b'=' && start == after.at {
         let first =
-            form_value(v).filter(|f| is_real(text, after, (start, end), None, false, f, braces));
+            form_value(v).filter(|f| is_real(text, after, (start, end), None, false, f, nesting));
         if let Some(first) = first {
             return Some((start, start + first.len()));
         }
     }
-    is_real(text, after, (start, end), quote, ran_on, v, braces)
+    is_real(text, after, (start, end), quote, ran_on, v, nesting)
         .then_some(span)
         .flatten()
 }
@@ -107,12 +107,12 @@ fn form_value(v: &str) -> Option<&str> {
 /// `text` ([`extent`]), is a real secret, not a placeholder, code or prose.
 fn is_real(
     text: &str,
-    after: Value<'_>,
+    after: Assignment<'_>,
     (start, end): (usize, usize),
     quote: Option<char>,
     ran_on: bool,
     v: &str,
-    braces: &Braces<'_>,
+    nesting: &Nesting<'_>,
 ) -> bool {
     let quoted = quote.is_some();
     // Judged without the `=` at its end: the padding of base64
@@ -123,7 +123,7 @@ fn is_real(
         || bare.ends_with(':')
         || placeholder(bare)
         || (bare.len() < v.len() && secret_name(bare))
-        || test_result(after.key, after.quoted_name, after.sep, quoted, v)
+        || test_result(after.name, after.quoted_name, after.sep, quoted, v)
     {
         return false;
     }
@@ -152,7 +152,7 @@ fn is_real(
     // the whole text with it).
     let literal = after.sep == b':'
         && quote.is_some_and(|q| {
-            (after.quoted_name || literal_by_line(text, after, start, end, q, v, braces))
+            (after.quoted_name || literal_by_line(text, after, start, end, q, v, nesting))
                 && !v.starts_with("-----BEGIN ")
         });
     if after.sep == b'=' || literal || ran_on {
@@ -164,44 +164,42 @@ fn is_real(
     }
 }
 
-/// Where the value that starts `after` its separator lies in `text`, as a
-/// byte range, and the quote it is in, if any (#360). Past spaces, a string
-/// in quotes runs to its closing quote (one escaped with `\` does not close
-/// it) or the end of the line, so a password with spaces is whole; it may
-/// start on the next line, as JSON laid out with the value apart
-/// (`"password":\n  "…"`, the review of 396484c), but not past a blank line,
-/// in the next paragraph (the review of 2a26637), unless `paragraphs` (code,
-/// where a blank line ends nothing: the review of e8c3a09). Else the value
-/// runs to the next space or quote, across the parentheses, commas and
-/// other delimiters that end a word in [`tokens`](super::tokens) (`abc(def`), but not into
-/// the next word that assigns to a secret name ([`Value`]'s `assigning`): it
-/// ends before it, and before the backticks right before it
-/// (`password=hunter22,token=…` holds two values). The review of a1dd8d1:
-/// in a fence, where backticks open no span, a line of many `senha:` with a
-/// password of letters, each after a backtick, read the rest of the line at
-/// each, which cost the square of its length, as commas and parentheses
-/// did between such words (#695). In a pair further on in a word (`amp`),
-/// it ends at the next `&` too, and one after a prefix ends before the next
-/// such pair of its word (`until`, #690), as before the next word that
-/// assigns. A mask an older nomd left at its start does
-/// not end it at its spaces, nor at such a word. `None` when no value of
-/// its own follows: a delimiter, a new line not followed by a string, the
-/// end of the text.
+/// Where the value that starts `after` its separator lies in `text`, as a byte
+/// range, and the quote it is in, if any (#360). Past spaces, a string in
+/// quotes runs to its closing quote (one escaped with `\` does not close it)
+/// or the end of the line, so a password with spaces is whole; it may start on
+/// the next line, as JSON laid out with the value apart (`"password":\n  "…"`,
+/// the review of 396484c), but not past a blank line, in the next paragraph
+/// (the review of 2a26637), unless `paragraphs` (code, where a blank line ends
+/// nothing: the review of e8c3a09). Else the value runs to the next space or
+/// quote, across the parentheses, commas and other delimiters that end a word
+/// in [`tokens`](super::tokens) (`abc(def`), but not into the next word that
+/// assigns to a secret name ([`Assignment`]'s `assigning`): it ends before it,
+/// and before the backticks right before it (`password=hunter22,token=…` holds
+/// two values). The review of a1dd8d1: in a fence, where backticks open no
+/// span, a line of many `senha:` with a password of letters, each after a
+/// backtick, read the rest of the line at each, which cost the square of its
+/// length, as commas and parentheses did between such words (#695). In a pair
+/// further on in a word (`amp`), it ends at the next `&` too, and one after a
+/// prefix ends before the next such pair of its word (`until`, #690), as
+/// before the next word that assigns. A mask an older nomd left at its start
+/// does not end it at its spaces, nor at such a word. `None` when no value of
+/// its own follows: a delimiter, a new line not followed by a string, the end
+/// of the text.
 ///
-/// In quotes or not, a backtick ends the value in the run that closes the
-/// code span of markdown the value is in, read in `braces`
-/// ([`Braces::code_closes`], asked only when one is met): the end of the
+/// In quotes or not, a backtick ends the value in the run that closes the code
+/// span of markdown the value is in, read in `nesting`
+/// ([`Nesting::code_closes`], asked only when one is met): the end of the
 /// code, as in `` `password="…"` `` left open. Out of quotes and of a span,
-/// also in a run that opens one ([`Braces::code_opens`]): code starts
-/// there, as CommonMark reads it, and a value of prose ends (the review of
-/// a131fd3: read on past it, each value out of a span between runs that
-/// pair read to the end of its word, and a word of many assignments with a
-/// backtick between each cost the square of its length). Any other run is
-/// the value's own (the review of 8b1eecf: the first one ended it, and of a
-/// password of JSON with one in it only what came before it was masked, the
-/// rest shown). Assumed: a password written out of quotes and of code with
-/// two backticks in it (`password=ab`cd`ef`) is read as CommonMark reads
-/// it, its start, then code.
+/// also in a run that opens one ([`Nesting::code_opens`]): code starts there,
+/// as CommonMark reads it, and a value of prose ends (the review of a131fd3:
+/// read on past it, each value out of a span between runs that pair read to
+/// the end of its word, and a word of many assignments with a backtick between
+/// each cost the square of its length). Any other run is the value's own (the
+/// review of 8b1eecf: the first one ended it, and of a password of JSON with
+/// one in it only what came before it was masked, the rest shown). Assumed: a
+/// password written out of quotes and of code with two backticks in it
+/// (`password=ab`cd`ef`) is read as CommonMark reads it, its start, then code.
 ///
 /// Last, whether the value out of quotes runs into the next word that
 /// assigns to a secret name: nothing ended it before that word, nor do the
@@ -210,9 +208,9 @@ fn is_real(
 /// ([`value_span`]).
 fn extent(
     text: &str,
-    after: Value<'_>,
+    after: Assignment<'_>,
     paragraphs: bool,
-    braces: &Braces<'_>,
+    nesting: &Nesting<'_>,
 ) -> Option<(usize, usize, Option<char>, bool)> {
     let spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
     let mut start = after.at + spaces(&text[after.at..]);
@@ -233,7 +231,8 @@ fn extent(
     let first = rest.chars().next()?;
     // Whether the backtick at byte `i` closes the code span byte `from` is in.
     let close = OnceCell::new();
-    let closes = |from: usize, i: usize| *close.get_or_init(|| braces.code_closes(from)) == Some(i);
+    let closes =
+        |from: usize, i: usize| *close.get_or_init(|| nesting.code_closes(from)) == Some(i);
     if matches!(first, '"' | '\'') {
         let body = start + 1;
         let mut escaped = false;
@@ -268,7 +267,7 @@ fn extent(
         c.is_whitespace()
             || matches!(c, '"' | '\'')
             || (after.amp && c == '&')
-            || (c == '`' && (closes(start, at) || braces.code_opens(at)))
+            || (c == '`' && (closes(start, at) || nesting.code_opens(at)))
     };
     let stop = text[from..to]
         .char_indices()
@@ -340,7 +339,7 @@ fn expression(v: &str, sep: u8, spaced: bool) -> bool {
 /// closed: the value ends at a quote or a space (`req.header("…")` gives
 /// `req.header(`). Since the value no longer ends at the first bracket
 /// (#360), the call has to take all of it: `abc(Def)123!` is not code.
-pub(super) fn code(v: &str) -> bool {
+fn code(v: &str) -> bool {
     let unref = v.trim_start_matches(['&', '*']);
     // A reference to a literal: `&[0; 48]`.
     if unref.len() < v.len() && unref.starts_with(['(', '[']) {
@@ -457,7 +456,8 @@ fn type_name(v: &str) -> bool {
         })
 }
 
-pub(super) fn tail_ok(rest: &str, min: usize) -> bool {
+/// Whether `rest` is `min` characters or more of base64url.
+pub(super) fn base64url(rest: &str, min: usize) -> bool {
     rest.len() >= min
         && rest
             .chars()

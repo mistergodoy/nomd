@@ -44,9 +44,9 @@
 //! around the `=` (`token = chars / 2.2`) and, after `:`, a type name
 //! (`password: Utf8String`); nor is a path a name (`token::decode`).
 
-use super::braces::Braces;
 use super::masking::ends_escape;
 use super::names::{last_name, secret_name};
+use super::nesting::Nesting;
 use super::value::value_span;
 
 /// Whether `v`, given to the name `key` after `sep`, is what a test gave and
@@ -94,12 +94,12 @@ fn adjacent(gap: &str) -> bool {
 /// [`named_pairs`] tells them, after the index of the word, then what the
 /// separator after the word gives its last name (#739). `assigning`:
 /// where the words that assign to a secret name start, each with the
-/// backticks right before it ([`Value`]).
+/// backticks right before it ([`Assignment`]).
 pub(super) fn assignments(
     text: &str,
     toks: &[(usize, &str)],
     i: usize,
-    braces: &Braces<'_>,
+    nesting: &Nesting<'_>,
     named: &[(usize, Pair)],
     assigning: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
@@ -111,26 +111,25 @@ pub(super) fn assignments(
             let Pair { at, sep_at, .. } = pair;
             // The value is read in the text, past the end of the token
             // (#360); a pair further on ends at its `&`.
-            let after = Value {
+            let after = Assignment {
                 at: pos + at + sep_at + 1,
                 sep: tok.as_bytes()[at + sep_at],
                 amp: pair.amp,
                 until: pair.until.map(|until| pos + until),
                 spaced: false,
                 quoted_name: false,
-                name: name_place(tok, at).then_some(pos + at),
-                capitalized: capitalized(&tok[at..at + sep_at]),
-                key: &tok[at..at + sep_at],
+                name: &tok[at..at + sep_at],
+                name_at: name_place(tok, at).then_some(pos + at),
                 assigning,
             };
-            value_span(text, after, braces)
+            value_span(text, after, nesting)
         })
-        .chain(assignment_spaced(text, toks, i, braces, assigning))
+        .chain(assignment_spaced(text, toks, i, nesting, assigning))
         .collect()
 }
 
 /// Whether the place of the name at byte `at` of the word `tok` is read
-/// ([`key_at`]): it starts the word, or comes after a `:` in it, which may
+/// ([`place_at`]): it starts the word, or comes after a `:` in it, which may
 /// be that of the place grep prints before a line (`app.yml:12:password: …`,
 /// #772).
 fn name_place(tok: &str, at: usize) -> bool {
@@ -145,7 +144,7 @@ fn assignment_spaced(
     text: &str,
     toks: &[(usize, &str)],
     i: usize,
-    braces: &Braces<'_>,
+    nesting: &Nesting<'_>,
     assigning: &[(usize, usize)],
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
@@ -178,7 +177,7 @@ fn assignment_spaced(
             if own || (s == ":" && at > 0 && arn_resource(&text[..pos + at - 1])) {
                 return None;
             }
-            let after = Value {
+            let after = Assignment {
                 at: spos + sep_len,
                 sep: if s == ":" { b':' } else { b'=' },
                 amp: false,
@@ -189,12 +188,11 @@ fn assignment_spaced(
                     && (s.len() > sep_len || rest.starts_with([' ', '\t'])),
                 // The quote that closes the name: `"password":`.
                 quoted_name: before.starts_with(['"', '\'']),
-                name: name_place(tok, at).then_some(pos + at),
-                capitalized: capitalized(name),
-                key: name,
+                name,
+                name_at: name_place(tok, at).then_some(pos + at),
                 assigning,
             };
-            return value_span(text, after, braces);
+            return value_span(text, after, nesting);
         }
     }
     None
@@ -205,7 +203,7 @@ fn assignment_spaced(
 /// `form_value`), then what follows each `?`, `&` or `#`, up to the next
 /// `&` (a query string, a form body: `user=bob&password=…`,
 /// `?api_key=…&page=2`).
-pub(super) fn pairs(t: &str) -> impl Iterator<Item = usize> + '_ {
+fn pairs(t: &str) -> impl Iterator<Item = usize> + '_ {
     std::iter::once(0).chain(t.match_indices(['?', '&', '#']).map(|(i, s)| i + s.len()))
 }
 
@@ -357,45 +355,49 @@ fn arn_resource(before: &str) -> bool {
     false
 }
 
-/// Where a value starts: the byte `at` of the text just after the separator
-/// `sep`; `amp`, in a pair further on in a word, whose value ends at the
-/// next `&`; `until`, where it ends at the latest, before the next pair
-/// after a `:` in its word ([`prefixed_pairs`]); `spaced`, with spaces on both sides of the separator (`token =
-/// …`, not `token=…`); `quoted_name`, after a name in quotes (`"token":`);
-/// `name`, the byte where a name out of quotes starts, whose place
-/// ([`key_at`]) is read only when a value in quotes after `:` asks it, none
-/// in a pair of a query string ([`name_place`]); `capitalized`, after a name written as
-/// the first word of a sentence ([`capitalized`]); `key`, the name as it is
-/// written ([`test_result`]); `assigning`, where the
-/// words of the text that assign to a secret name start (a pair of
-/// [`named_pairs`]), in order, which a value out of quotes does not reach
-/// (`extent`), each with where the backticks right before it start (the
-/// word, if none).
+/// What a value comes after: the name it is given to and the separator, and
+/// what the text around them says of where it ends and of how it is judged.
 #[derive(Clone, Copy)]
-pub(super) struct Value<'a> {
+pub(super) struct Assignment<'a> {
+    /// The byte just after the separator: the value starts there, or past
+    /// the spaces.
     pub(super) at: usize,
+    /// The separator, a `=` or a `:`.
     pub(super) sep: u8,
+    /// In a pair further on in a word: the value ends at the next `&`.
     pub(super) amp: bool,
+    /// Where the value ends at the latest: before the next pair after a `:`
+    /// in its word ([`prefixed_pairs`]).
     pub(super) until: Option<usize>,
+    /// With spaces on both sides of the separator (`token = …`, not
+    /// `token=…`).
     pub(super) spaced: bool,
+    /// With the name in quotes (`"token":`).
     pub(super) quoted_name: bool,
-    name: Option<usize>,
-    capitalized: bool,
-    pub(super) key: &'a str,
+    /// The name as it is written.
+    pub(super) name: &'a str,
+    /// The byte where the name starts, whose place ([`place_at`]) is read
+    /// only when a value in quotes after `:` asks it and the name has no
+    /// quotes of its own; none in a pair of a query string ([`name_place`]).
+    name_at: Option<usize>,
+    /// Where the words of the text that assign to a secret name start (a
+    /// pair of [`named_pairs`]), in order, which a value out of quotes does
+    /// not reach (`extent`), each with where the backticks right before it
+    /// start (the word, if none).
     pub(super) assigning: &'a [(usize, usize)],
 }
 
 /// Where a name out of quotes stands, which tells a literal in quotes after
 /// it from a word in quotes after a label in a sentence (#691).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Key {
+enum Place {
     /// After other words: a label in a sentence.
     Prose,
     /// Starting its line, as the key of a YAML mapping: before it, only
     /// spaces, tabs and a list's `-` or `*`, and the place grep prints
     /// ([`grep_prefix`]); not in braces left open.
     Block,
-    /// In braces left open ([`Braces`]), right after the `{` or a `,`: a
+    /// In braces left open ([`Nesting`]), right after the `{` or a `,`: a
     /// YAML mapping in flow, an object of JS or Ruby (`{user: bob,
     /// password: "…"}`), also one opened on a line before; or starting a
     /// line in them, an entry of a mapping in flow laid out on many lines
@@ -403,12 +405,11 @@ enum Key {
     Flow,
 }
 
-/// Where the name at byte `at` of `text` stands ([`Key`]), with what is
-/// open around it read in `braces`. It reads back only over the spaces,
-/// tabs, `-` and `*` right before the name, not to the start of its line:
-/// a long line of many names costs what reading it once does (the review of
-/// e8c3a09: going back to the start of the line at each one made it
-/// quadratic).
+/// Where the name at byte `at` of `text` stands ([`Place`]), with what is open
+/// around it read in `nesting`. It reads back only over the spaces, tabs, `-`
+/// and `*` right before the name, not to the start of its line: a long line of
+/// many names costs what reading it once does (the review of e8c3a09: going
+/// back to the start of the line at each one made it quadratic).
 ///
 /// A name that starts its line in braces left open is an entry of them,
 /// not a key of YAML's block (the review of df63ddd: read as one first,
@@ -418,15 +419,15 @@ enum Key {
 /// The place grep prints before a line (`app.yml:12:`, [`grep_prefix`]) is
 /// not part of it: a name right after it, or after the indentation grep
 /// keeps, starts the line (#772).
-fn key_at(text: &str, at: usize, braces: &Braces<'_>) -> Key {
+fn place_at(text: &str, at: usize, nesting: &Nesting<'_>) -> Place {
     let lead = text[..at].trim_end_matches([' ', '\t']);
     let starts_line = starts_line(lead) || grep_prefix(lead);
-    if (starts_line || lead.ends_with(['{', ','])) && braces.open_at(at) {
-        Key::Flow
+    if (starts_line || lead.ends_with(['{', ','])) && nesting.open_at(at) {
+        Place::Flow
     } else if starts_line {
-        Key::Block
+        Place::Block
     } else {
-        Key::Prose
+        Place::Prose
     }
 }
 
@@ -473,14 +474,14 @@ fn line_start(text: &str, at: usize) -> usize {
 }
 
 /// The spaces and tabs that start the line of byte `at` of `text`.
-pub(super) fn indent(text: &str, at: usize) -> usize {
+fn indent(text: &str, at: usize) -> usize {
     let line = &text[line_start(text, at)..];
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
 
 /// Whether the value in quotes that ends at byte `end` of `text` (its
 /// closing quote, or where it stops without one) ends the entry of a name
-/// at `key`: the line, as a YAML value does (after it, only spaces, tabs,
+/// at `place`: the line, as a YAML value does (after it, only spaces, tabs,
 /// `,` and `}`, then the end of the line or a comment after a space, `// …`
 /// or `# …`); in braces, a `,` or a `}` too, before another entry (the
 /// review of 2a26637: both went to Jev as they were).
@@ -491,10 +492,10 @@ pub(super) fn indent(text: &str, at: usize) -> usize {
 /// followed by a reference (`token: "expired" #123 after the refresh`)
 /// reads as YAML: refused, it is written again; the other way, a password
 /// would go to Jev.
-fn ends_entry(text: &str, end: usize, quote: char, key: Key) -> bool {
+fn ends_entry(text: &str, end: usize, quote: char, place: Place) -> bool {
     let rest = &text[end..];
     let rest = rest.strip_prefix(quote).unwrap_or(rest);
-    if key == Key::Flow && rest.trim_start_matches([' ', '\t']).starts_with([',', '}']) {
+    if place == Place::Flow && rest.trim_start_matches([' ', '\t']).starts_with([',', '}']) {
         return true;
     }
     let tail = rest.trim_start_matches([' ', '\t', ',', '}']);
@@ -524,33 +525,35 @@ fn form_label(v: &str) -> bool {
             .all(|c| c.is_alphabetic() || matches!(c, ' ' | '\'' | '-'))
 }
 
-/// Whether the value in quotes `v`, from byte `body` to byte `end` of
-/// `text`, after a name out of quotes, is a literal by its line (#691): its
-/// name stands as a key ([`Key::Block`], [`Key::Flow`], with what is open
-/// around it in `braces`) and it ends the entry ([`ends_entry`]); on the
-/// line after its name, it is indented deeper, as YAML has it (a line after
-/// a label, as prose lays it out, is not; nor one past a blank line, which
-/// `extent` does not cross after such a name). Not a label of a form
-/// after a name as a sentence starts (`Password: "Required"`, the review of
-/// 2a26637: a line of prose was refused for it).
+/// Whether the value in quotes `v`, from byte `body` to byte `end` of `text`,
+/// after a name out of quotes, is a literal by its line (#691): its name
+/// stands as a key ([`Place::Block`], [`Place::Flow`], with what is open
+/// around it in `nesting`) and it ends the entry ([`ends_entry`]); on the line
+/// after its name, it is indented deeper, as YAML has it (a line after a
+/// label, as prose lays it out, is not; nor one past a blank line, which
+/// `extent` does not cross after such a name). Not a label of a form after a
+/// name as a sentence starts (`Password: "Required"`, the review of 2a26637: a
+/// line of prose was refused for it).
 pub(super) fn literal_by_line(
     text: &str,
-    after: Value<'_>,
+    after: Assignment<'_>,
     body: usize,
     end: usize,
     quote: char,
     v: &str,
-    braces: &Braces<'_>,
+    nesting: &Nesting<'_>,
 ) -> bool {
-    let key = after.name.map_or(Key::Prose, |at| key_at(text, at, braces));
+    let place = after
+        .name_at
+        .map_or(Place::Prose, |at| place_at(text, at, nesting));
     let next_line = text[after.at..body].contains(['\n', '\r']);
-    if key == Key::Prose
+    if place == Place::Prose
         || (next_line && indent(text, body) <= indent(text, after.at))
-        || !ends_entry(text, end, quote, key)
+        || !ends_entry(text, end, quote, place)
     {
         return false;
     }
-    !(key == Key::Block && after.capitalized && form_label(v))
+    !(place == Place::Block && capitalized(after.name) && form_label(v))
 }
 
 #[cfg(test)]

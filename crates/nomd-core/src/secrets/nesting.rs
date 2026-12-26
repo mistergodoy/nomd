@@ -6,17 +6,17 @@ use std::cell::OnceCell;
 use super::markdown::closed_runs;
 
 /// Where braces stand open in a text (#691, the review of e8c3a09), and its
-/// code spans of markdown: read once, in one pass ([`depths`]), the first
+/// code spans of markdown: read once, in one pass ([`read_nesting`]), the first
 /// time a name that may be an entry of them asks (right after a `{` or a
-/// `,`, or starting its line: `key_at`) or a value meets a backtick
+/// `,`, or starting its line: `place_at`) or a value meets a backtick
 /// (`extent`), so a text of many names costs what reading it once does.
 /// A value after `=` never asks for the braces (the review of df63ddd).
-pub(super) struct Braces<'a> {
+pub(super) struct Nesting<'a> {
     text: &'a str,
     read: OnceCell<Read>,
 }
 
-/// What [`depths`] reads of a text.
+/// What [`read_nesting`] reads of a text.
 struct Read {
     /// The bytes where how many braces stand open changes, each with how
     /// many from it on.
@@ -27,19 +27,19 @@ struct Read {
     spans: Vec<(usize, usize, usize)>,
 }
 
-impl<'a> Braces<'a> {
+impl<'a> Nesting<'a> {
     pub(super) fn new(text: &'a str) -> Self {
-        Braces {
+        Nesting {
             text,
             read: OnceCell::new(),
         }
     }
 
     fn read(&self) -> &Read {
-        self.read.get_or_init(|| depths(self.text))
+        self.read.get_or_init(|| read_nesting(self.text))
     }
 
-    /// Whether braces stand open at byte `at` ([`depths`]).
+    /// Whether braces stand open at byte `at` ([`read_nesting`]).
     pub(super) fn open_at(&self, at: usize) -> bool {
         let depths = &self.read().depths;
         let i = depths.partition_point(|&(byte, _)| byte < at);
@@ -133,7 +133,7 @@ impl<'a> Braces<'a> {
 ///
 /// Out of braces a `#` starts nothing: in prose it is a reference (`#12
 /// {user: bob, …}`), and the braces after it are a mapping's.
-fn depths(text: &str) -> Read {
+fn read_nesting(text: &str) -> Read {
     let closed = closed_runs(text);
     // The next of `closed` that may be where the text is read.
     let mut next_closed = 0;
@@ -306,7 +306,7 @@ fn depths(text: &str) -> Read {
 
 /// Whether a quote between the characters `prev` and `next` (none at the
 /// end of the text) reads as opening a string rather than closing one, in a
-/// quote of prose ([`depths`]), with `sign` the last character before it on
+/// quote of prose ([`read_nesting`]), with `sign` the last character before it on
 /// its line that is no space or tab, and `open` whether a `{` of the quote
 /// of prose stands open: before a letter or a digit, after no letter or
 /// digit; in a mapping in it, also after a `:`, a `=`, a `,`, a `(` or a
@@ -349,7 +349,7 @@ fn apostrophe(prev: char, next: Option<char>) -> bool {
     prev.is_alphanumeric() && next.is_some_and(char::is_alphanumeric)
 }
 
-/// The braces in a quote of prose ([`depths`]), kept until it is known
+/// The braces in a quote of prose ([`read_nesting`]), kept until it is known
 /// whether it closes.
 #[derive(Default)]
 struct Held {
@@ -535,7 +535,7 @@ fn regex_end(text: &str, at: usize, sign: char) -> Option<usize> {
     None
 }
 
-/// A code span open, as [`depths`] reads it: where its run of backticks
+/// A code span open, as [`read_nesting`] reads it: where its run of backticks
 /// starts, how long the run is, where its code starts, and how many braces
 /// opened in it stand open.
 #[derive(Clone, Copy)]
@@ -546,7 +546,7 @@ struct Code {
     depth: u32,
 }
 
-/// The braces open as [`depths`] reads them: out of code, and in the code
+/// The braces open as [`read_nesting`] reads them: out of code, and in the code
 /// span open; and where how many stand open changed.
 struct Count {
     outer: u32,
@@ -589,7 +589,7 @@ impl Count {
 
     /// Counts the `braces` of a quote of prose that closed at byte `at`
     /// ([`Held::closed`]), and closes there those left open: it opened where none stood
-    /// open, and they stand open only in it ([`depths`]).
+    /// open, and they stand open only in it ([`read_nesting`]).
     fn close(&mut self, braces: Vec<(usize, char)>, at: usize) {
         self.count(braces);
         match self.code.as_mut() {

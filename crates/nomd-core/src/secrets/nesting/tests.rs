@@ -207,14 +207,14 @@ fn a_value_after_an_equals_sign_does_not_read_the_braces() {
         "{\n  secret = 'blue sky'\n}",
         "{user=bob, api_key=\"abcd\"}",
     ] {
-        let braces = Braces::new(text);
-        assert!(!scan_with(text, &braces).is_empty(), "{text:?}");
-        assert!(braces.read.get().is_none(), "{text:?}");
+        let nesting = Nesting::new(text);
+        assert!(!scan_with(text, &nesting).is_empty(), "{text:?}");
+        assert!(nesting.read.get().is_none(), "{text:?}");
     }
     let text = "{user: bob, password: \"riverstone\"}";
-    let braces = Braces::new(text);
-    assert_eq!(scan_with(text, &braces).len(), 1);
-    assert!(braces.read.get().is_some());
+    let nesting = Nesting::new(text);
+    assert_eq!(scan_with(text, &nesting).len(), 1);
+    assert!(nesting.read.get().is_some());
 }
 
 /// #691, the review of c050453: two backticks in a string of a mapping
@@ -503,7 +503,7 @@ fn a_quote_after_a_space_before_a_sign_out_of_a_mapping_closes_a_quote_of_prose(
 /// before restarting` the mapping in it was not read as one: the
 /// password of letters went as prose, whatever came after the quote.
 /// They count in it, from where they are, and those it left open close
-/// with it ([`depths`]): a label of a form after it is no entry.
+/// with it ([`read_nesting`]): a label of a form after it is no entry.
 #[test]
 fn the_braces_of_a_quote_of_prose_count_in_it() {
     let a = "[secret: a password or token assigned to a name]";
@@ -528,8 +528,8 @@ fn the_braces_of_a_quote_of_prose_count_in_it() {
         assert!(scan(text).is_empty(), "{text:?}: {:?}", scan(text));
         assert!(refuse("the title", text).is_ok(), "{text:?}");
     }
-    assert_eq!(depths("a \"{b}\" c").depths, vec![(3, 1), (5, 0)]);
-    assert_eq!(depths("a \"{b\" c").depths, vec![(3, 1), (5, 0)]);
+    assert_eq!(read_nesting("a \"{b}\" c").depths, vec![(3, 1), (5, 0)]);
+    assert_eq!(read_nesting("a \"{b\" c").depths, vec![(3, 1), (5, 0)]);
 }
 
 /// #691, the review of e3ffb76: in a quote of prose, a brace in a string
@@ -556,8 +556,8 @@ fn a_string_in_a_mapping_in_a_quote_of_prose_has_its_own_braces() {
         assert_eq!(mask(text), text.replace("riverstone", a), "{text:?}");
         assert!(refuse("the body", text).is_err(), "{text:?}");
     }
-    assert_eq!(depths("\"{a '}' b}\"").depths, vec![(1, 1), (9, 0)]);
-    assert_eq!(depths("\"{a '} b\"").depths, vec![(1, 1), (5, 0)]);
+    assert_eq!(read_nesting("\"{a '}' b}\"").depths, vec![(1, 1), (9, 0)]);
+    assert_eq!(read_nesting("\"{a '} b\"").depths, vec![(1, 1), (5, 0)]);
 }
 
 /// #691, the review of e3ffb76: a `{` that prose in quotes only names
@@ -729,7 +729,7 @@ fn many_strings_in_a_quote_of_prose_take_linear_time() {
     for unit in ["'}' ", "{a ", "{a, 'b' ", "{ a b, ", "a: /b ", "{ a's "] {
         assert_linear(unit, 100_000, |times| {
             let text = format!("say \"{{x: {}\" password: \"Required\"", unit.repeat(times));
-            timed(|| depths(&text)).1
+            timed(|| read_nesting(&text)).1
         });
     }
 }

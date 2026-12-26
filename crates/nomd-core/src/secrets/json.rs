@@ -88,7 +88,7 @@ pub fn mask_json(text: &str) -> Cow<'_, str> {
         let raw = &string[1..end.unwrap_or(string.len())];
         let name = before.filter(|_| outside.trim() == ":");
         let value = json_unescaped(raw);
-        let new = match name.and_then(|name| named_secret(name, raw)) {
+        let new = match name.and_then(|name| kind_by_name(name, raw)) {
             Some(kind) => Some(format!("{MASK_PREFIX}{kind}]")),
             None => match mask(&value) {
                 Cow::Owned(m) => Some(json_escaped(&m, false, false)),
@@ -143,7 +143,7 @@ fn outside_strings(text: &str) -> bool {
 /// in a JSON object, is by its name. The spaces at its ends are not in what
 /// [`value_span`](super::value::value_span) gives (#737: asked for the whole string, a value with one
 /// went as it was).
-fn named_secret(name: &str, raw: &str) -> Option<&'static str> {
+fn kind_by_name(name: &str, raw: &str) -> Option<&'static str> {
     let pair = format!("{{{name}:\"{raw}\"}}");
     let value = raw.trim();
     let start = name.len() + 3 + (raw.len() - raw.trim_start().len());

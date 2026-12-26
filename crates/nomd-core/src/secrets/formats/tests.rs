@@ -499,13 +499,13 @@ fn a_name_after_sk_is_no_key() {
         "Telecom-Network-Upgrade-Release",
         "learn_1-release-summary-2024_q3",
     ] {
-        assert!(helicone(tail) && named(tail), "{tail}");
+        assert!(helicone(tail) && starts_as_name(tail), "{tail}");
         assert_eq!(sk_key(tail), None, "{tail}");
     }
-    assert!(named("learn"));
-    assert!(named("LEARN_x"));
-    assert!(!named("lear"));
-    assert!(!named("learn.x"));
+    assert!(starts_as_name("learn"));
+    assert!(starts_as_name("LEARN_x"));
+    assert!(!starts_as_name("lear"));
+    assert!(!starts_as_name("learn.x"));
 }
 
 #[test]

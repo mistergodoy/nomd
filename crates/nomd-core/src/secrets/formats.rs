@@ -25,7 +25,7 @@
 //! long id in a URL path is not a key).
 
 use super::Secret;
-use super::value::{placeholder, tail_ok};
+use super::value::{base64url, placeholder};
 
 /// The kind of a PEM private key.
 pub(super) const PRIVATE_KEY: &str = "a private key";
@@ -42,6 +42,9 @@ const SK: &str = "an API key (sk-)";
 /// The kind of a Helicone key that is not an `sk-` one (`pk-helicone-`).
 const HELICONE: &str = "a Helicone key";
 
+/// The kind of a long string that looks random ([`random_looking`]).
+pub(super) const LONG_RANDOM: &str = "a long random-looking string";
+
 /// Names written right after `sk-` that are no key (#483): scikit-learn's
 /// (`sk-learn`, which starts the slug of many an article) and those of the
 /// SK group's companies that start news slugs (`sk-hynix`, `sk-telecom`,
@@ -55,7 +58,7 @@ const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
 
 /// The kind of key `sk-` and `tail` make, if they make one: the rule
 /// before #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and
-/// 20 or more with a digit, but for a name that is no key ([`named`]): the
+/// 20 or more with a digit, but for a name that is no key ([`starts_as_name`]): the
 /// slug of an article on scikit-learn (`sk-learn-tutorial-2024-intro`),
 /// alone or in a URL (#280), is none. Nor is one in any other shape of
 /// key after a bare `sk-`: a slug of four words of 7 letters or digits is
@@ -80,22 +83,22 @@ const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
 /// with no digit.
 fn sk_key(tail: &str) -> Option<&'static str> {
     if let Some(rest) = tail.strip_prefix("ant-") {
-        return tail_ok(rest, 20).then_some(ANTHROPIC);
+        return base64url(rest, 20).then_some(ANTHROPIC);
     }
-    if named(tail) {
+    if starts_as_name(tail) {
         return None;
     }
     let digit = tail.contains(|c: char| c.is_ascii_digit());
     let langfuse = tail
         .strip_prefix("lf-")
-        .is_some_and(|r| tail_ok(r, 8) && (digit || word_runs(r).is_none()));
-    let taken = tail_ok(tail, 20) && digit;
+        .is_some_and(|r| base64url(r, 8) && (digit || word_runs(r).is_none()));
+    let taken = base64url(tail, 20) && digit;
     (taken || langfuse || helicone(tail)).then_some(SK)
 }
 
 /// Whether `tail`, what follows `sk-`, starts with one of [`SK_NAMES`], in
 /// any case (`sk-Learn-Python3-Tutorial`), then `-`, `_` or nothing.
-pub(super) fn named(tail: &str) -> bool {
+fn starts_as_name(tail: &str) -> bool {
     SK_NAMES.iter().any(|n| {
         tail.get(..n.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(n))
@@ -144,7 +147,7 @@ fn word_runs(rest: &str) -> Option<usize> {
 /// ([`consonants`]). A random body mixes them in ways a word does not
 /// (`x9fq`, `aB`, `Ab7c`, `kvjnrytbzcw`), and so do some words, which after
 /// `sk-lf-` make a key (`k8s`, `3rd`, `XGBoost`, `To`, `lengths`, `https`).
-pub(super) fn word(run: &str) -> bool {
+fn word(run: &str) -> bool {
     let b = run.as_bytes();
     if consonants(b) {
         return false;
@@ -205,24 +208,24 @@ pub(super) fn known(t: &str) -> Option<&'static str> {
     }
     for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
         if let Some(r) = after(p) {
-            return tail_ok(r, 30).then_some("a GitHub token");
+            return base64url(r, 30).then_some("a GitHub token");
         }
     }
     if let Some(r) = after("glpat-") {
         // The routable format (#423) has a dot: 27 characters or more, then
         // 2 of version and 7 of CRC in lowercase base36.
         let routable = r.split_once('.').is_some_and(|(body, tail)| {
-            tail_ok(body, 27)
+            base64url(body, 27)
                 && tail.len() == 9
                 && tail
                     .bytes()
                     .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
         });
-        return (tail_ok(r, 20) || routable).then_some("a GitLab token");
+        return (base64url(r, 20) || routable).then_some("a GitLab token");
     }
     for p in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-"] {
         if let Some(r) = after(p) {
-            return tail_ok(r, 10).then_some("a Slack token");
+            return base64url(r, 10).then_some("a Slack token");
         }
     }
     for p in ["AKIA", "ASIA"] {
@@ -234,27 +237,27 @@ pub(super) fn known(t: &str) -> Option<&'static str> {
         }
     }
     if let Some(r) = after("AIza") {
-        return (r.len() == 35 && tail_ok(r, 35)).then_some("a Google API key");
+        return (r.len() == 35 && base64url(r, 35)).then_some("a Google API key");
     }
     for p in ["sk_live_", "rk_live_", "sk_test_", "rk_test_"] {
         if let Some(r) = after(p) {
-            return tail_ok(r, 16).then_some("a Stripe key");
+            return base64url(r, 16).then_some("a Stripe key");
         }
     }
     if let Some(r) = after("npm_") {
-        return (r.len() == 36 && tail_ok(r, 36)).then_some("an npm token");
+        return (r.len() == 36 && base64url(r, 36)).then_some("an npm token");
     }
     if let Some(r) = after("pypi-") {
-        return tail_ok(r, 50).then_some("a PyPI token");
+        return base64url(r, 50).then_some("a PyPI token");
     }
     if let Some(r) = after("SG.") {
         let parts: Vec<&str> = r.split('.').collect();
-        return (parts.len() == 2 && parts.iter().all(|p| tail_ok(p, 16)))
+        return (parts.len() == 2 && parts.iter().all(|p| base64url(p, 16)))
             .then_some("a SendGrid key");
     }
     if t.starts_with("eyJ") {
         let parts: Vec<&str> = t.split('.').collect();
-        return (parts.len() == 3 && t.len() >= 40 && parts.iter().all(|p| tail_ok(p, 10)))
+        return (parts.len() == 3 && t.len() >= 40 && parts.iter().all(|p| base64url(p, 10)))
             .then_some("a JWT");
     }
     None
@@ -293,7 +296,7 @@ pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
             found.push(Secret {
                 start: pos + at,
                 end: pos + at + piece.len(),
-                kind: "a long random-looking string",
+                kind: LONG_RANDOM,
             });
         }
     }
