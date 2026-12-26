@@ -1,22 +1,15 @@
-//! What every page is made of: the frame with its menu, badges, selects, and
-//! the style sheet.
+//! The frame every page goes in: the menu, the item views' tabs, the footer,
+//! the links in the page's language, and the style sheet.
 
 use std::fmt::Write as _;
 
-use nomd_core::{Item, Kind, Status, Store};
+use nomd_core::Store;
 
-use super::i18n::{self, Lang, t, tf};
-use super::query::encode;
+use super::i18n::{self, Lang, t};
+use super::pieces::esc;
 
-/// An item's due date, with its period if it recurs (#122).
-pub(super) fn due_text(i: &Item) -> Option<String> {
-    let due = esc(i.due.as_deref()?);
-    Some(match i.every {
-        Some(n) => tf("{}, every {} days", &[&due, &n]),
-        None => due,
-    })
-}
-
+/// The page: `content` (HTML) in its frame, under its title and `intro`. `nav`:
+/// its entry in the menu, or its tab among the items'.
 pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
     const NAV: &[(&str, &str, &str)] = &[
         ("start", "/", "Start"),
@@ -123,88 +116,6 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
 
 /// Where the language link goes in the menu (`layout`).
 const LANG_LINK: &str = "<!--lang-->";
-
-pub(super) fn select<'a>(
-    name: &str,
-    label: &str,
-    any: &str,
-    current: Option<&str>,
-    options: impl Iterator<Item = (&'a str, &'a str)>,
-) -> String {
-    let mut s = format!(
-        "<label>{label} <select name=\"{name}\"><option value=\"\">{}</option>",
-        esc(any)
-    );
-    for (value, shown) in options {
-        let sel = if current == Some(value) {
-            " selected"
-        } else {
-            ""
-        };
-        let _ = write!(
-            s,
-            "<option value=\"{}\"{sel}>{}</option>",
-            esc(value),
-            esc(shown)
-        );
-    }
-    s.push_str("</select></label>");
-    s
-}
-
-pub(super) fn tag_link(tag: &str) -> String {
-    format!(
-        "<a class=\"tag\" href=\"/items?tag={}\">{}</a>",
-        encode(tag),
-        esc(tag)
-    )
-}
-
-pub(super) fn kind_badge(k: Kind) -> String {
-    format!("<span class=\"badge k-{k}\">{}</span>", kind_label(k))
-}
-
-/// The kind as shown; the value in URLs and forms stays `k.as_str()`.
-pub(super) fn kind_label(k: Kind) -> &'static str {
-    t(k.as_str())
-}
-
-pub(super) fn status_badge(s: Status) -> String {
-    format!(
-        "<span class=\"badge st-{}\">{}</span>",
-        s.as_str(),
-        status_label(s)
-    )
-}
-
-pub(super) fn status_label(s: Status) -> &'static str {
-    t(match s {
-        Status::InProgress => "in progress",
-        Status::Review => "in review",
-        Status::AwaitingOwner => "waiting on the owner",
-        s => s.as_str(),
-    })
-}
-
-pub(super) fn checked(on: bool) -> &'static str {
-    if on { " checked" } else { "" }
-}
-
-/// HTML-escaped.
-pub(super) fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
 const CSS: &str = r#"
 :root{--bg:#fbfbfa;--fg:#1f2328;--muted:#6a737d;--line:#e3e3e0;--card:#fff;--accent:#2f6fde;--soft:#f1f3f5}

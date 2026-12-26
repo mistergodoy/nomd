@@ -6,7 +6,8 @@ use nomd_core::{Session, Store, render};
 
 use super::Res;
 use super::i18n::{t, tf};
-use super::layout::{esc, layout};
+use super::layout::layout;
+use super::pieces::{automatic_badge, empty, esc, limit_field};
 use super::query::Params;
 
 /// How many sessions `/sessions` shows unless `limit` says otherwise.
@@ -15,29 +16,17 @@ const SESSIONS_LIMIT: usize = 50;
 /// `/sessions`: every session that got context or wrote to the database,
 /// newest first, with what became of what it was given (`nomd stats`).
 pub(super) fn sessions(store: &Store, q: &Params) -> Res {
-    let limit = q
-        .get("limit")
-        .and_then(|l| l.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(SESSIONS_LIMIT);
+    let limit = q.positive("limit").unwrap_or(SESSIONS_LIMIT);
     let stats = store.session_stats(limit)?;
     let mut c = format!(
-        "<form class=\"filters\" method=\"get\" action=\"/sessions\">\
-         <label>{}</label><button>{}</button></form>",
-        tf(
-            "Show {} sessions",
-            &[&format!(
-                "<input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\">"
-            )]
-        ),
+        "<form class=\"filters\" method=\"get\" action=\"/sessions\">{}<button>{}</button></form>",
+        limit_field(limit),
         t("Apply")
     );
     if stats.is_empty() {
-        let _ = write!(
-            c,
-            "<p class=\"empty\">{}</p>",
-            t("No session yet: they start with the hooks or the MCP server.")
-        );
+        c.push_str(&empty(t(
+            "No session yet: they start with the hooks or the MCP server.",
+        )));
         return Ok(layout(store, t("Sessions"), "sessions", "", &c));
     }
     let n = stats.len() as i64;
@@ -134,13 +123,9 @@ pub(super) fn sessions(store: &Store, q: &Params) -> Res {
 
 /// The handoff of a session in one badge: by the agent, automatic, none.
 fn handoff_badge(s: &Session) -> String {
-    match (&s.summary, render::handoff_source(s)) {
-        (None, _) => format!("<span class=\"muted\">{}</span>", t("none")),
-        (Some(_), Some(src)) => format!(
-            "<span class=\"badge st-auto\" title=\"{}\">{}</span>",
-            esc(src),
-            t("automatic")
-        ),
-        (Some(_), None) => format!("<span class=\"badge st-done\">{}</span>", t("by the agent")),
+    if s.summary.is_none() {
+        return format!("<span class=\"muted\">{}</span>", t("none"));
     }
+    automatic_badge(s)
+        .unwrap_or_else(|| format!("<span class=\"badge st-done\">{}</span>", t("by the agent")))
 }

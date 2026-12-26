@@ -12,6 +12,7 @@ use super::items::{item_table, item_table_noted};
 use super::layout::layout;
 use super::markdown::{inline_code, text};
 use super::owner::release_links;
+use super::pieces::{empty, section_head};
 use super::rules::rule_card;
 
 pub(super) fn start(store: &Store) -> Res {
@@ -41,12 +42,10 @@ pub(super) fn start(store: &Store) -> Res {
             );
         }
         None => {
-            let _ = write!(
-                c,
-                "<p class=\"empty\">{}</p>",
-                t("No project brief yet: <code>nomd brief --set \"…\"</code> \
-                   or the MCP tool <code>set_brief</code>.")
-            );
+            c.push_str(&empty(t(
+                "No project brief yet: <code>nomd brief --set \"…\"</code> \
+                 or the MCP tool <code>set_brief</code>.",
+            )));
         }
     }
     // Below the brief, as the start of a session shows it (#668).
@@ -65,13 +64,11 @@ pub(super) fn start(store: &Store) -> Res {
             );
         }
         None => {
-            let _ = write!(
-                c,
-                "<p class=\"empty\">{}</p>",
-                t("No objective yet: <code>nomd objective --set \"…\"</code> \
-                   or the MCP tool <code>set_objective</code>. Where the project wants to go: \
-                   a new decision that diverges from it goes to you as a question.")
-            );
+            c.push_str(&empty(t(
+                "No objective yet: <code>nomd objective --set \"…\"</code> \
+                 or the MCP tool <code>set_objective</code>. Where the project wants to go: \
+                 a new decision that diverges from it goes to you as a question.",
+            )));
         }
     }
     c.push_str("</section>");
@@ -83,7 +80,7 @@ pub(super) fn start(store: &Store) -> Res {
         .filter(|r| r.always)
         .collect();
     if always.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No always-on rule."));
+        c.push_str(&empty(t("No always-on rule.")));
     }
     for r in &always {
         c.push_str(&rule_card(r, ""));
@@ -95,14 +92,9 @@ pub(super) fn start(store: &Store) -> Res {
     );
 
     let pending = store.pending_handoffs()?;
-    let _ = write!(
-        c,
-        "<section><h2>{} <span class=\"count\">{}</span></h2>",
-        t("Pending handoffs"),
-        pending.len()
-    );
+    c.push_str(&section_head(t("Pending handoffs"), pending.len()));
     if pending.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
+        c.push_str(&empty(t("No pending handoff.")));
     }
     for s in &pending {
         c.push_str(&session_card(s, false));
@@ -125,7 +117,7 @@ pub(super) fn start(store: &Store) -> Res {
     // what is started, what waits on someone, and the to-do list.
     let _ = write!(c, "<section><h2>{}</h2>", t("In progress"));
     if in_progress.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing in progress."));
+        c.push_str(&empty(t("Nothing in progress.")));
     } else {
         c.push_str(&item_table(&in_progress, &tags, false));
     }
@@ -167,13 +159,9 @@ pub(super) fn start(store: &Store) -> Res {
     } else {
         format!("{}/{total}", todo.len())
     };
-    let _ = write!(
-        c,
-        "<section><h2>{} <span class=\"count\">{count}</span></h2>",
-        t("TODO")
-    );
+    c.push_str(&section_head(t("TODO"), &count));
     if todo.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing to do."));
+        c.push_str(&empty(t("Nothing to do.")));
     } else {
         c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
     }

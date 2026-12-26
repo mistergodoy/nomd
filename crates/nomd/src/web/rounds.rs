@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use nomd_core::{Error, Store};
 
 use super::i18n::{t, tf};
-use super::layout::{esc, kind_label, layout};
+use super::layout::layout;
 use super::markdown::text;
+use super::pieces::{empty, esc, item_link, kind_label};
 use super::{Res, no_page};
 
 /// `/rounds` (#431): the review rounds, each with where its candidates
@@ -16,10 +17,9 @@ use super::{Res, no_page};
 pub(super) fn rounds(store: &Store) -> Res {
     let rounds = store.rounds(false)?;
     if rounds.is_empty() {
-        let c = format!(
-            "<p class=\"empty\">{}</p>",
-            t("No review round yet: an agent opens one with nomd round open.")
-        );
+        let c = empty(t(
+            "No review round yet: an agent opens one with nomd round open.",
+        ));
         return Ok(layout(store, t("Review rounds"), "rounds", "", &c));
     }
     let mut c = format!(
@@ -46,7 +46,7 @@ pub(super) fn rounds(store: &Store) -> Res {
             "<tr><td><a href=\"/round/{id}\">{id}</a></td><td>{}</td><td>{}</td><td>{state}</td>\
              <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
              <td class=\"num\">{}</td></tr>",
-            text(&format!("#{}", r.item_id)),
+            item_link(r.item_id),
             esc(&r.title),
             st.candidates,
             st.pending,
@@ -82,7 +82,7 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
             "For {}, opened {} by {}; {} candidate(s), {} to check, {} promoted, {} confirmed to \
              promote.",
             &[
-                &text(&format!("#{}", r.item_id)),
+                &item_link(r.item_id),
                 &esc(&r.opened_at),
                 &esc(&r.opened_by),
                 &st.candidates,
@@ -135,7 +135,7 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
         let verdict = match (k.verdict, k.duplicate_of, k.duplicate_item) {
             (Some(v), Some(of), _) => format!("{} C{of}", esc(v.as_str())),
             (Some(v), _, Some(item)) => {
-                format!("{} {}", esc(v.as_str()), text(&format!("#{item}")))
+                format!("{} {}", esc(v.as_str()), item_link(item))
             }
             (Some(v), _, _) => esc(v.as_str()),
             (None, _, _) => format!("<span class=\"muted\">{}</span>", t("to check")),
@@ -159,9 +159,7 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
             kind_label(k.kind),
             esc(&k.title),
             esc(k.unit_key()),
-            k.item_id
-                .map(|i| text(&format!("#{i}")))
-                .unwrap_or_default()
+            k.item_id.map(item_link).unwrap_or_default()
         );
     }
     c.push_str("</tbody></table>");

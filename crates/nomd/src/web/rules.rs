@@ -10,10 +10,14 @@ use std::fmt::Write as _;
 use nomd_core::{Error, Rule, RulePatch, RuleTrigger, Store, render, secrets};
 
 use super::Res;
-use super::form::{Refused, fingerprint, form_text, form_token, left_mask_input, refuse_left_mask};
+use super::form::{
+    Refused, done, fingerprint, form_text, hidden, left_mask_input, post_form, refusal,
+    refuse_left_mask,
+};
 use super::i18n::{t, tf};
-use super::layout::{checked, esc, layout};
+use super::layout::layout;
 use super::markdown::text;
+use super::pieces::{checkbox, empty, esc, section_head};
 use super::query::Params;
 
 pub(super) fn rules(store: &Store, q: &Params, refused: Option<&Refused>) -> Res {
@@ -24,31 +28,22 @@ pub(super) fn rules(store: &Store, q: &Params, refused: Option<&Refused>) -> Res
     let mut c = String::new();
     // What the form just sent did (#717), or why it was refused.
     if let Some(r) = refused {
-        let _ = write!(
-            c,
-            "<p class=\"error\">{} {}</p>",
-            t("Not changed:"),
-            esc(&r.why)
-        );
+        c.push_str(&refusal(t("Not changed:"), &r.why));
     }
-    let rule = q.get("rule").and_then(|n| n.parse::<i64>().ok());
-    if let Some(id) = rule {
+    if let Some(id) = q.number::<i64>("rule") {
         let said = match q.get("done") {
             Some("edit") => Some(tf("R{} saved.", &[&id])),
             Some("same") => Some(tf("Nothing changed: the form had R{} as it is.", &[&id])),
             _ => None,
         };
         if let Some(said) = said {
-            let _ = write!(c, "<p class=\"done\">{said}</p>");
+            c.push_str(&done(&said));
         }
     }
     let _ = write!(
         c,
-        "<form class=\"filters\" method=\"get\" action=\"/rules\">\
-         <label><input type=\"checkbox\" name=\"all\" value=\"1\"{}> {}</label>\
-         <button>{}</button></form>",
-        checked(all),
-        t("Include inactive rules"),
+        "<form class=\"filters\" method=\"get\" action=\"/rules\">{}<button>{}</button></form>",
+        checkbox("all", 1, all, t("Include inactive rules")),
         t("Apply")
     );
     // 0: always; 1: project and global, found by text or by their
@@ -68,19 +63,14 @@ pub(super) fn rules(store: &Store, q: &Params, refused: Option<&Refused>) -> Res
         if rs.is_empty() {
             continue;
         }
-        let _ = write!(
-            c,
-            "<section><h2>{} <span class=\"count\">{}</span></h2>",
-            t(title),
-            rs.len()
-        );
+        c.push_str(&section_head(t(title), rs.len()));
         for r in rs {
             c.push_str(&rule_card(r, &rule_form(r, q.flag("all"), refused)));
         }
         c.push_str("</section>");
     }
     if rules.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No rules."));
+        c.push_str(&empty(t("No rules.")));
     }
     Ok(layout(
         store,
@@ -194,8 +184,7 @@ fn rule_patch(r: &Rule, form: &Params) -> nomd_core::Result<RulePatch> {
 /// with the inactive ones if it showed them, or if the rule is one now.
 pub(super) fn rule_change(w: &mut Store, form: &Params) -> nomd_core::Result<String> {
     let id = form
-        .get("rule")
-        .and_then(|v| v.parse::<i64>().ok())
+        .number::<i64>("rule")
         .ok_or_else(|| Error::Invalid("the form names no rule".into()))?;
     let find = |w: &Store| -> nomd_core::Result<Rule> {
         w.list_rules(true)?
@@ -237,26 +226,19 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
     }
     let all = all || typed.is_some_and(|f| f.flag("all"));
     let mut c = format!(
-        "<details class=\"act\"{}><summary>{}</summary>\
-         <form method=\"post\" action=\"/rules\" class=\"edit\">\
-         <input type=\"hidden\" name=\"token\" value=\"{}\">\
-         <input type=\"hidden\" name=\"do\" value=\"rule\">\
-         <input type=\"hidden\" name=\"rule\" value=\"{}\">",
+        "<details class=\"act\"{}><summary>{}</summary>{}{}{}",
         if typed.is_some() { " open" } else { "" },
         t("Edit"),
-        form_token(),
-        r.id
+        post_form("/rules", "edit"),
+        hidden("do", "rule"),
+        hidden("rule", r.id)
     );
     if all {
-        c.push_str("<input type=\"hidden\" name=\"all\" value=\"1\">");
+        c.push_str(&hidden("all", 1));
     }
     c.push_str(&left_masks);
     for f in RULE_FIELDS {
-        let _ = write!(
-            c,
-            "<input type=\"hidden\" name=\"was_{f}\" value=\"{}\">",
-            fingerprint(&now[f])
-        );
+        c.push_str(&hidden(&format!("was_{f}"), fingerprint(&now[f])));
     }
     let _ = write!(
         c,
@@ -264,9 +246,7 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
          <label class=\"wide\">{} <input name=\"scope\" required value=\"{}\"></label>\
          <label class=\"wide\">{} <textarea name=\"words\" rows=\"2\">\n{}</textarea></label>\
          <label class=\"wide\">{} <textarea name=\"commands\" rows=\"2\">\n{}</textarea></label>\
-         <label><input type=\"checkbox\" name=\"always\" value=\"1\"{}> {}</label>\
-         <label><input type=\"checkbox\" name=\"active\" value=\"1\"{}> {}</label>\
-         <button type=\"submit\">{}</button></form></details>",
+         {}{}<button type=\"submit\">{}</button></form></details>",
         t("Text"),
         esc(&shown["text"]),
         t("Scope: project, global or a path glob (src/parser/**)"),
@@ -278,10 +258,13 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
              shell commands, which this page does not install: nomd init --hooks does)"
         ),
         esc(&shown["commands"]),
-        checked(shown["always"] == "1"),
-        t("Always: goes into the start of every session"),
-        checked(shown["active"] == "1"),
-        t("Active"),
+        checkbox(
+            "always",
+            1,
+            shown["always"] == "1",
+            t("Always: goes into the start of every session")
+        ),
+        checkbox("active", 1, shown["active"] == "1", t("Active")),
         t("Save")
     );
     c

@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 
 use nomd_core::{Error, Item, ReturnPriority, Status, Store};
 
+use super::form::{hidden, item_form};
 use super::i18n::{t, tf};
-use super::item::item_form;
-use super::layout::esc;
+use super::pieces::esc;
 use super::query::Params;
 
 /// The statuses an item's page moves item `i` to (#667) from the one it
@@ -42,11 +42,8 @@ fn status_moves(i: &Item, review: bool) -> Vec<Status> {
 /// saw.
 pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
     let id = i.id;
-    let from = format!(
-        "<input type=\"hidden\" name=\"from\" value=\"{}\">",
-        i.status
-    );
-    let to_hidden = |s: Status| format!("<input type=\"hidden\" name=\"status\" value=\"{s}\">");
+    let from = hidden("from", i.status);
+    let to_hidden = |s: Status| hidden("status", s);
     let move_to = |s: Status, label: &str| {
         format!(
             "{}{from}{}<button type=\"submit\">{label}</button></form>",
@@ -165,10 +162,9 @@ pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
     }
     if let Some(holder) = &i.claimed_by {
         buttons.push(format!(
-            "{}<input type=\"hidden\" name=\"holder\" value=\"{}\">\
-             <button type=\"submit\" class=\"quiet\">{}</button></form>",
+            "{}{}<button type=\"submit\" class=\"quiet\">{}</button></form>",
             item_form(id, "release", "inline"),
-            esc(holder),
+            hidden("holder", holder),
             t("Release the claim")
         ));
     }

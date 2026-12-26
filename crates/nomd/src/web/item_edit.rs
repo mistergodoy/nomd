@@ -10,11 +10,11 @@ use nomd_core::{Error, ItemDetail, ItemPatch, Kind, RefKind, Store, secrets};
 
 use super::Res;
 use super::form::{
-    Refused, fingerprint, form_text, left_mask_input, line_set, refuse_left_mask, was, was_parts,
+    Refused, fingerprint, form_text, hidden, item_form, left_mask_input, line_set,
+    refuse_left_mask, was, was_parts,
 };
 use super::i18n::t;
-use super::item::item_form;
-use super::layout::{checked, esc, kind_label};
+use super::pieces::{checkbox, checked, esc, kind_label};
 use super::query::Params;
 use crate::changes::file_refs;
 
@@ -274,11 +274,7 @@ pub(super) fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>
     c.push_str(&left_masks);
     for f in FIELDS {
         let text = |m: &BTreeMap<&str, String>| m.get(f).cloned().unwrap_or_default();
-        let _ = write!(
-            c,
-            "<input type=\"hidden\" name=\"was_{f}\" value=\"{}\">",
-            was(&text(&now), &text(&held))
-        );
+        c.push_str(&hidden(&format!("was_{f}"), was(&text(&now), &text(&held))));
     }
     let _ = write!(
         c,
@@ -314,24 +310,27 @@ pub(super) fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>
         "</select></label>\
          <label>{} <input type=\"number\" name=\"parent\" min=\"1\" value=\"{}\"></label>\
          <label>{} <input type=\"date\" name=\"due\" value=\"{}\"></label>\
-         <label>{} <input type=\"number\" name=\"every\" min=\"0\" value=\"{}\"></label>\
-         <label><input type=\"checkbox\" name=\"permanent\" value=\"1\"{}> {}</label>",
+         <label>{} <input type=\"number\" name=\"every\" min=\"0\" value=\"{}\"></label>{}",
         t("Parent"),
         v("parent"),
         t("Due"),
         v("due"),
         t("Every (days)"),
         v("every"),
-        checked(shown["permanent"] == "1"),
-        t("Permanent: kept if its branch is discarded")
+        checkbox(
+            "permanent",
+            1,
+            shown["permanent"] == "1",
+            t("Permanent: kept if its branch is discarded")
+        )
     );
     if i.every.is_some() {
-        let _ = write!(
-            c,
-            "<label><input type=\"checkbox\" name=\"reviewed\" value=\"1\"{}> {}</label>",
-            checked(typed.is_some_and(|f| f.flag("reviewed"))),
-            t("Reviewed: the due date moves on by its period")
-        );
+        c.push_str(&checkbox(
+            "reviewed",
+            1,
+            typed.is_some_and(|f| f.flag("reviewed")),
+            t("Reviewed: the due date moves on by its period"),
+        ));
     }
     // The project's topics, and any tag of the item that is not one.
     let (_, topics) = store.list_topics()?;

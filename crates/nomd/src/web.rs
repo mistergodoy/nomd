@@ -65,8 +65,9 @@
 //!
 //! What a form carries is in `form`, what is done with one sent in `post`, and
 //! the HTTP side in `http`: the standard library only, bound to 127.0.0.1.
-//! Pages are HTML built here, with no JavaScript (`layout`, `markdown`);
-//! filters are GET forms, so every view is a URL.
+//! Pages are HTML built here, with no JavaScript (the frame in `layout`, what
+//! they share in `pieces`, the text of items in `markdown`); filters are GET
+//! forms, so every view is a URL.
 //!
 //! Each page of the table is in the file of its name: `/` in `start`,
 //! `/item/N` in `item` (its forms in `item_edit` and `item_status`),
@@ -99,6 +100,7 @@ mod items;
 mod layout;
 mod markdown;
 mod owner;
+mod pieces;
 mod post;
 mod query;
 mod rounds;
@@ -116,8 +118,9 @@ use handoff::handoff;
 use http::{handle, host_ok};
 use item::item;
 use items::items;
-use layout::{esc, layout};
+use layout::layout;
 use owner::owner;
+use pieces::esc;
 use post::ONLY_FORMS;
 use query::{Params, decode, link_path};
 use rounds::{round, rounds};
@@ -350,40 +353,26 @@ fn route_with(store: &Store, path: &str, q: &Params, refused: Option<&Refused>) 
             }
         }
     };
+    let failed = |status, title, why: &str| Page::html(status, layout(store, title, "", "", why));
     match result {
         Ok(body) => Page::html(200, body),
-        Err(Error::NotFound(id)) => Page::html(
+        Err(Error::NotFound(id)) => failed(
             404,
-            layout(
-                store,
-                t("Not found"),
-                "",
-                "",
-                &format!("<p>{}</p>", tf("There is no item #{}.", &[&id])),
+            t("Not found"),
+            &format!("<p>{}</p>", tf("There is no item #{}.", &[&id])),
+        ),
+        Err(e) if is_no_page(&e) => failed(
+            404,
+            t("Not found"),
+            &format!(
+                "<p>{}</p>",
+                tf("No page at {}.", &[&format!("<code>{}</code>", esc(path))])
             ),
         ),
-        Err(e) if is_no_page(&e) => Page::html(
-            404,
-            layout(
-                store,
-                t("Not found"),
-                "",
-                "",
-                &format!(
-                    "<p>{}</p>",
-                    tf("No page at {}.", &[&format!("<code>{}</code>", esc(path))])
-                ),
-            ),
-        ),
-        Err(e) => Page::html(
+        Err(e) => failed(
             500,
-            layout(
-                store,
-                t("Error"),
-                "",
-                "",
-                &format!("<p class=\"error\">{}</p>", esc(&e.to_string())),
-            ),
+            t("Error"),
+            &format!("<p class=\"error\">{}</p>", esc(&e.to_string())),
         ),
     }
 }

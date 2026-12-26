@@ -8,9 +8,10 @@ use nomd_core::session_log::{Call, CallVia, Change, Entry};
 use nomd_core::{Event, Rule, Store, render};
 
 use super::handoff::{open_session_card, session_card};
-use super::history::{before_after, event_object};
+use super::history::{before_after, event_action, event_object};
 use super::i18n::{t, tf};
-use super::layout::{checked, esc, layout, select};
+use super::layout::layout;
+use super::pieces::{checkbox, empty, esc, item_link, item_links, select, session_link};
 use super::query::{Params, encode};
 use super::{Res, no_page};
 
@@ -69,11 +70,7 @@ pub(super) fn session(store: &Store, id: i64, q: &Params) -> Res {
         if st.missed.is_empty() {
             t("none").to_owned()
         } else {
-            st.missed
-                .iter()
-                .map(|i| format!("<a href=\"/item/{i}\">#{i}</a>"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            item_links(&st.missed)
         }
     );
     if st.by_signal.keys().any(Option::is_some) {
@@ -135,11 +132,7 @@ impl LogFilter {
                 .get("item")
                 .and_then(|i| i.trim_start_matches('#').parse().ok()),
             who: q.get("who").map(str::to_owned),
-            page: q
-                .get("page")
-                .and_then(|p| p.parse().ok())
-                .filter(|p| *p > 0)
-                .unwrap_or(1),
+            page: q.positive("page").unwrap_or(1),
         }
     }
 
@@ -351,11 +344,7 @@ fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Params) -> Res {
         (f.context, "context", t("context")),
         (f.changes, "changes", t("changes")),
     ] {
-        let _ = write!(
-            c,
-            "<label><input type=\"checkbox\" name=\"show\" value=\"{name}\"{}> {label}</label>",
-            checked(on && f.filtered())
-        );
+        c.push_str(&checkbox("show", name, on && f.filtered(), label));
     }
     c.push_str("</fieldset>");
     let _ = write!(
@@ -402,15 +391,12 @@ fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Params) -> Res {
     };
     c.push_str(&pager);
     if shown.is_empty() {
-        let _ = write!(
-            c,
-            "<p class=\"empty\">{}</p></section>",
-            if log.is_empty() {
-                t("Nothing was recorded in this session.")
-            } else {
-                t("Nothing in this session matches the filter.")
-            }
-        );
+        c.push_str(&empty(if log.is_empty() {
+            t("Nothing was recorded in this session.")
+        } else {
+            t("Nothing in this session matches the filter.")
+        }));
+        c.push_str("</section>");
         return Ok(c);
     }
     let from = (page - 1) * LOG_PAGE;
@@ -592,12 +578,12 @@ fn change_row(ch: &Change, miss: bool) -> String {
     // apart from the number and kind before it.
     let raw = || esc(&render::masked_target(&e.target_type, &e.target_id));
     let target = match e.target_type.as_str() {
-        "item" => format!("<a href=\"/item/{0}\">#{0}</a>", esc(&e.target_id)),
+        "item" => item_link(esc(&e.target_id)),
         "link" => format!("{} {}", t("link"), object.clone().unwrap_or_else(raw)),
         // The number is the item's, read by event_object.
         "ref" | "tag" if object.is_some() => {
             let n = e.target_id.split(':').next().unwrap_or_default();
-            format!("<a href=\"/item/{n}\">#{n}</a> {}", esc(&e.target_type))
+            format!("{} {}", item_link(n), esc(&e.target_type))
         }
         "rule" => tf("rule R{}", &[&esc(&e.target_id)]),
         // A review round's writes (#431): the round has a page; a batch and
@@ -609,16 +595,8 @@ fn change_row(ch: &Change, miss: bool) -> String {
         ),
         "round_batch" => tf("batch B{}", &[&esc(&e.target_id)]),
         "round_candidate" => tf("candidate C{}", &[&esc(&e.target_id)]),
-        "session" => format!(
-            "<a href=\"/session/{0}\">{1}</a>",
-            esc(&e.target_id),
-            tf("session {}", &[&esc(&e.target_id)])
-        ),
+        "session" => session_link(esc(&e.target_id)),
         other => format!("{} {}", esc(other), raw()),
-    };
-    let action = match &e.field {
-        Some(f) => format!("{} <code>{}</code>", esc(&e.action), esc(f)),
-        None => esc(&e.action),
     };
     let how = if ch.by_nomd {
         format!(
@@ -640,10 +618,11 @@ fn change_row(ch: &Change, miss: bool) -> String {
     };
     format!(
         "<tr class=\"change{reverted}\"><td class=\"when\">{}</td><td>{}</td>\
-         <td>{target} <span class=\"muted\">{action}</span> {}</td>\
+         <td>{target} <span class=\"muted\">{}</span> {}</td>\
          <td></td><td></td><td></td><td>{outcome}</td></tr>",
         esc(&render::time(&e.at)),
         whose(how, ch.agent.as_deref()),
+        event_action(e),
         match object {
             Some(_) if e.target_type == "link" => String::new(),
             Some(o) => o,
@@ -728,15 +707,9 @@ fn whose(how: String, agent: Option<&str>) -> String {
 fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
     let id = j.target_id;
     let target = match j.target_type.as_str() {
-        "item" => format!("<a href=\"/item/{id}\">#{id}</a>"),
+        "item" => item_link(id),
         "rule" => tf("rule R{}", &[&id]),
-        "session" => tf(
-            "handoff of {}",
-            &[&format!(
-                "<a href=\"/session/{id}\">{}</a>",
-                tf("session {}", &[&id])
-            )],
-        ),
+        "session" => tf("handoff of {}", &[&session_link(id)]),
         "text" => format!(
             "<span class=\"piece\">{}</span>",
             piece_label(j.piece.as_deref().unwrap_or_default())

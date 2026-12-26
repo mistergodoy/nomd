@@ -9,9 +9,10 @@ use std::fmt::Write as _;
 use nomd_core::{Choice, Error, Item, OwnerAnswer, Status, Store};
 
 use super::Res;
-use super::form::form_token;
+use super::form::{done, hidden, post_form, refusal};
 use super::i18n::{t, tf};
-use super::layout::{esc, layout};
+use super::layout::layout;
+use super::pieces::{empty, esc, item_link, note};
 use super::query::Params;
 
 /// The item and the answer of the form of `/owner`: `choice` is a letter,
@@ -20,8 +21,7 @@ use super::query::Params;
 /// told to wait (#664), with what they add in `text`, if anything.
 pub(super) fn owner_answer(form: &Params) -> nomd_core::Result<(i64, OwnerAnswer)> {
     let id = form
-        .get("id")
-        .and_then(|v| v.parse::<i64>().ok())
+        .number::<i64>("id")
         .ok_or_else(|| Error::Invalid("the form names no item".into()))?;
     let text = form.get("text").map(str::to_owned);
     if form.get("release").is_some() {
@@ -55,15 +55,10 @@ pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
     let told = store.owner_waits()?;
     let mut c = String::new();
     if let Some(why) = refused {
-        let _ = write!(
-            c,
-            "<p class=\"error\">{} {}</p>",
-            t("The answer was not recorded:"),
-            esc(why)
-        );
+        c.push_str(&refusal(t("The answer was not recorded:"), why));
     }
-    if let Some(id) = q.get("answered").and_then(|v| v.parse::<i64>().ok()) {
-        let link = format!("<a href=\"/item/{id}\">#{id}</a>");
+    if let Some(id) = q.number::<i64>("answered") {
+        let link = item_link(id);
         // An alternative that keeps it waiting left it blocked (#595).
         let waits = store
             .get_item(id)
@@ -80,45 +75,32 @@ pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
                 &[&link],
             )
         };
-        let _ = write!(c, "<p class=\"done\">{said}</p>");
+        c.push_str(&done(&said));
     }
-    if let Some(id) = q.get("released").and_then(|v| v.parse::<i64>().ok()) {
-        let _ = write!(
-            c,
-            "<p class=\"done\">{}</p>",
-            tf(
-                "Released: {} goes back to the to-do list, with your release in its body.",
-                &[&format!("<a href=\"/item/{id}\">#{id}</a>")]
-            )
-        );
+    if let Some(id) = q.number::<i64>("released") {
+        c.push_str(&done(&tf(
+            "Released: {} goes back to the to-do list, with your release in its body.",
+            &[&item_link(id)],
+        )));
     }
     if waiting.is_empty() && told.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing waits on you."));
+        c.push_str(&empty(t("Nothing waits on you.")));
     }
     for i in &waiting {
         let _ = write!(
             c,
-            "<article class=\"card owner\" id=\"i{0}\"><h3><a href=\"/item/{0}\">#{0}</a> {1}</h3>\
-             <p class=\"question\">{2}</p>",
+            "<article class=\"card owner\" id=\"i{}\"><h3>{} {}</h3><p class=\"question\">{}</p>",
             i.id,
+            item_link(i.id),
             esc(&i.title),
             esc(i.blocked_reason.as_deref().unwrap_or(""))
         );
         if let Some(by) = &i.claimed_by {
-            let _ = write!(
-                c,
-                "<p class=\"note\">{}</p>",
-                tf("asked by {}", &[&esc(by)])
-            );
+            c.push_str(&note(&tf("asked by {}", &[&esc(by)])));
         }
-        let _ = write!(
-            c,
-            "<form method=\"post\" action=\"/owner\" class=\"answer\">\
-             <input type=\"hidden\" name=\"token\" value=\"{}\">\
-             <input type=\"hidden\" name=\"id\" value=\"{}\"><fieldset>",
-            form_token(),
-            i.id
-        );
+        c.push_str(&post_form("/owner", "answer"));
+        c.push_str(&hidden("id", i.id));
+        c.push_str("<fieldset>");
         for (n, ch) in i.choices.iter().enumerate() {
             let letter = Choice::letter(n);
             let _ = write!(
@@ -156,29 +138,27 @@ pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
     if !told.is_empty() {
         let _ = write!(
             c,
-            "<h2 id=\"told\">{}</h2><p class=\"note\">{}</p>",
+            "<h2 id=\"told\">{}</h2>{}",
             t("Told to wait"),
-            t(
+            note(t(
                 "Items you told to wait, out of the to-do list until you release them. \
                  Released, an item goes back to the to-do list, with what you add in its body."
-            )
+            ))
         );
     }
     for i in &told {
         let _ = write!(
             c,
-            "<article class=\"card owner\" id=\"i{0}\"><h3><a href=\"/item/{0}\">#{0}</a> {1}</h3>\
-             <p class=\"question\">{2}</p>\
-             <form method=\"post\" action=\"/owner\" class=\"answer\">\
-             <input type=\"hidden\" name=\"token\" value=\"{3}\">\
-             <input type=\"hidden\" name=\"id\" value=\"{0}\">\
-             <input type=\"hidden\" name=\"release\" value=\"1\">\
-             <textarea name=\"text\" rows=\"2\" placeholder=\"{4}\" aria-label=\"{5}\"></textarea>\
-             <button type=\"submit\">{6}</button></form></article>",
+            "<article class=\"card owner\" id=\"i{}\"><h3>{} {}</h3><p class=\"question\">{}</p>{}{}{}\
+             <textarea name=\"text\" rows=\"2\" placeholder=\"{}\" aria-label=\"{}\"></textarea>\
+             <button type=\"submit\">{}</button></form></article>",
             i.id,
+            item_link(i.id),
             esc(&i.title),
             esc(i.blocked_reason.as_deref().unwrap_or("")),
-            form_token(),
+            post_form("/owner", "answer"),
+            hidden("id", i.id),
+            hidden("release", 1),
             t("What you add, for whoever takes it (optional)"),
             t("Your answer"),
             t("Release")

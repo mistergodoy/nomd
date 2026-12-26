@@ -7,7 +7,8 @@ use nomd_core::{Status, Store};
 
 use super::Res;
 use super::i18n::{t, tf};
-use super::layout::{esc, layout, status_label};
+use super::layout::layout;
+use super::pieces::{esc, status_label};
 use super::query::encode;
 
 pub(super) fn topics(store: &Store) -> Res {

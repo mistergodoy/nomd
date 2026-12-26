@@ -1,6 +1,7 @@
 //! Query strings and forms, decoded and encoded, and the links of the pages.
 
 use std::fmt::Write as _;
+use std::str::FromStr;
 
 /// The names and values of a query string, or of a form's body (the same
 /// encoding), decoded. A name given more than once keeps every value
@@ -37,6 +38,17 @@ impl Params {
             .filter(move |(k, _)| k == key)
             .map(|(_, v)| v.trim())
             .filter(|v| !v.is_empty())
+    }
+
+    /// The number `key` holds; what is not one is as not given.
+    pub(super) fn number<T: FromStr>(&self, key: &str) -> Option<T> {
+        self.get(key)?.parse().ok()
+    }
+
+    /// [`Params::number`] of a limit or a page: 0 is as not given too (#380),
+    /// or the page would show nothing, as if there were nothing.
+    pub(super) fn positive(&self, key: &str) -> Option<usize> {
+        self.number(key).filter(|&n| n > 0)
     }
 
     pub(super) fn flag(&self, key: &str) -> bool {

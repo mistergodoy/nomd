@@ -26,8 +26,9 @@ use serde_json::Value;
 
 use super::Res;
 use super::i18n::{self, Lang, t, tf};
-use super::layout::{esc, layout};
+use super::layout::layout;
 use super::markdown::inline_code;
+use super::pieces::{esc, note};
 use super::query::Params;
 use crate::usage::{self, Entry};
 
@@ -56,29 +57,21 @@ pub(super) fn docs(store: &Store, q: &Params) -> Res {
     if i18n::lang() == Lang::Pt {
         // The summaries and examples are translated (`usage.rs`); the
         // details come from the binary's definitions, in English (#115).
-        let _ = write!(
-            c,
-            "<p class=\"note\">{}</p>",
-            t(
-                "The summary and the examples of each command are translated; \
-                 its details and arguments are in English, as the binary defines them."
-            )
-        );
+        c.push_str(&note(t(
+            "The summary and the examples of each command are translated; \
+             its details and arguments are in English, as the binary defines them.",
+        )));
     }
     let _ = write!(c, "<h2 id=\"cli\">{}</h2>", t("Command line"));
     if let Some(db) = cli.get_arguments().find(|a| a.is_global_set()) {
-        let _ = write!(
-            c,
-            "<p class=\"note\">{}</p>",
-            tf(
-                "Every command also takes {}: {} ({}).",
-                &[
-                    &format!("<code>{}</code>", esc(&arg_name(db))),
-                    &paragraphs(&help_of(db)).join(" "),
-                    &arg_facts(db).join(" · ")
-                ]
-            )
-        );
+        c.push_str(&note(&tf(
+            "Every command also takes {}: {} ({}).",
+            &[
+                &format!("<code>{}</code>", esc(&arg_name(db))),
+                &paragraphs(&help_of(db)).join(" "),
+                &arg_facts(db).join(" · "),
+            ],
+        )));
     }
     for (path, cmd) in commands(&cli) {
         c.push_str(&cli_entry(&path, cmd, open));
@@ -86,10 +79,10 @@ pub(super) fn docs(store: &Store, q: &Params) -> Res {
 
     let _ = write!(
         c,
-        "<h2 id=\"mcp\">{}</h2><p class=\"note\">{}</p>",
+        "<h2 id=\"mcp\">{}</h2>{}",
         t("MCP tools"),
-        t("What the agent calls through <code>nomd mcp</code>; \
-           most have a command-line twin above.")
+        note(t("What the agent calls through <code>nomd mcp</code>; \
+             most have a command-line twin above."))
     );
     for tool in &tools {
         c.push_str(&mcp_entry(tool, open));

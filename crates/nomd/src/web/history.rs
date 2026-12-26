@@ -8,9 +8,8 @@ use std::fmt::Write as _;
 use nomd_core::{Event, LinkKind, PriorityBy, RefKind, ReturnedPriority, render, secrets};
 
 use super::i18n::{t, tf};
-use super::item::{link_verb, reference};
-use super::layout::{esc, tag_link};
 use super::markdown::text;
+use super::pieces::{empty, esc, item_link, link_verb, masked_value, reference, tag_link};
 
 /// An event's value longer than this, in characters, folds into a
 /// `<details>`.
@@ -27,7 +26,7 @@ pub(super) fn event_table(
     returns: &[(i64, ReturnedPriority)],
 ) -> String {
     if events.is_empty() {
-        return format!("<p class=\"empty\">{}</p>", t("No events."));
+        return empty(t("No events."));
     }
     let mut out = format!(
         "<table class=\"events\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
@@ -45,15 +44,7 @@ pub(super) fn event_table(
         } else {
             ""
         };
-        let what = match &e.field {
-            Some(f) => format!(
-                "{} {} <code>{}</code>",
-                esc(&e.target_type),
-                esc(&e.action),
-                esc(f)
-            ),
-            None => format!("{} {}", esc(&e.target_type), esc(&e.action)),
-        };
+        let what = format!("{} {}", esc(&e.target_type), event_action(e));
         let mut changed = event_object(e, Some(item))
             .unwrap_or_else(|| before_after(e.old_value.as_deref(), e.new_value.as_deref()));
         // A return from review says what it did to the priority, and who
@@ -80,6 +71,14 @@ pub(super) fn event_table(
     }
     out.push_str("</tbody></table>");
     out
+}
+
+/// What an event did, with the field it changed: `update <code>title</code>`.
+pub(super) fn event_action(e: &Event) -> String {
+    match &e.field {
+        Some(f) => format!("{} <code>{}</code>", esc(&e.action), esc(f)),
+        None => esc(&e.action),
+    }
 }
 
 /// What a return from review did to the priority (#659), and who decided
@@ -113,7 +112,6 @@ fn return_said(r: &ReturnedPriority) -> String {
 /// ([`masked_value`]). `None` for an event of another kind, or a target
 /// written otherwise.
 pub(super) fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
-    let number = |n: i64| format!("<a href=\"/item/{n}\">#{n}</a>");
     match e.target_type.as_str() {
         "link" => {
             let mut parts = e.target_id.splitn(3, ':');
@@ -121,9 +119,14 @@ pub(super) fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
             let dst: i64 = parts.next()?.parse().ok()?;
             let kind: LinkKind = parts.next()?.parse().ok()?;
             Some(match item {
-                Some(i) if i == src => format!("{} {}", link_verb(kind, true), number(dst)),
-                Some(i) if i == dst => format!("{} {}", link_verb(kind, false), number(src)),
-                _ => format!("{} {} {}", number(src), esc(kind.as_str()), number(dst)),
+                Some(i) if i == src => format!("{} {}", link_verb(kind, true), item_link(dst)),
+                Some(i) if i == dst => format!("{} {}", link_verb(kind, false), item_link(src)),
+                _ => format!(
+                    "{} {} {}",
+                    item_link(src),
+                    esc(kind.as_str()),
+                    item_link(dst)
+                ),
             })
         }
         "ref" => {
@@ -142,15 +145,6 @@ pub(super) fn event_object(e: &Event, item: Option<i64>) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// A value of the history that held a secret, masked (`[secret: <kind>]`),
-/// as text and never as a link: the history keeps no secret (#169). An
-/// event's target written before #325 may hold a reference with one, so a
-/// reference or a topic read from the target is masked where it is shown
-/// (#498).
-pub(super) fn masked_value(masked: &str) -> String {
-    format!("<code>{}</code>", esc(masked))
 }
 
 /// A value before and after, each as [`text`]: `old → new`, with `∅` for

@@ -7,9 +7,10 @@ use nomd_core::{Error, Item, ItemFilter, Kind, Status, Store, render};
 
 use super::Res;
 use super::i18n::{t, tf};
-use super::layout::{
-    checked, due_text, esc, kind_badge, kind_label, layout, select, status_badge, status_label,
-    tag_link,
+use super::layout::layout;
+use super::pieces::{
+    checkbox, due_text, empty, esc, item_link, kind_badge, kind_label, select, status_badge,
+    status_label, tag_link,
 };
 use super::query::Params;
 
@@ -129,29 +130,25 @@ pub(super) fn items(store: &Store, q: &Params) -> Res {
     );
     let _ = write!(c, "<fieldset><legend>{}</legend>", t("Kind"));
     for k in Kind::ALL {
-        let _ = write!(
-            c,
-            "<label><input type=\"checkbox\" name=\"kind\" value=\"{k}\"{}> {}</label>",
-            checked(f.kinds.contains(k)),
-            kind_label(*k)
-        );
+        c.push_str(&checkbox("kind", k, f.kinds.contains(k), kind_label(*k)));
     }
     let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Status"));
     for s in Status::ALL {
-        let _ = write!(
-            c,
-            "<label><input type=\"checkbox\" name=\"status\" value=\"{s}\"{}> {}</label>",
-            checked(f.statuses.contains(s)),
-            status_label(*s)
-        );
+        c.push_str(&checkbox(
+            "status",
+            s,
+            f.statuses.contains(s),
+            status_label(*s),
+        ));
     }
     let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Priority"));
     for p in 0..=4u8 {
-        let _ = write!(
-            c,
-            "<label><input type=\"checkbox\" name=\"p\" value=\"{p}\"{}> P{p}</label>",
-            checked(f.priorities.contains(&p))
-        );
+        c.push_str(&checkbox(
+            "p",
+            p,
+            f.priorities.contains(&p),
+            &format!("P{p}"),
+        ));
     }
     c.push_str("</fieldset>");
     // Topics, then tags in use that are not topics (from before them).
@@ -201,13 +198,9 @@ pub(super) fn items(store: &Store, q: &Params) -> Res {
     ));
     let _ = write!(
         c,
-        "<label><input type=\"checkbox\" name=\"closed\" value=\"1\"{}> {}</label>\
-         <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{}> {}</label>\
-         <button>{}</button> <a href=\"/items\">{}</a></form>",
-        checked(f.closed),
-        t("Include closed"),
-        checked(f.archived),
-        t("Include archived"),
+        "{}{}<button>{}</button> <a href=\"/items\">{}</a></form>",
+        checkbox("closed", 1, f.closed, t("Include closed")),
+        checkbox("archived", 1, f.archived, t("Include archived")),
         t("Filter"),
         t("Clear")
     );
@@ -264,7 +257,7 @@ pub(super) fn item_table_noted(
     notes: &BTreeMap<i64, String>,
 ) -> String {
     if items.is_empty() {
-        return format!("<p class=\"empty\">{}</p>", t("Nothing here."));
+        return empty(t("Nothing here."));
     }
     let mut out = format!(
         "<table class=\"items\"><thead><tr><th>#</th><th>P</th><th>{}</th><th>{}</th>\
@@ -286,12 +279,13 @@ pub(super) fn item_table_noted(
         };
         let _ = write!(
             out,
-            "<tr{closed}><td class=\"num\"><a href=\"/item/{0}\">#{0}</a></td><td>P{1}</td>\
-             <td>{2}</td><td>{3}</td><td><a href=\"/item/{0}\">{4}</a>",
-            i.id,
+            "<tr{closed}><td class=\"num\">{}</td><td>P{}</td><td>{}</td><td>{}</td>\
+             <td><a href=\"/item/{}\">{}</a>",
+            item_link(i.id),
             i.priority,
             kind_badge(i.kind),
             status_badge(i.status),
+            i.id,
             esc(&i.title)
         );
         if let Some(r) = &i.blocked_reason {

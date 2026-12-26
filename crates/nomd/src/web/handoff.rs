@@ -8,8 +8,11 @@ use nomd_core::{Session, Store, render};
 
 use super::Res;
 use super::i18n::{t, tf};
-use super::layout::{esc, layout, select};
+use super::layout::layout;
 use super::markdown::text;
+use super::pieces::{
+    automatic_badge, empty, esc, limit_field, note, section_head, select, session_link,
+};
 use super::query::Params;
 
 /// How many of the newest handoffs `/handoff` goes through for the ones
@@ -18,13 +21,7 @@ use super::query::Params;
 const HANDOFF_LIMIT: usize = 30;
 
 pub(super) fn handoff(store: &Store, q: &Params) -> Res {
-    // 0 is read as not given, as text that is not a number (#380): it
-    // showed no session, as if there were none.
-    let limit = q
-        .get("limit")
-        .and_then(|l| l.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(HANDOFF_LIMIT);
+    let limit = q.positive("limit").unwrap_or(HANDOFF_LIMIT);
     let branch = q.get("branch");
     let sessions = store.handoffs(limit)?;
     // Every pending one, whatever the limit: they are what comes next.
@@ -51,30 +48,20 @@ pub(super) fn handoff(store: &Store, q: &Params) -> Res {
     ));
     let _ = write!(
         c,
-        "<label>{}</label><button>{}</button> <a href=\"/handoff\">{}</a></form>",
-        tf(
-            "Show {} sessions",
-            &[&format!(
-                "<input type=\"number\" name=\"limit\" min=\"1\" value=\"{limit}\">"
-            )]
-        ),
+        "{}<button>{}</button> <a href=\"/handoff\">{}</a></form>",
+        limit_field(limit),
         t("Apply"),
         t("Clear")
     );
     let on_branch = |s: &&Session| branch.is_none_or(|b| s.branch.as_deref() == Some(b));
     let pending: Vec<&Session> = pending.iter().filter(on_branch).collect();
-    let _ = write!(
-        c,
-        "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
-        t("Pending"),
-        pending.len(),
-        t(
-            "Given at the start of every session until a session that received \
-           them records its own handoff, or they are closed (<code>nomd handoff --close N</code>)."
-        )
-    );
+    c.push_str(&section_head(t("Pending"), pending.len()));
+    c.push_str(&note(t(
+        "Given at the start of every session until a session that received \
+         them records its own handoff, or they are closed (<code>nomd handoff --close N</code>).",
+    )));
     if pending.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No pending handoff."));
+        c.push_str(&empty(t("No pending handoff.")));
     }
     for s in pending {
         c.push_str(&session_card(s, false));
@@ -86,18 +73,9 @@ pub(super) fn handoff(store: &Store, q: &Params) -> Res {
         .filter(on_branch)
         .filter(|s| s.taken_over_at.is_some())
         .collect();
-    let _ = write!(
-        c,
-        "<section><h2>{} <span class=\"count\">{}</span></h2>",
-        t("Taken over"),
-        taken.len()
-    );
+    c.push_str(&section_head(t("Taken over"), taken.len()));
     if taken.is_empty() {
-        let _ = write!(
-            c,
-            "<p class=\"empty\">{}</p>",
-            t("None among the sessions shown.")
-        );
+        c.push_str(&empty(t("None among the sessions shown.")));
     }
     let no_room = store.handoffs_without_room()?;
     for s in taken {
@@ -142,10 +120,7 @@ pub(super) fn session_card(s: &Session, no_room: bool) -> String {
                 " <span class=\"badge st-done\">{}</span>",
                 tf(
                     "taken over by {} {}",
-                    &[
-                        &format!("<a href=\"/session/{by}\">{}</a>", tf("session {}", &[&by])),
-                        &esc(&render::time(at))
-                    ]
+                    &[&session_link(by), &esc(&render::time(at))]
                 )
             );
         }
@@ -171,13 +146,8 @@ pub(super) fn session_card(s: &Session, no_room: bool) -> String {
         let _ = write!(head, " → {}", esc(&render::time(e)));
     }
     head.push_str("</span>");
-    if let Some(src) = render::handoff_source(s) {
-        let _ = write!(
-            head,
-            " <span class=\"badge st-auto\" title=\"{}\">{}</span>",
-            esc(src),
-            t("automatic")
-        );
+    if let Some(automatic) = automatic_badge(s) {
+        let _ = write!(head, " {automatic}");
     }
     if let Some(b) = &s.branch {
         let _ = write!(head, " <span class=\"badge\">{}</span>", esc(b));
@@ -243,17 +213,13 @@ pub(super) fn open_sessions_section(store: &Store, branch: Option<&str>) -> Res 
         .into_iter()
         .filter(|s| branch.is_none_or(|b| s.branch.as_deref() == Some(b)))
         .collect();
-    let mut c = format!(
-        "<section><h2>{} <span class=\"count\">{}</span></h2><p class=\"note\">{}</p>",
-        t("Open sessions"),
-        open.len(),
-        t(
-            "No handoff yet. One that ends without recording it gets an automatic \
-           handoff from this draft."
-        )
-    );
+    let mut c = section_head(t("Open sessions"), open.len());
+    c.push_str(&note(t(
+        "No handoff yet. One that ends without recording it gets an automatic \
+         handoff from this draft.",
+    )));
     if open.is_empty() {
-        let _ = write!(c, "<p class=\"empty\">{}</p>", t("No open session."));
+        c.push_str(&empty(t("No open session.")));
     }
     for s in &open {
         c.push_str(&open_session_card(store, s)?);

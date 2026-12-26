@@ -28,17 +28,21 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use nomd_core::{Error, Kind, LinkKind, RefKind, Status, Store, images, render, secrets};
+use nomd_core::{Error, Kind, LinkKind, RefKind, Status, Store, render, secrets};
 
 use super::Res;
-use super::form::{Refused, form_token};
-use super::history::{event_table, masked_value};
+use super::form::{Refused, done, item_form, refusal};
+use super::history::event_table;
 use super::i18n::{t, tf};
 use super::item_edit::{edit_form, edit_patch};
 use super::item_status::{status_change, status_forms};
 use super::items::item_table;
-use super::layout::{due_text, esc, kind_badge, layout, status_badge, tag_link};
+use super::layout::layout;
 use super::markdown::markdown;
+use super::pieces::{
+    due_text, empty, esc, item_links, kind_badge, link_verb, note, reference, section_head,
+    status_badge, tag_link,
+};
 use super::query::{Params, encode};
 
 pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>) -> Res {
@@ -47,12 +51,7 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
     let mut c = String::new();
     // What the form just sent did (#667), or why it was refused.
     if let Some(r) = refused {
-        let _ = write!(
-            c,
-            "<p class=\"error\">{} {}</p>",
-            t("Not changed:"),
-            esc(&r.why)
-        );
+        c.push_str(&refusal(t("Not changed:"), &r.why));
     }
     let said = match q.get("done") {
         Some("edit") => Some(t("Saved.").to_owned()),
@@ -64,26 +63,21 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
         _ => None,
     };
     if let Some(said) = said {
-        let _ = write!(c, "<p class=\"done\">{said}</p>");
+        c.push_str(&done(&said));
     }
     // A new text that cites items with no link (#239), as the CLI and the
     // MCP tools say.
-    let cited: Vec<String> = q
+    let cited: Vec<i64> = q
         .get("cites")
         .unwrap_or_default()
         .split(',')
-        .filter_map(|n| n.trim().parse::<i64>().ok())
-        .map(|n| format!("<a href=\"/item/{n}\">#{n}</a>"))
+        .filter_map(|n| n.trim().parse().ok())
         .collect();
     if !cited.is_empty() {
-        let _ = write!(
-            c,
-            "<p class=\"note\">{}</p>",
-            tf(
-                "The new text cites {} with no link: link the ones it bears on, below.",
-                &[&cited.join(", ")]
-            )
-        );
+        c.push_str(&note(&tf(
+            "The new text cites {} with no link: link the ones it bears on, below.",
+            &[&item_links(&cited)],
+        )));
     }
     c.push_str("<div class=\"meta\">");
     let _ = write!(
@@ -219,7 +213,7 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
             let _ = write!(c, "<div class=\"md\">{}</div>", markdown(b));
         }
         None => {
-            let _ = write!(c, "<p class=\"empty\">{}</p>", t("No body."));
+            c.push_str(&empty(t("No body.")));
         }
     }
     // What was done (#225), from the resolution given when it closed. A
@@ -332,12 +326,7 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
         c.push_str("</section>");
     }
 
-    let _ = write!(
-        c,
-        "<section><h2>{} <span class=\"count\">{}</span></h2>",
-        t("History"),
-        d.events.len()
-    );
+    c.push_str(&section_head(t("History"), d.events.len()));
     c.push_str(&event_table(&d.events, i.id, &d.returns));
     c.push_str("</section>");
 
@@ -362,18 +351,6 @@ const RELATIONS: &[(&str, &str)] = &[
     ("duplicates", "duplicates"),
     ("duplicated_by", "duplicated by"),
 ];
-
-/// The start of a form of item `id`'s page (#667): a POST to the page,
-/// with this process's token and what the form does (`what`, read by
-/// [`item_change`]). The caller closes it.
-pub(super) fn item_form(id: i64, what: &str, class: &str) -> String {
-    format!(
-        "<form method=\"post\" action=\"/item/{id}\" class=\"{class}\">\
-         <input type=\"hidden\" name=\"token\" value=\"{}\">\
-         <input type=\"hidden\" name=\"do\" value=\"{what}\">",
-        form_token()
-    )
-}
 
 /// Writes what a form of item `id`'s page sent (#667) through `w`, the
 /// store opened for it, and says what it did as the query of the page it
@@ -469,45 +446,6 @@ pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::R
             "the form asks for {what:?}, which this page does not do"
         ))),
     }
-}
-
-/// How item `i`'s page reads a link of kind `kind` (#667): from its source
-/// (`outgoing`), `blocks`; from its target, `blocked by`.
-pub(super) fn link_verb(kind: LinkKind, outgoing: bool) -> &'static str {
-    t(match (kind, outgoing) {
-        (LinkKind::Blocks, true) => "blocks",
-        (LinkKind::Blocks, false) => "blocked by",
-        (LinkKind::Related, _) => "related to",
-        (LinkKind::Supersedes, true) => "supersedes",
-        (LinkKind::Supersedes, false) => "superseded by",
-        (LinkKind::Duplicates, true) => "duplicates",
-        (LinkKind::Duplicates, false) => "duplicated by",
-    })
-}
-
-/// A reference of an item, its kind first: a web address as a link out, a
-/// stored image as a link to the file, anything else as code. One with a
-/// secret, stored before they were refused (#325), comes masked, as text
-/// ([`masked_value`]), and so does one the history already has masked: the
-/// page shows none (#498).
-pub(super) fn reference(kind: RefKind, value: &str) -> String {
-    let shown = if let Cow::Owned(masked) = secrets::mask(value) {
-        masked_value(&masked)
-    } else if value.contains(secrets::MASK_PREFIX) {
-        masked_value(value)
-    } else if kind == RefKind::Url
-        && (value.starts_with("https://") || value.starts_with("http://"))
-    {
-        format!(
-            "<a href=\"{0}\" rel=\"noreferrer noopener\">{0}</a>",
-            esc(value)
-        )
-    } else if kind == RefKind::Image && images::is_stored_name(value) {
-        format!("<a href=\"/files/{0}\"><code>{0}</code></a>", esc(value))
-    } else {
-        format!("<code>{}</code>", esc(value))
-    };
-    format!("<span class=\"muted\">{kind}</span> {shown}")
 }
 
 /// A linked item as its link reads (#543): `#508 Note: title`, the kind

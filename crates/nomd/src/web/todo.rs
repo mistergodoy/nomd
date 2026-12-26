@@ -10,6 +10,7 @@ use super::i18n::{t, tf};
 use super::items::{item_table, item_table_noted};
 use super::layout::layout;
 use super::owner::release_links;
+use super::pieces::item_links;
 
 pub(super) fn todo(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
@@ -79,21 +80,15 @@ pub(super) fn todo(store: &Store) -> Res {
     // what holds it, so it is not invisible everywhere.
     let waiting = store.waiting_on_items()?;
     if !waiting.is_empty() {
-        let link = |ids: &[i64]| {
-            ids.iter()
-                .map(|i| format!("<a href=\"/item/{i}\">#{i}</a>"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         let notes: BTreeMap<i64, String> = waiting
             .iter()
             .map(|w| {
                 let mut parts = Vec::new();
                 if !w.blockers.is_empty() {
-                    parts.push(tf("waits on {}", &[&link(&w.blockers)]));
+                    parts.push(tf("waits on {}", &[&item_links(&w.blockers)]));
                 }
                 if !w.children.is_empty() {
-                    parts.push(tf("open children: {}", &[&link(&w.children)]));
+                    parts.push(tf("open children: {}", &[&item_links(&w.children)]));
                 }
                 (w.item.id, parts.join(" · "))
             })

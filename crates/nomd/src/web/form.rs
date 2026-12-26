@@ -1,17 +1,18 @@
-//! What a form of the pages carries (#591, #667): this process's token, and
-//! beside each field what it was made from, to tell what the owner changed in
-//! it and what someone else changed since.
+//! What the forms of the pages are made of (#591, #667): this process's token,
+//! and beside each field what it was made from, to tell what the owner changed
+//! in it and what someone else changed since.
 //!
 //! A form refused is shown again with what was typed ([`Refused`]); a secret
 //! in it comes back masked, and the mask, sent again, is refused, not written
 //! (#725).
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::sync::OnceLock;
 
 use nomd_core::{Error, secrets};
 
+use super::pieces::esc;
 use super::query::Params;
 
 /// A form sent and refused (#667): why, and what it carried, for the page
@@ -43,6 +44,40 @@ pub(super) fn form_token() -> &'static str {
         }
         out
     })
+}
+
+/// The start of a form of the pages: a POST to `action`, with this process's
+/// token ([`form_token`]). The caller closes it.
+pub(super) fn post_form(action: &str, class: &str) -> String {
+    format!(
+        "<form method=\"post\" action=\"{action}\" class=\"{class}\">{}",
+        hidden("token", form_token())
+    )
+}
+
+/// The start of a form of item `id`'s page (#667), which does `what`
+/// ([`item_change`](super::item::item_change) reads it). The caller closes it.
+pub(super) fn item_form(id: i64, what: &str, class: &str) -> String {
+    post_form(&format!("/item/{id}"), class) + &hidden("do", what)
+}
+
+/// What a form carries unseen.
+pub(super) fn hidden(name: &str, value: impl Display) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"{name}\" value=\"{}\">",
+        esc(&value.to_string())
+    )
+}
+
+/// What the page shows of the form just refused: that it was not taken
+/// (`label`), and why.
+pub(super) fn refusal(label: &str, why: &str) -> String {
+    format!("<p class=\"error\">{label} {}</p>", esc(why))
+}
+
+/// What the page shows of the form just taken: what it did (HTML).
+pub(super) fn done(said: &str) -> String {
+    format!("<p class=\"done\">{said}</p>")
 }
 
 /// A text of a form as the item's field reads (#667): a browser sends the
@@ -79,16 +114,12 @@ fn masks_in(text: &str) -> usize {
 /// taken: sent again as it came, the masks are plain text. Empty when no
 /// secret was masked.
 pub(super) fn left_mask_input(field: &str, value: &str, masked: &str, form: &Params) -> String {
-    let own = form
-        .get(&format!("masked_{field}"))
-        .and_then(|n| n.parse::<usize>().ok())
-        .or_else(|| {
-            // One that ran into a mask already there is masked with it.
-            (value != masked).then(|| masks_in(value).min(masks_in(masked).saturating_sub(1)))
-        });
-    own.map_or_else(String::new, |n| {
-        format!("<input type=\"hidden\" name=\"masked_{field}\" value=\"{n}\">")
-    })
+    let key = format!("masked_{field}");
+    let own = form.number::<usize>(&key).or_else(|| {
+        // One that ran into a mask already there is masked with it.
+        (value != masked).then(|| masks_in(value).min(masks_in(masked).saturating_sub(1)))
+    });
+    own.map_or_else(String::new, |n| hidden(&key, n))
 }
 
 /// Refuses a text `field` sent again with the mask a refusal put in the
@@ -96,9 +127,7 @@ pub(super) fn left_mask_input(field: &str, value: &str, masked: &str, form: &Par
 /// the owner had typed it. The files of an item have their own check
 /// ([`edit_patch`](super::item_edit::edit_patch)).
 pub(super) fn refuse_left_mask(field: &str, value: &str, form: &Params) -> nomd_core::Result<()> {
-    let own = form
-        .get(&format!("masked_{field}"))
-        .and_then(|n| n.parse::<usize>().ok());
+    let own = form.number::<usize>(&format!("masked_{field}"));
     if own.is_some_and(|own| masks_in(value) > own) {
         return Err(Error::Invalid(format!(
             "the {field} still has the mask ({}…]) shown in place of a secret you typed: write \

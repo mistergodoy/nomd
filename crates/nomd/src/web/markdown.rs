@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use nomd_core::images;
 use nomd_core::markdown::{Fenced, Fences};
 
-use super::layout::esc;
+use super::pieces::{esc, item_link};
 
 /// Free text (rules, handoffs, the brief, the values of the history):
 /// escaped, with `#N` linking to the item. Line breaks are kept by the
@@ -27,7 +27,7 @@ pub(super) fn text(s: &str) -> String {
         // `&#39;` is an escaped quote, and `a#1` is not a reference.
         let standalone = prev.is_none_or(|c| !(c.is_alphanumeric() || c == '&'));
         if !digits.is_empty() && standalone {
-            let _ = write!(out, "<a href=\"/item/{digits}\">#{digits}</a>");
+            out.push_str(&item_link(&digits));
             rest = &after[1 + digits.len()..];
             prev = digits.chars().last();
         } else {
@@ -334,7 +334,7 @@ fn inline(s: &str) -> String {
         if c == '#' && prev.is_none_or(|p| !p.is_alphanumeric()) {
             let digits: String = rest[1..].chars().take_while(char::is_ascii_digit).collect();
             if !digits.is_empty() {
-                let _ = write!(out, "<a href=\"/item/{digits}\">#{digits}</a>");
+                out.push_str(&item_link(&digits));
                 rest = &rest[1 + digits.len()..];
                 prev = Some('0');
                 continue;
