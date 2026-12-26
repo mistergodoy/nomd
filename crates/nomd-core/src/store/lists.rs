@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
 
 use super::Store;
 use super::focus::focus_of;
@@ -54,12 +54,7 @@ impl Store {
             "SELECT {ITEM_COLUMNS} FROM items i WHERE {} {ORDER}",
             clauses.join(" AND ")
         );
-        db::rows(
-            &self.conn,
-            &sql,
-            rusqlite::params_from_iter(values.iter()),
-            item_from_row,
-        )
+        db::rows(&self.conn, &sql, params_from_iter(values), item_from_row)
     }
 
     /// SQL condition on item `i` for a tag filter, its values appended to

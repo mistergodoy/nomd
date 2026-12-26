@@ -1,7 +1,9 @@
 //! Full-text search, and the items and rules whose words are close to a text.
 
-use rusqlite::params;
+use std::collections::HashSet;
+
 use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter};
 
 use super::Store;
 use super::items::{ITEM_COLUMN_COUNT, ITEM_COLUMNS, item_from_row};
@@ -21,12 +23,31 @@ const SIMILAR_CANDIDATES: usize = 30;
 /// Terms an item or a rule shares with the new one to be a candidate.
 const SIMILAR_MIN_TERMS: usize = 3;
 
-/// Whether `text`, as the search columns keep it, has enough of `terms` to be
-/// a candidate.
-fn shares_enough(terms: &[String], text: &str) -> bool {
-    let words: std::collections::HashSet<&str> = text.split(' ').collect();
-    let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
-    shared >= SIMILAR_MIN_TERMS.min(terms.len())
+/// The terms of a new item or rule those searches look for, and the query
+/// for the texts with any of them; `None` for a text with no term.
+fn new_terms(title: &str, body: Option<&str>) -> Option<(Vec<String>, String)> {
+    let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
+    let query = any_of(&terms)?;
+    Some((terms, query))
+}
+
+/// The first `max` of `hits` whose text, as the search columns keep it, has
+/// enough of `terms` to be a candidate.
+fn sharing_enough<T>(
+    terms: &[String],
+    hits: impl Iterator<Item = rusqlite::Result<(T, String)>>,
+    max: usize,
+) -> Result<Vec<T>> {
+    let enough = |text: &str| {
+        let words: HashSet<&str> = text.split(' ').collect();
+        let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
+        shared >= SIMILAR_MIN_TERMS.min(terms.len())
+    };
+    Ok(hits
+        .filter(|hit| hit.as_ref().map_or(true, |(_, text)| enough(text)))
+        .map(|hit| hit.map(|(found, _)| found))
+        .take(max)
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 impl Store {
@@ -63,12 +84,7 @@ impl Store {
               ORDER BY {ITEMS_RANK}, i.id
               LIMIT ?2"
         );
-        db::rows(
-            &self.conn,
-            &sql,
-            rusqlite::params_from_iter(values.iter()),
-            item_from_row,
-        )
+        db::rows(&self.conn, &sql, params_from_iter(values), item_from_row)
     }
 
     /// Live items of `kind` whose text is close to `title` and `body`
@@ -125,30 +141,23 @@ impl Store {
     /// contradict (#494, #515). A rule shares at least three of the new text's terms, as an
     /// item does in [`Store::similar_items`].
     pub fn conflict_rules(&self, title: &str, body: Option<&str>, max: usize) -> Result<Vec<Rule>> {
-        let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
-        let Some(q) = any_of(&terms) else {
+        let Some((terms, q)) = new_terms(title, body) else {
             return Ok(Vec::new());
         };
-        let hits = db::rows(
-            &self.conn,
+        let mut stmt = self.conn.prepare(
             "SELECT r.id, r.search_text
                FROM rules_fts JOIN rules r ON r.id = rules_fts.rowid
               WHERE rules_fts MATCH ?1 AND r.active = 1
               ORDER BY bm25(rules_fts), r.id
               LIMIT ?2",
-            params![q, SIMILAR_CANDIDATES as i64],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )?;
-        let mut out = Vec::new();
-        for (id, text) in hits {
-            if shares_enough(&terms, &text) {
-                out.push(get_rule(&self.conn, id)?.0);
-                if out.len() == max {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        let hits = stmt.query_map(params![q, SIMILAR_CANDIDATES as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        sharing_enough(&terms, hits, max)?
+            .into_iter()
+            .map(|id| Ok(get_rule(&self.conn, id)?.0))
+            .collect()
     }
 
     /// Items of `kinds` (any kind when empty) close in words to `title`
@@ -162,8 +171,7 @@ impl Store {
         exclude: Option<i64>,
         max: usize,
     ) -> Result<Vec<Item>> {
-        let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
-        let Some(q) = any_of(&terms) else {
+        let Some((terms, q)) = new_terms(title, body) else {
             return Ok(Vec::new());
         };
         // The kinds are this crate's own names, never input.
@@ -183,20 +191,10 @@ impl Store {
               LIMIT ?3"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
+        let hits = stmt.query_map(
             params![q, exclude.unwrap_or(0), SIMILAR_CANDIDATES as i64, done_too],
-            |r| Ok((item_from_row(r)?, r.get::<_, String>(ITEM_COLUMN_COUNT)?)),
+            |r| Ok((item_from_row(r)?, r.get(ITEM_COLUMN_COUNT)?)),
         )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (item, text) = row?;
-            if shares_enough(&terms, &text) {
-                out.push(item);
-                if out.len() == max {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        sharing_enough(&terms, hits, max)
     }
 }
