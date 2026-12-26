@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use crate::model::{Event, Item, ItemDetail, Rule, Session, Waiting};
+use crate::model::{Event, Item, ItemDetail, Rule, RuleTrigger, Session, Status, Waiting};
+use crate::secrets;
 use crate::text::ids;
 
 static TIME_FORMAT: OnceLock<fn(&str) -> String> = OnceLock::new();
@@ -69,7 +70,7 @@ pub fn item_line(i: &Item) -> String {
         one_line(&i.title)
     );
     if let Some(r) = &i.blocked_reason {
-        if i.status == crate::model::Status::AwaitingOwner {
+        if i.status == Status::AwaitingOwner {
             let _ = write!(line, "  (asks the owner: {})", one_line(r));
         } else {
             let _ = write!(line, "  (waiting: {})", one_line(r));
@@ -166,8 +167,7 @@ pub fn waiting_line(waiting: &[Waiting]) -> String {
 
 /// The heading of a section of work in one status, as `todo` shows it
 /// (#591).
-fn section_heading(status: crate::model::Status) -> &'static str {
-    use crate::model::Status;
+fn section_heading(status: Status) -> &'static str {
     match status {
         Status::InProgress => "in progress",
         Status::Review => "awaiting review",
@@ -182,7 +182,7 @@ fn section_heading(status: crate::model::Status) -> &'static str {
 /// The sections `todo` opens with (#591), from
 /// [`crate::Store::work_sections`]: a heading and the items' lines each.
 /// Empty for none.
-pub fn work_sections(sections: &[(crate::model::Status, Vec<Item>)]) -> String {
+pub fn work_sections(sections: &[(Status, Vec<Item>)]) -> String {
     sections
         .iter()
         .map(|(status, items)| format!("{}:\n{}\n", section_heading(*status), item_list(items)))
@@ -284,8 +284,8 @@ pub fn detail(d: &ItemDetail) -> String {
 /// discarded since (#405).
 pub fn resolution_label(i: &Item) -> &'static str {
     match i.status {
-        crate::model::Status::Done => "Done: ",
-        crate::model::Status::Review => "Submitted for review: ",
+        Status::Done => "Done: ",
+        Status::Review => "Submitted for review: ",
         _ if i.unapproved => "Submitted for review, not approved: ",
         _ => "Done before: ",
     }
@@ -294,19 +294,31 @@ pub fn resolution_label(i: &Item) -> &'static str {
 /// What an item's `review_note` is: why it was discarded (#711), or what a
 /// review found missing.
 pub fn note_label(i: &Item) -> &'static str {
-    if i.status == crate::model::Status::Discarded {
+    if i.status == Status::Discarded {
         "why discarded"
     } else {
         "returned from review"
     }
 }
 
-/// The whole item, with as much of its history as asked. Each change says
-/// when (UTC, or local time in the CLI), on which branch and by which
-/// session (`s12`).
-pub fn detail_with(d: &ItemDetail, history: History) -> String {
+/// The whole item, with as much of its history as asked.
+pub fn detail_with(d: &ItemDetail, shown: History) -> String {
     let i = &d.item;
     let mut out = String::new();
+    facts(&mut out, i, &d.tags);
+    if let Some(body) = &i.body {
+        let _ = writeln!(out, "\n{body}");
+    }
+    if let Some(r) = &i.resolution {
+        let _ = writeln!(out, "\n{}{r}", resolution_label(i));
+    }
+    relations(&mut out, d);
+    history(&mut out, d, shown);
+    out
+}
+
+/// What an item's fields and its `tags` say, besides its texts, a line each.
+fn facts(out: &mut String, i: &Item, tags: &[String]) {
     let _ = writeln!(out, "#{} {}", i.id, one_line(&i.title));
     let _ = writeln!(
         out,
@@ -314,7 +326,7 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         i.kind, i.status, i.priority
     );
     if let Some(r) = &i.blocked_reason {
-        if i.status == crate::model::Status::AwaitingOwner {
+        if i.status == Status::AwaitingOwner {
             let _ = writeln!(out, "asks the owner: {}", one_line(r));
             for (n, c) in i.choices.iter().enumerate() {
                 let _ = writeln!(out, "  {}", crate::store::choice_line(n, c));
@@ -359,15 +371,13 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         let archived = if i.archived { " (archived)" } else { "" };
         let _ = writeln!(out, "closed: {}{archived}", time(c));
     }
-    if !d.tags.is_empty() {
-        let _ = writeln!(out, "tags: {}", d.tags.join(", "));
+    if !tags.is_empty() {
+        let _ = writeln!(out, "tags: {}", tags.join(", "));
     }
-    if let Some(body) = &i.body {
-        let _ = writeln!(out, "\n{body}");
-    }
-    if let Some(r) = &i.resolution {
-        let _ = writeln!(out, "\n{}{r}", resolution_label(i));
-    }
+}
+
+/// The children of an item, its links and its references.
+fn relations(out: &mut String, d: &ItemDetail) {
     if !d.children.is_empty() {
         let _ = writeln!(out, "\nchildren:");
         for c in &d.children {
@@ -398,24 +408,29 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
         let _ = writeln!(out, "\nreferences:");
         // Masked (#498): the store keeps a reference as written (#325).
         for (k, v) in &d.refs {
-            let _ = writeln!(out, "  {k}: {}", crate::secrets::mask(v));
+            let _ = writeln!(out, "  {k}: {}", secrets::mask(v));
         }
     }
-    if history == History::Hidden {
+}
+
+/// The changes of an item, as `shown` says. Each says when (UTC, or local
+/// time in the CLI), on which branch and by which session (`s12`).
+fn history(out: &mut String, d: &ItemDetail, shown: History) {
+    if shown == History::Hidden {
         let _ = writeln!(
             out,
             "\nhistory: {} change(s), not shown (ask show for the history to see them)",
             d.events.len()
         );
-        return out;
+        return;
     }
     let _ = writeln!(out, "\nhistory:");
     let mut cut = false;
     for e in &d.events {
-        let mut value = |v: Option<&str>| {
+        let what = did(d, e, |v| {
             let v = v.unwrap_or("-");
             match v.char_indices().nth(HISTORY_VALUE_MAX) {
-                Some((end, _)) if history == History::Cut => {
+                Some((end, _)) if shown == History::Cut => {
                     cut = true;
                     format!(
                         "{}… ({} characters)",
@@ -425,33 +440,7 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
                 }
                 _ => v.to_owned(),
             }
-        };
-        let what = match (&e.field, e.target_type.as_str()) {
-            (Some(f), _) => {
-                let old = value(e.old_value.as_deref());
-                let new = value(e.new_value.as_deref());
-                // A return from review says what it did to the priority,
-                // and who decided it (#691), with its status.
-                let returned = d
-                    .returns
-                    .iter()
-                    .find(|(event, _)| *event == e.id)
-                    .map(|(_, r)| format!("  ({})", r.said()))
-                    .unwrap_or_default();
-                // An approval or answer of the owner's from a terminal with
-                // no session (#593).
-                let terminal = e
-                    .at_terminal(&d.events)
-                    .map(|a| format!("  ({})", a.said()))
-                    .unwrap_or_default();
-                format!("{f}: {old} -> {new}{returned}{terminal}")
-            }
-            (None, "item") => e.action.clone(),
-            // The target, masked (#498): a reference's holds its value as
-            // written, which the store does not mask there as it masks the
-            // values before and after (#325).
-            (None, t) => format!("{} {t} {}", e.action, masked_target(t, &e.target_id)),
-        };
+        });
         let branch = e
             .branch
             .as_deref()
@@ -466,7 +455,36 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
             "  (values over {HISTORY_VALUE_MAX} characters cut: ask for the full history to see them whole)"
         );
     }
-    out
+}
+
+/// What event `e` did to the item, each value as `value` shows it.
+fn did(d: &ItemDetail, e: &Event, mut value: impl FnMut(Option<&str>) -> String) -> String {
+    match (&e.field, e.target_type.as_str()) {
+        (Some(f), _) => {
+            let old = value(e.old_value.as_deref());
+            let new = value(e.new_value.as_deref());
+            // A return from review says what it did to the priority,
+            // and who decided it (#691), with its status.
+            let returned = d
+                .returns
+                .iter()
+                .find(|(event, _)| *event == e.id)
+                .map(|(_, r)| format!("  ({})", r.said()))
+                .unwrap_or_default();
+            // An approval or answer of the owner's from a terminal with
+            // no session (#593).
+            let terminal = e
+                .at_terminal(&d.events)
+                .map(|a| format!("  ({})", a.said()))
+                .unwrap_or_default();
+            format!("{f}: {old} -> {new}{returned}{terminal}")
+        }
+        (None, "item") => e.action.clone(),
+        // The target, masked (#498): a reference's holds its value as
+        // written, which the store does not mask there as it masks the
+        // values before and after (#325).
+        (None, t) => format!("{} {t} {}", e.action, masked_target(t, &e.target_id)),
+    }
 }
 
 /// An event's target (`events.target_id`) as the history shows it, masked
@@ -476,46 +494,53 @@ pub fn detail_with(d: &ItemDetail, history: History) -> String {
 /// number and kind before them ([`secrets::mask_after`]), which would hide
 /// an assignment from the detector (`1:file:password=1234`). Any other
 /// target is masked whole.
-///
-/// [`secrets::mask_after`]: crate::secrets::mask_after
 pub fn masked_target<'a>(target_type: &str, target_id: &'a str) -> Cow<'a, str> {
     let fields = match target_type {
         "ref" => 2,
         "tag" => 1,
         _ => 0,
     };
-    crate::secrets::mask_after(fields, target_id)
+    secrets::mask_after(fields, target_id)
 }
 
-/// A field's net change in [`changes`]: its name, its first old value, its
-/// last new one, and the session that made the last change.
-type FieldChange = (String, Option<String>, Option<String>, Option<i64>);
+/// What several changes of a field came to.
+struct NetChange {
+    field: String,
+    /// Before the first of them, and after the last.
+    old: Option<String>,
+    new: Option<String>,
+    /// The session of the last.
+    by: Option<i64>,
+}
 
-/// What changed in an item since the conversation got it (#128), from the
-/// events after that (`events`, oldest first, the item's own creation left
-/// out): each field from its first old value to its last new one, the body
-/// as a line diff (or whole, when the diff would be longer), and the tags,
-/// files and links added or removed. `None` when nothing changed in the end
-/// (a change and its undo).
-pub fn changes(i: &Item, since: &str, events: &[Event]) -> Option<String> {
-    let id = i.id.to_string();
-    // Fields: first old, last new, and who changed it last.
-    let mut fields: Vec<FieldChange> = Vec::new();
-    // Tags, files and links: net count of adds minus removes, in order.
-    let mut sets: Vec<(&'static str, String, i32)> = Vec::new();
+/// What several events of a tag, file or link of an item came to.
+struct NetMember {
+    /// Which of the three: `tags`, `files` or `links`.
+    of: &'static str,
+    name: String,
+    /// The times it was added less the times it was removed.
+    times: i32,
+}
+
+/// What `events` did to item `id` in the end: its fields, in the order they
+/// first changed, and its tags, files and links.
+fn net(id: i64, events: &[Event]) -> (Vec<NetChange>, Vec<NetMember>) {
+    let id = id.to_string();
+    let mut fields: Vec<NetChange> = Vec::new();
+    let mut members: Vec<NetMember> = Vec::new();
     for e in events {
         match (e.target_type.as_str(), &e.field) {
-            ("item", Some(f)) => match fields.iter_mut().find(|(n, ..)| n == f) {
-                Some(entry) => {
-                    entry.2 = e.new_value.clone();
-                    entry.3 = e.session_id;
+            ("item", Some(f)) => match fields.iter_mut().find(|c| c.field == *f) {
+                Some(change) => {
+                    change.new = e.new_value.clone();
+                    change.by = e.session_id;
                 }
-                None => fields.push((
-                    f.clone(),
-                    e.old_value.clone(),
-                    e.new_value.clone(),
-                    e.session_id,
-                )),
+                None => fields.push(NetChange {
+                    field: f.clone(),
+                    old: e.old_value.clone(),
+                    new: e.new_value.clone(),
+                    by: e.session_id,
+                }),
             },
             (kind @ ("tag" | "ref" | "link"), _) => {
                 let name = match kind {
@@ -533,14 +558,14 @@ pub fn changes(i: &Item, since: &str, events: &[Event]) -> Option<String> {
                     // recorded whole and taken off masked (#325) is the same.
                     _ => {
                         let name = e.target_id.strip_prefix(&format!("{id}:"));
-                        crate::secrets::mask_after(
+                        secrets::mask_after(
                             usize::from(kind == "ref"),
                             name.unwrap_or(&e.target_id),
                         )
                         .into_owned()
                     }
                 };
-                let label = match kind {
+                let of = match kind {
                     "tag" => "tags",
                     "ref" => "files",
                     _ => "links",
@@ -550,40 +575,53 @@ pub fn changes(i: &Item, since: &str, events: &[Event]) -> Option<String> {
                     "delete" => -1,
                     _ => 0,
                 };
-                match sets.iter_mut().find(|(l, n, _)| *l == label && *n == name) {
-                    Some(entry) => entry.2 += step,
-                    None => sets.push((label, name, step)),
+                match members.iter_mut().find(|m| m.of == of && m.name == name) {
+                    Some(member) => member.times += step,
+                    None => members.push(NetMember {
+                        of,
+                        name,
+                        times: step,
+                    }),
                 }
             }
             _ => {}
         }
     }
+    (fields, members)
+}
 
+/// What changed in an item since the conversation got it (#128), from the
+/// events after that (`events`, oldest first, the item's own creation left
+/// out): each field from its first old value to its last new one, the body
+/// as a line diff (or whole, when the diff would be longer), and the tags,
+/// files and links added or removed. `None` when nothing changed in the end
+/// (a change and its undo).
+pub fn changes(i: &Item, since: &str, events: &[Event]) -> Option<String> {
+    let (fields, members) = net(i.id, events);
     let mut lines = Vec::new();
-    for (field, old, new, session) in &fields {
-        if old == new {
-            continue;
-        }
-        let by = session.map(|s| format!(" (s{s})")).unwrap_or_default();
-        if field == "body" {
-            let body = body_change(old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""));
+    for c in fields.iter().filter(|c| c.old != c.new) {
+        let by = c.by.map(|s| format!(" (s{s})")).unwrap_or_default();
+        let (old, new) = (c.old.as_deref(), c.new.as_deref());
+        if c.field == "body" {
+            let body = body_change(old.unwrap_or(""), new.unwrap_or(""));
             lines.push(format!("  body{by}:\n{body}"));
         } else {
             lines.push(format!(
-                "  {field}: {} -> {}{by}",
-                old.as_deref().unwrap_or("-"),
-                new.as_deref().unwrap_or("-")
+                "  {}: {} -> {}{by}",
+                c.field,
+                old.unwrap_or("-"),
+                new.unwrap_or("-")
             ));
         }
     }
-    for label in ["tags", "files", "links"] {
-        let parts: Vec<String> = sets
+    for of in ["tags", "files", "links"] {
+        let parts: Vec<String> = members
             .iter()
-            .filter(|(l, _, n)| *l == label && *n != 0)
-            .map(|(_, name, n)| format!("{}{name}", if *n > 0 { "+" } else { "-" }))
+            .filter(|m| m.of == of && m.times != 0)
+            .map(|m| format!("{}{}", if m.times > 0 { "+" } else { "-" }, m.name))
             .collect();
         if !parts.is_empty() {
-            lines.push(format!("  {label}: {}", parts.join(", ")));
+            lines.push(format!("  {of}: {}", parts.join(", ")));
         }
     }
     if lines.is_empty() {
@@ -672,16 +710,23 @@ pub fn rule_list(rules: &[Rule]) -> String {
     }
     rules
         .iter()
-        .map(|r| {
-            let mut line = rule_line(r) + "\n";
-            // What brings it (#202): listed, not injected with it.
-            if !r.triggers.is_empty() {
-                let t: Vec<String> = r.triggers.iter().map(ToString::to_string).collect();
-                line.push_str(&format!("    comes with: {}\n", t.join(", ")));
-            }
-            line
-        })
+        .map(|r| format!("{}\n{}", rule_line(r), comes_with(r)))
         .collect()
+}
+
+/// The line of what brings a rule (#202), under its own: listed, not injected
+/// with it. Empty without triggers.
+pub(crate) fn comes_with(r: &Rule) -> String {
+    if r.triggers.is_empty() {
+        return String::new();
+    }
+    format!("    comes with: {}\n", trigger_list(&r.triggers))
+}
+
+/// Triggers of a rule on one line, in the order stored.
+pub fn trigger_list(triggers: &[RuleTrigger]) -> String {
+    let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
+    list.join(", ")
 }
 
 /// The handoff left by a session: summary and next step.
@@ -694,16 +739,12 @@ pub fn handoff(s: &Session) -> String {
 pub fn handoff_aged(s: &Session, age: Option<&str>) -> String {
     let mut out = String::new();
     let age = age.map(|a| format!(", {a} ago")).unwrap_or_default();
-    let branch = s
-        .branch
-        .as_deref()
-        .map(|b| format!(" on {b}"))
-        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "session {} ({}{age}{branch}{})",
+        "session {} ({}{age}{}{})",
         s.id,
         time(&s.started_at),
+        on_branch(s),
         handoff_source(s)
             .map(|w| format!(", {w}"))
             .unwrap_or_default()
@@ -717,6 +758,12 @@ pub fn handoff_aged(s: &Session, age: Option<&str>) -> String {
     out
 }
 
+/// ` on main`: the branch of a session, when it has one.
+fn on_branch(s: &Session) -> String {
+    let branch = s.branch.as_deref();
+    branch.map(|b| format!(" on {b}")).unwrap_or_default()
+}
+
 /// Who wrote a handoff nomd made: `None` when the agent recorded it.
 pub fn handoff_source(s: &Session) -> Option<&'static str> {
     match s.handoff_source.as_deref() {
@@ -728,14 +775,10 @@ pub fn handoff_source(s: &Session) -> Option<&'static str> {
 
 /// One line for a session still open (another one, in parallel or dead).
 pub fn open_session(s: &Session, d: &crate::draft::Draft) -> String {
-    let branch = s
-        .branch
-        .as_deref()
-        .map(|b| format!(" on {b}"))
-        .unwrap_or_default();
     format!(
-        "session {} open{branch}, last seen {}: {}",
+        "session {} open{}, last seen {}: {}",
         s.id,
+        on_branch(s),
         time(&d.seen),
         d.line()
     )

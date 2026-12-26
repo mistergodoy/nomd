@@ -11,7 +11,7 @@
 //! one, takes it for each step and leaves it while the judge reads (#535).
 //! [`OnStore`] is what a change needs of either.
 
-use nomd_core::{RefKind, RuleTrigger, Store};
+use nomd_core::{RefKind, RuleTrigger, Store, render};
 
 mod create;
 mod status;
@@ -80,6 +80,5 @@ pub fn triggers_line(id: i64, triggers: &[RuleTrigger]) -> String {
     if triggers.is_empty() {
         return format!("R{id}: no triggers, it comes by search only");
     }
-    let list: Vec<String> = triggers.iter().map(ToString::to_string).collect();
-    format!("R{id} comes with: {}", list.join(", "))
+    format!("R{id} comes with: {}", render::trigger_list(triggers))
 }

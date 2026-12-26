@@ -1,21 +1,21 @@
-//! `nomd export`: the whole database as deterministic text, for reading
-//! and for reviewing changes in git, since the database itself stays out of
-//! it: the brief, the objective (#668), the rules with what brings them
-//! (triggers), the topics
-//! with their descriptions, distinctions and aliases, the items with their
-//! due dates, links, references, tags and resolution, the handoffs and the
-//! branches. The same database always gives the same text: ordered by id
-//! (topics by name), and without what changes on its own (`updated_at`,
-//! claims, telemetry), the change history (`show --history`), the
-//! archive of imported markdown files and the review rounds (`rounds`):
-//! their candidates are not the project's memory until promoted, and what
-//! was promoted is here as the items it became. It is never read back.
+//! `nomd export`: the whole database as deterministic text, for reading and
+//! for reviewing changes in git, since the database itself stays out of it:
+//! the brief, the objective (#668), the rules with what brings them
+//! (triggers), the topics with their descriptions, distinctions and aliases,
+//! the items with their due dates, links, references, tags and resolution, the
+//! handoffs and the branches. The same database always gives the same text:
+//! ordered by id (topics by name), and without what changes on its own
+//! (`updated_at`, claims, telemetry), the settings kept in `meta` (the focus
+//! of a worktree, what goes to review), the change history (`show --history`),
+//! the archive of imported markdown files and the review rounds (`rounds`):
+//! their candidates are not the project's memory until promoted, and what was
+//! promoted is here as the items it became. It is never read back.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::model::{Item, LinkKind, RefKind, Status};
-use crate::render::{commit, every, note_label, resolution_label};
+use crate::render::{comes_with, commit, every, note_label, resolution_label};
 use crate::store::{ITEM_COLUMNS, SESSION_COLUMNS, choice_line, item_from_row, session_from_row};
 use crate::{Result, Store, db};
 
@@ -61,11 +61,8 @@ fn rules(out: &mut String, store: &Store) -> Result<()> {
             flags.push(format!("branch {b}"));
         }
         let _ = writeln!(out, "- R{} [{}] {}", r.id, flags.join(", "), r.text);
-        // In the order stored, as `rule ls` lists them (#247).
-        if !r.triggers.is_empty() {
-            let t: Vec<String> = r.triggers.iter().map(ToString::to_string).collect();
-            let _ = writeln!(out, "    comes with: {}", t.join(", "));
-        }
+        // As `rule ls` lists them (#247).
+        out.push_str(&comes_with(r));
     }
     Ok(())
 }
