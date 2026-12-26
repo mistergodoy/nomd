@@ -128,7 +128,8 @@ fn picked_by(by: Option<Instant>) -> Option<Box<dyn RelevanceJudge>> {
 }
 
 /// The judge of `nomd context` and of the MCP tools that bring decisions and
-/// notes (`claim`, `start`, `show`), if any.
+/// notes (`claim`, `start`, `show`, and `set_status` to `in_progress`), if
+/// any.
 pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
     picked_by(None)
 }

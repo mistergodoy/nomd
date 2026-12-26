@@ -8,9 +8,12 @@
 //! - what priority the work a review returns has (`priority_judge.rs`);
 //! - which entries a message needs (`relevance.rs`).
 //!
-//! Each has its own questions, variables and time to answer in. The one
-//! that answers ([`Which`]) is Jev, TypeSafe AI's decision model ([`jev`]),
-//! or a Claude model, through the Claude Code CLI ([`claude_cli`]).
+//! Each has its own questions and time to answer in. The one that answers
+//! ([`Which`]) is Jev, TypeSafe AI's decision model ([`jev`]), or a Claude
+//! model, through the Claude Code CLI ([`claude_cli`]). Three switches pick
+//! it, each with a model and an endpoint of its own: `NOMD_JUDGE` for the
+//! topics, `NOMD_RELEVANCE` for the entries of a message, and
+//! `NOMD_KIND_JUDGE` for the other three questions.
 
 pub(crate) mod claude_cli;
 pub(crate) mod jev;

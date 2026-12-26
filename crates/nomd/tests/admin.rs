@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Output;
 
 use common::{git, open};
-use fake_api::serve_recorded;
+use fake_api::{listen, serve};
 
 fn run(dir: &Path, args: &[&str]) -> Output {
     common::command(env!("CARGO_BIN_EXE_nomd"))
@@ -865,39 +865,38 @@ fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
         .unwrap();
     drop(store);
 
-    // Two characters a token, and seven tokens around the text.
-    let (url, got) = serve_recorded(|request| {
-        let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
-        let text = request["messages"][0]["content"].as_str().unwrap();
-        let tokens = 7 + (text.chars().count() / 2).max(1);
-        ("200 OK", format!(r#"{{"input_tokens":{tokens}}}"#))
-    });
-    let calibrate = |args: &[&str], key: &str| {
+    let calibrate = |url: &str, args: &[&str], key: &str| {
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("NOMD_DB")
             .env("ANTHROPIC_API_KEY", key)
-            .env("NOMD_COUNT_TOKENS_URL", &url)
+            .env("NOMD_COUNT_TOKENS_URL", url)
             .arg("calibrate")
             .args(args)
             .current_dir(d)
             .output()
             .unwrap()
     };
-    let out = calibrate(&[], "");
+    let (unasked, url) = listen();
+    let out = calibrate(&url, &[], "");
     let shown = String::from_utf8(out.stdout).unwrap();
     assert!(shown.contains("items"), "{shown}");
     assert!(shown.contains("nothing sent"), "{shown}");
-    let out = calibrate(&["--send"], " ");
+    let out = calibrate(&url, &["--send"], " ");
     assert!(!out.status.success());
     assert!(err(out).contains("ANTHROPIC_API_KEY is not set"));
     // Neither called the endpoint.
-    assert!(
-        got.lock().unwrap().is_empty(),
-        "sent without --send or a key"
-    );
+    unasked.set_nonblocking(true).unwrap();
+    assert!(unasked.accept().is_err(), "sent without --send or a key");
 
-    let out = calibrate(&["--send", "--model", "some-model"], "test-key");
+    // Two characters a token, and seven tokens around the text.
+    let url = serve(|request| {
+        let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        let text = request["messages"][0]["content"].as_str().unwrap();
+        let tokens = 7 + (text.chars().count() / 2).max(1);
+        ("200 OK", format!(r#"{{"input_tokens":{tokens}}}"#))
+    });
+    let out = calibrate(&url, &["--send", "--model", "some-model"], "test-key");
     let shown = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(out.status.success(), "{shown}{}", err(out));
     assert!(

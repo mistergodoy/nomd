@@ -32,7 +32,7 @@ use report::{
 
 const CORPUS: &str = include_str!("../eval/corpus.json");
 const CASES: &str = include_str!("../eval/cases.json");
-/// Jev's recorded answers (see the module).
+/// Jev's recorded answers (see `judges`).
 const ANSWERS: &str = include_str!("../eval/jev.json");
 
 /// Runs every case with `judge` over a new database of the project.
