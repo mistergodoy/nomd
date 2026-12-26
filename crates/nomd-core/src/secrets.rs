@@ -91,29 +91,8 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
     // a search by halves, its log, with a private key at each value).
     let pem: HashSet<usize> = found.iter().map(|s| s.start).collect();
     let toks = tokens(text);
-    // The pairs of the words that assign to a secret name ([`named_pairs`]),
-    // read once, each with the index of its word. A value out of quotes ends before the next
-    // of these words, and the backticks right before it ([`extent`]): where
-    // each starts, and where they do, read once too (the review of 27c7322:
-    // taken off again at each value, many values before many backticks
-    // glued to one such word cost the square of their number).
-    let named: Vec<(usize, Pair)> = toks
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, tok))| tok.contains(['=', ':']))
-        .flat_map(|(i, &(pos, tok))| {
-            named_pairs(text, pos, tok)
-                .into_iter()
-                .map(move |pair| (i, pair))
-        })
-        .collect();
-    let mut assigning: Vec<(usize, usize)> = Vec::new();
-    for &(i, _) in &named {
-        let word = toks[i].0;
-        if assigning.last().is_none_or(|&(last, _)| last != word) {
-            assigning.push((word, text[..word].trim_end_matches('`').len()));
-        }
-    }
+    let named = named_words(text, &toks);
+    let assigning = where_they_start(text, &toks, &named);
     let mut pairs = named.as_slice();
     for i in 0..toks.len() {
         let (pos, tok) = toks[i];
@@ -164,6 +143,45 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
             });
         }
     }
+    without_overlaps(found)
+}
+
+/// The pairs of the words `toks` of `text` that assign to a secret name
+/// ([`named_pairs`]), each with the index of its word.
+fn named_words(text: &str, toks: &[(usize, &str)]) -> Vec<(usize, Pair)> {
+    toks.iter()
+        .enumerate()
+        .filter(|(_, (_, tok))| tok.contains(['=', ':']))
+        .flat_map(|(i, &(pos, tok))| {
+            named_pairs(text, pos, tok)
+                .into_iter()
+                .map(move |pair| (i, pair))
+        })
+        .collect()
+}
+
+/// Where each word of `named` ([`named_words`]) starts, and where the
+/// backticks right before it do (the word, if none): a value out of quotes
+/// ends before the next of them (`value`). Read once (the review of 27c7322:
+/// the backticks taken off again at each value, many values before many of
+/// them glued to one such word cost the square of their number).
+fn where_they_start(
+    text: &str,
+    toks: &[(usize, &str)],
+    named: &[(usize, Pair)],
+) -> Vec<(usize, usize)> {
+    let mut assigning: Vec<(usize, usize)> = Vec::new();
+    for &(i, _) in named {
+        let word = toks[i].0;
+        if assigning.last().is_none_or(|&(last, _)| last != word) {
+            assigning.push((word, text[..word].trim_end_matches('`').len()));
+        }
+    }
+    assigning
+}
+
+/// `found` in order, but for the secrets that start inside the one before.
+fn without_overlaps(mut found: Vec<Secret>) -> Vec<Secret> {
     found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
     let mut out: Vec<Secret> = Vec::with_capacity(found.len());
     for s in found {

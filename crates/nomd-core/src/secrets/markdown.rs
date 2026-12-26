@@ -113,11 +113,11 @@ fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 struct Blocks {
     /// The containers open, the outermost first.
     open: Vec<Container>,
-    /// From which of them on all are list items that hold something: a line
-    /// blank with no column left past the containers before goes on with
-    /// them all at once, as with each, and changes none ([`Blocks::line`]).
-    /// Any index from which that holds will do: the lower, the fewer are
-    /// visited one by one.
+    /// From which of them on all are list items that hold something: a
+    /// line blank with no column left past the containers before goes
+    /// on with them all at once, as with each, and changes none
+    /// ([`Blocks::goes_on_with`]). Any index from which that holds will
+    /// do: the lower, the fewer are visited one by one.
     filled_from: usize,
     /// The block of lines open in the last of them.
     leaf: Leaf,
@@ -151,7 +151,7 @@ enum Leaf {
 }
 
 /// A block a line starts past the containers it opens, but a paragraph
-/// ([`Blocks::line`]).
+/// ([`Blocks::starts`]).
 #[derive(Clone, Copy)]
 enum Start {
     /// A block of text of one line: a heading of `#`, a row of a table.
@@ -174,17 +174,42 @@ impl Blocks {
     /// and the line under a heading of setext.
     fn line(&mut self, line: &str) -> Option<usize> {
         let mut at = Cursor::new(line.as_bytes());
-        // Of `*`, `-` and `_`, the last byte of the line that is no space,
-        // no tab and not that character: a thematic break of it starts past
-        // it. Looked for once (the review of 27c7322: at each bullet of a
-        // line of many, `- - … x`, the rest of the line was read to its end).
-        let blockers = b"*-_".map(|c| {
-            let last = at
-                .line
-                .iter()
-                .rposition(|&b| !matches!(b, b' ' | b'\t') && b != c);
-            (c, last)
-        });
+        let blockers = blockers(at.line);
+        let matched = self.goes_on_with(&mut at);
+        let all = matched == self.open.len();
+        if all && self.in_code(&mut at) {
+            return None;
+        }
+        let blank = at.blank();
+        // The paragraph goes on in its containers, unless a block starts.
+        let paragraph = all && self.leaf == Leaf::Paragraph && !blank;
+        let (opened, start) = self.starts(&mut at, paragraph, &blockers);
+        let starts_none = opened.is_empty() && start.is_none();
+        if starts_none && !blank && self.leaf == Leaf::Paragraph && !paragraph {
+            // A lazy line: the paragraph goes on, and the containers it
+            // does not go on with stay open.
+            return Some(self.block);
+        }
+        self.open_in(matched, opened);
+        let (leaf, text) = match start {
+            Some(Start::Alone) => (Leaf::None, true),
+            Some(Start::End) => (Leaf::None, false),
+            Some(Start::Fence { ch, len }) => (Leaf::Fence { ch, len }, false),
+            Some(Start::Indented) => (Leaf::Indented, false),
+            None if at.blank() => (Leaf::None, false),
+            None => (Leaf::Paragraph, true),
+        };
+        self.leaf = leaf;
+        let goes_on = paragraph && starts_none;
+        if text && !goes_on {
+            self.block += 1;
+        }
+        text.then_some(self.block)
+    }
+
+    /// How many of the containers open, from the outermost, the line goes on
+    /// with, read past what each takes of it.
+    fn goes_on_with(&mut self, at: &mut Cursor<'_>) -> usize {
         let count = self.open.len();
         let mut matched = 0;
         // Of the containers, the first where the line is blank with no
@@ -223,25 +248,37 @@ impl Blocks {
         if let Some(bare) = bare {
             self.filled_from = self.filled_from.min(bare);
         }
-        let all = matched == count;
+        matched
+    }
+
+    /// Whether a line that goes on with all the containers is of the code
+    /// open in the last: of a fence, which it may close, or indented.
+    fn in_code(&mut self, at: &mut Cursor<'_>) -> bool {
         let (first, indent) = at.nonspace();
-        let blank = first == at.line.len();
-        if all {
-            match self.leaf {
-                Leaf::Fence { ch, len } => {
-                    let rest = &at.line[first..];
-                    let run = lead(rest, ch);
-                    if indent <= 3 && run >= len && spaces_only(&rest[run..]) {
-                        self.leaf = Leaf::None;
-                    }
-                    return None;
+        match self.leaf {
+            Leaf::Fence { ch, len } => {
+                let rest = &at.line[first..];
+                let run = lead(rest, ch);
+                if indent <= 3 && run >= len && spaces_only(&rest[run..]) {
+                    self.leaf = Leaf::None;
                 }
-                Leaf::Indented if indent >= 4 || blank => return None,
-                _ => {}
+                true
             }
+            Leaf::Indented => indent >= 4 || first == at.line.len(),
+            _ => false,
         }
-        // The paragraph goes on in its containers, unless a block starts.
-        let paragraph = all && self.leaf == Leaf::Paragraph && !blank;
+    }
+
+    /// What the line starts past the containers it goes on with: those it
+    /// opens, in order, and the block in the last of them, if it is no
+    /// paragraph. `paragraph`: whether one goes on in its containers with the
+    /// line, unless a block starts.
+    fn starts(
+        &self,
+        at: &mut Cursor<'_>,
+        paragraph: bool,
+        blockers: &Blockers,
+    ) -> (Vec<Container>, Option<Start>) {
         let mut opened: Vec<Container> = Vec::new();
         let start = loop {
             let (first, indent) = at.nonspace();
@@ -290,39 +327,17 @@ impl Blocks {
             if under && !(one && text) {
                 break None;
             }
-            // The text of the item starts past one to four spaces after
-            // its marker; more, or none before the end of the line, and it
-            // starts one past the marker.
-            at.advance(indent + width);
-            let mut past = at;
-            let mut spaces = 0;
-            while spaces <= 5 && matches!(past.line.get(past.off), Some(b' ' | b'\t')) {
-                past.advance(1);
-                spaces += 1;
-            }
-            let pad = if (1..5).contains(&spaces) && text {
-                at = past;
-                spaces
-            } else {
-                at.advance(1);
-                1
-            };
             opened.push(Container::Item {
-                width: indent + width + pad,
+                width: at.item(indent + width, text),
                 filled: text,
             });
         };
-        if opened.is_empty()
-            && start.is_none()
-            && !blank
-            && self.leaf == Leaf::Paragraph
-            && !paragraph
-        {
-            // A lazy line: the paragraph goes on, and the containers it
-            // does not go on with stay open.
-            return Some(self.block);
-        }
-        let goes_on = paragraph && opened.is_empty() && start.is_none();
+        (opened, start)
+    }
+
+    /// Closes the containers past the first `matched`, and opens those of
+    /// `opened` in the last one left.
+    fn open_in(&mut self, matched: usize, opened: Vec<Container>) {
         self.open.truncate(matched);
         self.filled_from = self.filled_from.min(matched);
         let held = |c: &Container| matches!(c, Container::Item { filled: true, .. });
@@ -330,21 +345,23 @@ impl Blocks {
             self.filled_from = matched + last + 1;
         }
         self.open.extend(opened);
-        let empty = at.nonspace().0 == at.line.len();
-        let (leaf, text) = match start {
-            Some(Start::Alone) => (Leaf::None, true),
-            Some(Start::End) => (Leaf::None, false),
-            Some(Start::Fence { ch, len }) => (Leaf::Fence { ch, len }, false),
-            Some(Start::Indented) => (Leaf::Indented, false),
-            None if empty => (Leaf::None, false),
-            None => (Leaf::Paragraph, true),
-        };
-        self.leaf = leaf;
-        if text && !goes_on {
-            self.block += 1;
-        }
-        text.then_some(self.block)
     }
+}
+
+/// Of `*`, `-` and `_`, the last byte of a line that is no space, no tab and
+/// not that character ([`blockers`]).
+type Blockers = [(u8, Option<usize>); 3];
+
+/// The [`Blockers`] of `line`: a thematic break of a character starts past its
+/// own. Looked for once (the review of 27c7322: at each bullet of a line of
+/// many, `- - … x`, the rest of the line was read to its end).
+fn blockers(line: &[u8]) -> Blockers {
+    b"*-_".map(|c| {
+        let last = line
+            .iter()
+            .rposition(|&b| !matches!(b, b' ' | b'\t') && b != c);
+        (c, last)
+    })
 }
 
 /// Where a line of markdown is read ([`Blocks::line`]): the byte, and the
@@ -399,6 +416,11 @@ impl<'a> Cursor<'a> {
         (at, col - self.col)
     }
 
+    /// Whether only spaces and tabs are left of the line.
+    fn blank(&mut self) -> bool {
+        self.nonspace().0 == self.line.len()
+    }
+
     /// Moves on `n` columns, over spaces, tabs and the ASCII of a marker:
     /// a tab wider than what is left of them is taken in part.
     fn advance(&mut self, mut n: usize) {
@@ -422,6 +444,27 @@ impl<'a> Cursor<'a> {
         self.advance(indent + 1);
         if matches!(self.line.get(self.off), Some(b' ' | b'\t')) {
             self.advance(1);
+        }
+    }
+
+    /// Past the marker of a list item, which ends `marker` columns from here,
+    /// to its text, if the line has any (`text`): how many columns that takes.
+    /// The text starts past one to four spaces after the marker; more, or none
+    /// before the end of the line, and it starts one past the marker.
+    fn item(&mut self, marker: usize, text: bool) -> usize {
+        self.advance(marker);
+        let mut past = *self;
+        let mut spaces = 0;
+        while spaces <= 5 && matches!(past.line.get(past.off), Some(b' ' | b'\t')) {
+            past.advance(1);
+            spaces += 1;
+        }
+        if (1..5).contains(&spaces) && text {
+            *self = past;
+            marker + spaces
+        } else {
+            self.advance(1);
+            marker + 1
         }
     }
 }
