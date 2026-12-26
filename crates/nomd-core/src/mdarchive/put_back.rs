@@ -55,8 +55,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::params;
 
-use super::archiving::hand_over;
 use super::origin::{Root, home};
+use super::rows::{hand_over, md_lock};
 use super::{MdStatus, meanwhile};
 use crate::folder::{self, Folder, Id, Kind, Meta, Removed, Sub};
 use crate::text::sha256_hex;
@@ -590,10 +590,7 @@ impl Store {
         meanwhile("home");
         // Immediate: a busy database fails here, before the file is back,
         // and two put backs take turns from here on.
-        let tx = rusqlite::Transaction::new_unchecked(
-            self.connection(),
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = md_lock(self.connection())?;
         // What it is under the lock: it may have been converted since.
         let was: MdStatus =
             tx.query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {

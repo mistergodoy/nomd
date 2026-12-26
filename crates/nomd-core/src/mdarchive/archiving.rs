@@ -46,11 +46,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
-use super::inventory::{Action, Found, is_symlink, put_back_row};
+use super::inventory::{Action, Found, is_symlink};
 use super::origin::canonical;
-use super::{MdFile, MdStatus, md_row, meanwhile};
+use super::rows::{duplicate_note, first_copy, md_lock, md_row, put_back_row};
+use super::{MdFile, MdStatus, meanwhile};
 use crate::folder::{self, Folder, Removed, Sub};
 use crate::text::sha256_hex;
 use crate::{Error, Result, Store};
@@ -209,89 +210,19 @@ impl Copied {
     }
 }
 
-/// The row a new copy of the content `sha256` is a duplicate of: the first
-/// still archived on its own, pending or converted, whose conversion stands
-/// for the copy's. That may be a duplicate its first copy, put back unread,
-/// handed the conversion to (`hand_over`, #474). Never a row put back, nor
-/// a duplicate: whether a row put back was converted before it went back
-/// is not recorded, and a duplicate is converted only as a copy of another
-/// (#639). With none, the copy is archived to convert: a content read
-/// before and put back is read again, which costs a reading and duplicates
-/// nothing, as the agent searches before it records.
-pub(super) fn first_copy(conn: &rusqlite::Connection, sha256: &str) -> Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT id FROM md_files
-              WHERE sha256 = ?1
-                AND (status = 'pending' OR status = 'converted' AND duplicate_of IS NULL)
-              ORDER BY id LIMIT 1",
-            [sha256],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
-/// The note of a duplicate of row `of`, archived as converted.
-fn duplicate_note(of: i64) -> String {
-    format!("same content as md #{of}")
-}
-
-/// Hands the conversion of row `first`, a first copy put back before it
-/// was converted, to its duplicates (#474). A duplicate is archived as
-/// converted only because its first copy is read: with that one put back
-/// unread, the content would never reach the database, and the duplicate,
-/// out of the worktree, would no longer be loaded either. The first of them
-/// still archived (the lowest id) becomes pending, the first copy of the
-/// content, with the classification of the one put back when it has none
-/// (it is the same text); the others still archived point at it. One put
-/// back before stays as it is. Run in the transaction of the put back, so
-/// the rows change together. Returns the new first copy, id and path.
-pub(super) fn hand_over(conn: &rusqlite::Connection, first: i64) -> Result<Option<(i64, String)>> {
-    let heir: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT id, path FROM md_files
-              WHERE duplicate_of = ?1 AND status = 'converted'
-              ORDER BY id LIMIT 1",
-            [first],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((id, _)) = &heir else {
-        return Ok(None);
-    };
-    conn.execute(
-        "UPDATE md_files
-            SET status = 'pending', duplicate_of = NULL, note = NULL, done_at = NULL,
-                category = COALESCE(category, (SELECT category FROM md_files WHERE id = ?2)),
-                summary = COALESCE(summary, (SELECT summary FROM md_files WHERE id = ?2))
-          WHERE id = ?1",
-        params![id, first],
-    )?;
-    conn.execute(
-        "UPDATE md_files
-            SET duplicate_of = ?1, note = CASE WHEN note = ?3 THEN ?4 ELSE note END
-          WHERE duplicate_of = ?2 AND status = 'converted'",
-        params![id, first, duplicate_note(first), duplicate_note(*id)],
-    )?;
-    Ok(heir)
-}
-
 /// The row of `f`, archived at `rel` from the worktree at `root`. Returns
 /// its id.
 ///
-/// Whether it is a duplicate, and of which row ([`first_copy`]), is read
-/// here, in the transaction of the INSERT, which takes the database first,
-/// as a put back does (#474): not what the scan said, which another
-/// process may have changed since. A put back of the row the scan named,
-/// before its conversion, may have handed the conversion to a duplicate,
-/// or left no row still archived; pointing at it, the copy would be
-/// converted only by a row that never will be. And another scan may have
-/// archived the content in between: the copy is its duplicate.
+/// Whether it is a duplicate, and of which row ([`first_copy`]), is read here,
+/// in the transaction of the INSERT, which takes the database first, as a put
+/// back does ([`md_lock`]): not what the scan said, which another process may
+/// have changed since. A put back of the row the scan named, before its
+/// conversion, may have handed the conversion to a duplicate, or left no row
+/// still archived; pointing at it, the copy would be converted only by a row
+/// that never will be. And another scan may have archived the content in
+/// between: the copy is its duplicate.
 fn insert_md(store: &Store, f: &Found, rel: &str, root: &Path) -> Result<i64> {
-    let tx = rusqlite::Transaction::new_unchecked(
-        store.connection(),
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
+    let tx = md_lock(store.connection())?;
     let duplicate_of = match f.action {
         Action::Empty => None,
         _ => first_copy(&tx, &f.sha256)?,
@@ -376,23 +307,22 @@ fn archive_one(
 
 /// Takes `f`, recorded as row `id` with its copy `copied`, out of the worktree
 /// at `root` ([`remove`], #415). In a transaction that takes the database
-/// first, as a put back does ([`Store::md_restore`]), which looks at the
-/// worktree and writes in it with that lock held: the two take turns, and
-/// neither sees the other halfway (#474). The rows are read again under the
-/// lock, and the file stays where it is when the scan, run now, would leave it
-/// there: put back at its path with its content ([`put_back_row`]), by its own
-/// row or by another. A put back meanwhile found the file still there, as
-/// archived, and took it as put back, the user's again; the row put back may
-/// be another than this one, which read alone would still say archived: two
-/// scans of the worktree record the file twice before either takes it out, the
-/// second row a duplicate of the first, and either one is put back. The row
-/// put back comes back `restored`; another stays archived with its copy, to
-/// convert as it says (the first copy put back unread has handed it the
-/// conversion, `hand_over`), its file the one put back. Otherwise it leaves,
-/// if it is still what was archived (a link is only a name: what it points to
-/// stays), and a put back after that writes it again. Either way, what is
-/// returned is the row as it stood under the lock, and which row put the file
-/// back.
+/// first ([`md_lock`]), as a put back does ([`Store::md_restore`]), which
+/// looks at the worktree and writes in it with that lock held. The rows are
+/// read again under the lock, and the file stays where it is when the scan,
+/// run now, would leave it there: put back at its path with its content
+/// ([`put_back_row`]), by its own row or by another. A put back meanwhile
+/// found the file still there, as archived, and took it as put back, the
+/// user's again; the row put back may be another than this one, which read
+/// alone would still say archived: two scans of the worktree record the file
+/// twice before either takes it out, the second row a duplicate of the first,
+/// and either one is put back. The row put back comes back `restored`; another
+/// stays archived with its copy, to convert as it says (the first copy put
+/// back unread has handed it the conversion, `hand_over`), its file the one
+/// put back. Otherwise it leaves, if it is still what was archived (a link is
+/// only a name: what it points to stays), and a put back after that writes it
+/// again. Either way, what is returned is the row as it stood under the lock,
+/// and which row put the file back.
 ///
 /// When it cannot leave (it changed, or cannot be removed), the row is
 /// deleted in the same transaction and the copy taken back, and `Err` says
@@ -409,11 +339,8 @@ fn take_out(
     copied: &Copied,
 ) -> std::result::Result<Archived, String> {
     let kept = |why: String| format!("{why}; md #{id} stays recorded with its copy");
-    let tx = rusqlite::Transaction::new_unchecked(
-        store.connection(),
-        rusqlite::TransactionBehavior::Immediate,
-    )
-    .map_err(|e| kept(format!("cannot take the database to remove it ({e})")))?;
+    let tx = md_lock(store.connection())
+        .map_err(|e| kept(format!("cannot take the database to remove it ({e})")))?;
     let again = |e: Error| kept(format!("cannot read its row again ({e})"));
     let Some(row) = md_row(&tx, id).map_err(again)? else {
         copied.undo();

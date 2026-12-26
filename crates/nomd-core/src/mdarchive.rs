@@ -19,11 +19,9 @@
 //!    brief or handoffs, and closed.
 //!
 //! A file goes back only when the user asks (`put_back`), into the worktree
-//! that `origin` finds.
+//! that `origin` finds. The rows that record all this are in `rows`.
 
 use std::path::PathBuf;
-
-use rusqlite::OptionalExtension;
 
 use crate::model::str_enum;
 use crate::{Error, Result, Store, db};
@@ -36,6 +34,7 @@ mod order;
 mod origin;
 mod parts;
 mod put_back;
+mod rows;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +47,7 @@ pub use order::{MdCategory, is_agent_file};
 pub use parts::{PART_CHARS, Part, split_parts};
 
 use memory::MEMORY_ROOT;
+use rows::{MD_COLUMNS, md_from_row, md_row};
 
 str_enum!(
     /// Where an archived file stands.
@@ -121,38 +121,6 @@ fn meanwhile(step: &str) {
 fn meanwhile(_: &str) {}
 
 // ------------------------------------------------------------ the store
-
-const MD_COLUMNS: &str = "id, path, sha256, lines, parts, archive_path, status, \
-    parts_read, duplicate_of, done_at, note, category, summary, worktree, \
-    (SELECT s.id FROM sessions s WHERE s.id = md_files.reader_session AND s.ended_at IS NULL
-        AND md_files.status = 'pending')";
-
-fn md_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MdFile> {
-    let read: String = r.get(7)?;
-    Ok(MdFile {
-        id: r.get(0)?,
-        path: r.get(1)?,
-        sha256: r.get(2)?,
-        lines: r.get(3)?,
-        parts: r.get(4)?,
-        archive_path: r.get(5)?,
-        status: r.get(6)?,
-        parts_read: read.split(',').filter_map(|p| p.parse().ok()).collect(),
-        duplicate_of: r.get(8)?,
-        done_at: r.get(9)?,
-        note: r.get(10)?,
-        category: r.get(11)?,
-        summary: r.get(12)?,
-        worktree: r.get(13)?,
-        held_by: r.get(14)?,
-    })
-}
-
-/// The row of archived file `id`, if there is one.
-fn md_row(conn: &rusqlite::Connection, id: i64) -> Result<Option<MdFile>> {
-    let sql = format!("SELECT {MD_COLUMNS} FROM md_files WHERE id = ?1");
-    Ok(conn.query_row(&sql, [id], md_from_row).optional()?)
-}
 
 impl Store {
     /// Where the archive lives, next to the database file; refused for a

@@ -29,10 +29,8 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, params};
-
-use super::archiving::first_copy;
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
+use super::rows::{first_copy, put_back_row};
 use crate::encoding::{Text, decode};
 use crate::text::sha256_hex;
 use crate::{Error, Result, Store, git};
@@ -294,29 +292,6 @@ pub(super) fn exclusions(exclude: &[String]) -> Result<globset::GlobSet> {
     builder
         .build()
         .map_err(|err| Error::invalid(format!("--exclude: {err}")))
-}
-
-/// The row that put a file of the content `sha256` back at `path`, if any:
-/// a file there with that content is the user's again, and the scan leaves
-/// it where it is. Decided by the rows of that path, not by the first row
-/// with the content, which may be another copy's, the one it was a
-/// duplicate of (#274). Whichever worktree the row was archived from: one
-/// gone went back into the one asking (#421), and the row does not say
-/// which that was.
-pub(super) fn put_back_row(
-    conn: &rusqlite::Connection,
-    sha256: &str,
-    path: &str,
-) -> Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT id FROM md_files
-              WHERE sha256 = ?1 AND path = ?2 AND status = 'restored'
-              ORDER BY id LIMIT 1",
-            params![sha256, path],
-            |r| r.get(0),
-        )
-        .optional()?)
 }
 
 /// Whether `path` is a symbolic link itself (not followed).

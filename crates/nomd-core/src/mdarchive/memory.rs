@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::archiving::first_copy;
 use super::inventory::{Action, Found, exclusions, is_markdown};
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
+use super::rows::first_copy;
 use crate::encoding::{Text, decode};
 use crate::text::sha256_hex;
 use crate::{Result, Store, git};
