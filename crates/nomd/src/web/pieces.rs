@@ -1,8 +1,8 @@
 //! The small pieces the pages are made of: links to items, sessions and
-//! topics, how a link and a reference of an item read, badges, selects,
-//! boxes and notes. Each escapes the text it takes ([`esc`]), but where its
-//! doc says it takes HTML; a number, and a name of the page's own (of a class
-//! or a field), it takes as it is.
+//! topics, how a link and a reference of an item read, badges, selects, boxes
+//! and notes. Each escapes the text it takes ([`esc`]), but where its doc says
+//! it takes HTML; a number, and a name nomd gives (of a class, a field, a
+//! kind, a status), it takes as it is.
 
 use std::borrow::Cow;
 use std::fmt::{Display, Write as _};

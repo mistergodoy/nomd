@@ -13,7 +13,9 @@
 //! model, through the Claude Code CLI ([`claude_cli`]). Three switches pick
 //! it, each with a model and an endpoint of its own: `NOMD_JUDGE` for the
 //! topics, `NOMD_RELEVANCE` for the entries of a message, and
-//! `NOMD_KIND_JUDGE` for the other three questions.
+//! `NOMD_KIND_JUDGE` for the other three questions, of which a Claude model
+//! answers only the kind: what is already recorded and the priority are asked
+//! of Jev alone.
 
 pub(crate) mod claude_cli;
 pub(crate) mod jev;

@@ -10,9 +10,9 @@
 //! session that left it. What only an agent does (start, submit for review,
 //! ask the owner, create with the judge) stays out.
 //!
-//! A form carries what it was made from: the status it saw, the holder of
-//! the claim, a fingerprint of each field (of what it shows, and of what it
-//! holds: a file with a secret is shown masked, #498, and a form refused
+//! A form carries what it was made from: the status it saw, the holder of the
+//! claim, a fingerprint of each field (of what it shows, and of what it holds:
+//! a file with a secret is shown masked, #498, and the edit form, refused,
 //! shows what was typed masked too). A change to what someone else changed
 //! since the page was loaded is refused and says what; the fields the owner
 //! did not touch are not written, so an agent's change to them stays.

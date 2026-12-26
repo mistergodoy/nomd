@@ -48,9 +48,10 @@ fn last_claim_event(s: &Store, id: i64) -> (Option<String>, Option<i64>) {
     (e.new_value, e.session_id)
 }
 
-/// What one hook sees, recorded as hook.rs does: a hook that can run
-/// between turns (`between`: the message, the start, the end) first leaves
-/// out what moved while the session was idle.
+/// What one hook sees, recorded as `Run::note` of the program does
+/// (`hook/events.rs`): a hook that can run between turns (`between`: the
+/// message, the start, the end) first leaves out what moved while the session
+/// was idle.
 fn hook(s: &mut Store, between: bool, prompt: Option<&str>, files: &[String], head: &str) {
     let seen = Activity {
         prompt,
