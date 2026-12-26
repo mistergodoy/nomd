@@ -163,8 +163,7 @@ fn name(source: &str) -> &str {
     path.file_name().and_then(|n| n.to_str()).unwrap_or(source)
 }
 
-/// The file name of `source` without its extension, as the stem [`parse`]
-/// is given.
+/// The file name of `source` without its extension.
 fn stem(source: &str) -> &str {
     let path = Path::new(source);
     path.file_stem()

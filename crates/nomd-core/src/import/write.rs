@@ -271,15 +271,7 @@ impl Import<'_, '_> {
     /// or a brief kept as one, which importing the file again does not write
     /// twice in any form.
     fn is_kept(&self, title: &str) -> Result<bool> {
-        Ok(self.store.connection().query_row(
-            "SELECT EXISTS (
-               SELECT 1 FROM items i
-                WHERE i.kind = 'note' AND lower(i.title) = lower(?1)
-                  AND EXISTS (SELECT 1 FROM refs r
-                               WHERE r.item_id = i.id AND r.kind = 'file' AND r.value = ?2))",
-            rusqlite::params![title, self.source.trim()],
-            |r| r.get(0),
-        )?)
+        Ok(!self.of_file(Kind::Note, title)?.is_empty())
     }
 
     /// Writes `body`, a `handoff` or a `brief` that the start of a session
@@ -301,25 +293,31 @@ impl Import<'_, '_> {
         new.tags = vec![IMPORTED.to_owned()];
     }
 
-    /// The item the entry `new` already is: one of its kind and title (case
-    /// aside) that an import of the file wrote, with it as a file
-    /// reference, and that no other entry of this import stands for, the
-    /// one under the same parent first. One made by hand, or from another
-    /// file, with the title is another item (#478): the `## Context` of the
-    /// second ADR is not that of the first. What this import created is in
-    /// `taken`, so a title the file repeats (a `Testes` subtask under two
-    /// tasks) is not "already there" because of the first one (#276).
-    fn imported_before(&self, new: &NewItem) -> Result<Option<i64>> {
-        let found: Vec<(i64, Option<i64>)> = db::rows(
+    /// The items of `kind` titled `title` (case aside) that an import of the
+    /// file wrote, with it as a file reference: each with its parent, by id.
+    /// One made by hand, or from another file, with the title is another item
+    /// (#478): the `## Context` of the second ADR is not that of the first.
+    fn of_file(&self, kind: Kind, title: &str) -> Result<Vec<(i64, Option<i64>)>> {
+        db::rows(
             self.store.connection(),
             "SELECT i.id, i.parent_id FROM items i
               WHERE i.kind = ?1 AND lower(i.title) = lower(?2)
                 AND EXISTS (SELECT 1 FROM refs r
                              WHERE r.item_id = i.id AND r.kind = 'file' AND r.value = ?3)
               ORDER BY i.id",
-            rusqlite::params![new.kind, new.title, self.source.trim()],
+            rusqlite::params![kind, title, self.source.trim()],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        )
+    }
+
+    /// The item the entry `new` already is: one of its kind and title that an
+    /// import of the file wrote ([`Self::of_file`]), and that no other entry
+    /// of this import stands for, the one under the same parent first. What
+    /// this import created is in `taken`, so a title the file repeats (a
+    /// `Testes` subtask under two tasks) is not "already there" because of the
+    /// first one (#276).
+    fn imported_before(&self, new: &NewItem) -> Result<Option<i64>> {
+        let found = self.of_file(new.kind, &new.title)?;
         let free: Vec<&(i64, Option<i64>)> = found
             .iter()
             .filter(|(id, _)| !self.taken.contains(id))

@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 
-use super::{Entry, FileClass};
+use super::{Entry, FileClass, stem};
 use crate::markdown::{Fenced, Fences, Line};
 use crate::model::Kind;
 use crate::render::one_line;
@@ -36,10 +36,12 @@ pub(super) const TITLE_MAX: usize = 120;
 /// What a long section name leaves, in a title, to the heading above it.
 const UNDER_MIN: usize = 40;
 
-/// Entries of one file. `stem` is the file name without extension, used as
-/// the title of text before the first heading. A byte order mark at the
-/// start of `text` is not part of it.
-pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
+/// The entries of the file `source`, of content `text`, read as `class`. Its
+/// name without the extension is the title of what comes before the first
+/// heading, of a brief too long to be one, and what a handoff that says only
+/// what is next is told to come from. A byte order mark at the start of `text`
+/// is not part of it.
+pub fn parse(class: FileClass, source: &str, text: &str) -> Vec<Entry> {
     let mut read = Items {
         list: match class {
             FileClass::List(kind) => Some(kind),
@@ -51,6 +53,7 @@ pub fn parse(class: FileClass, stem: &str, text: &str) -> Vec<Entry> {
         read.line(line);
     }
     let mut out: Vec<Entry> = read.items.into_iter().map(Draft::entry).collect();
+    let stem = stem(source);
     match class {
         FileClass::List(_) => {}
         FileClass::Brief => out.extend(brief(stem, &read.rest)),

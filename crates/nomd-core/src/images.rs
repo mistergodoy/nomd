@@ -43,7 +43,7 @@ fn kind_of(bytes: &[u8]) -> Option<&'static str> {
         Some("jpg")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         Some("gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    } else if bytes.len() >= HEAD_BYTES && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some("webp")
     } else {
         None
@@ -103,12 +103,16 @@ fn slug(name: &str) -> String {
     }
 }
 
+/// The file `src` cannot be read.
+fn unread(src: &Path, e: std::io::Error) -> Error {
+    Error::invalid(format!("reading {}: {e}", src.display()))
+}
+
 /// The image in `from` (the file `src`, of `len` bytes) and its extension.
 /// A file that is not an image is refused from its first bytes, and one
 /// over [`MAX_BYTES`] before the rest is read (#355). `len` may be wrong (a
 /// pipe, a file still growing), so the reading itself stops at the limit.
 fn read_image(mut from: impl Read, len: u64, src: &Path) -> Result<(Vec<u8>, &'static str)> {
-    let unread = |e| Error::invalid(format!("reading {}: {e}", src.display()));
     let too_large = |size: String| {
         Error::invalid(format!(
             "{} is {size} bytes; images up to {MAX_BYTES} bytes",
@@ -119,7 +123,7 @@ fn read_image(mut from: impl Read, len: u64, src: &Path) -> Result<(Vec<u8>, &'s
     from.by_ref()
         .take(HEAD_BYTES as u64)
         .read_to_end(&mut bytes)
-        .map_err(unread)?;
+        .map_err(|e| unread(src, e))?;
     let ext = kind_of(&bytes).ok_or_else(|| {
         Error::invalid(format!(
             "{} is not a PNG, JPEG, GIF or WebP image",
@@ -132,7 +136,7 @@ fn read_image(mut from: impl Read, len: u64, src: &Path) -> Result<(Vec<u8>, &'s
     // One byte past the limit tells a file over it.
     from.take((MAX_BYTES + 1 - bytes.len()) as u64)
         .read_to_end(&mut bytes)
-        .map_err(unread)?;
+        .map_err(|e| unread(src, e))?;
     if bytes.len() > MAX_BYTES {
         return Err(too_large(format!("over {MAX_BYTES}")));
     }
@@ -147,9 +151,8 @@ impl Store {
         get_item(self.connection(), id)?;
         let dir = db::files_dir(self.connection())
             .ok_or_else(|| Error::invalid("an in-memory database has no files"))?;
-        let unread = |e| Error::invalid(format!("reading {}: {e}", src.display()));
-        let file = File::open(src).map_err(unread)?;
-        let len = file.metadata().map_err(unread)?.len();
+        let file = File::open(src).map_err(|e| unread(src, e))?;
+        let len = file.metadata().map_err(|e| unread(src, e))?.len();
         let (bytes, ext) = read_image(file, len, src)?;
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let name = format!("{:016x}-{}.{ext}", fnv1a(&bytes), slug(stem));

@@ -32,11 +32,8 @@ pub(super) fn run(
     for file in files {
         let text = read_whole(&file)?;
         let source = source_path(root, cwd, &file);
-        let path = Path::new(&source);
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
         let class = classify(&source);
-        let entries = parse(class, stem, &text);
+        let entries = parse(class, &source, &text);
         outln!("{source} ({class:?}): {} entr(ies)", entries.len());
         out!("{}", describe(&entries));
         if apply {
