@@ -4,28 +4,28 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use super::branches::reflog;
+use super::branches::{reflog, remotes_of};
 use super::{END_BY, collect, commit_of, git, is_ancestor, merge_base, run, run_raw};
 
-/// Whether local branch `branch`, between `start` and `tip`, holds a
-/// commit made on it, by its reflog (#185, #187): a commit (amended or
-/// not), a merge commit, a cherry-pick, a revert, an applied patch, or
-/// one a rebase of it rewrote (the reflog's
-/// `rebase (finish): refs/heads/<branch> onto <base>`: the commits from
-/// that base to the new tip). Also one made on it in another clone (#346):
-/// a commit it moved to without making one (a `git pull`, a fast-forward
-/// merge of, a rebase on or a reset to its branch on a remote) that came
-/// from its own branch on a remote, and that the base, `base_refs` (full
-/// refs of the base, `base` its name), did not hold when it moved, by
-/// their reflogs. Came from it: a fetch, not a push from here, had brought
-/// it to `refs/remotes/*/<branch>` or to its upstream, by their reflogs;
-/// or a `git pull` with no repository named (only options) moved it, and
-/// its upstream is not the base: a `fetch --prune` takes the reflog of a
-/// remote branch deleted after the merge. `Some(false)` when it only moved
-/// to commits made elsewhere (the base merged into it as a fast-forward,
-/// here or in the remote branch it pulled) or its own were all dropped (a
-/// rebase that drops them, a reset): it is then inside the base without
-/// anything of it having been merged. `None` without a reflog.
+/// Whether local branch `branch`, between `start` and `tip`, holds a commit
+/// made on it, by its reflog (#185, #187): a commit (amended or not), a merge
+/// commit, a cherry-pick, a revert, an applied patch, or one a rebase of it
+/// rewrote (the reflog's `rebase (finish): refs/heads/<branch> onto <base>`:
+/// the commits from that base to the new tip). Also one made on it in another
+/// clone (#346): a commit it moved to without making one (a `git pull`, a
+/// fast-forward merge of, a rebase on or a reset to its branch on a remote)
+/// that came from its own branch on a remote, and that the base, `base_refs`
+/// (full refs of the base, `base` its name), did not hold when it moved, by
+/// their reflogs. Came from it: a fetch, not a push from here, had brought it
+/// to `refs/remotes/*/<branch>` or to its upstream, by their reflogs; or a
+/// `git pull` with no repository named (only options) moved it, and its
+/// upstream is not the base: a `fetch --prune` takes the reflog of a remote
+/// branch deleted after the merge. `Some(false)` when it only moved to commits
+/// made elsewhere (the base merged into it as a fast-forward, here or in the
+/// remote branch it pulled) or its own were all dropped (a rebase that drops
+/// them, a reset): it is then inside the base without anything of it having
+/// been merged. `None` without a reflog, or when git cannot list what is
+/// between `start` and `tip` and the branch has commits of its own.
 pub(crate) fn has_own_commits(
     dir: &Path,
     branch: &str,
@@ -115,20 +115,7 @@ fn pulled_from_upstream(subject: &str) -> bool {
 /// (`update by push`): that went from the branch to the remote, not the
 /// other way.
 fn fetched_into(dir: &Path, branch: &str, upstream: Option<&str>) -> Vec<(String, i64)> {
-    let mut refs: Vec<String> = run(
-        dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%09%(refname:lstrip=3)",
-            "refs/remotes",
-        ],
-    )
-    .unwrap_or_default()
-    .lines()
-    .filter_map(|l| l.split_once('\t'))
-    .filter(|(_, name)| *name == branch)
-    .map(|(r, _)| r.to_owned())
-    .collect();
+    let mut refs = remotes_of(dir, branch);
     if let Some(up) = upstream
         && !refs.iter().any(|r| r == up)
     {
@@ -233,23 +220,12 @@ pub fn landed_in(
 /// The commits a cherry-pick made on local branch `branch`, by its reflog
 /// (`cherry-pick: …`); empty without one.
 fn picked_into(dir: &Path, branch: &str) -> Vec<String> {
-    run(
-        dir,
-        &[
-            "reflog",
-            "show",
-            "--no-show-signature",
-            "--format=%H%x09%gs",
-            &format!("refs/heads/{branch}"),
-            "--",
-        ],
-    )
-    .unwrap_or_default()
-    .lines()
-    .filter_map(|l| l.split_once('\t'))
-    .filter(|(_, subject)| subject.starts_with("cherry-pick"))
-    .map(|(commit, _)| commit.to_owned())
-    .collect()
+    reflog(dir, &format!("refs/heads/{branch}"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, _, subject)| subject.starts_with("cherry-pick"))
+        .map(|(commit, ..)| commit)
+        .collect()
 }
 
 /// `git patch-id --stable` of `patches`: (patch id, commit) pairs, the

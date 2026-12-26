@@ -165,7 +165,7 @@ fn card_head(s: &Session, no_room: bool) -> String {
         let _ = write!(c, " <span class=\"badge\">{}</span>", esc(b));
     }
     if let Some(hash) = &s.commit_hash {
-        let _ = write!(c, " {}", code(&hash[..hash.len().min(10)]));
+        let _ = write!(c, " {}", code(render::commit(hash)));
     }
     c
 }

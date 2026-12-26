@@ -32,7 +32,8 @@ pub(crate) fn say_excluded(root: &Path, entry: &str) -> Result<()> {
         Excluded::Present | Excluded::NoGit => {}
     }
     if !matches!(excluded, Excluded::Overridden { .. })
-        && git::ls_files(root).is_some_and(|files| files.iter().any(|f| f.starts_with(entry)))
+        && let Ok(Some(files)) = git::list_files(root)
+        && files.iter().any(|f| f.starts_with(entry))
     {
         let (files, them) = if entry.ends_with('/') {
             ("files of ", "them")

@@ -2363,13 +2363,22 @@ fn a_restore_is_refused_where_a_symbolic_link_is_even_one_pointing_nowhere() {
     );
 }
 
+/// Whether the temporary folder `dir` is in a git worktree, where what a
+/// test asks of a folder outside git cannot be seen: said, and skipped.
+fn skipped_in_git(dir: &Path) -> bool {
+    let inside = nomd_core::git::info(dir).is_some();
+    if inside {
+        eprintln!("skipped: the temporary folder is inside a git worktree");
+    }
+    inside
+}
+
 #[test]
 fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
     common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    if nomd_core::git::ls_files(root).is_some() {
-        eprintln!("skipped: the temporary folder is inside a git worktree");
+    if skipped_in_git(root) {
         return;
     }
     write(root, "notes.md", "# Notes\n");
@@ -2400,8 +2409,7 @@ fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
     common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    if nomd_core::git::ls_files(root).is_some() {
-        eprintln!("skipped: the temporary folder is inside a git worktree");
+    if skipped_in_git(root) {
         return;
     }
     for path in [
@@ -3096,8 +3104,7 @@ fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
 fn outside_git_a_file_goes_back_into_the_folder_it_was_archived_from() {
     common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
-    if nomd_core::git::ls_files(dir.path()).is_some() {
-        eprintln!("skipped: the temporary folder is inside a git worktree");
+    if skipped_in_git(dir.path()) {
         return;
     }
     let sub = dir.path().join("sub");

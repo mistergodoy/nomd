@@ -61,7 +61,7 @@
 //!   What was seen under the name counts only from when this branch began
 //!   (its first write, or the one that made it active again, #219):
 //!   sessions whose last hook came before, departures and renames
-//!   (`git::renames`) the reflog dates before. Older ones are another
+//!   (`git::branch_renames`) the reflog dates before. Older ones are another
 //!   branch's: inside the base, and maybe past where this one started
 //!   (one created from an older commit), they would make it merged.
 //! - A session's HEAD counts for its branch only while the worktree is on
@@ -97,7 +97,7 @@
 //!   `.git/nomd`.
 //! - A rename (#182) is read from the new branch's reflog, where `git
 //!   branch -m old new` writes "Branch: renamed refs/heads/old to
-//!   refs/heads/new" (`git::renames`): the old name's record follows the
+//!   refs/heads/new" (`git::branch_renames`): the old name's record follows the
 //!   new branch's tip, and the new name, at its first write, starts
 //!   tracking where the old one started (`branches.start_commit`), not at
 //!   its HEAD then. The two records stay apart (events keep the branch
@@ -224,9 +224,9 @@ impl Store {
         dir: &Path,
         b: &BranchInfo,
         base: &Base<'_>,
-        renames: &OnceCell<Vec<git::Rename>>,
+        renames: &OnceCell<Vec<git::BranchRename>>,
     ) -> Result<Verdict> {
-        let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
+        let mut tip = git::branch_tip(dir, &b.name);
         // Gone: what was seen under its name counts only from when
         // this branch began (#413); before, the name may have been
         // another branch's.
@@ -241,11 +241,11 @@ impl Store {
         if tip.is_none() {
             let since_at = since.as_ref().and_then(|(_, at)| *at);
             if let Some(r) = renames
-                .get_or_init(|| git::renames(dir))
+                .get_or_init(|| git::branch_renames(dir))
                 .iter()
                 .find(|r| r.from == b.name && since_at.is_none_or(|s| r.at >= s))
             {
-                tip = git::commit_of(dir, &format!("refs/heads/{}", r.to));
+                tip = git::branch_tip(dir, &r.to);
                 renamed = Some(r.to.clone());
             }
         }

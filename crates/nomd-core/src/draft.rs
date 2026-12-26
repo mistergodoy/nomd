@@ -84,7 +84,7 @@ use crate::model::Session;
 use crate::store::{NOW, SESSION_COLUMNS, Writer, session_from_row, start_budget_used};
 use crate::text::{cut, cut_chars, ids};
 use crate::verify::SEEN;
-use crate::{Result, Store, db, session_holder};
+use crate::{Result, Store, db, git, session_holder};
 
 /// How much of the user's last message is kept.
 const PROMPT_CHARS: usize = 300;
@@ -132,10 +132,6 @@ pub struct Draft {
     pub files: Vec<String>,
     pub start_commit: Option<String>,
     pub commit: Option<String>,
-}
-
-fn short(commit: &str) -> &str {
-    commit.get(..7).unwrap_or(commit)
 }
 
 impl Draft {
@@ -216,7 +212,7 @@ impl Draft {
         if self.moved()
             && let (Some(a), Some(b)) = (&self.start_commit, &self.commit)
         {
-            parts.push(format!("commits: {}..{}", short(a), short(b)));
+            parts.push(format!("commits: {}..{}", git::short(a), git::short(b)));
         }
         if parts.is_empty() {
             "nothing recorded".to_owned()

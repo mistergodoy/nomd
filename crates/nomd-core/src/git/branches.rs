@@ -58,9 +58,9 @@ pub(super) fn reflog(dir: &Path, reference: &str) -> Option<Vec<(String, i64, St
     )
 }
 
-/// [`renamed_from`], with when the branch lost each name (seconds since
+/// [`former_names`], with when the branch lost each name (seconds since
 /// the epoch).
-fn renamed_from_at(dir: &Path, branch: &str) -> Vec<(String, i64)> {
+fn former_names_at(dir: &Path, branch: &str) -> Vec<(String, i64)> {
     let mut names: Vec<(String, i64)> = reflog(dir, &format!("refs/heads/{branch}"))
         .unwrap_or_default()
         .into_iter()
@@ -79,8 +79,8 @@ fn renamed_from_at(dir: &Path, branch: &str) -> Vec<(String, i64)> {
 /// reflog (#182): `git branch -m old new` moves the reflog to the new
 /// name and writes "Branch: renamed refs/heads/old to refs/heads/new" in
 /// it. Empty without a reflog (expired, or `core.logAllRefUpdates` off).
-pub(crate) fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
-    let mut names: Vec<String> = renamed_from_at(dir, branch)
+pub(crate) fn former_names(dir: &Path, branch: &str) -> Vec<String> {
+    let mut names: Vec<String> = former_names_at(dir, branch)
         .into_iter()
         .map(|(old, _)| old)
         .collect();
@@ -90,7 +90,7 @@ pub(crate) fn renamed_from(dir: &Path, branch: &str) -> Vec<String> {
 
 /// A local branch that had another name before (#182).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rename {
+pub struct BranchRename {
     pub from: String,
     pub to: String,
     /// When, in seconds since the epoch: a branch with the old name
@@ -100,13 +100,13 @@ pub struct Rename {
 
 /// Local branches by the names they had before (#182), from each
 /// branch's reflog.
-pub fn renames(dir: &Path) -> Vec<Rename> {
+pub fn branch_renames(dir: &Path) -> Vec<BranchRename> {
     local_branches(dir)
         .into_iter()
         .flat_map(|b| {
-            renamed_from_at(dir, &b)
+            former_names_at(dir, &b)
                 .into_iter()
-                .map(move |(from, at)| Rename {
+                .map(move |(from, at)| BranchRename {
                     from,
                     to: b.clone(),
                     at,
@@ -129,19 +129,35 @@ pub fn local_branches(dir: &Path) -> Vec<String> {
     .collect()
 }
 
+/// The commit local branch `branch` is at, if there is one: by its full name,
+/// since a tag of the same name would win over it (#198).
+pub(crate) fn branch_tip(dir: &Path, branch: &str) -> Option<String> {
+    commit_of(dir, &format!("refs/heads/{branch}"))
+}
+
+/// The remote-tracking branches named `branch`, of any remote
+/// (`refs/remotes/<remote>/<branch>`).
+pub(super) fn remotes_of(dir: &Path, branch: &str) -> Vec<String> {
+    run(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(refname:lstrip=3)",
+            "refs/remotes",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| l.split_once('\t'))
+    .filter(|(_, name)| *name == branch)
+    .map(|(r, _)| r.to_owned())
+    .collect()
+}
+
 /// Whether `branch` is a local branch or a remote-tracking one of any
-/// remote (`refs/remotes/<remote>/<branch>`).
+/// remote.
 pub fn branch_exists(dir: &Path, branch: &str) -> bool {
-    commit_of(dir, &format!("refs/heads/{branch}")).is_some()
-        || run(
-            dir,
-            &[
-                "for-each-ref",
-                "--format=%(refname:lstrip=3)",
-                "refs/remotes",
-            ],
-        )
-        .is_some_and(|list| list.lines().any(|b| b == branch))
+    branch_tip(dir, branch).is_some() || !remotes_of(dir, branch).is_empty()
 }
 
 /// The repository's worktrees that exist (`git worktree list`): each one's

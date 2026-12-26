@@ -23,6 +23,11 @@ pub fn time(t: &str) -> String {
     TIME_FORMAT.get().map_or_else(|| t.to_owned(), |f| f(t))
 }
 
+/// A commit as it is shown: its first ten digits.
+pub fn commit(hash: &str) -> &str {
+    hash.get(..10).unwrap_or(hash)
+}
+
 /// A character that ends a line: the `\n` and `\r` of `\r\n`, a `\r` alone,
 /// and the other line terminators of Unicode (vertical tab, form feed,
 /// NEL, the line and paragraph separators), which a terminal or a reader

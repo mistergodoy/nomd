@@ -10,7 +10,7 @@ use super::finding::{Finding, Repair, Severity};
 use super::open_sessions::{GONE_MINUTES, SEEN};
 use crate::branch::Verdict;
 use crate::store::ago;
-use crate::{Result, Store, db, git};
+use crate::{Result, Store, db, git, render};
 
 /// Two worktree roots are the same folder: git writes them with forward
 /// slashes; Windows paths ignore case.
@@ -57,7 +57,7 @@ impl Store {
             }
             // A new path that reads as a secret would be refused (#325): the
             // reference is reported, not moved.
-            let new = git::renamed_to(&root, &path)
+            let new = git::file_moved_to(&root, &path)
                 .filter(|n| root.join(n).exists() && crate::secrets::scan(n).is_empty());
             let shown = crate::secrets::mask(&path);
             match new {
@@ -141,12 +141,10 @@ impl Store {
         let Some(base) = self.base_branch().map(str::to_owned) else {
             return Ok(());
         };
-        if git::commit_of(repo, &format!("refs/heads/{base}")).is_some()
-            || git::head_commit(repo).is_none()
-        {
+        if git::branch_tip(repo, &base).is_some() || git::head_commit(repo).is_none() {
             return Ok(());
         }
-        let mut to: Vec<String> = git::renames(repo)
+        let mut to: Vec<String> = git::branch_renames(repo)
             .into_iter()
             .filter(|r| r.from == base)
             .map(|r| r.to)
@@ -199,15 +197,18 @@ impl Store {
     /// ([`Store::review_branches`]).
     pub(super) fn check_branches(&mut self, repo: &Path, run: &mut Run) -> Result<()> {
         for (b, verdict) in self.review_branches(repo)? {
-            let short = |commit: &str| commit[..commit.len().min(10)].to_owned();
             let merged = match verdict {
                 Verdict::Merged { commit } => {
-                    format!("{} is merged into the base (at {})", b.name, short(&commit))
+                    format!(
+                        "{} is merged into the base (at {})",
+                        b.name,
+                        render::commit(&commit)
+                    )
                 }
                 Verdict::Landed { commit } => format!(
                     "{}'s work is in the base by content (squash or rebase merge, at {})",
                     b.name,
-                    short(&commit)
+                    render::commit(&commit)
                 ),
                 Verdict::Pending => continue,
                 Verdict::Renamed { to } => {

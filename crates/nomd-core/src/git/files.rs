@@ -7,17 +7,14 @@ use super::{Failed, answer, git, output, run_raw};
 
 /// Every file of the worktree git knows or would add (tracked, and
 /// untracked but not ignored), relative to its root, with forward slashes.
-/// `None` outside git, or when git did not answer ([`list_files`]).
-pub fn ls_files(dir: &Path) -> Option<Vec<String>> {
-    list_files(dir).ok().flatten()
+/// `None` outside git, and [`Failed`] when git did not answer (#341).
+pub fn list_files(dir: &Path) -> Result<Option<Vec<String>>, Failed> {
+    let out = answer(dir, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    Ok(out.map(|out| paths_of(&out)))
 }
 
-/// [`ls_files`], with `None` only outside git and [`Failed`] when git did
-/// not answer (#341).
-pub fn list_files(dir: &Path) -> Result<Option<Vec<String>>, Failed> {
-    let Some(out) = answer(dir, &["ls-files", "-co", "--exclude-standard", "-z"])? else {
-        return Ok(None);
-    };
+/// The paths in the output of a `-z`, by name, each once.
+fn paths_of(out: &str) -> Vec<String> {
     let mut files: Vec<String> = out
         .split('\0')
         .filter(|f| !f.is_empty())
@@ -25,7 +22,7 @@ pub fn list_files(dir: &Path) -> Result<Option<Vec<String>>, Failed> {
         .collect();
     files.sort();
     files.dedup();
-    Ok(Some(files))
+    files
 }
 
 /// The lines of the files git tracks, as they are in the worktree at `dir`
@@ -90,7 +87,7 @@ pub fn ignored(dir: &Path, path: &str) -> Option<bool> {
 /// a rename against HEAD (staged or not), else the latest committed rename
 /// of it, followed while the new name is gone too. `None` when git knows
 /// no rename of it (deleted, or never there).
-pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
+pub fn file_moved_to(dir: &Path, path: &str) -> Option<String> {
     // diff-index, not diff: `git diff HEAD` writes the index it refreshes
     // even without optional locks (#420). Unrefreshed, a file whose stat
     // changed comes as modified: never a rename.
@@ -118,7 +115,7 @@ pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
             )
         };
         let new_name = |out: &str| {
-            renames_in(out)
+            file_renames_in(out)
                 .find(|(old, _)| *old == path)
                 .map(|(_, new)| new.to_owned())
         };
@@ -140,7 +137,7 @@ pub fn renamed_to(dir: &Path, path: &str) -> Option<String> {
 /// or a copy. With `-z` git gives each path as it is: without it, a path
 /// out of ASCII (`core.quotepath`, on by default), or with a quote, a
 /// backslash or a control character, comes quoted and escaped (#267).
-fn renames_in(out: &str) -> impl Iterator<Item = (&str, &str)> {
+fn file_renames_in(out: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut fields = out.split('\0').filter(|f| !f.is_empty());
     std::iter::from_fn(move || {
         loop {
@@ -189,7 +186,7 @@ pub fn changed_files(dir: &Path) -> Vec<String> {
 /// committed, but not pushed. Empty without an upstream or outside git.
 pub fn unpushed_files(dir: &Path) -> Vec<String> {
     // -z: paths as they are, never quoted nor escaped (#267).
-    let Some(out) = run_raw(
+    run_raw(
         dir,
         &[
             "log",
@@ -199,15 +196,6 @@ pub fn unpushed_files(dir: &Path) -> Vec<String> {
             "-z",
             "@{upstream}..HEAD",
         ],
-    ) else {
-        return Vec::new();
-    };
-    let mut files: Vec<String> = out
-        .split('\0')
-        .filter(|f| !f.is_empty())
-        .map(str::to_owned)
-        .collect();
-    files.sort();
-    files.dedup();
-    files
+    )
+    .map_or_else(Vec::new, |out| paths_of(&out))
 }

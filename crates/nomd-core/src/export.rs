@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::model::{Item, LinkKind, RefKind, Status};
-use crate::render::{every, note_label, resolution_label};
+use crate::render::{commit, every, note_label, resolution_label};
 use crate::store::{ITEM_COLUMNS, SESSION_COLUMNS, choice_line, item_from_row, session_from_row};
 use crate::{Result, Store, db};
 
@@ -230,7 +230,7 @@ fn handoffs(out: &mut String, store: &Store) -> Result<()> {
             let _ = write!(out, " · {b}");
         }
         if let Some(c) = &s.commit_hash {
-            let _ = write!(out, " · {}", &c[..c.len().min(10)]);
+            let _ = write!(out, " · {}", commit(c));
         }
         out.push('\n');
         if let Some(src) = &s.handoff_source {

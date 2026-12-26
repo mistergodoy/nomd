@@ -14,22 +14,23 @@
 //! create '.git/index.lock': File exists" while a reader holds it. Each
 //! one starts from `git()`, which turns those locks off.
 //!
-//! A folder outside git and a git that did not answer are told apart where
-//! it matters (#341): [`read`] and [`list_files`] give [`Failed`] when git
-//! did not run, or refused a repository that is there ("detected dubious
-//! ownership"), with what it said. Taken for "no git", a write would lose
-//! its branch and be definitive in silence, and `nomd init` would make a
-//! second database. The others give `None` either way.
+//! A folder outside git and a git that did not answer are told apart where it
+//! matters (#341): [`read`], [`write_branch`] and [`list_files`] give
+//! [`Failed`] when git did not run, or refused a repository that is there
+//! ("detected dubious ownership"), with what it said. Taken for "no git", a
+//! write would lose its branch and be definitive in silence, and `nomd init`
+//! would make a second database. The others give what they give outside git
+//! (`None`, an empty list, `false`).
 //!
-//! A git that never ends (a stuck `core.fsmonitor` hook, a network drive
-//! gone) would hold a hook to the limit of its harness, which kills it and
-//! takes nothing from it (#629). So a hook sets the moment by which all its
-//! git calls must have ended ([`end_by`]): one that has not by then is
-//! killed, and the others do not start. Such a call failed: [`read`] and
-//! [`list_files`] give [`Failed`], the others what they give outside git,
-//! and [`cut_short`] says that it happened, so that nothing read then is
-//! taken for what the worktree holds. A command and the MCP server set
-//! none: there a large repository may take its time.
+//! A git that never ends (a stuck `core.fsmonitor` hook, a network drive gone)
+//! would hold a hook to the limit of its harness, which kills it and takes
+//! nothing from it (#629). So a hook sets the moment by which all its git
+//! calls must have ended ([`end_by`]): one that has not by then is killed, and
+//! the others do not start. Such a call failed: those three give [`Failed`],
+//! the others what they give outside git, and [`cut_short`] says that it
+//! happened, so that nothing read then is taken for what the worktree holds. A
+//! command and the MCP server set none: there a large repository may take its
+//! time.
 //!
 //! Running git, and what is asked about one folder (its repository, what is
 //! checked out, a commit), is here; the rest is in three parts:
@@ -53,12 +54,12 @@ mod git_env;
 mod landed;
 
 pub use branches::{
-    Rename, Worktree, amended_from, branch_exists, default_branch, left_commits, local_branches,
-    renames, worktree_list, worktrees,
+    BranchRename, Worktree, amended_from, branch_exists, branch_renames, default_branch,
+    left_commits, local_branches, worktree_list, worktrees,
 };
-pub(crate) use branches::{origin_head, renamed_from, upstream_of};
+pub(crate) use branches::{branch_tip, former_names, origin_head, upstream_of};
 pub(crate) use files::grep;
-pub use files::{changed_files, ignored, list_files, ls_files, renamed_to, unpushed_files};
+pub use files::{changed_files, file_moved_to, ignored, list_files, unpushed_files};
 pub(crate) use landed::has_own_commits;
 pub use landed::landed_in;
 
@@ -69,7 +70,7 @@ pub use landed::landed_in;
 /// background, leaves that write out. The variable, not the option: a git
 /// older than 2.15 ignores it instead of refusing the call. `git diff`
 /// against the worktree writes the refreshed index even so (git 2.55), so
-/// none runs here: [`renamed_to`] reads with `git diff-index`, which
+/// none runs here: [`file_moved_to`] reads with `git diff-index`, which
 /// never writes it. In the unit tests, whose fixtures take it too, it is
 /// out of the machine's git configuration and the caller's git
 /// environment (#340).
@@ -399,7 +400,7 @@ pub fn write_branch(dir: &Path, info: &GitInfo) -> Result<String, Failed> {
         }
     }
     if let Some(start) = read(&["BISECT_START"])
-        && commit_of(dir, &format!("refs/heads/{start}")).is_some()
+        && branch_tip(dir, &start).is_some()
     {
         return Ok(start);
     }
@@ -455,13 +456,17 @@ pub fn merge_base(dir: &Path, a: &str, b: &str) -> Option<String> {
     run(dir, &["merge-base", a, b]).filter(|c| !c.is_empty())
 }
 
+/// `commit` as short as git's logs show it.
+pub(crate) fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
 /// How HEAD went from `old` to `new`, for the session's log (#499): the
 /// commits after `old` up to `new`, newest first, as `<short hash>
 /// <subject>`, at most `max` and a last `…` line if there are more; or,
 /// when `new` does not come from `old` (an amend, a reset, another
 /// branch) or git cannot tell, the line `<old>..<new>` in short hashes.
 pub fn head_moves(dir: &Path, old: &str, new: &str, max: usize) -> Vec<String> {
-    let short = |c: &str| c.get(..7).unwrap_or(c).to_owned();
     let range = format!("{old}..{new}");
     let listed = is_ancestor(dir, old, new)
         .then(|| {

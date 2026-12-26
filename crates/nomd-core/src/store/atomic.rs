@@ -497,7 +497,7 @@ fn track_branch(conn: &Connection, actor: &Actor, branch: &str) -> Result<()> {
     if let Some(dir) = dir {
         // A renamed branch (#182) keeps tracking from where its old name
         // started: its HEAD now may be past the base.
-        for old in crate::git::renamed_from(dir, branch) {
+        for old in crate::git::former_names(dir, branch) {
             start = conn
                 .query_row(
                     "SELECT start_commit FROM branches WHERE name = ?1",

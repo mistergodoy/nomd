@@ -52,7 +52,7 @@ fn changed_files_keep_their_full_path() {
 }
 
 /// #267: a path out of ASCII comes as it is from changed_files,
-/// unpushed_files and renamed_to, never quoted with its bytes in octal, as
+/// unpushed_files and file_moved_to, never quoted with its bytes in octal, as
 /// git writes it without `-z` while `core.quotepath` is on (its default,
 /// set in the repository so the machine's configuration does not hide it).
 #[test]
@@ -88,7 +88,7 @@ fn accented_paths_come_as_they_are() {
         ["docs/ação nova.md", "docs/decisão.md", "docs/sumário.md"]
     );
     assert_eq!(
-        git::renamed_to(d, "docs/índice.md").as_deref(),
+        git::file_moved_to(d, "docs/índice.md").as_deref(),
         Some("docs/sumário.md")
     );
 
@@ -108,14 +108,14 @@ fn accented_paths_come_as_they_are() {
         ]
     );
     assert_eq!(
-        git::renamed_to(d, "docs/índice.md").as_deref(),
+        git::file_moved_to(d, "docs/índice.md").as_deref(),
         Some("docs/sumário.md")
     );
     assert_eq!(
-        git::renamed_to(d, "docs/velho.md").as_deref(),
+        git::file_moved_to(d, "docs/velho.md").as_deref(),
         Some("docs/ação.md")
     );
-    assert_eq!(git::renamed_to(d, "docs/decisão.md"), None);
+    assert_eq!(git::file_moved_to(d, "docs/decisão.md"), None);
 }
 
 fn out(dir: &Path, args: &[&str]) -> String {
@@ -217,7 +217,7 @@ fn the_users_log_configuration_does_not_change_what_is_read() {
         .collect();
     assert_eq!(left, [tip]);
     assert_eq!(git::unpushed_files(d), ["b.txt", "c.txt", "new.rs"]);
-    assert_eq!(git::renamed_to(d, "old.rs").as_deref(), Some("new.rs"));
+    assert_eq!(git::file_moved_to(d, "old.rs").as_deref(), Some("new.rs"));
     let moves = git::head_moves(d, &start, &squash, 5);
     assert_eq!(moves.len(), 1, "{moves:?}");
     assert!(
@@ -289,7 +289,7 @@ fn index_ahead(index: &Path) -> std::time::SystemTime {
 /// whose stat no longer matches the index, `git status` refreshes the
 /// index and writes it back under the lock unless optional locks are off
 /// (`changed_files`), and `git diff HEAD` writes it even then
-/// (`renamed_to`, which reads with `git diff-index`). A lock taken and let
+/// (`file_moved_to`, which reads with `git diff-index`). A lock taken and let
 /// go with nothing written leaves the index as it was, but moves the
 /// modification time of `.git`, where git creates and removes it. The two
 /// `git status` at the end, with the locks, show the test sees both: the
@@ -329,14 +329,14 @@ fn reading_git_never_takes_the_index_lock() {
         );
     };
 
-    assert_eq!(git::renamed_to(d, "old.txt").as_deref(), Some("new.txt"));
-    untouched("renamed_to");
+    assert_eq!(git::file_moved_to(d, "old.txt").as_deref(), Some("new.txt"));
+    untouched("file_moved_to");
     // a.txt has its content: not changed.
     assert_eq!(git::changed_files(d), ["new.txt"]);
     untouched("changed_files");
     assert!(git::info(d).is_some());
     assert!(git::head_and_branch(d).is_some());
-    assert_eq!(git::ls_files(d).unwrap(), ["a.txt", "new.txt"]);
+    assert_eq!(git::list_files(d).unwrap().unwrap(), ["a.txt", "new.txt"]);
     assert!(git::unpushed_files(d).is_empty());
     assert_eq!(git::worktrees(d).len(), 1);
     let head = git::head_commit(d).unwrap();
@@ -344,7 +344,7 @@ fn reading_git_never_takes_the_index_lock() {
     assert_eq!(git::head_moves(d, &head, &head, 5).len(), 1);
     assert_eq!(git::merge_base(d, "HEAD", "main"), Some(head));
     assert_eq!(git::local_branches(d), ["main"]);
-    assert!(git::renames(d).is_empty());
+    assert!(git::branch_renames(d).is_empty());
     assert!(git::amended_from(d).is_empty());
     assert_eq!(git::default_branch(d).as_deref(), Some("main"));
     untouched("a read");
@@ -376,7 +376,7 @@ fn reading_git_never_takes_the_index_lock() {
     );
 }
 
-/// #420, from its review: `renamed_to` compares HEAD with the worktree
+/// #420, from its review: `file_moved_to` compares HEAD with the worktree
 /// (`git diff-index` without `--cached`, as `git diff HEAD` did before),
 /// not with the index alone. Two renames only the worktree holds: a file
 /// moved without git, its new name staged and the removal of the old one
@@ -385,8 +385,8 @@ fn reading_git_never_takes_the_index_lock() {
 /// is empty: neither is a rename, as the diff of the index at the end
 /// shows.
 #[test]
-fn renamed_to_finds_a_rename_only_the_worktree_holds() {
-    if !runs_without_git_config("renamed_to_finds_a_rename_only_the_worktree_holds") {
+fn file_moved_to_finds_a_rename_only_the_worktree_holds() {
+    if !runs_without_git_config("file_moved_to_finds_a_rename_only_the_worktree_holds") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -405,8 +405,11 @@ fn renamed_to_finds_a_rename_only_the_worktree_holds() {
     std::fs::rename(d.join("two.txt"), d.join("three.txt")).unwrap();
     sh(d, &["add", "-N", "three.txt"]);
 
-    assert_eq!(git::renamed_to(d, "old.txt").as_deref(), Some("new.txt"));
-    assert_eq!(git::renamed_to(d, "two.txt").as_deref(), Some("three.txt"));
+    assert_eq!(git::file_moved_to(d, "old.txt").as_deref(), Some("new.txt"));
+    assert_eq!(
+        git::file_moved_to(d, "two.txt").as_deref(),
+        Some("three.txt")
+    );
 
     let cached = git_cmd()
         .args(["diff-index", "--cached", "-M", "--name-status", "HEAD"])
@@ -620,7 +623,7 @@ fn fixtures_are_made_out_of_the_callers_git_environment() {
 const READS_THE_WORKTREE: [&str; 3] = [
     "fixtures_are_made_out_of_the_callers_git_environment",
     "reading_git_never_takes_the_index_lock",
-    "renamed_to_finds_a_rename_only_the_worktree_holds",
+    "file_moved_to_finds_a_rename_only_the_worktree_holds",
 ];
 
 /// #420, from its second, third and fourth reviews: the git environment
