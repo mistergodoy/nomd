@@ -13,22 +13,22 @@
 //! candidates are to each other, without writing.
 
 use std::io::{IsTerminal as _, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use nomd_core::import::file_ref;
 use nomd_core::render::one_line;
 use nomd_core::rounds::{
-    Batch, Candidate, Confidence, NewCandidate, Next, Severity, Verdict, VerdictGiven,
+    Batch, Candidate, Confidence, NewCandidate, Next, Round, Severity, Verdict, VerdictGiven,
 };
 use nomd_core::text::ids;
-use nomd_core::{Kind, Store};
+use nomd_core::{Kind, NewItem, Store};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::output::{out, outln};
-use crate::similar::{self, Via};
+use crate::similar::{self, Act, Found, SimilarJudge, Via};
 
 /// Candidates [`RoundCommand::Similar`] lists by default.
 const SIMILAR_MAX: usize = 5;
@@ -91,8 +91,13 @@ pub enum RoundCommand {
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..))]
         size: u16,
         /// `unit`: a unit's candidates together; `none`: in order.
-        #[arg(long, default_value = "unit", value_parser = ["unit", "none"])]
-        by: String,
+        #[arg(
+            long = "by",
+            value_name = "BY",
+            default_value = "unit",
+            value_parser = ["unit", "none"]
+        )]
+        group_by: String,
     },
     /// Take a batch to check: the one this reviewer holds with candidates
     /// still to check (after a cut, the same name takes it back), or the
@@ -265,22 +270,22 @@ impl IdJson {
 }
 
 /// A value given as text, the spaces around it taken off; none when blank.
-fn given(v: Option<String>) -> Option<String> {
+fn trimmed(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 impl CandidateJson {
     fn into_new(self) -> Result<NewCandidate> {
         Ok(NewCandidate {
-            kind: given(self.kind).map(|k| k.parse::<Kind>()).transpose()?,
+            kind: trimmed(self.kind).map(|k| k.parse::<Kind>()).transpose()?,
             lead: self.lead,
             title: self.title,
             body: self.body,
-            severity: given(self.severity)
+            severity: trimmed(self.severity)
                 .map(|s| s.parse::<Severity>())
                 .transpose()?,
             category: self.category,
-            confidence: given(self.confidence)
+            confidence: trimmed(self.confidence)
                 .map(|s| s.parse::<Confidence>())
                 .transpose()?,
             evidence: self.evidence,
@@ -334,7 +339,7 @@ fn parse_candidates(text: &str) -> Result<Vec<NewCandidate>> {
 }
 
 /// The JSON of `round add`: from `input`, or the standard input.
-fn read_input(input: Option<&std::path::Path>) -> Result<String> {
+fn read_input(input: Option<&Path>) -> Result<String> {
     if let Some(path) = input {
         return crate::commands::text_file(path);
     }
@@ -383,6 +388,14 @@ pub fn line(c: &Candidate) -> String {
     )
 }
 
+/// Whether a round is open.
+fn state(r: &Round) -> String {
+    match &r.closed_at {
+        Some(at) => format!("closed {at}"),
+        None => "open".to_owned(),
+    }
+}
+
 fn batch_line(b: &Batch) -> String {
     let state = match (b.pending, &b.holder) {
         (0, _) => "done".to_owned(),
@@ -415,85 +428,22 @@ pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> Path
             round: None,
             verdict: _,
             batch: _,
-        } => {
-            let rounds = store.rounds(false)?;
-            if rounds.is_empty() {
-                outln!("(no review round)");
-            }
-            for r in rounds {
-                let st = store.round_status(r.id)?;
-                let state = match &r.closed_at {
-                    Some(at) => format!("closed {at}"),
-                    None => "open".to_owned(),
-                };
-                outln!(
-                    "round {} for #{} ({state}): {} — {} candidate(s), {} to check, {} promoted",
-                    r.id,
-                    r.item_id,
-                    one_line(&r.title),
-                    st.candidates,
-                    st.pending,
-                    st.promoted
-                );
-            }
-        }
+        } => say_rounds(store)?,
         RoundCommand::Ls {
             round: Some(round),
             verdict,
             batch,
-        } => {
-            let all = store.candidates(round, batch)?;
-            let shown: Vec<&Candidate> = all
-                .iter()
-                .filter(|c| match verdict {
-                    None => true,
-                    Some(VerdictFilter::Pending) => c.is_pending(),
-                    Some(VerdictFilter::Is(v)) => c.verdict == Some(v),
-                })
-                .collect();
-            if shown.is_empty() {
-                outln!("(no candidate)");
-            }
-            for c in shown {
-                outln!("{}", line(c));
-            }
-        }
+        } => say_candidates(store, round, verdict, batch)?,
         RoundCommand::Add { round, input, by } => {
-            let text = read_input(input.as_deref())?;
-            let mut new = parse_candidates(&text)?;
-            // As `nomd add` records them (#722), from the root: they become
-            // the item's at the promotion, and group the candidates before.
-            if new.iter().any(|c| !c.files.is_empty()) {
-                let root = root();
-                for f in new.iter_mut().flat_map(|c| &mut c.files) {
-                    *f = file_ref(&root, None, f);
-                }
-            }
-            let by = by.unwrap_or(me);
-            let ids = store.add_candidates(round, &new, &by)?;
-            let names: Vec<String> = ids.iter().map(|i| format!("C{i}")).collect();
-            outln!("added {} to round {round}", names.join(", "));
-            for id in ids {
-                let close: Vec<_> = store
-                    .similar_candidates(id, WARN_MAX)?
-                    .into_iter()
-                    .filter(|c| c.alike)
-                    .collect();
-                if close.is_empty() {
-                    continue;
-                }
-                outln!(
-                    "C{id} is close in words to (if it is the same finding, keep one: nomd \
-                     round verdict {id} duplicate --of <the other>):"
-                );
-                for c in close {
-                    outln!("  {}", line(&c.candidate));
-                }
-            }
+            add(store, round, input.as_deref(), &by.unwrap_or(me), root)?;
         }
         RoundCommand::Show { candidate } => out!("{}", show(store, candidate)?),
-        RoundCommand::Batch { round, size, by } => {
-            let made = store.make_batches(round, usize::from(size), by == "unit")?;
+        RoundCommand::Batch {
+            round,
+            size,
+            group_by,
+        } => {
+            let made = store.make_batches(round, usize::from(size), group_by == "unit")?;
             if made.is_empty() {
                 outln!("no candidate to check is out of a batch in round {round}");
             } else {
@@ -504,41 +454,7 @@ pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> Path
                 outln!("each reviewer takes one with `nomd round next {round} --as <its name>`");
             }
         }
-        RoundCommand::Next { round, by, batch } => match store.next_batch(round, &by, batch)? {
-            Next::Taken {
-                batch,
-                from,
-                again,
-                pending,
-            } => {
-                let how = match (again, from) {
-                    (true, _) => " (it held it already)".to_owned(),
-                    (false, Some(f)) => format!(" (taken from {f})"),
-                    (false, None) => String::new(),
-                };
-                outln!(
-                    "B{} for {by}{how}: {}, {} of {} candidate(s) to check",
-                    batch.id,
-                    one_line(&batch.label),
-                    batch.pending,
-                    batch.candidates
-                );
-                for c in &pending {
-                    outln!("  {}", line(c));
-                }
-                outln!(
-                    "each whole: nomd round show <C>; its verdict: nomd round verdict <C> \
-                     confirmed|refuted|uncertain|duplicate --note \"...\" --as {by}; then nomd \
-                     round next {round} --as {by}"
-                );
-            }
-            Next::Nothing { held } => {
-                outln!("no batch with candidates to check is free in round {round}");
-                for b in held {
-                    outln!("  {}", batch_line(&b));
-                }
-            }
-        },
+        RoundCommand::Next { round, by, batch } => next(store, round, &by, batch)?,
         RoundCommand::Verdict {
             candidate,
             verdict,
@@ -586,6 +502,129 @@ pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> Path
     Ok(())
 }
 
+/// The rounds, one line each.
+fn say_rounds(store: &Store) -> Result<()> {
+    let rounds = store.rounds(false)?;
+    if rounds.is_empty() {
+        outln!("(no review round)");
+    }
+    for r in rounds {
+        let st = store.round_status(r.id)?;
+        outln!(
+            "round {} for #{} ({}): {} — {} candidate(s), {} to check, {} promoted",
+            r.id,
+            r.item_id,
+            state(&r),
+            one_line(&r.title),
+            st.candidates,
+            st.pending,
+            st.promoted
+        );
+    }
+    Ok(())
+}
+
+/// The candidates of a round, one line each: all, or the ones with `verdict` and in
+/// `batch`.
+fn say_candidates(
+    store: &Store,
+    round: i64,
+    verdict: Option<VerdictFilter>,
+    batch: Option<i64>,
+) -> Result<()> {
+    let mut shown = store.candidates(round, batch)?;
+    shown.retain(|c| match verdict {
+        None => true,
+        Some(VerdictFilter::Pending) => c.is_pending(),
+        Some(VerdictFilter::Is(v)) => c.verdict == Some(v),
+    });
+    if shown.is_empty() {
+        outln!("(no candidate)");
+    }
+    for c in &shown {
+        outln!("{}", line(c));
+    }
+    Ok(())
+}
+
+/// Adds the candidates of `input`, or of the standard input, found by `by`, and says
+/// which are close to others of the round.
+fn add(
+    store: &mut Store,
+    round: i64,
+    input: Option<&Path>,
+    by: &str,
+    root: impl FnOnce() -> PathBuf,
+) -> Result<()> {
+    let mut new = parse_candidates(&read_input(input)?)?;
+    // As `nomd add` records them (#722), from the root: they become
+    // the item's at the promotion, and group the candidates before.
+    if new.iter().any(|c| !c.files.is_empty()) {
+        let root = root();
+        for f in new.iter_mut().flat_map(|c| &mut c.files) {
+            *f = file_ref(&root, None, f);
+        }
+    }
+    let added = store.add_candidates(round, &new, by)?;
+    outln!("added {} to round {round}", ids("C", &added));
+    for id in added {
+        let mut close = store.similar_candidates(id, WARN_MAX)?;
+        close.retain(|c| c.alike);
+        if close.is_empty() {
+            continue;
+        }
+        outln!(
+            "C{id} is close in words to (if it is the same finding, keep one: nomd \
+             round verdict {id} duplicate --of <the other>):"
+        );
+        for c in close {
+            outln!("  {}", line(&c.candidate));
+        }
+    }
+    Ok(())
+}
+
+/// Gives the reviewer `by` a batch to check, and says how.
+fn next(store: &mut Store, round: i64, by: &str, batch: Option<i64>) -> Result<()> {
+    match store.next_batch(round, by, batch)? {
+        Next::Taken {
+            batch,
+            from,
+            again,
+            pending,
+        } => {
+            let how = match (again, from) {
+                (true, _) => " (it held it already)".to_owned(),
+                (false, Some(f)) => format!(" (taken from {f})"),
+                (false, None) => String::new(),
+            };
+            outln!(
+                "B{} for {by}{how}: {}, {} of {} candidate(s) to check",
+                batch.id,
+                one_line(&batch.label),
+                batch.pending,
+                batch.candidates
+            );
+            for c in &pending {
+                outln!("  {}", line(c));
+            }
+            outln!(
+                "each whole: nomd round show <C>; its verdict: nomd round verdict <C> \
+                 confirmed|refuted|uncertain|duplicate --note \"...\" --as {by}; then nomd \
+                 round next {round} --as {by}"
+            );
+        }
+        Next::Nothing { held } => {
+            outln!("no batch with candidates to check is free in round {round}");
+            for b in held {
+                outln!("  {}", batch_line(&b));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A candidate whole.
 fn show(store: &Store, id: i64) -> Result<String> {
     let c = store.candidate(id)?;
     let mut out = format!(
@@ -657,18 +696,16 @@ fn show(store: &Store, id: i64) -> Result<String> {
     Ok(out)
 }
 
+/// Where a round stands.
 fn status(store: &Store, round: i64) -> Result<String> {
     let st = store.round_status(round)?;
     let r = &st.round;
-    let state = match &r.closed_at {
-        Some(at) => format!("closed {at}"),
-        None => "open".to_owned(),
-    };
     let mut out = format!(
-        "round {} for #{}: {} ({state}; opened {} by {})\n",
+        "round {} for #{}: {} ({}; opened {} by {})\n",
         r.id,
         r.item_id,
         one_line(&r.title),
+        state(r),
         r.opened_at,
         r.opened_by
     );
@@ -737,175 +774,14 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
         if let Err(e) = store.check_new_item(&item) {
             outln!("C{} not promoted: {e}", c.id);
             left += 1;
-            continue;
-        }
-        let tags = if item.tags.is_empty() {
-            "no topic".to_owned()
-        } else {
-            item.tags.join(", ")
-        };
-        if dry_run {
-            let mut to = c.cites.iter().map(|i| format!("#{i}")).collect::<Vec<_>>();
-            to.extend(c.related.iter().map(|i| format!("C{i}")));
-            outln!(
-                "C{} -> {} P{} [{tags}]: {}{}",
-                c.id,
-                item.kind,
-                item.priority,
-                one_line(&item.title),
-                if to.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (related: {})", to.join(", "))
-                }
-            );
-            for close in store.similar_candidates(c.id, WARN_MAX)? {
-                let gone = matches!(
-                    close.candidate.verdict,
-                    Some(Verdict::Refuted | Verdict::Duplicate)
-                ) || c.related.contains(&close.candidate.id);
-                if close.alike && !gone {
-                    outln!(
-                        "  close in words to {} (the same finding? nomd round verdict {} \
-                         duplicate --of {})",
-                        line(&close.candidate),
-                        c.id,
-                        close.candidate.id
-                    );
-                }
-            }
+        } else if dry_run {
+            say_would_become(store, c, &item)?;
             made += 1;
-            continue;
-        }
-        let ask = similar::New::of(&item);
-        // A search that fails is this candidate's check failing, not the
-        // promote's (review of abed461: it stopped the whole promote,
-        // where before the check of each one failed and the candidates
-        // that are no decision went on).
-        let candidates = judge
-            .as_ref()
-            .map(|_| similar::candidates(&*store, &ask, None).map_err(|e| e.to_string()));
-        // For a decision the judge is asked about, the objective it is
-        // given (#668): what a check that fails is refused by, and what the
-        // write compares with the objective it reads (review of 39a57ad:
-        // not one read again after the judge, which may have been cleared
-        // meanwhile and let the decision through unchecked).
-        let read: Option<Option<String>> = match &candidates {
-            Some(Ok(c)) if item.kind == Kind::Decision => Some(c.objective.clone()),
-            _ => None,
-        };
-        let searched = matches!(candidates, Some(Ok(_)));
-        let mut found = similar::Found::default();
-        match judge
-            .as_deref()
-            .zip(candidates)
-            .map(|(j, c)| c.and_then(|c| similar::judge(j, &ask, c)))
-        {
-            Some(Ok(f)) => {
-                let mut not_same = c.not_same_as.clone();
-                not_same.extend(&siblings);
-                let same: Vec<String> = f
-                    .same(&not_same)
-                    .flat_map(|(i, p)| {
-                        similar::recorded(i, *p, Via::Cli)
-                            .lines()
-                            .map(|l| format!("  {l}"))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                if !same.is_empty() {
-                    let first = f.same(&not_same).next().map_or(0, |(i, _)| i.id);
-                    outln!(
-                        "C{} not promoted: Jev reads it as the same thing as what is already \
-                         recorded in\n{}\n  If it is, it belongs there: nomd round verdict {} \
-                         duplicate --item {first}, and what is new goes into #{first} (nomd \
-                         update {first} --append --body \"...\"). If it is something else: \
-                         nomd round verdict {} confirmed --not-same-as {first}, then promote \
-                         again.",
-                        c.id,
-                        same.join("\n"),
-                        c.id,
-                        c.id
-                    );
-                    left += 1;
-                    continue;
-                }
-                found = f;
-            }
-            // A decision that diverges from the objective is the owner's
-            // to settle (#668), a promoted one too: one the judge could not
-            // read against the objective it was given waits, confirmed, for
-            // the next promote.
-            Some(Err(e)) if matches!(read, Some(Some(_))) => {
-                outln!(
-                    "C{} {}",
-                    c.id,
-                    similar::objective_not_run(&e, similar::Act::Promote)
-                );
-                left += 1;
-                continue;
-            }
-            // The search failed before the judge was given an objective: a
-            // decision waits, confirmed, while the project has one, as one
-            // the judge could not read does; with none, it goes as another
-            // kind does, and the write, which reads the objective again,
-            // puts it to the owner if one was set meanwhile (no judge read
-            // it).
-            Some(Err(e)) if !searched && item.kind == Kind::Decision => match store.objective() {
-                Ok(Some(_)) => {
-                    outln!(
-                        "C{} {}",
-                        c.id,
-                        similar::objective_not_run(&e, similar::Act::Promote)
-                    );
-                    left += 1;
-                    continue;
-                }
-                Ok(None) => out!("{}", similar::not_run(item.kind, &e)),
-                Err(why) => {
-                    outln!("C{} not promoted: {why}", c.id);
-                    left += 1;
-                    continue;
-                }
-            },
-            Some(Err(e)) => out!("{}", similar::not_run(item.kind, &e)),
-            None => {}
-        }
-        let (kind, priority, title) = (item.kind, item.priority, item.title.clone());
-        // The candidate as read when its item was made and judged: changed
-        // since (a verdict given again meanwhile), it is refused, and the
-        // next promote makes it from what it is then. A decision is checked
-        // against the objective in the same write (#668).
-        let read = read.as_ref().map(|r| r.as_deref());
-        match similar::promote(store, c, item, &found, read) {
-            Ok((p, asked)) => {
-                let linked = if p.linked.is_empty() {
-                    String::new()
-                } else {
-                    format!(", related to {}", ids("#", &p.linked))
-                };
-                outln!(
-                    "C{} -> #{} {kind} P{priority} [{tags}]: {}{linked}",
-                    c.id,
-                    p.item,
-                    one_line(&title)
-                );
-                let asked = similar::Created { id: p.item, asked };
-                out!("{}", asked.objective_note(Via::Cli));
-                // What a decision or a note contradicts, asked in the same
-                // request (#494, #515): the links leave it out.
-                out!("{}", found.conflicts(p.item, Via::Cli));
-                out!("{}", found.links(p.item, Via::Cli));
-                siblings.push(p.item);
-                made += 1;
-            }
-            Err(e) => {
-                // The objective's refusal names itself: not twice.
-                let e = e.to_string();
-                let why = e.strip_prefix("not promoted: ").unwrap_or(&e);
-                outln!("C{} not promoted: {why}", c.id);
-                left += 1;
-            }
+        } else if let Some(id) = promote_one(store, judge.as_deref(), c, item, &siblings) {
+            siblings.push(id);
+            made += 1;
+        } else {
+            left += 1;
         }
     }
     if dry_run {
@@ -927,4 +803,192 @@ fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The item a candidate becomes: its kind, its priority, its topics and its title.
+fn becomes(item: &NewItem) -> String {
+    let topics = if item.tags.is_empty() {
+        "no topic".to_owned()
+    } else {
+        item.tags.join(", ")
+    };
+    format!(
+        "{} P{} [{topics}]: {}",
+        item.kind,
+        item.priority,
+        one_line(&item.title)
+    )
+}
+
+/// What the promotion of `c` would make, and the candidates close to it that are
+/// still to settle.
+fn say_would_become(store: &Store, c: &Candidate, item: &NewItem) -> Result<()> {
+    let to: Vec<String> = (c.cites.iter().map(|i| format!("#{i}")))
+        .chain(c.related.iter().map(|i| format!("C{i}")))
+        .collect();
+    let related = if to.is_empty() {
+        String::new()
+    } else {
+        format!(" (related: {})", to.join(", "))
+    };
+    outln!("C{} -> {}{related}", c.id, becomes(item));
+    for close in store.similar_candidates(c.id, WARN_MAX)? {
+        let gone = matches!(
+            close.candidate.verdict,
+            Some(Verdict::Refuted | Verdict::Duplicate)
+        ) || c.related.contains(&close.candidate.id);
+        if close.alike && !gone {
+            outln!(
+                "  close in words to {} (the same finding? nomd round verdict {} \
+                 duplicate --of {})",
+                line(&close.candidate),
+                c.id,
+                close.candidate.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Makes `c` the item `item`, unless the judge or the write refuses it, and says
+/// which. The item's id, or `None` for one left out.
+fn promote_one(
+    store: &mut Store,
+    judge: Option<&dyn SimilarJudge>,
+    c: &Candidate,
+    item: NewItem,
+    siblings: &[i64],
+) -> Option<i64> {
+    let (found, objective) = judged(store, judge, c, &item, siblings)?;
+    let becomes = becomes(&item);
+    // The candidate as read when its item was made and judged: changed
+    // since (a verdict given again meanwhile), it is refused, and the
+    // next promote makes it from what it is then. A decision is checked
+    // against the objective in the same write (#668).
+    let objective = objective.as_ref().map(|o| o.as_deref());
+    match similar::promote(store, c, item, &found, objective) {
+        Ok((p, asked)) => {
+            let linked = if p.linked.is_empty() {
+                String::new()
+            } else {
+                format!(", related to {}", ids("#", &p.linked))
+            };
+            outln!("C{} -> #{} {becomes}{linked}", c.id, p.item);
+            let asked = similar::Created { id: p.item, asked };
+            out!("{}", asked.objective_note(Via::Cli));
+            // What a decision or a note contradicts, asked in the same
+            // request (#494, #515): the links leave it out.
+            out!("{}", found.conflicts(p.item, Via::Cli));
+            out!("{}", found.links(p.item, Via::Cli));
+            Some(p.item)
+        }
+        Err(e) => {
+            // The objective's refusal names itself: not twice.
+            let e = e.to_string();
+            let why = e.strip_prefix("not promoted: ").unwrap_or(&e);
+            outln!("C{} not promoted: {why}", c.id);
+            None
+        }
+    }
+}
+
+/// What the judge reads of `item`, the one `c` becomes, and for a decision the
+/// objective it was given (#668), which the write compares with the one it reads
+/// (review of 39a57ad: not one read again after the judge, which may have been
+/// cleared meanwhile and let the decision through unchecked). `None` for a
+/// candidate left out, and why is said: it is the same thing as what is already
+/// recorded, the items of `siblings` aside, or a decision that no judge could read
+/// against the objective.
+fn judged(
+    store: &Store,
+    judge: Option<&dyn SimilarJudge>,
+    c: &Candidate,
+    item: &NewItem,
+    siblings: &[i64],
+) -> Option<(Found, Option<Option<String>>)> {
+    let Some(judge) = judge else {
+        return Some((Found::default(), None));
+    };
+    let ask = similar::New::of(item);
+    // A decision that diverges from the objective is the owner's to settle
+    // (#668), a promoted one too: one the judge could not read against it waits,
+    // confirmed, for the next promote.
+    let waits = |why: &str| {
+        outln!(
+            "C{} {}",
+            c.id,
+            similar::objective_not_run(why, Act::Promote)
+        );
+        None
+    };
+    let candidates = match similar::candidates(store, &ask, None) {
+        Ok(candidates) => candidates,
+        // The search that fails is this candidate's check failing, not the
+        // promote's (review of abed461). The judge was given no objective: a
+        // decision waits while the project has one; with none it goes as another
+        // kind does, and the write, which reads the objective again, puts it to
+        // the owner if one was set meanwhile (no judge read it).
+        Err(e) => {
+            let e = e.to_string();
+            if item.kind == Kind::Decision {
+                match store.objective() {
+                    Ok(Some(_)) => return waits(&e),
+                    Ok(None) => {}
+                    Err(why) => {
+                        outln!("C{} not promoted: {why}", c.id);
+                        return None;
+                    }
+                }
+            }
+            out!("{}", similar::not_run(item.kind, &e));
+            return Some((Found::default(), None));
+        }
+    };
+    let objective = candidates.objective_given(item.kind);
+    match similar::judge(judge, &ask, candidates) {
+        Ok(found) => {
+            if says_same(&found, c, siblings) {
+                return None;
+            }
+            Some((found, objective))
+        }
+        Err(e) if matches!(objective, Some(Some(_))) => waits(&e),
+        Err(e) => {
+            out!("{}", similar::not_run(item.kind, &e));
+            Some((Found::default(), objective))
+        }
+    }
+}
+
+/// Whether the judge reads `c` as the same thing as what is already recorded, not
+/// counting what its verdict names (`--not-same-as`) and the items of `siblings`;
+/// says so, with what to do.
+fn says_same(found: &Found, c: &Candidate, siblings: &[i64]) -> bool {
+    let not_same = [&c.not_same_as[..], siblings].concat();
+    let Some((first, _)) = found.same(&not_same).next() else {
+        return false;
+    };
+    let first = first.id;
+    let same: Vec<String> = found
+        .same(&not_same)
+        .flat_map(|(i, p)| {
+            similar::recorded(i, *p, Via::Cli)
+                .lines()
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    outln!(
+        "C{} not promoted: Jev reads it as the same thing as what is already \
+         recorded in\n{}\n  If it is, it belongs there: nomd round verdict {} \
+         duplicate --item {first}, and what is new goes into #{first} (nomd \
+         update {first} --append --body \"...\"). If it is something else: \
+         nomd round verdict {} confirmed --not-same-as {first}, then promote \
+         again.",
+        c.id,
+        same.join("\n"),
+        c.id,
+        c.id
+    );
+    true
 }
