@@ -314,11 +314,11 @@ impl Store {
     /// command triggers do have an effect: they bring it to a subagent,
     /// which starts without the `always` rules.
     pub fn unused_words_note(&self, id: i64) -> Result<Option<String>> {
-        let (rule, _) = get_rule(&self.conn, id)?;
+        let rule = self.rule(id)?;
         let words: Vec<String> = rule
             .triggers
             .iter()
-            .filter(|t| matches!(t, RuleTrigger::Words(_)))
+            .filter(|t| !t.is_command())
             .map(ToString::to_string)
             .collect();
         Ok((rule.always && !words.is_empty()).then(|| {
@@ -349,6 +349,11 @@ impl Store {
             .find(|r| r.id == id)
             .map(|r| r.triggers)
             .unwrap_or_default())
+    }
+
+    /// Rule `id`, active or not.
+    pub fn rule(&self, id: i64) -> Result<Rule> {
+        Ok(get_rule(&self.conn, id)?.0)
     }
 
     /// Rules, `always` ones first.

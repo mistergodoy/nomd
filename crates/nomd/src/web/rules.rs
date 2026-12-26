@@ -4,15 +4,14 @@
 //! form was made from as an item's fields are. A new rule comes from the CLI
 //! or an agent.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use nomd_core::{Error, Rule, RulePatch, RuleTrigger, Store, render, secrets};
 
 use super::Res;
 use super::form::{
-    Refused, done, fingerprint, form_text, hidden, left_mask_input, post_form, refusal,
-    refuse_left_mask,
+    Fields, Refused, box_value, done, fingerprint, form_text, hidden, left_mask_input, post_form,
+    refusal, refuse_left_mask, text_area, was_input,
 };
 use super::i18n::{t, tf};
 use super::layout::layout;
@@ -87,37 +86,29 @@ const RULE_FIELDS: &[&str] = &["text", "scope", "words", "commands", "always", "
 /// Rule `r`'s fields as its edit form carries them (#717), a text each, as
 /// `item_fields` does for an item: the triggers one per line, the words
 /// of a message apart from the commands.
-fn rule_fields(r: &Rule) -> BTreeMap<&'static str, String> {
-    let on = |b: bool| if b { "1" } else { "" }.to_owned();
-    let mut words = Vec::new();
-    let mut commands = Vec::new();
-    for tr in &r.triggers {
-        match tr {
-            RuleTrigger::Words(w) => words.push(w.as_str()),
-            RuleTrigger::Command(p) => commands.push(p.as_str()),
-        }
-    }
-    BTreeMap::from([
+fn rule_fields(r: &Rule) -> Fields {
+    let (words, commands) = RuleTrigger::split(&r.triggers);
+    Fields::from([
         ("text", form_text(&r.text)),
         ("scope", form_text(&r.scope)),
         ("words", words.join("\n")),
         ("commands", commands.join("\n")),
-        ("always", on(r.always)),
-        ("active", on(r.active)),
+        ("always", box_value(r.always)),
+        ("active", box_value(r.active)),
     ])
 }
 
 /// The fields of a rule its form changed (#717), as [`rule_fields`] makes
 /// them: those whose text is no longer the one its `was_` fingerprint was
 /// made from. One with no fingerprint was not in the form, and stays.
-fn rule_typed(form: &Params) -> BTreeMap<&'static str, String> {
+fn rule_typed(form: &Params) -> Fields {
     RULE_FIELDS
         .iter()
         .filter_map(|&f| {
-            let was = form.get(&format!("was_{f}"))?;
+            let was = form.was(f)?;
             let sent = form_text(form.get(f).unwrap_or_default());
             let value = match f {
-                "always" | "active" => if form.flag(f) { "1" } else { "" }.to_owned(),
+                "always" | "active" => box_value(form.flag(f)),
                 "words" | "commands" => sent
                     .lines()
                     .map(str::trim)
@@ -144,7 +135,7 @@ fn rule_patch(r: &Rule, form: &Params) -> nomd_core::Result<RulePatch> {
         if now[field] == value {
             continue;
         }
-        if form.get(&format!("was_{field}")) != Some(&fingerprint(&now[field])) {
+        if form.was(field) != Some(&fingerprint(&now[field])) {
             changed_since.push(field);
             continue;
         }
@@ -170,11 +161,10 @@ fn rule_patch(r: &Rule, form: &Params) -> nomd_core::Result<RulePatch> {
         )));
     }
     if triggers {
-        let words = now["words"].lines().map(|l| RuleTrigger::Words(l.into()));
-        let commands = now["commands"]
-            .lines()
-            .map(|l| RuleTrigger::Command(l.into()));
-        patch.triggers = Some(words.chain(commands).collect());
+        patch.triggers = Some(RuleTrigger::list(
+            now["words"].lines(),
+            now["commands"].lines(),
+        ));
     }
     Ok(patch)
 }
@@ -186,19 +176,13 @@ pub(super) fn rule_change(w: &mut Store, form: &Params) -> nomd_core::Result<Str
     let id = form
         .number::<i64>("rule")
         .ok_or_else(|| Error::Invalid("the form names no rule".into()))?;
-    let find = |w: &Store| -> nomd_core::Result<Rule> {
-        w.list_rules(true)?
-            .into_iter()
-            .find(|r| r.id == id)
-            .ok_or_else(|| Error::Invalid(format!("rule {id} not found")))
-    };
-    let patch = rule_patch(&find(w)?, form)?;
+    let patch = rule_patch(&w.rule(id)?, form)?;
     let done = if !patch.is_empty() && w.update_rule(id, patch)? {
         "edit"
     } else {
         "same"
     };
-    let all = if form.flag("all") || !find(w)?.active {
+    let all = if form.flag("all") || !w.rule(id)?.active {
         "all=1&"
     } else {
         ""
@@ -238,26 +222,32 @@ fn rule_form(r: &Rule, all: bool, refused: Option<&Refused>) -> String {
     }
     c.push_str(&left_masks);
     for f in RULE_FIELDS {
-        c.push_str(&hidden(&format!("was_{f}"), fingerprint(&now[f])));
+        c.push_str(&was_input(f, &fingerprint(&now[f])));
     }
     let _ = write!(
         c,
         "<label class=\"wide\">{} <textarea name=\"text\" rows=\"6\" required>\n{}</textarea></label>\
          <label class=\"wide\">{} <input name=\"scope\" required value=\"{}\"></label>\
-         <label class=\"wide\">{} <textarea name=\"words\" rows=\"2\">\n{}</textarea></label>\
-         <label class=\"wide\">{} <textarea name=\"commands\" rows=\"2\">\n{}</textarea></label>\
-         {}{}<button type=\"submit\">{}</button></form></details>",
+         {}{}{}{}<button type=\"submit\">{}</button></form></details>",
         t("Text"),
         esc(&shown["text"]),
         t("Scope: project, global or a path glob (src/parser/**)"),
         esc(&shown["scope"]),
-        t("Words of a message that bring it, one per line"),
-        esc(&shown["words"]),
-        t(
-            "Shell commands that bring it, one pattern per line (they need the hook on \
-             shell commands, which this page does not install: nomd init --hooks does)"
+        text_area(
+            "words",
+            t("Words of a message that bring it, one per line"),
+            2,
+            &shown["words"]
         ),
-        esc(&shown["commands"]),
+        text_area(
+            "commands",
+            t(
+                "Shell commands that bring it, one pattern per line (they need the hook on \
+                 shell commands, which this page does not install: nomd init --hooks does)"
+            ),
+            2,
+            &shown["commands"]
+        ),
         checkbox(
             "always",
             1,
@@ -305,14 +295,12 @@ pub(super) fn rule_card(r: &Rule, form: &str) -> String {
 /// and the patterns of the commands, as code. One line each; nothing for
 /// a rule without triggers.
 fn rule_triggers(triggers: &[RuleTrigger]) -> String {
-    let mut words = Vec::new();
-    let mut commands = Vec::new();
-    for tr in triggers {
-        match tr {
-            RuleTrigger::Words(w) => words.push(format!("\"{}\"", esc(w))),
-            RuleTrigger::Command(p) => commands.push(format!("<code>{}</code>", esc(p))),
-        }
-    }
+    let (words, commands) = RuleTrigger::split(triggers);
+    let words: Vec<String> = words.iter().map(|w| format!("\"{}\"", esc(w))).collect();
+    let commands: Vec<String> = commands
+        .iter()
+        .map(|p| format!("<code>{}</code>", esc(p)))
+        .collect();
     let mut out = String::new();
     if !words.is_empty() {
         let _ = write!(

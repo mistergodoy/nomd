@@ -337,12 +337,7 @@ fn build(store: &mut Store, corpus: &Corpus) -> Result<()> {
     }
     store.set_brief(&corpus.brief)?;
     for r in &corpus.rules {
-        let triggers: Vec<RuleTrigger> = r
-            .words
-            .iter()
-            .map(|w| RuleTrigger::Words(w.clone()))
-            .chain(r.commands.iter().map(|c| RuleTrigger::Command(c.clone())))
-            .collect();
+        let triggers = RuleTrigger::list(&r.words, &r.commands);
         let id = store
             .create_rule_with(&r.scope, &r.text, r.always, &triggers)
             .with_context(|| format!("rule R{}", r.id))?;

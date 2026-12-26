@@ -672,14 +672,30 @@ impl RuleTrigger {
 
     /// The triggers of `words` (of the owner's message) and `commands`
     /// (patterns of the shell command), as given.
-    pub fn list(words: &[String], commands: &[String]) -> Vec<RuleTrigger> {
+    pub fn list<S: AsRef<str>>(
+        words: impl IntoIterator<Item = S>,
+        commands: impl IntoIterator<Item = S>,
+    ) -> Vec<RuleTrigger> {
         let words = words
-            .iter()
-            .map(|w| RuleTrigger::Words(w.trim().to_owned()));
+            .into_iter()
+            .map(|w| RuleTrigger::Words(w.as_ref().trim().to_owned()));
         let commands = commands
-            .iter()
-            .map(|c| RuleTrigger::Command(c.trim().to_owned()));
+            .into_iter()
+            .map(|c| RuleTrigger::Command(c.as_ref().trim().to_owned()));
         words.chain(commands).collect()
+    }
+
+    /// The words of `triggers`, then its command patterns: what
+    /// [`RuleTrigger::list`] takes.
+    pub fn split(triggers: &[RuleTrigger]) -> (Vec<&str>, Vec<&str>) {
+        let (mut words, mut commands) = (Vec::new(), Vec::new());
+        for t in triggers {
+            match t {
+                RuleTrigger::Words(w) => words.push(w.as_str()),
+                RuleTrigger::Command(p) => commands.push(p.as_str()),
+            }
+        }
+        (words, commands)
     }
 
     /// One stored line; `None` for a blank one.

@@ -173,27 +173,37 @@ pub(super) fn select<'a>(
     label: &str,
     any: &str,
     current: Option<&str>,
-    options: impl Iterator<Item = (&'a str, &'a str)>,
+    choices: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> String {
-    let mut s = format!(
-        "<label>{label} <select name=\"{name}\"><option value=\"\">{}</option>",
-        esc(any)
-    );
-    for (value, shown) in options {
-        let sel = if current == Some(value) {
+    format!(
+        "<label>{label} <select name=\"{name}\"><option value=\"\">{}</option>{}</select></label>",
+        esc(any),
+        options(current, choices)
+    )
+}
+
+/// The options of a select, each its value and how it reads; `current` is the
+/// one selected.
+pub(super) fn options<V: AsRef<str>, L: AsRef<str>>(
+    current: Option<&str>,
+    choices: impl Iterator<Item = (V, L)>,
+) -> String {
+    let mut c = String::new();
+    for (value, label) in choices {
+        let value = value.as_ref();
+        let selected = if current == Some(value) {
             " selected"
         } else {
             ""
         };
         let _ = write!(
-            s,
-            "<option value=\"{}\"{sel}>{}</option>",
+            c,
+            "<option value=\"{}\"{selected}>{}</option>",
             esc(value),
-            esc(shown)
+            esc(label.as_ref())
         );
     }
-    s.push_str("</select></label>");
-    s
+    c
 }
 
 /// A box that sends `name=value` when it is checked, its label (HTML) after

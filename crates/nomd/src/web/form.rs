@@ -6,7 +6,7 @@
 //! in it comes back masked, and the mask, sent again, is refused, not written
 //! (#725).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Write as _};
 use std::sync::OnceLock;
 
@@ -14,6 +14,9 @@ use nomd_core::{Error, secrets};
 
 use super::pieces::esc;
 use super::query::Params;
+
+/// The fields of an edit form by their names, each the text it carries.
+pub(super) type Fields = BTreeMap<&'static str, String>;
 
 /// A form sent and refused (#667): why, and what it carried, for the page
 /// to show again with it.
@@ -69,6 +72,16 @@ pub(super) fn hidden(name: &str, value: impl Display) -> String {
     )
 }
 
+/// A field of many lines, `rows` of them shown. The line break after its tag is
+/// not of the text: a browser drops one there, and without it would drop the
+/// text's own.
+pub(super) fn text_area(name: &str, label: &str, rows: u8, text: &str) -> String {
+    format!(
+        "<label class=\"wide\">{label} <textarea name=\"{name}\" rows=\"{rows}\">\n{}</textarea></label>",
+        esc(text)
+    )
+}
+
 /// What the page shows of the form just refused: that it was not taken
 /// (`label`), and why.
 pub(super) fn refusal(label: &str, why: &str) -> String {
@@ -88,6 +101,12 @@ pub(super) fn form_text(s: &str) -> String {
         .replace('\r', "\n")
         .trim()
         .to_owned()
+}
+
+/// A box as the text of its field: what it sends when checked, nothing when
+/// not.
+pub(super) fn box_value(on: bool) -> String {
+    if on { "1" } else { "" }.to_owned()
 }
 
 /// Lines as a set: sorted, without repeats, one per line.
@@ -149,6 +168,20 @@ pub(super) fn fingerprint(text: &str) -> String {
     let mut h = KEYS.get_or_init(RandomState::new).build_hasher();
     h.write(text.as_bytes());
     format!("{:016x}", h.finish())
+}
+
+impl Params {
+    /// What a form carries beside `field` ([`was_input`]): with none, the
+    /// field was not in the form.
+    pub(super) fn was(&self, field: &str) -> Option<&str> {
+        self.get(&format!("was_{field}"))
+    }
+}
+
+/// What a form carries beside `field`, unseen: `was`, what the field was made
+/// from ([`was`], or the [`fingerprint`] of its text).
+pub(super) fn was_input(field: &str, was: &str) -> String {
+    hidden(&format!("was_{field}"), was)
 }
 
 /// What the form carries beside a field (`was_`, #667): the fingerprint of
