@@ -9,7 +9,9 @@ use nomd_core::{Event, LinkKind, PriorityBy, RefKind, ReturnedPriority, render, 
 
 use super::i18n::{t, tf};
 use super::markdown::text;
-use super::pieces::{empty, esc, item_link, link_verb, masked_value, reference, tag_link};
+use super::pieces::{
+    empty, esc, item_link, link_verb, masked_value, reference, table, tag_link, th,
+};
 
 /// An event's value longer than this, in characters, folds into a
 /// `<details>`.
@@ -28,15 +30,7 @@ pub(super) fn event_table(
     if events.is_empty() {
         return empty(t("No events."));
     }
-    let mut out = format!(
-        "<table class=\"events\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
-         <th>{}</th><th>{}</th></tr></thead><tbody>",
-        t("When"),
-        t("What"),
-        t("Change"),
-        t("Session"),
-        t("Branch")
-    );
+    let mut rows = String::new();
     // Newest first, as a log is read.
     for e in events.iter().rev() {
         let reverted = if e.reverted_at.is_some() {
@@ -62,15 +56,21 @@ pub(super) fn event_table(
             let _ = write!(changed, " <span class=\"muted\">({})</span>", t(a.said()));
         }
         let _ = write!(
-            out,
+            rows,
             "<tr{reverted}><td class=\"when\">{}</td><td>{what}</td><td>{changed}</td><td>{}</td><td>{}</td></tr>",
             esc(&render::time(&e.at)),
             e.session_id.map(|s| s.to_string()).unwrap_or_default(),
             esc(e.branch.as_deref().unwrap_or(""))
         );
     }
-    out.push_str("</tbody></table>");
-    out
+    let heads = [
+        th(t("When")),
+        th(t("What")),
+        th(t("Change")),
+        th(t("Session")),
+        th(t("Branch")),
+    ];
+    table("events", &heads, &rows)
 }
 
 /// What an event did, with the field it changed: `update <code>title</code>`.

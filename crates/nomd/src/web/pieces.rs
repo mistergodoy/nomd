@@ -161,6 +161,30 @@ pub(super) fn note(said: &str) -> String {
     format!("<p class=\"note\">{said}</p>")
 }
 
+/// A table of class `class` (none, when empty): the heads of its columns
+/// ([`th`], [`th_num`]) and its rows (HTML).
+pub(super) fn table(class: &str, heads: &[String], rows: &str) -> String {
+    let class = if class.is_empty() {
+        String::new()
+    } else {
+        format!(" class=\"{class}\"")
+    };
+    format!(
+        "<table{class}><thead><tr>{}</tr></thead><tbody>{rows}</tbody></table>",
+        heads.concat()
+    )
+}
+
+/// The head of a column.
+pub(super) fn th(label: &str) -> String {
+    format!("<th>{label}</th>")
+}
+
+/// The head of a column of numbers.
+pub(super) fn th_num(label: &str) -> String {
+    format!("<th class=\"num\">{label}</th>")
+}
+
 /// The start of a section: its title, and how many it has. The caller closes
 /// it.
 pub(super) fn section_head(title: &str, count: impl Display) -> String {

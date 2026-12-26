@@ -8,7 +8,7 @@ use nomd_core::{Session, Store, render};
 use super::Res;
 use super::i18n::{t, tf};
 use super::layout::layout;
-use super::pieces::{automatic_badge, empty, esc, limit_field};
+use super::pieces::{automatic_badge, empty, esc, limit_field, table, th, th_num};
 use super::query::Params;
 
 /// How many sessions `/sessions` shows unless `limit` says otherwise.
@@ -31,32 +31,28 @@ pub(super) fn sessions(store: &Store, q: &Params) -> Res {
         return Ok(layout(store, t("Sessions"), "sessions", "", &c));
     }
     c.push_str(&totals(&stats));
-    c.push_str("<table class=\"sessions\"><thead><tr>");
-    for (label, num) in [
-        ("Session", true),
-        ("Started", false),
-        ("Ended", false),
-        ("Branch", false),
-        ("Handoff", false),
-        ("Start tokens", true),
-        ("Message tokens", true),
-        ("Pulled tokens", true),
-        ("Other tokens", true),
-        ("Messages", true),
-        ("Items", true),
-        ("Hit", true),
-        ("Read", true),
-        ("Noise", true),
-        ("Miss", true),
-    ] {
-        let class = if num { " class=\"num\"" } else { "" };
-        let _ = write!(c, "<th{class}>{}</th>", t(label));
-    }
-    c.push_str("</tr></thead><tbody>");
-    for st in &stats {
-        c.push_str(&session_row(store, st)?);
-    }
-    c.push_str("</tbody></table>");
+    let heads = [
+        th_num(t("Session")),
+        th(t("Started")),
+        th(t("Ended")),
+        th(t("Branch")),
+        th(t("Handoff")),
+        th_num(t("Start tokens")),
+        th_num(t("Message tokens")),
+        th_num(t("Pulled tokens")),
+        th_num(t("Other tokens")),
+        th_num(t("Messages")),
+        th_num(t("Items")),
+        th_num(t("Hit")),
+        th_num(t("Read")),
+        th_num(t("Noise")),
+        th_num(t("Miss")),
+    ];
+    let rows: String = stats
+        .iter()
+        .map(|st| session_row(store, st))
+        .collect::<Result<_, _>>()?;
+    c.push_str(&table("sessions", &heads, &rows));
     let intro = t(
         "What each session was given and what became of it: hit (changed), read (pulled \
          with show), noise (never touched), miss (looked up without being given). \

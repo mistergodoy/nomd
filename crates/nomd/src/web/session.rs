@@ -1,14 +1,12 @@
 //! `/session/N`: a session's handoff, its numbers and its log (`session_log`).
 
-use std::fmt::Write as _;
-
 use nomd_core::Store;
 use nomd_core::metrics::SessionStats;
 
 use super::handoff::{is_open, open_session_card, session_card};
 use super::i18n::{t, tf};
 use super::layout::layout;
-use super::pieces::{fact, item_links};
+use super::pieces::{fact, item_links, table, th, th_num};
 use super::query::Params;
 use super::session_log::log_section;
 use super::{Res, no_page};
@@ -83,30 +81,29 @@ fn context_line(st: &SessionStats) -> String {
 
 /// What became of the items each signal brought.
 fn signals_table(st: &SessionStats) -> String {
-    let mut c = format!(
-        "<table class=\"signals\"><thead><tr><th>{}</th><th class=\"num\">{}</th>\
-         <th class=\"num\">{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
-         </tr></thead><tbody>",
-        t("Signal"),
-        t("Items"),
-        t("Hit"),
-        t("Read"),
-        t("Noise")
-    );
-    for (signal, o) in &st.by_signal {
-        let _ = write!(
-            c,
-            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-             <td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-            signal.map_or(t("(not recorded)"), |s| s.as_str()),
-            o.given,
-            o.hits,
-            o.read,
-            o.noise
-        );
-    }
-    c.push_str("</tbody></table>");
-    c
+    let rows: String = st
+        .by_signal
+        .iter()
+        .map(|(signal, o)| {
+            format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+                 <td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                signal.map_or(t("(not recorded)"), |s| s.as_str()),
+                o.given,
+                o.hits,
+                o.read,
+                o.noise
+            )
+        })
+        .collect();
+    let heads = [
+        th(t("Signal")),
+        th_num(t("Items")),
+        th_num(t("Hit")),
+        th_num(t("Read")),
+        th_num(t("Noise")),
+    ];
+    table("signals", &heads, &rows)
 }
 
 #[cfg(test)]

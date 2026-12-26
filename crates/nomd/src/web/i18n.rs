@@ -803,14 +803,6 @@ mod tests {
             "Every session (always)",
             "Project and global (found by text or by their triggers)",
             "By path (glob)",
-            "Started",
-            "Ended",
-            "Start tokens",
-            "Message tokens",
-            "Pulled tokens",
-            "Other tokens",
-            "Messages",
-            "Miss",
         ] {
             all.push(k.to_owned());
         }

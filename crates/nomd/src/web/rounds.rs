@@ -9,7 +9,7 @@ use nomd_core::{Error, Store};
 use super::i18n::{t, tf};
 use super::layout::layout;
 use super::markdown::text;
-use super::pieces::{empty, esc, item_link, kind_label};
+use super::pieces::{empty, esc, item_link, kind_label, table, th, th_num};
 use super::{Res, no_page};
 
 /// `/rounds` (#431): the review rounds, each with where its candidates
@@ -23,19 +23,7 @@ pub(super) fn rounds(store: &Store) -> Res {
         ));
         return Ok(layout(store, t("Review rounds"), "rounds", "", &c));
     }
-    let mut c = format!(
-        "<table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th>\
-         <th class=\"num\">{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
-         <th class=\"num\">{}</th></tr></thead><tbody>",
-        t("Round"),
-        t("For"),
-        t("Title"),
-        t("State"),
-        t("Candidates"),
-        t("To check"),
-        t("Confirmed"),
-        t("Promoted")
-    );
+    let mut rows = String::new();
     for r in rounds {
         let st = store.round_status(r.id)?;
         let state = match &r.closed_at {
@@ -43,7 +31,7 @@ pub(super) fn rounds(store: &Store) -> Res {
             None => t("open").to_owned(),
         };
         let _ = write!(
-            c,
+            rows,
             "<tr><td><a href=\"/round/{id}\">{id}</a></td><td>{}</td><td>{}</td><td>{state}</td>\
              <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
              <td class=\"num\">{}</td></tr>",
@@ -56,13 +44,22 @@ pub(super) fn rounds(store: &Store) -> Res {
             id = r.id
         );
     }
-    c.push_str("</tbody></table>");
+    let heads = [
+        th(t("Round")),
+        th(t("For")),
+        th(t("Title")),
+        th(t("State")),
+        th_num(t("Candidates")),
+        th_num(t("To check")),
+        th_num(t("Confirmed")),
+        th_num(t("Promoted")),
+    ];
     Ok(layout(
         store,
         t("Review rounds"),
         "rounds",
         t("What review rounds by agents found: candidates out of the items until promoted."),
-        &c,
+        &table("", &heads, &rows),
     ))
 }
 
@@ -91,48 +88,50 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
         )
     );
     if !st.batches.is_empty() {
-        let _ = write!(
-            c,
-            "<h2>{}</h2><table><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
-             <th class=\"num\">{}</th><th class=\"num\">{}</th></tr></thead><tbody>",
-            t("Batches"),
-            t("Batch"),
-            t("Units"),
-            t("Held by"),
-            t("Candidates"),
-            t("To check")
-        );
-        for b in &st.batches {
-            let _ = write!(
-                c,
-                "<tr><td>B{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td>\
-                 <td class=\"num\">{}</td></tr>",
-                b.id,
-                esc(&b.label),
-                esc(b.holder.as_deref().unwrap_or("")),
-                b.candidates,
-                b.pending
-            );
-        }
-        c.push_str("</tbody></table>");
+        let rows: String = st
+            .batches
+            .iter()
+            .map(|b| {
+                format!(
+                    "<tr><td>B{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td>\
+                     <td class=\"num\">{}</td></tr>",
+                    b.id,
+                    esc(&b.label),
+                    esc(b.holder.as_deref().unwrap_or("")),
+                    b.candidates,
+                    b.pending
+                )
+            })
+            .collect();
+        let heads = [
+            th(t("Batch")),
+            th(t("Units")),
+            th(t("Held by")),
+            th_num(t("Candidates")),
+            th_num(t("To check")),
+        ];
+        let _ = write!(c, "<h2>{}</h2>{}", t("Batches"), table("", &heads, &rows));
     }
+    let rows: String = store
+        .candidates(id, None)?
+        .iter()
+        .map(candidate_row)
+        .collect();
+    let heads = [
+        th(t("Candidate")),
+        th(t("Severity")),
+        th(t("Kind")),
+        th(t("Title")),
+        th(t("Unit")),
+        th(t("Verdict")),
+        th(t("Item")),
+    ];
     let _ = write!(
         c,
-        "<h2>{}</h2><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th>\
-         <th>{}</th><th>{}</th></tr></thead><tbody>",
+        "<h2>{}</h2>{}",
         t("Candidates"),
-        t("Candidate"),
-        t("Severity"),
-        t("Kind"),
-        t("Title"),
-        t("Unit"),
-        t("Verdict"),
-        t("Item")
+        table("", &heads, &rows)
     );
-    for k in store.candidates(id, None)? {
-        c.push_str(&candidate_row(&k));
-    }
-    c.push_str("</tbody></table>");
     let title = tf("Review round {}: {}", &[&r.id, &r.title]);
     Ok(layout(store, &title, "rounds", "", &c))
 }

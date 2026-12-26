@@ -10,7 +10,7 @@ use super::i18n::{t, tf};
 use super::layout::layout;
 use super::pieces::{
     checkbox, due_text, empty, esc, item_link, kind_badge, kind_label, select, status_badge,
-    status_label, tag_link,
+    status_label, table, tag_link, th,
 };
 use super::query::Params;
 use super::{Res, Tags};
@@ -282,24 +282,26 @@ pub(super) fn item_table_noted(
     if items.is_empty() {
         return empty(t("Nothing here."));
     }
-    let mut out = format!(
-        "<table class=\"items\"><thead><tr><th>#</th><th>P</th><th>{}</th><th>{}</th>\
-         <th>{}</th><th>{}</th>",
-        t("Kind"),
-        t("Status"),
-        t("Title"),
-        t("Topics")
-    );
+    let mut heads = vec![
+        th("#"),
+        th("P"),
+        th(t("Kind")),
+        th(t("Status")),
+        th(t("Title")),
+        th(t("Topics")),
+    ];
     if with_branch {
-        let _ = write!(out, "<th>{}</th>", t("Branch"));
+        heads.push(th(t("Branch")));
     }
-    let _ = write!(out, "<th>{}</th></tr></thead><tbody>", t("Updated"));
-    for i in items {
-        let topics = tags.get(&i.id).map_or(&[][..], Vec::as_slice);
-        out.push_str(&item_row(i, topics, with_branch, notes.get(&i.id)));
-    }
-    out.push_str("</tbody></table>");
-    out
+    heads.push(th(t("Updated")));
+    let rows: String = items
+        .iter()
+        .map(|i| {
+            let topics = tags.get(&i.id).map_or(&[][..], Vec::as_slice);
+            item_row(i, topics, with_branch, notes.get(&i.id))
+        })
+        .collect();
+    table("items", &heads, &rows)
 }
 
 /// Item `i` in a table of items: under its title, what it waits on, what came

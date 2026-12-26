@@ -8,30 +8,23 @@ use nomd_core::{Status, Store};
 use super::Res;
 use super::i18n::{t, tf};
 use super::layout::layout;
-use super::pieces::{esc, status_label};
+use super::pieces::{esc, status_label, table, th, th_num};
 use super::query::encode;
 
 pub(super) fn topics(store: &Store) -> Res {
     let (version, topics) = store.list_topics()?;
-    let mut c = format!(
-        "<p class=\"count-line\">{} · topics_version {version}</p>",
-        tf("{} topic(s)", &[&topics.len()])
+    let mut heads = vec![
+        th(t("Topic")),
+        th(t("What belongs under it")),
+        th(t("Aliases")),
+    ];
+    heads.extend(Status::ALL.iter().map(|s| th_num(status_label(*s))));
+    let rows: String = topics.iter().map(topic_row).collect();
+    let c = format!(
+        "<p class=\"count-line\">{} · topics_version {version}</p>{}",
+        tf("{} topic(s)", &[&topics.len()]),
+        table("", &heads, &rows)
     );
-    let _ = write!(
-        c,
-        "<table><thead><tr><th>{}</th><th>{}</th><th>{}</th>",
-        t("Topic"),
-        t("What belongs under it"),
-        t("Aliases")
-    );
-    for s in Status::ALL {
-        let _ = write!(c, "<th class=\"num\">{}</th>", status_label(*s));
-    }
-    c.push_str("</tr></thead><tbody>");
-    for t in &topics {
-        c.push_str(&topic_row(t));
-    }
-    c.push_str("</tbody></table>");
     Ok(layout(
         store,
         t("Topics"),

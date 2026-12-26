@@ -12,7 +12,9 @@ use serde_json::Value;
 use super::Res;
 use super::history::{before_after, event_action, event_object};
 use super::i18n::{t, tf};
-use super::pieces::{checkbox, empty, esc, item_link, note, select, session_link};
+use super::pieces::{
+    checkbox, empty, esc, item_link, note, select, session_link, table, th, th_num,
+};
 use super::query::{Params, encode};
 
 /// Entries of the log on one page.
@@ -356,18 +358,16 @@ fn log_table(store: &Store, st: &SessionStats, shown: &[&Entry], page: usize) ->
         .map(|r| (r.id, r))
         .collect();
     let mut titles: BTreeMap<i64, String> = BTreeMap::new();
-    let mut c = format!(
-        "<table class=\"context log\"><thead><tr><th>{}</th><th>{}</th><th>{}</th>\
-         <th>{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
-         <th>{}</th></tr></thead><tbody>",
-        t("When"),
-        t("How"),
-        t("What"),
-        t("Signals"),
-        t("Score"),
-        t("Tokens"),
-        t("Outcome")
-    );
+    let heads = [
+        th(t("When")),
+        th(t("How")),
+        th(t("What")),
+        th(t("Signals")),
+        th_num(t("Score")),
+        th_num(t("Tokens")),
+        th(t("Outcome")),
+    ];
+    let mut rows = String::new();
     let line = |class: &str, said: &str| {
         format!("<tr class=\"{class}\"><td colspan=\"7\">{said}</td></tr>")
     };
@@ -379,10 +379,10 @@ fn log_table(store: &Store, st: &SessionStats, shown: &[&Entry], page: usize) ->
         match e {
             Entry::Call(call) => {
                 after_message = is_message(call);
-                c.push_str(&call_row(call));
+                rows.push_str(&call_row(call));
             }
             Entry::Change(ch) => {
-                c.push_str(&change_row(ch, missed_changes.contains(&ch.event.id)));
+                rows.push_str(&change_row(ch, missed_changes.contains(&ch.event.id)));
             }
             Entry::Context(j) => {
                 // The message a run of prompt entries answered, once above
@@ -391,7 +391,7 @@ fn log_table(store: &Store, st: &SessionStats, shown: &[&Entry], page: usize) ->
                 let shown_above = after_message && j.via.as_deref() == Some(MESSAGE_HOOK);
                 if let Some(text) = m.filter(|_| m != message && !shown_above) {
                     let said = format!("{}: <q>{}</q>", t("Message"), esc(text));
-                    c.push_str(&line("message", &said));
+                    rows.push_str(&line("message", &said));
                 }
                 message = m;
                 if j.epoch != epoch {
@@ -401,9 +401,9 @@ fn log_table(store: &Store, st: &SessionStats, shown: &[&Entry], page: usize) ->
                          come again",
                         &[&epoch],
                     );
-                    c.push_str(&line("reset", &said));
+                    rows.push_str(&line("reset", &said));
                 }
-                c.push_str(&context_row(
+                rows.push_str(&context_row(
                     store,
                     j,
                     st,
@@ -414,8 +414,7 @@ fn log_table(store: &Store, st: &SessionStats, shown: &[&Entry], page: usize) ->
             }
         }
     }
-    c.push_str("</tbody></table>");
-    Ok(c)
+    Ok(table("context log", &heads, &rows))
 }
 
 /// What the agent went for without being given it, the first time, whatever
