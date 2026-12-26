@@ -674,9 +674,10 @@ mod tests {
     use super::*;
 
     /// The literal of every `t("…")` and `tf("…")` call in `src`, as Rust
-    /// reads it (a `\` at a line end drops the break and the indentation).
+    /// reads it (a `\` at a line end drops the break and the indentation),
+    /// but for the tests at its end.
     fn keys(src: &str) -> Vec<String> {
-        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let src = src.split("\nmod tests {").next().unwrap_or(src);
         let mut out = Vec::new();
         for (at, _) in src.match_indices('t') {
             // `t(` or `tf(`, as a name of its own (not `print(`, `get(`).
