@@ -20,16 +20,14 @@
 //!   with no verdict;
 //! - a verdict per candidate, one write each ([`Store::give_verdict`]);
 //! - the confirmed ones promoted to items ([`Store::promotion_item`],
-//!   [`Store::promote_candidate`]): the priority from the severity, the
-//!   files as references, the topics its writer gave or, failing that,
-//!   those of the items that already cite its files, links to the items it
-//!   cites and between promoted candidates. The item is created by the
-//!   same write as any other, and the candidate keeps its id in that
-//!   transaction: a promotion run again, or cut midway, never makes an
-//!   item twice. A decision is checked against the project objective in
-//!   that write, as a new one is (#668, [`Store::promote_candidate_with`]);
-//!   [`Store::promote_candidate`], with no check, refuses one while the
-//!   project has an objective.
+//!   [`Store::promote_candidate`]): the priority from the severity, the files
+//!   as references, the topics its writer gave or, failing that, those of the
+//!   items that already cite its files, links to the items it cites and
+//!   between promoted candidates. The item is created by the same write as any
+//!   other, and the candidate keeps its id in that transaction: a promotion
+//!   run again, or cut midway, never makes an item twice. A decision is
+//!   checked against the project objective in that write, as a new one is
+//!   (#668): whoever promotes says what becomes of it.
 //!
 //! Isolation by construction (decision #434): the to-do list, the context,
 //! the search, the judges and the export read the items only, so a
@@ -83,7 +81,7 @@ mod verdicts;
 
 pub use batches::{Batch, Next};
 pub use candidates::{Candidate, NewCandidate};
-pub use closeness::Close;
+pub use closeness::CloseCandidate;
 pub use promotion::Promoted;
 pub use summary::RoundStatus;
 pub use verdicts::VerdictGiven;
@@ -168,18 +166,18 @@ fn get_round(conn: &Connection, id: i64) -> Result<Round> {
     .ok_or_else(|| Error::invalid(format!("no review round {id} (nomd round ls)")))
 }
 
-/// The round `id`, refused once closed: nothing is written to it then.
-fn open_round(conn: &Connection, id: i64) -> Result<Round> {
-    let round = get_round(conn, id)?;
-    if round.closed_at.is_some() {
+/// Refuses a write to round `id` once it is closed.
+fn refuse_closed(conn: &Connection, id: i64) -> Result<()> {
+    if get_round(conn, id)?.closed_at.is_some() {
         return Err(Error::invalid(format!(
             "review round {id} is closed: nothing more is written to it"
         )));
     }
-    Ok(round)
+    Ok(())
 }
 
-fn checked_holder(by: &str) -> Result<&str> {
+/// The name of a reviewer, trimmed; refused empty or with a line break.
+fn reviewer_name(by: &str) -> Result<&str> {
     let by = by.trim();
     if by.is_empty() {
         return Err(Error::invalid("the reviewer's name is empty"));
@@ -202,7 +200,7 @@ impl Store {
     /// Opens a review round for the work item `item_id` (the review
     /// task), titled `title` or, without one, as that item. `by` opened it.
     pub fn open_round(&mut self, item_id: i64, title: Option<&str>, by: &str) -> Result<i64> {
-        let by = checked_holder(by)?.to_owned();
+        let by = reviewer_name(by)?.to_owned();
         let title = title.map(clean_title).transpose()?.map(str::to_owned);
         if let Some(t) = &title {
             secrets::refuse("the title", t)?;
@@ -242,7 +240,7 @@ impl Store {
     /// promoted, unless `force`: closed, they would stay out of the items.
     pub fn close_round(&mut self, id: i64, force: bool) -> Result<()> {
         self.write_with(false, |w| {
-            open_round(w.conn, id)?;
+            refuse_closed(w.conn, id)?;
             let left: i64 = w.conn.query_row(
                 "SELECT count(*) FROM round_candidates
                   WHERE round_id = ?1 AND verdict = 'confirmed' AND item_id IS NULL",

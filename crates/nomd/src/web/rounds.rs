@@ -39,7 +39,7 @@ pub(super) fn rounds(store: &Store) -> Res {
             esc(&r.title),
             st.candidates,
             st.pending,
-            st.verdicts.get(&Verdict::Confirmed).copied().unwrap_or(0),
+            st.with_verdict(Verdict::Confirmed),
             st.promoted,
             id = r.id
         );
@@ -227,10 +227,10 @@ mod tests {
 
         let c = s.candidate(ids[0]).unwrap();
         let item = s.promotion_item(&c).unwrap();
-        let made = s.promote_candidate(&c, item).unwrap().item;
+        let (made, _) = s.promote_candidate(&c, item, |_| Ok(None)).unwrap();
         let body = get(&s, "/round/1").body;
         assert!(
-            body.contains(&format!("<a href=\"/item/{made}\">#{made}</a>")),
+            body.contains(&format!("<a href=\"/item/{0}\">#{0}</a>", made.item)),
             "{body}"
         );
     }

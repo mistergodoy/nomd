@@ -6,7 +6,7 @@ mod common;
 
 use common::topic;
 use nomd_core::context::DEFAULT_COUNTER;
-use nomd_core::rounds::{NewCandidate, Next, Severity, Verdict, VerdictGiven};
+use nomd_core::rounds::{Candidate, NewCandidate, Next, Promoted, Severity, Verdict, VerdictGiven};
 use nomd_core::{Actor, Error, Kind, LinkKind, NewItem, RefKind, Store};
 
 fn store() -> Store {
@@ -34,10 +34,17 @@ fn verdict(s: &mut Store, id: i64, v: Verdict) {
         .unwrap();
 }
 
-fn promote(s: &mut Store, id: i64) -> nomd_core::Result<nomd_core::rounds::Promoted> {
+/// Promotes the candidate `read` as `item`, with nothing against the
+/// objective.
+fn promote_as(s: &mut Store, read: &Candidate, item: NewItem) -> nomd_core::Result<Promoted> {
+    s.promote_candidate(read, item, |_| Ok(None))
+        .map(|(made, _)| made)
+}
+
+fn promote(s: &mut Store, id: i64) -> nomd_core::Result<Promoted> {
     let c = s.candidate(id)?;
     let item = s.promotion_item(&c)?;
-    s.promote_candidate(&c, item)
+    promote_as(s, &c, item)
 }
 
 fn items(s: &Store) -> i64 {
@@ -547,10 +554,10 @@ fn a_promotion_makes_its_item_once_with_its_links() {
     );
 
     let before = items(&s);
-    let first = s.promote_candidate(&c, item.clone()).unwrap();
+    let first = promote_as(&mut s, &c, item.clone()).unwrap();
     assert_eq!(first.linked, vec![old]);
     // Again: refused, nothing made.
-    assert!(invalid(s.promote_candidate(&c, item)).contains("already promoted"));
+    assert!(invalid(promote_as(&mut s, &c, item)).contains("already promoted"));
     assert_eq!(items(&s), before + 1);
     // The third bears on the first (promoted: linked) and the second (not
     // yet); the second, promoted after, links back to it.
@@ -602,7 +609,7 @@ fn a_promotion_refused_under_the_lock_makes_nothing() {
     let item = s.promotion_item(&c).unwrap();
     verdict(&mut s, ids[0], Verdict::Refuted);
     let before = items(&s);
-    assert!(invalid(s.promote_candidate(&c, item)).contains("not confirmed"));
+    assert!(invalid(promote_as(&mut s, &c, item)).contains("not confirmed"));
     assert_eq!(items(&s), before);
 
     // Closing waits for the confirmed ones, unless forced.
@@ -610,16 +617,15 @@ fn a_promotion_refused_under_the_lock_makes_nothing() {
     let c = s.candidate(ids[1]).unwrap();
     let item = s.promotion_item(&c).unwrap();
     s.close_round(round, true).unwrap();
-    assert!(invalid(s.promote_candidate(&c, item)).contains("closed"));
+    assert!(invalid(promote_as(&mut s, &c, item)).contains("closed"));
     assert_eq!(items(&s), before);
 }
 
-/// #668, review of 39a57ad: `promote_candidate`, which takes no check,
-/// refuses a decision while the project has an objective (read in the
-/// write), nothing made; `promote_candidate_with` takes its check. Another
-/// kind, or a decision with no objective, is promoted as always.
+/// #668: a decision is promoted by what the caller makes of the objective,
+/// read in the write: refused by it, nothing is made. It is not asked about
+/// another kind.
 #[test]
-fn a_decision_promoted_with_no_check_is_refused_while_there_is_an_objective() {
+fn a_decision_is_promoted_by_what_is_made_of_the_objective() {
     let mut s = store();
     let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
     let round = s.open_round(review, None, "o").unwrap();
@@ -643,31 +649,34 @@ fn a_decision_promoted_with_no_check_is_refused_while_there_is_an_objective() {
     }
     s.set_objective("Never lose an upload.").unwrap();
     let before = items(&s);
-    let m = invalid(promote(&mut s, ids[0]));
-    assert!(
-        m.starts_with(&format!(
-            "C{} not promoted: it is a decision, the project has an objective",
-            ids[0]
-        )),
-        "{m}"
-    );
+    let read = |s: &Store, id: i64| {
+        let c = s.candidate(id).unwrap();
+        let item = s.promotion_item(&c).unwrap();
+        (c, item)
+    };
+    let (c, item) = read(&s, ids[0]);
+    let m = invalid(s.promote_candidate(&c, item.clone(), |now| {
+        assert_eq!(now, Some("Never lose an upload."));
+        Err(Error::Invalid("it diverges".into()))
+    }));
+    assert_eq!(m, "it diverges");
     assert_eq!(items(&s), before);
     assert_eq!(s.candidate(ids[0]).unwrap().item_id, None);
-    // Another kind goes.
-    promote(&mut s, ids[1]).unwrap();
-    // With the check: what it makes of the objective decides.
-    let c = s.candidate(ids[0]).unwrap();
-    let item = s.promotion_item(&c).unwrap();
-    let (made, task) = s
-        .promote_candidate_with(&c, item, |now| {
-            assert_eq!(now, Some("Never lose an upload."));
-            Ok(None)
-        })
+    // Another kind goes, and nothing is asked about it.
+    let (bug, as_item) = read(&s, ids[1]);
+    s.promote_candidate(&bug, as_item, |_| panic!("not a decision"))
         .unwrap();
+    // What the check makes of the objective decides.
+    let (made, task) = s.promote_candidate(&c, item, |_| Ok(None)).unwrap();
     assert!(task.is_none() && s.get_item(made.item).unwrap().kind == Kind::Decision);
     // No objective: nothing to check it against.
     s.set_objective("").unwrap();
-    promote(&mut s, ids[2]).unwrap();
+    let (c, item) = read(&s, ids[2]);
+    s.promote_candidate(&c, item, |now| {
+        assert_eq!(now, None);
+        Ok(None)
+    })
+    .unwrap();
 }
 
 /// Closeness among a round's candidates, read when asked: the same
@@ -729,7 +738,7 @@ fn a_promotion_refuses_a_candidate_changed_since_it_was_read() {
     v.severity = Some(Severity::Critical);
     s.give_verdict(id, &v).unwrap();
     let before = items(&s);
-    let m = invalid(s.promote_candidate(&read, item));
+    let m = invalid(promote_as(&mut s, &read, item));
     assert!(
         m.contains(&format!("C{id} changed since it was read")),
         "{m}"
@@ -749,7 +758,7 @@ fn a_promotion_refuses_a_candidate_changed_since_it_was_read() {
             "f",
         )
         .unwrap()[0];
-    let made = s.promote_candidate(&read, item).unwrap().item;
+    let made = promote_as(&mut s, &read, item).unwrap().item;
     assert_eq!(
         s.get_item(made).unwrap().priority,
         0,
@@ -791,7 +800,7 @@ fn the_same_verdict_again_refuses_a_promotion_read_before_it() {
         "the verdict's own event alone moved the revision on"
     );
     assert_eq!(
-        nomd_core::rounds::Candidate {
+        Candidate {
             revision: read.revision,
             ..now
         },
@@ -799,7 +808,7 @@ fn the_same_verdict_again_refuses_a_promotion_read_before_it() {
         "nothing but the revision tells them apart"
     );
     let before = items(&s);
-    let m = invalid(s.promote_candidate(&read, item));
+    let m = invalid(promote_as(&mut s, &read, item));
     assert!(
         m.contains(&format!("C{id} changed since it was read")),
         "{m}"
@@ -820,7 +829,7 @@ fn the_same_verdict_again_refuses_a_promotion_read_before_it() {
     )
     .unwrap();
     assert_eq!(s.candidate(id).unwrap().revision, read.revision);
-    s.promote_candidate(&read, item).unwrap();
+    promote_as(&mut s, &read, item).unwrap();
 }
 
 /// Every write of a round is an event, as any write (decision #13, review

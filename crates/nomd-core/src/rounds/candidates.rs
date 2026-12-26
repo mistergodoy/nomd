@@ -3,9 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
-use super::{Confidence, Severity, Verdict, checked_holder, get_round, item_exists, open_round};
+use super::{Confidence, Severity, Verdict, get_round, item_exists, refuse_closed, reviewer_name};
 use crate::store::{Writer, clean_opt, clean_title};
 use crate::{Error, Kind, Result, Store, db, secrets};
 
@@ -93,18 +93,23 @@ impl Candidate {
     pub fn is_pending(&self) -> bool {
         self.verdict.is_none()
     }
+
+    /// Confirmed, and not an item yet.
+    pub fn is_to_promote(&self) -> bool {
+        self.verdict == Some(Verdict::Confirmed) && self.item_id.is_none()
+    }
 }
 
 /// The columns of a candidate, read `FROM round_candidates` (unaliased:
 /// its revision is read from the events by its id, with `events_target`).
-pub(super) const CANDIDATE_COLUMNS: &str = "id, round_id, kind, lead, title, body, severity, category, \
+const CANDIDATE_COLUMNS: &str = "id, round_id, kind, lead, title, body, severity, category, \
      confidence, evidence, scenario, unit, added_by, added_at, batch_id, verdict, verdict_note, \
      verdict_by, verdict_at, duplicate_of, duplicate_item, item_id, \
      (SELECT coalesce(max(e.id), 0) FROM events e \
        WHERE e.target_type = 'round_candidate' \
          AND e.target_id = CAST(round_candidates.id AS TEXT))";
 
-pub(super) fn candidate_from_row(r: &Row<'_>) -> rusqlite::Result<Candidate> {
+fn candidate_from_row(r: &Row<'_>) -> rusqlite::Result<Candidate> {
     Ok(Candidate {
         id: r.get(0)?,
         round_id: r.get(1)?,
@@ -137,21 +142,35 @@ pub(super) fn candidate_from_row(r: &Row<'_>) -> rusqlite::Result<Candidate> {
     })
 }
 
-/// Candidate `id`, with what it points at.
-pub(super) fn get_candidate(conn: &Connection, id: i64) -> Result<Candidate> {
-    let mut c = conn
-        .query_row(
-            &format!("SELECT {CANDIDATE_COLUMNS} FROM round_candidates WHERE id = ?1"),
-            [id],
-            candidate_from_row,
-        )
-        .optional()?
-        .ok_or_else(|| Error::invalid(format!("no candidate C{id} in any review round")))?;
-    fill_refs(conn, &mut c)?;
-    Ok(c)
+/// The candidates `filter` keeps, a condition on their row, in order, each
+/// with what it points at.
+pub(super) fn read_candidates(
+    conn: &Connection,
+    filter: &str,
+    params: impl Params,
+) -> Result<Vec<Candidate>> {
+    let mut out: Vec<Candidate> = db::rows(
+        conn,
+        &format!("SELECT {CANDIDATE_COLUMNS} FROM round_candidates WHERE {filter} ORDER BY id"),
+        params,
+        candidate_from_row,
+    )?;
+    for c in &mut out {
+        fill_refs(conn, c)?;
+    }
+    Ok(out)
 }
 
-pub(super) fn fill_refs(conn: &Connection, c: &mut Candidate) -> Result<()> {
+/// Candidate `id`, with what it points at.
+pub(super) fn get_candidate(conn: &Connection, id: i64) -> Result<Candidate> {
+    read_candidates(conn, "id = ?1", [id])?
+        .pop()
+        .ok_or_else(|| Error::invalid(format!("no candidate C{id} in any review round")))
+}
+
+/// Reads into `c` what it points at, and the candidates that point at it:
+/// one that bears on another is shown in both.
+fn fill_refs(conn: &Connection, c: &mut Candidate) -> Result<()> {
     let mut stmt = conn.prepare_cached(
         "SELECT kind, value FROM round_refs WHERE candidate = ?1
          UNION
@@ -219,21 +238,22 @@ impl Store {
         new: &[NewCandidate],
         by: &str,
     ) -> Result<Vec<i64>> {
-        let by = checked_holder(by)?.to_owned();
+        let by = reviewer_name(by)?.to_owned();
         if new.is_empty() {
             return Err(Error::invalid("no candidate given"));
         }
         // What is checked without the database, first.
         for (n, c) in new.iter().enumerate() {
-            check_candidate(c).map_err(|e| named(e, n, new))?;
+            check_candidate(c).map_err(|e| of_candidate(e, n, new))?;
         }
         self.write_with(false, |w| {
-            open_round(w.conn, round)?;
-            let mut ids = Vec::with_capacity(new.len());
-            for (n, c) in new.iter().enumerate() {
-                ids.push(insert_candidate(w, round, c, &by, &ids).map_err(|e| named(e, n, new))?);
-            }
-            Ok(ids)
+            refuse_closed(w.conn, round)?;
+            new.iter()
+                .enumerate()
+                .map(|(n, c)| {
+                    insert_candidate(w, round, c, &by).map_err(|e| of_candidate(e, n, new))
+                })
+                .collect()
         })
     }
 
@@ -246,19 +266,11 @@ impl Store {
     /// batch `batch`.
     pub fn candidates(&self, round: i64, batch: Option<i64>) -> Result<Vec<Candidate>> {
         get_round(self.connection(), round)?;
-        let mut out: Vec<Candidate> = db::rows(
+        read_candidates(
             self.connection(),
-            &format!(
-                "SELECT {CANDIDATE_COLUMNS} FROM round_candidates
-              WHERE round_id = ?1 AND (?2 IS NULL OR batch_id = ?2) ORDER BY id"
-            ),
+            "round_id = ?1 AND (?2 IS NULL OR batch_id = ?2)",
             params![round, batch],
-            candidate_from_row,
-        )?;
-        for c in &mut out {
-            fill_refs(self.connection(), c)?;
-        }
-        Ok(out)
+        )
     }
 }
 
@@ -266,7 +278,7 @@ impl Store {
 /// one: which of them it was, by its title masked. The refusal may be of a
 /// secret in the title itself, and the message goes to the output, which
 /// keeps no more secrets than the database does.
-fn named(e: Error, n: usize, all: &[NewCandidate]) -> Error {
+fn of_candidate(e: Error, n: usize, all: &[NewCandidate]) -> Error {
     match e {
         Error::Invalid(m) if all.len() > 1 => Error::Invalid(format!(
             "candidate {} of {} ({}): {m}",
@@ -313,8 +325,8 @@ fn topics_of(conn: &Connection, c: &NewCandidate) -> Result<Vec<String>> {
 }
 
 /// Refuses a candidate that names what is not there: an item it cites, or a
-/// candidate it bears on, of round `round` or in `before`.
-fn check_named(conn: &Connection, round: i64, c: &NewCandidate, before: &[i64]) -> Result<()> {
+/// candidate of round `round` it bears on.
+fn check_named(conn: &Connection, round: i64, c: &NewCandidate) -> Result<()> {
     for item in &c.cites {
         if !item_exists(conn, *item)? {
             return Err(Error::invalid(format!(
@@ -323,14 +335,14 @@ fn check_named(conn: &Connection, round: i64, c: &NewCandidate, before: &[i64]) 
         }
     }
     for other in &c.related {
-        let same_round: Option<i64> = conn
+        let of: Option<i64> = conn
             .query_row(
                 "SELECT round_id FROM round_candidates WHERE id = ?1",
                 [other],
                 |r| r.get(0),
             )
             .optional()?;
-        if same_round != Some(round) && !before.contains(other) {
+        if of != Some(round) {
             return Err(Error::invalid(format!(
                 "it bears on C{other}, which is not a candidate of round {round}"
             )));
@@ -339,17 +351,11 @@ fn check_named(conn: &Connection, round: i64, c: &NewCandidate, before: &[i64]) 
     Ok(())
 }
 
-/// Writes candidate `c` into round `round`; `before`: the candidates this
-/// same write added before it, which it may bear on too.
-fn insert_candidate(
-    w: &Writer<'_>,
-    round: i64,
-    c: &NewCandidate,
-    by: &str,
-    before: &[i64],
-) -> Result<i64> {
+/// Writes candidate `c` into round `round`. It may bear on one this same
+/// write added before it.
+fn insert_candidate(w: &Writer<'_>, round: i64, c: &NewCandidate, by: &str) -> Result<i64> {
     let tags = topics_of(w.conn, c)?;
-    check_named(w.conn, round, c, before)?;
+    check_named(w.conn, round, c)?;
     w.conn.execute(
         "INSERT INTO round_candidates(round_id, kind, lead, title, body, severity, category,
                                       confidence, evidence, scenario, unit, added_by)
@@ -390,7 +396,6 @@ fn insert_candidate(
         .chain(
             c.related
                 .iter()
-                .filter(|other| **other != id)
                 .map(|other| ("candidate", other.to_string())),
         );
     for (kind, value) in refs {

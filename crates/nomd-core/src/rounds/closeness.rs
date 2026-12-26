@@ -13,7 +13,7 @@ use crate::{Result, Store};
 
 /// A candidate close in words to another, with the terms they share.
 #[derive(Debug, Clone)]
-pub struct Close {
+pub struct CloseCandidate {
     pub candidate: Candidate,
     /// Terms shared by the titles.
     pub title_terms: usize,
@@ -48,7 +48,7 @@ impl Store {
     /// `id`, most alike first, at most `max`: those sharing at least three
     /// terms, the title's counting ten times. What the reviewers read
     /// instead of every title of the round.
-    pub fn similar_candidates(&self, id: i64, max: usize) -> Result<Vec<Close>> {
+    pub fn similar_candidates(&self, id: i64, max: usize) -> Result<Vec<CloseCandidate>> {
         let c = self.candidate(id)?;
         let (title, all) = candidate_terms(&c);
         let mut out = Vec::new();
@@ -62,7 +62,7 @@ impl Store {
                 continue;
             }
             let shared_title = title.iter().filter(|t| other_title.contains(t)).count();
-            out.push(Close {
+            out.push(CloseCandidate {
                 alike: is_alike(title.len(), other_title.len(), shared_title, shared),
                 candidate: other,
                 title_terms: shared_title,

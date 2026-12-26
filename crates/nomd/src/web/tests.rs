@@ -170,7 +170,7 @@ fn every_page_in_portuguese() {
     s.give_verdict(ids[2], &v).unwrap();
     let c = s.candidate(ids[0]).unwrap();
     let item = s.promotion_item(&c).unwrap();
-    s.promote_candidate(&c, item).unwrap();
+    s.promote_candidate(&c, item, |_| Ok(None)).unwrap();
     let owner_pages = [
         format!("/pt/round/{round}"),
         format!("/pt/item/{}", submitted[0]),

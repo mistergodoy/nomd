@@ -3,7 +3,7 @@
 use rusqlite::{Connection, params};
 
 use super::candidates::{Candidate, add_ref, get_candidate};
-use super::{Severity, Verdict, checked_holder, item_exists, open_round};
+use super::{Severity, Verdict, item_exists, refuse_closed, reviewer_name};
 use crate::store::{NOW, clean_opt};
 use crate::{Error, Kind, Result, Store, secrets};
 
@@ -103,13 +103,13 @@ impl Store {
     /// one write. The last verdict given counts. Refused on a candidate
     /// already promoted: its item is what changes then.
     pub fn give_verdict(&mut self, id: i64, v: &VerdictGiven) -> Result<()> {
-        let by = checked_holder(&v.by)?.to_owned();
+        let by = reviewer_name(&v.by)?.to_owned();
         let note = clean_opt(v.note.as_deref()).map(str::to_owned);
         secrets::refuse_opt("the note", note.as_deref())?;
         v.check(id)?;
         self.write_with(false, |w| {
             let before = get_candidate(w.conn, id)?;
-            open_round(w.conn, before.round_id)?;
+            refuse_closed(w.conn, before.round_id)?;
             if let Some(item) = before.item_id {
                 return Err(Error::invalid(format!(
                     "C{id} is already promoted, as #{item}: change the item instead"

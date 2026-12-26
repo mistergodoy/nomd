@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::candidates::{Candidate, get_candidate};
-use super::{Round, Verdict, item_exists, open_round};
-use crate::store::{Writer, clean_opt};
+use super::{Round, Verdict, item_exists, refuse_closed};
+use crate::store::{Writer, clean_opt, link_exists, mirrored};
 use crate::{AskOwner, Error, Kind, LinkKind, NewItem, RefKind, Result, Store};
 
 /// What [`Store::promote_candidate`] made.
@@ -21,10 +21,10 @@ pub struct Promoted {
 }
 
 impl Store {
-    /// The item candidate `c` becomes: its kind and title; its text, the
-    /// evidence, the scenario and where it came from as the body; the
-    /// priority of its severity; its files; its topics or, with none, those
-    /// the live items that cite its files have most.
+    /// The item candidate `c` becomes: its kind and title; its text,
+    /// the evidence, the scenario and where it came from as the body;
+    /// the priority of its severity; its files; its topics or, with
+    /// none, those the items that cite its files have most.
     pub fn promotion_item(&self, c: &Candidate) -> Result<NewItem> {
         let round = self.round(c.round_id)?;
         let mut item = NewItem::new(c.kind, c.title.trim());
@@ -39,8 +39,9 @@ impl Store {
         Ok(item)
     }
 
-    /// The topics of the live items that cite `files`, most cited first,
-    /// at most two: the subject a finding on those files likely has.
+    /// The topics of the items that cite `files`, but for the discarded
+    /// ones, most cited first, at most two: the subject a finding on those
+    /// files likely has.
     fn suggested_topics(&self, files: &[String]) -> Result<Vec<String>> {
         if files.is_empty() {
             return Ok(Vec::new());
@@ -70,36 +71,15 @@ impl Store {
     /// reading the check no longer stands behind. Read again, it is
     /// promoted as it is now.
     ///
-    /// A decision, while the project has an objective (read in the write),
-    /// is refused, nothing written (#668, review of 39a57ad): nothing here
-    /// reads it against the objective, and a decision that diverges from
-    /// it is the owner's to settle. [`Store::promote_candidate_with`] takes
-    /// its check, as `Store::import_entries` stops at a decision it has
-    /// nothing to check with.
-    pub fn promote_candidate(&mut self, read: &Candidate, item: NewItem) -> Result<Promoted> {
-        let id = read.id;
-        self.promote_candidate_with(read, item, |now| match now {
-            None => Ok(None),
-            Some(_) => Err(Error::invalid(format!(
-                "C{id} not promoted: it is a decision, the project has an objective, and nothing \
-                 was given to check it against the objective (#668): a decision that diverges \
-                 from it is the owner's to settle, and one not read against it is not promoted \
-                 unread"
-            ))),
-        })
-        .map(|(p, _)| p)
-    }
-
-    /// [`Store::promote_candidate`], with what `decide` makes of the
-    /// project objective when the item is a decision (#668: a decision
-    /// that diverges from it is the owner's to settle, a promoted one too),
-    /// read in the transaction that writes, as
+    /// `decide` says what to make of the project objective when the item is
+    /// a decision (#668: a decision that diverges from it is the owner's to
+    /// settle, a promoted one too), read in the transaction that writes, as
     /// [`Store::create_decision_with`] reads it: an error refuses the
     /// promotion, nothing written; a question is put to the owner in the
     /// same write, a task waiting on them linked to the item, with its
-    /// priority and topics. `decide` is not called for another kind.
-    /// Returns what was made and the question's task, if any.
-    pub fn promote_candidate_with<'a>(
+    /// priority and topics. It is not asked about another kind. Returns
+    /// what was made and the question's task, if any.
+    pub fn promote_candidate<'a>(
         &mut self,
         read: &Candidate,
         item: NewItem,
@@ -115,8 +95,8 @@ impl Store {
         })
     }
 
-    /// What [`Store::promote_candidate_with`] writes: the promotion, and
-    /// `ask` put to the owner about the item in the same write.
+    /// What [`Store::promote_candidate`] writes: the promotion, and `ask`
+    /// put to the owner about the item in the same write.
     fn promote_with(
         &mut self,
         read: &Candidate,
@@ -151,24 +131,8 @@ impl Store {
                 None,
                 Some(&made.to_string()),
             )?;
-            let mut to: BTreeSet<i64> = BTreeSet::new();
-            for cited in &c.cites {
-                if item_exists(w.conn, *cited)? {
-                    to.insert(*cited);
-                }
-            }
-            for other in &c.related {
-                let item: Option<i64> = w
-                    .conn
-                    .query_row(
-                        "SELECT item_id FROM round_candidates WHERE id = ?1",
-                        [other],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                to.extend(item);
-            }
+            let mut to = items_related(w.conn, &c)?;
+            // Never to itself.
             to.remove(&made);
             for dst in to {
                 if link_related(w, made, dst)? {
@@ -198,8 +162,10 @@ fn same_for_item(a: &Candidate, b: &Candidate) -> bool {
     strip(a) == strip(b)
 }
 
+/// Refuses a candidate that is not to be promoted: in a closed round,
+/// promoted already, or not confirmed.
 fn check_promotable(conn: &Connection, c: &Candidate) -> Result<()> {
-    open_round(conn, c.round_id)?;
+    refuse_closed(conn, c.round_id)?;
     if let Some(item) = c.item_id {
         return Err(Error::invalid(format!(
             "C{} is already promoted, as #{item}",
@@ -216,19 +182,37 @@ fn check_promotable(conn: &Connection, c: &Candidate) -> Result<()> {
     Ok(())
 }
 
+/// The items the one candidate `c` becomes is linked to: those it cites, and
+/// those of the candidates it bears on that are promoted.
+fn items_related(conn: &Connection, c: &Candidate) -> Result<BTreeSet<i64>> {
+    let mut to = BTreeSet::new();
+    for cited in &c.cites {
+        if item_exists(conn, *cited)? {
+            to.insert(*cited);
+        }
+    }
+    for other in &c.related {
+        let item: Option<i64> = conn
+            .query_row(
+                "SELECT item_id FROM round_candidates WHERE id = ?1",
+                [other],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        to.extend(item);
+    }
+    Ok(to)
+}
+
 /// Links `src` to `dst` as related, unless they are linked so already,
 /// either way. Returns whether it linked them.
 fn link_related(w: &Writer<'_>, src: i64, dst: i64) -> Result<bool> {
-    let has: bool = w.conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM links WHERE kind = 'related'
-                          AND ((src_id = ?1 AND dst_id = ?2) OR (src_id = ?2 AND dst_id = ?1)))",
-        params![src, dst],
-        |r| r.get(0),
-    )?;
-    if has {
+    let kind = LinkKind::Related;
+    if link_exists(w.conn, src, kind, dst)? || mirrored(w.conn, src, kind, dst)? {
         return Ok(false);
     }
-    w.link(src, LinkKind::Related, dst)?;
+    w.link(src, kind, dst)?;
     Ok(true)
 }
 

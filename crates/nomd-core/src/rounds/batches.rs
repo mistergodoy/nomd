@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};
 
-use super::candidates::{CANDIDATE_COLUMNS, Candidate, candidate_from_row, fill_refs};
-use super::{checked_holder, open_round};
+use super::candidates::{Candidate, read_candidates};
+use super::{refuse_closed, reviewer_name};
 use crate::store::{NOW, Writer};
 use crate::{Error, Result, Store, db};
 
@@ -104,19 +104,12 @@ impl Store {
             return Err(Error::invalid("a batch holds one candidate at least"));
         }
         let made = self.write_with(false, |w| {
-            open_round(w.conn, round)?;
-            let mut loose: Vec<Candidate> = db::rows(
+            refuse_closed(w.conn, round)?;
+            let loose = read_candidates(
                 w.conn,
-                &format!(
-                    "SELECT {CANDIDATE_COLUMNS} FROM round_candidates
-                  WHERE round_id = ?1 AND batch_id IS NULL AND verdict IS NULL ORDER BY id"
-                ),
+                "round_id = ?1 AND batch_id IS NULL AND verdict IS NULL",
                 [round],
-                candidate_from_row,
             )?;
-            for c in &mut loose {
-                fill_refs(w.conn, c)?;
-            }
             shared_out(&loose, size, by_unit)
                 .iter()
                 .map(|(units, ids)| insert_batch(w, round, units, ids))
@@ -137,9 +130,9 @@ impl Store {
     /// holds with candidates still to check (taken back after a cut), or
     /// the first free one with candidates to check.
     pub fn next_batch(&mut self, round: i64, holder: &str, batch: Option<i64>) -> Result<Next> {
-        let holder = checked_holder(holder)?.to_owned();
+        let holder = reviewer_name(holder)?.to_owned();
         let (taken, from, again) = self.write_with(false, |w| {
-            open_round(w.conn, round)?;
+            refuse_closed(w.conn, round)?;
             let all = batches(w.conn, round)?;
             let pick = match batch {
                 Some(b) => Some(all.iter().find(|x| x.id == b).cloned().ok_or_else(|| {

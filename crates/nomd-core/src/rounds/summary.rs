@@ -25,44 +25,53 @@ pub struct RoundStatus {
     pub batches: Vec<Batch>,
 }
 
+impl RoundStatus {
+    /// Where `round` stands with its `candidates`, all of them, and its
+    /// `batches`.
+    fn of(round: Round, candidates: &[Candidate], batches: Vec<Batch>) -> Self {
+        let count = |which: fn(&Candidate) -> bool| candidates.iter().filter(|c| which(c)).count();
+        let mut verdicts = BTreeMap::new();
+        for verdict in candidates.iter().filter_map(|c| c.verdict) {
+            *verdicts.entry(verdict).or_insert(0) += 1;
+        }
+        Self {
+            round,
+            candidates: candidates.len(),
+            leads: count(|c| c.lead),
+            verdicts,
+            pending: count(Candidate::is_pending),
+            promoted: count(|c| c.item_id.is_some()),
+            to_promote: count(Candidate::is_to_promote),
+            unbatched: count(|c| c.is_pending() && c.batch_id.is_none()),
+            batches,
+        }
+    }
+
+    /// How many candidates have the verdict `verdict`.
+    pub fn with_verdict(&self, verdict: Verdict) -> usize {
+        self.verdicts.get(&verdict).copied().unwrap_or(0)
+    }
+}
+
 impl Store {
     /// Where round `id` stands: its candidates by verdict, what is
     /// promoted and left to promote, its batches.
     pub fn round_status(&self, id: i64) -> Result<RoundStatus> {
-        let round = self.round(id)?;
         let candidates = self.candidates(id, None)?;
-        let mut verdicts = BTreeMap::new();
-        for c in &candidates {
-            if let Some(v) = c.verdict {
-                *verdicts.entry(v).or_insert(0) += 1;
-            }
-        }
-        Ok(RoundStatus {
-            candidates: candidates.len(),
-            leads: candidates.iter().filter(|c| c.lead).count(),
-            pending: candidates.iter().filter(|c| c.is_pending()).count(),
-            promoted: candidates.iter().filter(|c| c.item_id.is_some()).count(),
-            to_promote: candidates
-                .iter()
-                .filter(|c| c.verdict == Some(Verdict::Confirmed) && c.item_id.is_none())
-                .count(),
-            unbatched: candidates
-                .iter()
-                .filter(|c| c.is_pending() && c.batch_id.is_none())
-                .count(),
-            verdicts,
-            batches: self.batches(id)?,
-            round,
-        })
+        Ok(RoundStatus::of(
+            self.round(id)?,
+            &candidates,
+            self.batches(id)?,
+        ))
     }
 
     /// The text of a note that sums round `id` up: what it looked at, the
     /// verdicts, the items it made (by severity), and what stayed
     /// uncertain. For the agent to record (`create_item`, kind note).
     pub fn round_summary(&self, id: i64) -> Result<String> {
-        let st = self.round_status(id)?;
-        let r = &st.round;
         let all = self.candidates(id, None)?;
+        let st = RoundStatus::of(self.round(id)?, &all, self.batches(id)?);
+        let r = &st.round;
         let mut out = format!(
             "Review round {} for #{} ({}), opened {} by {}{}.\n\n",
             r.id,
@@ -75,17 +84,16 @@ impl Store {
                 .map(|c| format!(", closed {c}"))
                 .unwrap_or_default()
         );
-        let count = |v: Verdict| st.verdicts.get(&v).copied().unwrap_or(0);
         let _ = writeln!(
             out,
             "{} candidate(s) ({} lead(s)): {} confirmed, {} refuted, {} uncertain, {} \
              duplicate(s), {} without a verdict.",
             st.candidates,
             st.leads,
-            count(Verdict::Confirmed),
-            count(Verdict::Refuted),
-            count(Verdict::Uncertain),
-            count(Verdict::Duplicate),
+            st.with_verdict(Verdict::Confirmed),
+            st.with_verdict(Verdict::Refuted),
+            st.with_verdict(Verdict::Uncertain),
+            st.with_verdict(Verdict::Duplicate),
             st.pending
         );
         let promoted: Vec<&Candidate> = all.iter().filter(|c| c.item_id.is_some()).collect();

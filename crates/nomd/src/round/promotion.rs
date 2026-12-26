@@ -25,10 +25,7 @@ pub(super) fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()
     // thing as another of the round is no reason to leave it out (the
     // closeness of siblings is the triage's, before the verdicts).
     let mut siblings: Vec<i64> = all.iter().filter_map(|c| c.item_id).collect();
-    let to: Vec<&Candidate> = all
-        .iter()
-        .filter(|c| c.verdict == Some(Verdict::Confirmed) && c.item_id.is_none())
-        .collect();
+    let to: Vec<&Candidate> = all.iter().filter(|c| c.is_to_promote()).collect();
     if to.is_empty() {
         outln!(
             "nothing to promote in round {round}: {} promoted already, no confirmed candidate \

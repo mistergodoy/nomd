@@ -152,20 +152,20 @@ pub fn missed_each_time(missed: &[Item]) -> String {
 /// Promotes review round candidate `c`, as it was read, as `item` once its
 /// check is over (#668: a decision that diverges from the objective is the
 /// owner's to settle, a promoted one too), as [`create`] writes a new
-/// decision: `found` is what the judge read of it, and `given` the objective
-/// the judge was given
+/// decision: `found` is what the judge read of it, and `given` the
+/// objective the judge was given
 /// ([`Candidates::objective_given`](super::candidates::Candidates::objective_given)),
-/// written by [`Store::promote_candidate_with`] with [`decide`] against the
-/// objective read in the transaction. Refused if the objective changed while
-/// the judge read it; with no judge, every decision goes to the owner
-/// ([`Asker::Round`]), as an import's does. A judge that did not answer while
-/// it was given an objective is the caller's to refuse
+/// written by [`Store::promote_candidate`] with [`decide`] against the
+/// objective read in the transaction. Refused if the objective changed
+/// while the judge read it; with no judge, every decision goes to the
+/// owner ([`Asker::Round`]), as an import's does. A judge that did not
+/// answer while it was given an objective is the caller's to refuse
 /// ([`objective_not_run`](super::objective::objective_not_run)), by that
-/// objective, not one read again after (review of 39a57ad). Another kind is
-/// promoted as it always was. Refused when an item the check would have asked
-/// about was created while the judge read it ([`Found::missed`], #617).
-/// Returns what was made and, when the decision went to the owner, the task
-/// and who asked.
+/// objective, not one read again after (review of 39a57ad). Another kind
+/// is promoted as it always was. Refused when an item the check would have
+/// asked about was created while the judge read it ([`Found::missed`],
+/// #617). Returns what was made and, when the decision went to the owner,
+/// the task and who asked.
 pub fn promote(
     store: &mut Store,
     c: &nomd_core::rounds::Candidate,
@@ -188,7 +188,7 @@ pub fn promote(
                 named(i)
             )));
         }
-        s.promote_candidate_with(c, item, |now| {
+        s.promote_candidate(c, item, |now| {
             let (ask, asker) = decide(&title, found, given, None, now, attempt)?.unzip();
             by = asker;
             Ok(ask)
