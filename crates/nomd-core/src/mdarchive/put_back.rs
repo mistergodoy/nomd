@@ -1,30 +1,28 @@
 //! A file put back into its worktree, by the folders of its path held open.
 //!
-//! **Putting a file back** (#421): the worktree's own folder is held open
-//! from the moment it is taken for the one the file goes into: the one it
-//! was archived from is opened (a link there not followed) before git's
-//! record of it is read, and what is checked of it, its `.git` leading to
-//! that record and back, is read by the folder held, which the record's
-//! path must lead to, and which must still be at its path once all is
-//! read. That folder, never its path opened again, is what the file goes
-//! into. It goes in by the worktree's folders held open one by one (module
-//! `folder`: `openat` on Unix, handles on Windows), each opened by its
-//! name in the one above and never followed if it is a link (symbolic, or
-//! a junction); a missing one is made, and opened as it is made. The file
-//! is made under a fresh name in the last one, written, and given its own
-//! by a rename that replaces nothing: never over a file or a link, so two
-//! put backs that reach one path, from two worktrees or two processes, do
-//! not write over each other, and the file is there whole or not at all.
-//! Before a byte goes in, after the last, and once it has its name, it is
-//! checked to be where it was made: the worktree's path still leading to
-//! the folder held (a file at its root too), every folder below at its
-//! name in the one above, the same one (by identity), and no other name (a
-//! hard link) given to the file. Otherwise it is emptied and taken back,
-//! by what it is (Windows: its handle; Unix: its name in the folder held,
-//! once checked to be it), and the put back is refused; a folder made goes
-//! the same way, only while empty. A worktree whose own folder is a link
-//! (its path as git or the caller gives it, which git gives resolved) is
-//! refused, as a link where a folder of the path is.
+//! The worktree's own folder is held open (#421) from the moment it is taken
+//! for the one the file goes into: the one it was archived from is opened (a
+//! link there not followed) before git's record of it is read, and what is
+//! checked of it, its `.git` leading to that record and back, is read by the
+//! folder held, which the record's path must lead to, and which must still be
+//! at its path once all is read. That folder, never its path opened again, is
+//! what the file goes into. It goes in by the worktree's folders held open one
+//! by one (module `folder`: `openat` on Unix, handles on Windows), each opened
+//! by its name in the one above and never followed if it is a link (symbolic,
+//! or a junction); a missing one is made, and opened as it is made. The file
+//! is made under a fresh name in the last one, written, and given its own by a
+//! rename that replaces nothing: never over a file or a link, so two put backs
+//! that reach one path, from two worktrees or two processes, do not write over
+//! each other, and the file is there whole or not at all. Before a byte goes
+//! in, after the last, and once it has its name, it is checked to be where it
+//! was made: the worktree's path still leading to the folder held (a file at
+//! its root too), every folder below at its name in the one above, the same
+//! one (by identity), and no other name (a hard link) given to the file.
+//! Otherwise it is emptied and taken back, by what it is (Windows: its handle;
+//! Unix: its name in the folder held, once checked to be it), and the put back
+//! is refused; a folder made goes the same way, only while empty. A worktree
+//! whose own folder is a link (its path as git or the caller gives it, which
+//! git gives resolved) is refused, as a link where a folder of the path is.
 //!
 //! What that guards against is another process of the same user (an
 //! agent, an editor, a script) changing the worktree while a file goes

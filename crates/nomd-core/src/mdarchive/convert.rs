@@ -1,36 +1,33 @@
 //! The conversion, by the agent: a file read in parts or skimmed, classified
 //! and closed, and what is left to convert.
 //!
-//! **Conversion, by the agent**: the start of the next session says
-//! what is pending ([`Store::md_pending_line`]). The agent reads the
-//! inventory first, then works in a fixed order (decision of the owner,
-//! 08/12/2026, #136; [`order`](super::order)): the `AGENTS.md` and
-//! `CLAUDE.md` files and their variants ([`is_agent_file`]), which set
-//! how the project works; then a subagent
-//! skims the others ([`Store::md_skim`]: outline and opening, not
+//! The start of the next session says what is pending
+//! ([`Store::md_pending_line`]). The agent reads the inventory first, then
+//! works in a fixed order (decision of the owner, 08/12/2026, #136;
+//! [`order`](super::order)): the `AGENTS.md` and `CLAUDE.md` files and their
+//! variants ([`is_agent_file`]), which set how the project works; then a
+//! subagent skims the others ([`Store::md_skim`]: outline and opening, not
 //! counted as read) and records what each does and its main subject
-//! ([`Store::md_classify`]); then the files of standing rules, of
-//! decisions and notes, of work to do, and the others. Each file is read
-//! in parts ([`Store::md_part`]), turned into rules, items, the brief or
-//! handoffs with the usual tools, and closed with [`Store::md_done`].
-//! What each piece becomes is decided by what it says
-//! ([`CONVERT_GUIDE`]): the category only orders the work. The order is
-//! enforced (decision of the owner, 21/12/2026, #136, #705): a part of a
-//! file is refused while a file of an earlier step is open, or, but for
-//! the agent files, one is not classified. The skim is free at any step,
-//! the files of one step may be read at once, and an empty file or a
-//! duplicate holds nothing. `md_done`
-//! refuses a file with parts not read, unless forced. A big file may be
-//! converted in batches of parts, by several subagents: who read each
-//! part is recorded (`md_reads`, #709), one read again by another
-//! conversation says so, and a subagent that did not read them all does
-//! not close the file, whose note covers it whole. One session at a time
-//! converts a file (#422): the first to read a part of it holds it until it
-//! ends ([`MdFile::held_by`]), and another is refused its parts and its
-//! closing, unless it takes it over ([`Store::md_take_over`]). Files stay
-//! archived: one goes back
-//! ([`Store::md_restore`]) only when the user asks (decision of the
-//! owner, 08/12/2026), and a later scan leaves it where it is.
+//! ([`Store::md_classify`]); then the files of standing rules, of decisions
+//! and notes, of work to do, and the others. Each file is read in parts
+//! ([`Store::md_part`]), turned into rules, items, the brief or handoffs with
+//! the usual tools, and closed with [`Store::md_done`]. What each piece
+//! becomes is decided by what it says ([`CONVERT_GUIDE`]): the category only
+//! orders the work. The order is enforced (decision of the owner, 21/12/2026,
+//! #136, #705): a part of a file is refused while a file of an earlier step is
+//! open, or, but for the agent files, one is not classified. The skim is free
+//! at any step, the files of one step may be read at once, and an empty file
+//! or a duplicate holds nothing. `md_done` refuses a file with parts not read,
+//! unless forced. A big file may be converted in batches of parts, by several
+//! subagents: who read each part is recorded (`md_reads`, #709), one read
+//! again by another conversation says so, and a subagent that did not read
+//! them all does not close the file, whose note covers it whole. One session
+//! at a time converts a file (#422): the first to read a part of it holds it
+//! until it ends ([`MdFile::held_by`]), and another is refused its parts and
+//! its closing, unless it takes it over ([`Store::md_take_over`]). Files stay
+//! archived: one goes back ([`Store::md_restore`]) only when the user asks
+//! (decision of the owner, 08/12/2026), and a later scan leaves it where it
+//! is.
 
 use std::path::Path;
 
@@ -93,8 +90,7 @@ a file looks needed where it was (a README, a license, docs a site is built from
 the user once you are done; they ask for it back if they want it (`md_done` with \
 `keep: true`, or `nomd md restore ID`).";
 
-/// What comes after the last part of a file: how to close it, and the
-/// next file in the order.
+/// What comes after the last part of a file: how to close it.
 const FILE_DONE: &str = "Put each piece where it belongs (`search` first), \
 then `md_done` with a one-line note of what the file became.";
 

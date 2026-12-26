@@ -1,28 +1,27 @@
 //! Which worktree a file goes back into: what the one it was archived from is
 //! now, as the repository and the disk say.
 //!
-//! **Worktrees** (#421): the database, and so the archive and the
-//! inventory, is one for every worktree (#12), and the start of a session
-//! in any of them says what is pending, so a file archived in one is
-//! converted, and may be asked back, from another. Its path is relative
-//! to the worktree the scan ran in, and its row keeps that worktree's
-//! root: put back, it goes into that one, whichever asks, and the answer
-//! names it. Into the one asking only when the row does not say (archived
-//! before v28) or that worktree is gone (removed, or moved, and then the
-//! one asking is most likely where it went). Gone is what the repository
-//! of the one asking says: a worktree `git worktree list` no longer gives
-//! there, or gives as one to prune with nothing at its path. Still there
-//! is a record of it and its checkout at its path: what git reads in the
-//! folder leads to that record, and the record names back the folder's
-//! own `.git` (not the file it leads to: a link to another worktree's
-//! `.git`, a hard link or a copy of it lead to that one's record, which
-//! names that one's). When that cannot be told (git on disk that does not
-//! answer, a folder made again where one to prune was, a folder there
-//! that is not its checkout, a locked one with no folder, a link where it
-//! was, a folder that cannot be read), the file stays archived. Not
-//! refused when asked from another worktree: the agent converting in one,
-//! whose `md_done` with `keep` runs there, would have no way left to put
-//! the file back where the user wants it.
+//! The database, and so the archive and the inventory, is one for every
+//! worktree (#12), and the start of a session in any of them says what is
+//! pending, so a file archived in one is converted, and may be asked back,
+//! from another. Its path is relative to the worktree the scan ran in, and its
+//! row keeps that worktree's root: put back, it goes into that one, whichever
+//! asks, and the answer names it (#421). Into the one asking only when the row
+//! does not say (archived before v28) or that worktree is gone (removed, or
+//! moved, and then the one asking is most likely where it went). Gone is what
+//! the repository of the one asking says: a worktree `git worktree list` no
+//! longer gives there, or gives as one to prune with nothing at its path.
+//! Still there is a record of it and its checkout at its path: what git reads
+//! in the folder leads to that record, and the record names back the folder's
+//! own `.git` (not the file it leads to: a link to another worktree's `.git`,
+//! a hard link or a copy of it lead to that one's record, which names that
+//! one's). When that cannot be told (git on disk that does not answer, a
+//! folder made again where one to prune was, a folder there that is not its
+//! checkout, a locked one with no folder, a link where it was, a folder that
+//! cannot be read), the file stays archived. Not refused when asked from
+//! another worktree: the agent converting in one, whose `md_done` with `keep`
+//! runs there, would have no way left to put the file back where the user
+//! wants it.
 
 use std::path::{Path, PathBuf};
 

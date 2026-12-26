@@ -1,31 +1,28 @@
 //! A long file in parts, for the agent to read in pieces.
 //!
-//! **Parts** ([`split_parts`]): a long file confuses the agent and costs a
-//! long tool result, so it is read in parts of about [`PART_CHARS`]
-//! characters. A part ends between blocks (a paragraph, a list, a code
-//! block, a heading), never inside a sentence: an oversized paragraph is
-//! split after a sentence ends (in Chinese and Japanese too, at a `。`
-//! with no space after it, with the `」` or `）` it closes, but not at a
-//! `．` before a digit or a Latin letter, as in `３．１４`: #471) or at
-//! the start of a line that starts a list item, its indentation included
-//! (one cut there, when a sentence ends just before it; the `.` of the
-//! item's number, as in `12. `, ends no sentence: #641), and a
-//! single sentence longer than a part stays whole up to four times a
-//! part. Past that (minified text, a table in one line, a paragraph with
-//! no stop it knows) it is cut just past a space, or between any two
-//! characters where there is none. A code block is split
-//! only when it alone is longer than a part, and then between lines. A
-//! heading is never the last block of a part, nor a part's only text: the
-//! block after it goes in with it even past the size. A part starts at a
-//! heading when it is already well filled.
-//! Each part says the headings it falls under. Joined, the parts are the
-//! file, less the byte order mark an editor may put at its start: the
-//! copy in the archive keeps it, the text read from it does not. An empty
-//! file has no part: one an older version left to convert reads as empty,
-//! and closes with `md_done` (#354). A file in
-//! UTF-16 is archived as it is and read as text. One that does not read
-//! whole but was archived anyway, by a version before #351, is read with a
-//! warning first.
+//! A long file confuses the agent and costs a long tool result, so it is read
+//! in parts of about [`PART_CHARS`] characters ([`split_parts`]). A part ends
+//! between blocks (a paragraph, a list, a code block, a heading), never inside
+//! a sentence: an oversized paragraph is split after a sentence ends (in
+//! Chinese and Japanese too, at a `。` with no space after it, with the `」` or
+//! `）` it closes, but not at a `．` before a digit or a Latin letter, as in
+//! `３．１４`: #471) or at the start of a line that starts a list item, its
+//! indentation included (one cut there, when a sentence ends just before it;
+//! the `.` of the item's number, as in `12. `, ends no sentence: #641), and a
+//! single sentence longer than a part stays whole up to four times a part.
+//! Past that (minified text, a table in one line, a paragraph with no stop it
+//! knows) it is cut just past a space, or between any two characters where
+//! there is none. A code block is split only when it alone is longer than a
+//! part, and then between lines. A heading is never the last block of a part,
+//! nor a part's only text: the block after it goes in with it even past the
+//! size. A part starts at a heading when it is already well filled. Each part
+//! says the headings it falls under. Joined, the parts are the file, less the
+//! byte order mark an editor may put at its start: the copy in the archive
+//! keeps it, the text read from it does not. An empty file has no part: one an
+//! older version left to convert reads as empty, and closes with `md_done`
+//! (#354). A file in UTF-16 is archived as it is and read as text. One that
+//! does not read whole but was archived anyway, by a version before #351, is
+//! read with a warning first.
 
 use crate::markdown::{Fenced, Fences};
 
@@ -36,8 +33,6 @@ pub const PART_CHARS: usize = 6000;
 /// many times; past that (minified text, a table in one line) it is cut
 /// at a space.
 const HARD_FACTOR: usize = 4;
-
-// ----------------------------------------------------------------- parts
 
 /// One part of a file, for reading in pieces.
 #[derive(Debug, Clone, PartialEq, Eq)]

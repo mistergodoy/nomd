@@ -14,12 +14,10 @@ use crate::process::command;
 use crate::text::sha256_hex;
 use crate::{Actor, git};
 
-/// What a test runs at a step of [`write_back`] or of the archive, by
-/// the step's name.
+/// What a test runs at a step ([`meanwhile`]), by the step's name.
 type Hooks = HashMap<&'static str, Box<dyn FnOnce()>>;
 
 thread_local! {
-    /// What a test runs at a step ([`meanwhile`]).
     pub(super) static MEANWHILE: RefCell<Hooks> = RefCell::new(HashMap::new());
 }
 

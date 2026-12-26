@@ -1,18 +1,19 @@
 //! The files of Claude Code's auto memory, which the inventory takes too.
 //!
-//! **Claude Code's auto memory** (#702): what it wrote for the project
+//! What Claude Code wrote for the project
 //! (`~/.claude/projects/<project>/memory/`, out of the worktree) holds the
-//! user's working rules and decisions, and `init --hooks` stops it from
-//! being loaded (decision #54). So the scan takes it too ([`scan_memory`]):
-//! each file is copied into the archive and converted like the others, but
-//! the original stays where it is, since neither git nor a put back would
-//! bring it back. Its row has `memory_label` for a path and no worktree
-//! ([`MdFile::is_memory`](super::MdFile::is_memory)); it cannot be put back, never having left, and a
-//! content already archived from that path is not archived again. The
-//! folder is the one Claude Code names after the main worktree, which every
-//! worktree of the repository shares, or after the worktree itself. Not
-//! found: one moved by the `autoMemoryDirectory` setting, or whose path is
-//! too long for its name to be the path alone ([`MEMORY_KEY_MAX`]).
+//! user's working rules and decisions, and `init --hooks` stops it from being
+//! loaded (decision #54). So the scan takes it too ([`scan_memory`], #702):
+//! each file is copied into the archive and converted like the others, but the
+//! original stays where it is, since neither git nor a put back would bring it
+//! back. Its row has `memory_label` for a path and no worktree
+//! ([`MdFile::is_memory`](super::MdFile::is_memory)); it cannot be put back,
+//! never having left, and a content already archived from that path is not
+//! archived again. The folder is the one Claude Code names after the main
+//! worktree, which every worktree of the repository shares, or after the
+//! worktree itself. Not found: one moved by the `autoMemoryDirectory` setting,
+//! or whose path is too long for its name to be the path alone
+//! ([`MEMORY_KEY_MAX`]).
 
 use std::path::{Path, PathBuf};
 

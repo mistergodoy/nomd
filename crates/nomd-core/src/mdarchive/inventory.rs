@@ -1,31 +1,27 @@
 //! The inventory: the markdown files of a worktree, and what to do with each.
 //!
-//! **Inventory** ([`scan`]): every `.md` git knows in the worktree
-//! (tracked, or untracked and not ignored), with its size, lines and
-//! SHA-256. Every one is archived but the agent harnesses' own
-//! configuration (`.claude/skills`, `commands`, `agents`,
-//! `output-styles`, `plugins`; the skills and agents of `.agents`
-//! and `.kimi-code`; the agents, modes, commands, skills and plugins
-//! of `.opencode`, in its singular folders too (`skill/`, `mode/`);
-//! in such a folder at any depth, a package's in a
-//! monorepo included: `HARNESS_CONFIG`), what `--exclude` names, a
-//! file put back before with the same content, at the path it was put
-//! back to, and a file that does not read as text whole ([`decode`]:
-//! CP1252, say), which stays with the reason until saved as UTF-8
-//! (#351). A README
-//! goes too, and stays archived. A file with nothing but blank space in
-//! it, or nothing at all (a `TODO.md` created and never filled), is
-//! empty: there is nothing in it to read or convert (#354). Any other
-//! file whose content is still archived on a row of its own (pending,
-//! or converted, not as a duplicate) is a duplicate of that row. A copy
-//! of a content whose rows were all put back, or are duplicates, is
-//! archived to convert (#639): whether a row was converted before it
-//! went back is not recorded, and reading it again costs a reading,
-//! where pointing it at a row never converted would lose it.
+//! It has every `.md` or `.markdown` git knows in the worktree (tracked, or
+//! untracked and not ignored), with its size, lines and SHA-256 ([`scan`]).
+//! Every one is archived but the agent harnesses' own configuration
+//! (`.claude/skills`, `commands`, `agents`, `output-styles`, `plugins`; the
+//! skills and agents of `.agents` and `.kimi-code`; the agents, modes,
+//! commands, skills and plugins of `.opencode`, in its singular folders too
+//! (`skill/`, `mode/`); in such a folder at any depth, a package's in a
+//! monorepo included: `HARNESS_CONFIG`), what `--exclude` names, a file put
+//! back before with the same content, at the path it was put back to, and a
+//! file that does not read as text whole ([`decode`]: CP1252, say), which
+//! stays with the reason until saved as UTF-8 (#351). A README goes too, and
+//! stays archived. A file with nothing but blank space in it, or nothing at
+//! all (a `TODO.md` created and never filled), is empty: there is nothing in
+//! it to read or convert (#354). Any other file whose content is still
+//! archived on a row of its own (pending, or converted, not as a duplicate) is
+//! a duplicate of that row. A copy of a content whose rows were all put back,
+//! or are duplicates, is archived to convert (#639): whether a row was
+//! converted before it went back is not recorded, and reading it again costs a
+//! reading, where pointing it at a row never converted would lose it.
 //!
-//! **Who names them** (#701): code, tests, scripts and skills may cite or
-//! read a file that leaves; the scan and the inventory list them (module
-//! [`crate::mdrefs`]).
+//! Code, tests, scripts and skills may cite or read a file that leaves: the
+//! scan and the inventory list them (#701, module [`crate::mdrefs`]).
 
 use std::path::{Path, PathBuf};
 
@@ -35,8 +31,6 @@ use crate::encoding::{Text, decode};
 use crate::file_refs::slashed;
 use crate::text::sha256_hex;
 use crate::{Error, Result, Store, git};
-
-// ------------------------------------------------------------- inventory
 
 /// What `scan` decided for one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +60,7 @@ pub struct Found {
     pub parts: usize,
     pub action: Action,
     /// For a symbolic link, what it points to, as written in it: the size,
-    /// lines and checksum are of that content (see the module docs).
+    /// lines and checksum are of that content (#273).
     pub link: Option<String>,
     /// For a file of Claude Code's auto memory, where it is: out of the
     /// worktree, and it stays there, only copied (#702). `path` is then its
@@ -154,7 +148,8 @@ pub(crate) fn is_markdown(path: &str) -> bool {
 /// Codex, Kimi Code and OpenCode document only the plural `skills/` and
 /// `agents/` in `.agents/` and `.kimi-code/`. What an instruction file
 /// holds (`.kimi-code/AGENTS.md`, `.claude/rules/`) is memory, and is
-/// converted.
+/// converted. Outside git only what `.claude` holds comes here: it is the
+/// one hidden folder [`markdown_files`] goes into.
 const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
     (
         "Claude Code configuration",
@@ -211,13 +206,13 @@ fn kept_by_rule(path: &str) -> Option<&'static str> {
     })
 }
 
-/// Markdown files of the worktree at `root`: those git lists, or outside
-/// git every one under `root` but in hidden directories, `target` and
-/// `node_modules`. Only what reads as a file: a symbolic link that points
-/// nowhere is left out. Outside git a link to a folder is not followed,
-/// as git does not follow one: it may lead out of the project, or back
-/// into it. When git does not answer in a repository, an error: the walk
-/// would take the files git ignores too (#341).
+/// Markdown files of the worktree at `root`: those git lists, or outside git
+/// every one under `root` but in hidden folders (`.claude` apart), `target`
+/// and `node_modules`. Only what reads as a file: a symbolic link that points
+/// nowhere is left out. Outside git a link to a folder is not followed, as git
+/// does not follow one: it may lead out of the project, or back into it. When
+/// git does not answer in a repository, an error: the walk would take the
+/// files git ignores too (#341).
 pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
     if let Some(files) = git::list_files(root)? {
         return Ok(files

@@ -38,6 +38,9 @@ mod write;
 pub use parser::parse;
 pub use write::{AsNote, DecisionCheck, ImportReport, LeftOpen};
 
+/// What a file is taken for, by its name (see the table above). `nomd
+/// import-md` prints it as `Debug` writes it, `List(Task)`: the names of the
+/// variants are output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileClass {
     Rules,

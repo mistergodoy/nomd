@@ -8,9 +8,9 @@
 //! rules would come twice and drift apart. So the migration is the
 //! agent's, by content, and nothing is decided by a file's name:
 //!
-//! 1. **Inventory** (`inventory`): every `.md` git knows in the worktree, and
-//!    what to do with each; the files of Claude Code's auto memory too
-//!    (`memory`).
+//! 1. **Inventory** (`inventory`): every `.md` or `.markdown` git knows in the
+//!    worktree, and what to do with each; the files of Claude Code's auto
+//!    memory too (`memory`).
 //! 2. **Archive** (`archiving`): each file to convert is copied into the
 //!    archive next to the database, checked there and recorded, and only then
 //!    leaves the worktree.
@@ -106,9 +106,10 @@ impl MdFile {
     }
 }
 
-/// A test's hook at a step of [`write_back`](put_back::write_back) (#421), of [`archive_one`](archiving::archive_one)
-/// and [`take_out`](archiving::take_out) (#474, #643), or of [`Store::md_done`] (#732): what it put
-/// for `step` runs there, once, on the thread of that operation.
+/// A test's hook at a step of a put back ([`Store::md_restore`], #421), of the
+/// archive ([`archive`], #474, #643) or of a file closed ([`Store::md_done`],
+/// #732): what it put for `step` runs there, once, on the thread of that
+/// operation.
 #[cfg(test)]
 fn meanwhile(step: &str) {
     let hook = tests::MEANWHILE.with(|m| m.borrow_mut().remove(step));
@@ -119,8 +120,6 @@ fn meanwhile(step: &str) {
 
 #[cfg(not(test))]
 fn meanwhile(_: &str) {}
-
-// ------------------------------------------------------------ the store
 
 impl Store {
     /// Where the archive lives, next to the database file; refused for a

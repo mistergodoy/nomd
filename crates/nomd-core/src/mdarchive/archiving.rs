@@ -1,47 +1,43 @@
 //! The way of a file out of the worktree: copied into the archive, checked
 //! there and recorded before it leaves.
 //!
-//! **Archive** ([`archive`]): each file to convert is copied to
-//! `<database dir>/archive/<first 12 of its SHA-256>/<16 hex>/<its
-//! path>` (inside `.git`, so out of the worktree and of what Claude Code
-//! loads), in a folder made new for it, never shared with another row
-//! (#474: two worktrees may archive the same path with the same content
-//! at once, and one taking its copy back would take the other's), the
-//! copy checked against its checksum there, and it gets a row in
-//! `md_files`; only then it leaves the worktree (#415). Whatever fails,
-//! or stops the process, a file is in the worktree or recorded with its
+//! Each file to convert ([`archive`]) is copied to `<database
+//! dir>/archive/<first 12 of its SHA-256>/<16 hex>/<its path>` (inside `.git`,
+//! so out of the worktree and of what Claude Code loads), in a folder made new
+//! for it, never shared with another row (#474: two worktrees may archive the
+//! same path with the same content at once, and one taking its copy back would
+//! take the other's), the copy checked against its checksum there, and it gets
+//! a row in `md_files`; only then it leaves the worktree (#415). Whatever
+//! fails, or stops the process, a file is in the worktree or recorded with its
 //! copy, never in the archive alone, where nothing would find it; `nomd
-//! verify` compares the rows with the archive. It leaves under the
-//! database's lock, the rows read again: a put back, which looks at the
-//! worktree with that lock held, may have come between the row and that,
-//! found the file still there and taken it as put back; then it stays,
-//! as a file put back at its path with its content stays at the next
-//! scan, whichever row was put back (#474: two scans of the worktree may
-//! record it twice before either takes it out, and one row be put back
-//! while the other, still archived, keeps its copy, to convert as it
-//! says). It leaves by the folders of its path held open, checked and
-//! removed by one handle (#643). A duplicate is archived
-//! as converted, pointing at the first copy, and an empty file as
-//! converted too, with the note [`EMPTY_NOTE`]: a session is never told
-//! to read a file with no part. A first copy put back before it is
-//! converted hands the conversion to its first duplicate still archived,
-//! which becomes pending, the others and a later copy of the content
-//! pointing at it (#474): otherwise the content would reach neither the
-//! database nor, out of the worktree, the agent. So the first copy is
-//! read again as each row is written, in the transaction of the INSERT,
-//! which takes the database first as a put back does: a put back between
-//! the scan and the archive may have moved it, or left none.
+//! verify` compares the rows with the archive. It leaves under the database's
+//! lock, the rows read again: a put back, which looks at the worktree with
+//! that lock held, may have come between the row and that, found the file
+//! still there and taken it as put back; then it stays, as a file put back at
+//! its path with its content stays at the next scan, whichever row was put
+//! back (#474: two scans of the worktree may record it twice before either
+//! takes it out, and one row be put back while the other, still archived,
+//! keeps its copy, to convert as it says). It leaves by the folders of its
+//! path held open, checked and removed by one handle (#643). A duplicate is
+//! archived as converted, pointing at the first copy, and an empty file as
+//! converted too, with the note [`EMPTY_NOTE`]: a session is never told to
+//! read a file with no part. A first copy put back before it is converted
+//! hands the conversion to its first duplicate still archived, which becomes
+//! pending, the others and a later copy of the content pointing at it (#474):
+//! otherwise the content would reach neither the database nor, out of the
+//! worktree, the agent. So the first copy is read again as each row is
+//! written, in the transaction of the INSERT, which takes the database first
+//! as a put back does: a put back between the scan and the archive may have
+//! moved it, or left none.
 //!
-//! A **symbolic link** (`AGENTS.md -> CLAUDE.md`) is what Claude Code
-//! reads through it: the scan inventories the content it points to, and
-//! the archive keeps a copy of that content as a file of its own, never the
-//! link, which in the archive would point somewhere else or to a live file
-//! (#273). The content is read before anything moves (what it points to
-//! may be archived first), and the link leaves the worktree, like any
-//! file, only once the copy is checked and recorded; what it points to
-//! stays where it is, unless the scan archives it on its own row. Put
-//! back, it comes back as a file. Outside git, a link to a folder is not
-//! followed, as git does not follow one.
+//! A **symbolic link** (`AGENTS.md -> CLAUDE.md`) is what Claude Code reads
+//! through it: the scan inventories the content it points to, and the archive
+//! keeps a copy of that content as a file of its own, never the link, which in
+//! the archive would point somewhere else or to a live file (#273). The
+//! content is read before anything moves (what it points to may be archived
+//! first), and the link leaves the worktree, like any file, only once the copy
+//! is checked and recorded; what it points to stays where it is, unless the
+//! scan archives it on its own row. Put back, it comes back as a file.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
