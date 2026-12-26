@@ -175,6 +175,76 @@ pub enum At {
     Entry,
 }
 
+#[cfg(windows)]
+impl At {
+    /// What [`open_at`] asks of `NtCreateFile` for it: the access, the
+    /// sharing, whether to open or to make, and the options.
+    fn asks(self) -> (u32, u32, u32, u32) {
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TRAVERSE, SYNCHRONIZE,
+        };
+        let folder = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let not_deleting = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let own = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+        match self {
+            At::Folder => (
+                folder,
+                not_deleting,
+                FILE_OPEN,
+                own | FILE_OPEN_FOR_BACKUP_INTENT,
+            ),
+            At::NewFolder => (
+                folder | DELETE,
+                not_deleting,
+                FILE_CREATE,
+                own | FILE_OPEN_FOR_BACKUP_INTENT | FILE_DIRECTORY_FILE,
+            ),
+            At::NewFile => (
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                0,
+                FILE_CREATE,
+                own | FILE_NON_DIRECTORY_FILE,
+            ),
+            At::File => (
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ,
+                FILE_OPEN,
+                own | FILE_NON_DIRECTORY_FILE,
+            ),
+            At::FileToDelete => (
+                FILE_GENERIC_READ | DELETE,
+                FILE_SHARE_READ,
+                FILE_OPEN,
+                own | FILE_NON_DIRECTORY_FILE,
+            ),
+            At::Entry => (
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                own | FILE_OPEN_FOR_BACKUP_INTENT,
+            ),
+        }
+    }
+}
+
+/// What an `Nt…` call answered, an error as std has the system's.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn answered(status: windows_sys::Win32::Foundation::NTSTATUS) -> std::io::Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: only maps a status code to an error code.
+    let error = unsafe { windows_sys::Win32::Foundation::RtlNtStatusToDosError(status) };
+    Err(std::io::Error::from_raw_os_error(error as i32))
+}
+
 /// `name` in UTF-16, refused unless it is one plain name: not empty, not
 /// `.` or `..`, with no separator, no `:` (which names a stream of a
 /// file) and no NUL.
@@ -208,64 +278,14 @@ pub fn open_at(
 ) -> std::io::Result<std::fs::File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-    use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-        NtCreateFile,
-    };
-    use windows_sys::Win32::Foundation::{
-        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-        SYNCHRONIZE,
-    };
+    use windows_sys::Wdk::Storage::FileSystem::NtCreateFile;
+    use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     let wide = one_name(name)?;
     let bytes = u16::try_from(wide.len() * 2)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "name too long"))?;
-    let folder = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let not_deleting = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    let own = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
-    let (access, share, disposition, options) = match at {
-        At::Folder => (
-            folder,
-            not_deleting,
-            FILE_OPEN,
-            own | FILE_OPEN_FOR_BACKUP_INTENT,
-        ),
-        At::NewFolder => (
-            folder | DELETE,
-            not_deleting,
-            FILE_CREATE,
-            own | FILE_OPEN_FOR_BACKUP_INTENT | FILE_DIRECTORY_FILE,
-        ),
-        At::NewFile => (
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
-            0,
-            FILE_CREATE,
-            own | FILE_NON_DIRECTORY_FILE,
-        ),
-        At::File => (
-            FILE_GENERIC_READ,
-            FILE_SHARE_READ,
-            FILE_OPEN,
-            own | FILE_NON_DIRECTORY_FILE,
-        ),
-        At::FileToDelete => (
-            FILE_GENERIC_READ | DELETE,
-            FILE_SHARE_READ,
-            FILE_OPEN,
-            own | FILE_NON_DIRECTORY_FILE,
-        ),
-        At::Entry => (
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            own | FILE_OPEN_FOR_BACKUP_INTENT,
-        ),
-    };
+    let (access, share, disposition, options) = at.asks();
     let object = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
@@ -302,11 +322,7 @@ pub fn open_at(
             0,
         )
     };
-    if code < 0 {
-        // SAFETY: only maps a status code to an error code.
-        let error = unsafe { RtlNtStatusToDosError(code) };
-        return Err(std::io::Error::from_raw_os_error(error as i32));
-    }
+    answered(code)?;
     // SAFETY: a handle the call just opened, owned by nothing else: the
     // `File` closes it.
     Ok(unsafe { std::fs::File::from_raw_handle(handle) })
@@ -335,7 +351,6 @@ pub fn rename_at(
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
     };
-    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     let wide = one_name(name)?;
     let bytes = wide.len() * 2;
@@ -374,12 +389,7 @@ pub fn rename_at(
             FileRenameInformation,
         )
     };
-    if code < 0 {
-        // SAFETY: only maps a status code to an error code.
-        let error = unsafe { RtlNtStatusToDosError(code) };
-        return Err(std::io::Error::from_raw_os_error(error as i32));
-    }
-    Ok(())
+    answered(code)
 }
 
 /// Off Windows: `renameat2` with `RENAME_NOREPLACE` (`rustix`), in
