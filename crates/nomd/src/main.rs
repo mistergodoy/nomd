@@ -3,9 +3,13 @@
 //! the local web page (`nomd web`).
 //!
 //! The command line is in `cli`, what each command does in `commands`, and the
-//! setup of a project in `init`. Here is what the roles share: how times are
-//! shown ([`local_time`]) and the refusal of a development build to migrate a
-//! database it found by itself ([`guard_migration`]).
+//! setup of a project in `init`. Here is what the roles share: the database a
+//! command works in, the one that knows the session that runs it
+//! (`hook::locate`, #455); that session joined, so that what the command reads
+//! and writes is its conversation's (#61, #525), and the command in its log
+//! (#499); how times are shown ([`local_time`]); and the refusal of a
+//! development build to migrate a database it found by itself
+//! ([`guard_migration`]).
 
 // A command writes its output with `out!`/`outln!` (#376, see `output`).
 #![warn(clippy::print_stdout)]
@@ -218,17 +222,16 @@ fn run(cli: Cli, name: &str) -> Result<()> {
         return eval::run(judge.as_deref(), record.as_deref(), all, out.as_deref());
     }
 
-    // The agent of a Claude Code session (#61) works in the database that
-    // knows its session, as its hooks do: gone into a repository nested in
-    // the project (a submodule, a clone in vendor/), it would find there
-    // that one's database, or none (#455). Git is read in `dir`, the
-    // worktree that database was found from. A database on the way that
-    // cannot be read fails the command, naming it: it may be the
-    // session's; so does a folder on the way that cannot be read, where it
-    // may be. Anyone else: the nearest database (#196), or the error of
-    // the folder that hides it.
-    // The MCP server reads only its harness's variable (#655); a command,
-    // every harness's: one started from another's shell has both.
+    // The agent of a harness's session (#61, #644) works in the database that
+    // knows its session, as its hooks do: gone into a repository nested in the
+    // project (a submodule, a clone in vendor/), it would find there that
+    // one's database, or none (#455). Git is read in `dir`, the worktree that
+    // database was found from. A database on the way that cannot be read fails
+    // the command, naming it: it may be the session's; so does a folder on the
+    // way that cannot be read, where it may be. Anyone else: the nearest
+    // database (#196), or the error of the folder that hides it. The MCP
+    // server reads only its harness's variable (#655); a command, every
+    // harness's: one started from another's shell has both.
     let sessions = match cli.command {
         Command::Mcp { harness } => harness.session_from_env().into_iter().collect(),
         _ => harness::sessions_from_env(),
@@ -245,8 +248,9 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     // Read-only: no migration, no session, nothing recorded.
     if let Command::Web { port } = cli.command {
         let store = open_read_only(&place.db)?;
-        // The owner's answers are its one write (#591): through the
-        // store, as this terminal, with no session.
+        // What its forms write (the owner's answers, #591; an item, #667; a
+        // rule, #717) goes through the store, as this terminal, with no
+        // session.
         let writes = web::Writes {
             db: place.db,
             actor,

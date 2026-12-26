@@ -334,18 +334,18 @@ fn last_owner(owners: Option<&Owners>, id: i64, owner: Owner) -> std::io::Result
 }
 
 impl Nomd {
-    /// Ends the sessions this server opened, once its client is gone
-    /// (#317): with no hooks, no SessionEnd will, and their claims would
-    /// keep the items they left in progress from every later conversation.
-    /// Its own without `_meta`, and those an MCP server opened under the id
-    /// a call's `_meta` named that it works in, one per conversation, when
-    /// no other server still works in them (`owners`, #644): the last to
-    /// stop ends them, also when the one that opened them died. As
-    /// SessionEnd does: at the commit the server's worktree is on, its
-    /// claims released, and its draft made its handoff if it left none. A
-    /// session a hook opened is left to its hooks, and so is one a hook
-    /// took over or ended meanwhile, up to the instant the session would
-    /// end: who opened it is read by the update that ends it
+    /// Ends the sessions MCP servers opened that this one is the last to work
+    /// in, once its client is gone (#317, #644): with no hooks, no SessionEnd
+    /// will, and their claims would keep the items they left in progress from
+    /// every later conversation. Its own without `_meta`, and those an MCP
+    /// server opened under the id a call's `_meta` named that it works in, one
+    /// per conversation, when no other server still works in them (`owners`,
+    /// #644): the last to stop ends them, also when the one that opened them
+    /// died. As SessionEnd does: at the commit the server's worktree is on,
+    /// its claims released, and its draft made its handoff if it left none. A
+    /// session a hook opened is left to its hooks, and so is one a hook took
+    /// over or ended meanwhile, up to the instant the session would end: who
+    /// opened it is read by the update that ends it
     /// (`Store::close_session_opened_by`). A failure goes to stderr: the
     /// session stays open, for `verify --fix`.
     pub(super) fn end_own_sessions(&self) {

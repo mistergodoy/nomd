@@ -2,9 +2,10 @@
 //! summary of a session that ended without a handoff (`summary.rs`), and what a
 //! session's start leaves for after it (`upkeep.rs`, #706).
 //!
-//! On Windows such a process would also get the hook's stdout and stderr, which
-//! Claude Code reads to the end, and hold them until it is over: `main` makes
-//! them not inheritable first (`nomd_win::std_handles_not_inherited`, #335).
+//! On Windows such a process would also get the hook's stdout and stderr,
+//! which the harness reads to the end, and hold them until it is over: `main`
+//! makes them not inheritable first (`nomd_win::std_handles_not_inherited`,
+//! #335).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,8 +35,9 @@ pub(crate) fn whole(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Starts `cmd` so that it outlives the hook (and Claude Code, if it is
-/// exiting).
+/// Starts `cmd` so that it outlives the hook or the MCP server that starts it,
+/// and the harness, if it is exiting. On Windows only: elsewhere it is a child
+/// like any other.
 #[cfg(windows)]
 pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;

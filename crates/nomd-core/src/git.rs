@@ -20,7 +20,7 @@
 //! ownership"), with what it said. Taken for "no git", a write would lose
 //! its branch and be definitive in silence, and `nomd init` would make a
 //! second database. The others give `None` either way.
-
+//!
 //! A git that never ends (a stuck `core.fsmonitor` hook, a network drive
 //! gone) would hold a hook to the limit of its harness, which kills it and
 //! takes nothing from it (#629). So a hook sets the moment by which all its

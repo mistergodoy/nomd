@@ -43,34 +43,37 @@
 //!   left (#706, `upkeep.rs`). The start is to take under the 5 s Claude
 //!   Code's desktop app waits for it; a test counts the git processes it
 //!   runs, most of its time.
-//! - `prompt` (UserPromptSubmit): injects what the message points at. A
-//!   broken database blocks the message (exit 2) instead of letting the
-//!   agent work without its memory; input the hook cannot read does not
-//!   (#334). A message Claude Code writes itself (a subagent's report, a
-//!   background task's notification) gets nothing and does not become the
-//!   session's last request (#147); another harness's are not known
-//!   ([`Harness::automatic`]). Codex also runs it in a subagent's thread,
-//!   on what the agent that started it wrote, with the subagent's
-//!   `agent_id`: the context goes to that subagent's conversation, and the
-//!   message is not the session's last request (#649). The starts of the
-//!   session still running are waited for ([`wait_for_start`], #700):
-//!   Claude Code's desktop app sends the first message on after about 5 s,
-//!   with the start still running, and a start that ends after this hook
-//!   comes a turn late. At most [`START_WAIT`] for each to decide whether
-//!   it gives its context, then [`START_TAIL`] for those that do; one that
-//!   has not decided by then is waited for no more and gives nothing. When
-//!   the start never reached the conversation (the SessionStart hook
-//!   failed, timed out or was waited for no more), it says so once and
-//!   sends the agent to `todo` ([`missed_start`], #257). Once it was
-//!   written out ([`finished`]): a hook that ended before leaves it for the
-//!   next message to say (#707). The relevance
-//!   judge answers within the hook's limit, whatever came before it
-//!   (`relevance::deadline`), its time counted when it is asked; with too
-//!   little left then, the message goes without it, said on stderr
-//!   (`Context::judge_declined`). When it fails, the mechanical selection goes,
-//!   and the conversation is told once, after the context, with the reason
-//!   ([`judge_failed`], #291); every failure also goes to stderr and marks
-//!   the entries it let through (`judge_failed` in `injections.signals`).
+//! - `prompt` (UserPromptSubmit): injects what the message points at. A broken
+//!   database blocks the message (exit 2) instead of letting the agent work
+//!   without its memory; input the hook cannot read does not (#334). A message
+//!   Claude Code writes itself (a subagent's report, a background task's
+//!   notification) gets nothing and does not become the session's last request
+//!   (#147); another harness's are not known ([`Harness::automatic`]). Codex
+//!   also runs it in a subagent's thread, on what the agent that started it
+//!   wrote, with the subagent's `agent_id`: the context goes to that
+//!   subagent's conversation, and the message is not the session's last
+//!   request (#649). The starts of the session still running are waited for
+//!   ([`wait_for_start`], #700): Claude Code's desktop app sends the first
+//!   message on after about 5 s, with the start still running, and a start
+//!   that ends after this hook comes a turn late. At most [`START_WAIT`] for
+//!   each to decide whether it gives its context, then [`START_TAIL`] for
+//!   those that do; one that has not decided by then is waited for no more and
+//!   gives nothing. When the start never reached the conversation (the
+//!   SessionStart hook failed, timed out or was waited for no more), it says
+//!   so once and sends the agent to `todo` ([`missed_start`], #257). That
+//!   counts as said when it is written out ([`finished`]): a hook that ended
+//!   before leaves it for the next message to say (#707). In Kimi Code, which
+//!   runs no SessionStart after a compaction and drops what SubagentStart
+//!   says, the message brings instead the whole start its conversation lacks
+//!   ([`Harness::message_brings_start`]), or the subagent's guide
+//!   ([`Harness::message_brings_guide`], #650). The relevance judge answers
+//!   within the hook's limit, whatever came before it (`relevance::deadline`),
+//!   its time counted when it is asked; with too little left then, the message
+//!   goes without it, said on stderr (`Context::judge_declined`). When it
+//!   fails, the mechanical selection goes, and the conversation is told once,
+//!   after the context, with the reason ([`judge_failed`], #291); every
+//!   failure also goes to stderr and marks the entries it let through
+//!   (`judge_failed` in `injections.signals`).
 //! - `stop`: if the session wrote to the database or committed (HEAD
 //!   moved) after its last handoff, asks the agent for `record_session`
 //!   before stopping. What a subagent still running wrote waits for its
@@ -86,6 +89,10 @@
 //!   items the conversation has, with their current state, named instead
 //!   of rebuilt from a delivery and the changes after it (#128, #129).
 //!   Nothing for a session without such items.
+//! - `post-compact` (PostCompact, only in Kimi Code, which runs no
+//!   SessionStart after a compaction, #650): marks the compaction as
+//!   `session-start` does and opens the new context window. It gives
+//!   nothing: the next message brings the start.
 //! - `pre-tool-use` (PreToolUse) on shell commands, which `init --hooks`
 //!   always installs (#688; in the other harnesses, only once a rule has a
 //!   command trigger): the rules the command about to run
@@ -137,24 +144,26 @@
 //! works in, outside any database (`session_dbs`), for the start after a
 //! later compaction to mark it wherever the session is then.
 //!
-//! The session's own events (`session-start`, `prompt`, `stop`,
-//! `pre-compact`, `session-end`) also update its draft (last message,
-//! changed files, HEAD, transcript): what is left if it never records a
-//! handoff. `pre-tool-use` and the subagent's two do not.
-//! The message hook opens a turn and the Stop hook that lets it end closes
-//! it (so do the start and the end of the session's process): HEAD and
-//! files that moved with no turn open are someone else's, whichever hook
-//! sees them first (`draft.rs`, #222, #262, #263).
+//! The session's own events (`session-start`, `prompt`, `stop`, `pre-compact`,
+//! `session-end`) also update its draft (last message, changed files, HEAD,
+//! transcript): what is left if it never records a handoff. `pre-tool-use`,
+//! `post-compact` and the subagent's two do not. The message hook opens a turn
+//! and the Stop hook that lets it end closes it (so do the start and the end
+//! of the session's process): HEAD and files that moved with no turn open are
+//! someone else's, whichever hook sees them first (`draft.rs`, #222, #262,
+//! #263).
 //!
-//! Everything a hook sends the agent is recorded in `injections` first,
-//! so the session page shows exactly what reached it (#103): the context
-//! records itself as it is built, and what the hook adds (the `nomd
-//! verify` notes, the Stop request) goes through `Store::record_text`.
-//! A test checks that what each hook sent equals what it recorded. Three
-//! warnings go unrecorded, since there is no database open to record them in:
-//! that there is none (`NO_DATABASE`), that a newer nomd migrated it
-//! (`OUTDATED`, #200), and that git did not answer, so that nomd cannot
-//! tell the branch (`git_failed`, #341).
+//! Everything a hook sends the agent is recorded in `injections` first, so the
+//! session page shows exactly what reached it (#103): the context records
+//! itself as it is built, and what the hook adds (the `nomd verify` notes, the
+//! Stop request) goes through `Store::record_text`. A test checks that what
+//! each hook sent equals what it recorded. Three warnings go unrecorded, since
+//! there is no database open to record them in: that there is none
+//! (`NO_DATABASE`), that a newer nomd migrated it (`OUTDATED`, #200), and that
+//! git did not answer, so that nomd cannot tell the branch (`git_failed`,
+//! #341). What a subagent that is a session of its own gets, its guide and its
+//! rules (ZCode, [`Harness::child_session`]), goes unrecorded too: nomd has no
+//! session of it (#795).
 //!
 //! Each hook run but `pre-tool-use` also goes into the session's log
 //! (`calls`, #499, `nomd_core::session_log`): the event (the start with

@@ -1,27 +1,30 @@
 //! Where a hook works: the database of its session and the folder git is read
 //! in.
 //!
-//! Each event comes with the session's current folder (`cwd`), which
-//! follows its `cd` and EnterWorktree: the database and git are found
-//! from it. In another worktree of the repository that is the same
-//! database, and HEAD is that worktree's: the handoff names the HEAD of
-//! the worktree the hooks last read it in, wherever it is recorded from
-//! (`draft.rs`, #261). In a repository nested in the project (a
-//! submodule, a clone in vendor/), the session keeps the database that
-//! knows it, found above, and git is read in that database's worktree
-//! ([`locate`]); the nomd its agent runs finds them the same way (#455).
-//! A database on the way that cannot be read, or stays busy past its
-//! timeout, may be the session's: the hook (the message's blocks) and
-//! the command fail, naming it, instead of working in another one or
-//! saying there is none. So does a folder on the way that cannot be read,
-//! where nothing can tell whether the session's database is there, when
-//! it comes before the database that knows the session in the order the
-//! places take precedence (`location::places`), the same with git and
-//! without it. A hook waits for the locks on its database [`DB_WAIT`] in
-//! all (#476): finding it and opening it, another connection's migration
-//! included, by the clock from its start; then its statements, its
-//! writes, what that left, all together. The message's hook still has the
-//! relevance judge to wait for within Claude Code's limit.
+//! Each event comes with the session's current folder (`cwd`), which follows
+//! its `cd` and EnterWorktree: the database and git are found from it. In
+//! another worktree of the repository that is the same database, and HEAD is
+//! that worktree's: the handoff names the HEAD of the worktree the hooks last
+//! read it in, wherever it is recorded from (`draft.rs`, #261). In a
+//! repository nested in the project (a submodule, a clone in vendor/), the
+//! session keeps the database that knows it, found above, and git is read in
+//! that database's worktree ([`locate`]); the nomd its agent runs finds them
+//! the same way (#455). A database on the way that cannot be read, or stays
+//! busy past its timeout, may be the session's: the hook (the message's
+//! blocks) and the command fail, naming it, instead of working in another one
+//! or saying there is none. So does a folder on the way that cannot be read,
+//! where nothing can tell whether the session's database is there, when it
+//! comes before the database that knows the session in the order the places
+//! take precedence (`location::places`), the same with git and without it. A
+//! hook waits for the locks on its database [`DB_WAIT`] in all (#476), or what
+//! the harness leaves it ([`Harness::db_wait`]: Codex kills its SessionEnd at
+//! 3 s, so there no wait goes past that deadline, to the hook's end): finding
+//! it and opening it, another connection's migration included, by the clock
+//! from its start; then its statements, its writes, what that left, all
+//! together. The message's hook still has the relevance judge to wait for
+//! within Claude Code's limit.
+//!
+//! [`Harness::db_wait`]: crate::harness::Harness::db_wait
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,8 +50,8 @@ use super::outcome::NoDatabase;
 /// message's relevance judge has what the rest leaves (`relevance.rs`).
 pub const DB_WAIT: Duration = Duration::from_secs(5);
 
-/// Where a hook of Claude Code session `session` works (#261), and a
-/// command its agent runs (#455).
+/// Where a hook works (#261), and a command the agent runs (#455): what
+/// [`locate`] found.
 pub(crate) struct Place {
     /// The database.
     pub(crate) db: PathBuf,
@@ -65,26 +68,24 @@ impl Place {
     }
 }
 
-/// Where a hook of Claude Code session `session`, run in `cwd`, works: the
-/// database found from `cwd` (which follows the session's `cd`) if it
-/// knows the session. A session that went into a repository nested in
-/// its project (a submodule, a clone in vendor/) finds there the nested
-/// one's database, or none (#261): it works in the nearest database above
-/// that knows it, and reads git in the worktree that database was found
-/// from, whose HEAD is the one its handoff names, not the nested
-/// repository's. A session no database knows yet (its start) or that
-/// started inside the nested repository keeps the nearest database, or
-/// has none (#196). The command its agent runs (`CLAUDE_CODE_SESSION_ID`,
-/// #61) finds it the same way (#455), by any of the sessions its
-/// environment names (#655); one with no session (`sessions` empty: a
-/// person at a terminal, or a session that has just started, which no
-/// database knows) the nearest. `git`: the database is found with git
-/// ([`location::find`]); otherwise from the `.git` entries, with git only
-/// when nothing else finds one (the hooks before every tool call, #202),
-/// or when git's environment sets the repository where the entries do not
-/// say (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`:
-/// [`location::git_set_by_env`]), so that the command and every hook take
-/// the same one (#455).
+/// Where a hook run in `cwd` works, of the session `sessions` names: the
+/// database found from `cwd` (which follows the session's `cd`) if it knows
+/// the session. A session that went into a repository nested in its project (a
+/// submodule, a clone in vendor/) finds there the nested one's database, or
+/// none (#261): it works in the nearest database above that knows it, and
+/// reads git in the worktree that database was found from, whose HEAD is the
+/// one its handoff names, not the nested repository's. A session no database
+/// knows yet (its start) or that started inside the nested repository keeps
+/// the nearest database, or has none (#196). The command its agent runs (#61)
+/// finds it the same way (#455), by any of the sessions its environment names
+/// (#655); one with no session (`sessions` empty: a person at a terminal, or a
+/// session that has just started, which no database knows) the nearest. `git`:
+/// the database is found with git ([`location::find`]); otherwise from the
+/// `.git` entries, with git only when nothing else finds one (the hooks before
+/// every tool call, #202), or when git's environment sets the repository where
+/// the entries do not say (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`:
+/// [`location::git_set_by_env`]), so that the command and every hook take the
+/// same one (#455).
 ///
 /// The places are taken in one list, nearest first, in the order
 /// [`location::find`] takes them ([`location::places`]): the same with
@@ -232,24 +233,23 @@ pub(crate) fn beside(db: &Path, folder: &str) -> Option<PathBuf> {
     Some(db.parent()?.join(folder).join(db.file_name()?))
 }
 
-/// Every database a hook of a Claude Code session run in `cwd` may work
-/// in, found without opening any and without git (#449), unless git's
-/// environment sets the repository where the `.git` entries do not say
-/// ([`location::git_set_by_env`]): the one given with --db/NOMD_DB;
-/// otherwise every one on the way up, the nearest
-/// first ([`location::places`]), which [`locate`] picks from by asking
-/// each whether it knows the session. The SessionStart hook after a
-/// compaction marks it in all of them before [`locate`] opens any: a
-/// database busy past its timeout, or one that
-/// cannot be read, fails the hook there (#455), and the hook could be
-/// stopped while it waits. A database that does not know the session
-/// has nothing to reopen, and its mark goes with the next start on it
-/// ([`take_compactions`]); one that does, the session's or another that
-/// gave the conversation something too, opens its window. A folder on
-/// the way that cannot be read leaves out only what it hides: [`locate`]
-/// fails on it if it matters. Found from `cwd`, they leave out a database
-/// the session worked in elsewhere (one below, in a nested repository it
-/// left, or beside): the hook adds the ones it noted (`session_dbs`).
+/// Every database a hook of a session run in `cwd` may work in, found without
+/// opening any and without git (#449), unless git's environment sets the
+/// repository where the `.git` entries do not say
+/// ([`location::git_set_by_env`]): the one given with --db/NOMD_DB; otherwise
+/// every one on the way up, the nearest first ([`location::places`]), which
+/// [`locate`] picks from by asking each whether it knows the session. The hook
+/// after a compaction (SessionStart, or PostCompact in Kimi Code) marks it in
+/// all of them before [`locate`] opens any: a database busy past its timeout,
+/// or one that cannot be read, fails the hook there (#455), and the hook could
+/// be stopped while it waits. A database that does not know the session has
+/// nothing to reopen, and its mark goes with the next start on it
+/// ([`take_compactions`]); one that does, the session's or another that gave
+/// the conversation something too, opens its window. A folder on the way that
+/// cannot be read leaves out only what it hides: [`locate`] fails on it if it
+/// matters. Found from `cwd`, they leave out a database the session worked in
+/// elsewhere (one below, in a nested repository it left, or beside): the hook
+/// adds the ones it noted (`session_dbs`).
 pub(super) fn candidates(cwd: &Path, db: Option<&Path>) -> Vec<PathBuf> {
     if let Some(p) = db {
         return if p.is_file() {

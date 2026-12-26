@@ -2,11 +2,11 @@
 //! in the session's log.
 //!
 //! Each call also goes into the session's log (`calls`, #499,
-//! `nomd_core::session_log`) once answered: the tool, its arguments as
-//! JSON (long texts cut), what it failed with or what its answer weighed,
-//! with the time and the last event of when it started. A call refused
-//! before its work (arguments that do not parse) goes there in the
-//! conversation the PreToolUse hook recorded for it.
+//! `nomd_core::session_log`) once answered: the tool, its arguments as JSON
+//! (long texts cut), what it failed with or what its answer weighed, with the
+//! time and the last event of when it started. A call refused before its work
+//! (arguments that do not parse) goes there in the conversation the PreToolUse
+//! hook recorded for it, or in the open session its `_meta` names (#651).
 //!
 //! A panic in a tool (a bug in nomd) answers that call with a tool error
 //! carrying the panic's message, instead of a call that never answers
@@ -64,11 +64,10 @@ tokio::task_local! {
     static CALL: CallScope;
 }
 
-/// The tool call being served: its `tool_use_id` and the session the
-/// harness names (from its `_meta`),
-/// where [`Nomd::with`] leaves the conversation it works in and when it
-/// started, to record it in the session's log once answered (#499), and
-/// whether the client cancelled it (#314).
+/// What a tool call carries: its id and the session the harness names, both
+/// from its `_meta`; the slot where [`Nomd::with`] leaves the conversation it
+/// works in and when it started, for the session's log once it is answered
+/// (#499); and whether the client cancelled it (#314).
 #[derive(Clone)]
 struct CallScope {
     id: Option<String>,

@@ -404,8 +404,9 @@ impl ServerHandler for Nomd {
 }
 
 /// Serves MCP on stdin/stdout until the client disconnects (closes stdin),
-/// then ends the session the server started itself, if it did (#317).
-/// Nothing else may write to stdout while it runs.
+/// then ends the sessions no hook will: those an MCP server opened that this
+/// one is the last to work in (#317, #644). Nothing else may write to stdout
+/// while it runs.
 pub fn serve(
     store: Store,
     db: PathBuf,

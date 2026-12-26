@@ -20,21 +20,20 @@ pub(super) fn marks_dir(db: &Path) -> Option<PathBuf> {
     beside(db, COMPACTIONS_DIR)
 }
 
-/// A compaction waiting in [`marks_dir`] to open its context window: an
-/// empty file named `<session>.<token>`, the Claude Code session's id in
-/// hex ([`session_hex`]) and the compaction's own token
-/// ([`compaction_token`]).
+/// A compaction waiting in [`marks_dir`] to open its context window: an empty
+/// file named `<session>.<token>`, the session's id in hex ([`session_hex`])
+/// and the compaction's own token ([`compaction_token`]).
 struct Mark {
     path: PathBuf,
-    /// The Claude Code session's id.
+    /// The harness's id of the session.
     session: String,
     token: String,
 }
 
-/// The id of Claude Code session `session` in a mark's name (and in the
+/// The harness's id of a session, `session`, in a mark's name (and in the
 /// folder of the databases it worked in, `session_dbs`): trimmed, as the
-/// database keeps it, in hex, so that any id makes a file name and no two
-/// ids the same.
+/// database keeps it, in hex, so that any id makes a file name and no two ids
+/// the same.
 pub(crate) fn session_hex(session: &str) -> String {
     session.trim().bytes().map(|b| format!("{b:02x}")).collect()
 }
@@ -63,16 +62,15 @@ fn compaction_token() -> String {
     format!("{a:016x}{b:016x}")
 }
 
-/// Marks the compaction `token` of Claude Code session `session` (#449)
-/// next to the database at `db`, which holds the context epoch: the
-/// SessionStart hook after a compaction makes the mark before it opens
-/// any database ([`candidates`]), so that if it fails there (a database
-/// busy past its timeout, an error opening it, the hook stopped at its
-/// time limit), the next hook of the session that opens the database takes
-/// the compaction ([`take_compactions`]). A file made new, under a name no
-/// other compaction has: one already there is this one's. A mark that
-/// cannot be made is said on stderr; the hook still takes its compaction
-/// itself if it gets that far.
+/// Marks the compaction `token` of session `session` (#449) next to the
+/// database at `db`, which holds the context epoch: the hook after a
+/// compaction makes the mark before it opens any database ([`candidates`]), so
+/// that if it fails there (a database busy past its timeout, an error opening
+/// it, the hook stopped at its time limit), the next hook of the session that
+/// opens the database takes the compaction ([`take_compactions`]). A file made
+/// new, under a name no other compaction has: one already there is this one's.
+/// A mark that cannot be made is said on stderr; the hook still takes its
+/// compaction itself if it gets that far.
 pub(super) fn mark_compaction(db: &Path, session: &str, token: &str) {
     let Some(dir) = marks_dir(db) else {
         return;
@@ -124,14 +122,14 @@ pub(super) fn mark_compactions(
     (token, marked)
 }
 
-/// The compactions waiting next to the database at `db` ([`Mark`]): those
-/// of Claude Code session `session`, or with `None` of every session. No
-/// folder, none: the common case, one call to the system; the folder holds
-/// only the marks not taken yet, normally none. A folder, or an entry of
-/// it, that cannot be read fails (#449): a mark of the session may be
-/// there, and whoever went on would go by the context window its
-/// conversation may have lost. An entry whose type cannot be told is taken
-/// as a mark; what is not one (another name, not a file) is left alone.
+/// The compactions waiting next to the database at `db` ([`Mark`]): those of
+/// session `session`, or with `None` of every session. No folder, none: the
+/// common case, one call to the system; the folder holds only the marks not
+/// taken yet, normally none. A folder, or an entry of it, that cannot be read
+/// fails (#449): a mark of the session may be there, and whoever went on would
+/// go by the context window its conversation may have lost. An entry whose
+/// type cannot be told is taken as a mark; what is not one (another name, not
+/// a file) is left alone.
 fn waiting_marks(db: &Path, session: Option<&str>) -> Result<Vec<Mark>> {
     let Some(dir) = marks_dir(db) else {
         return Ok(Vec::new());
@@ -188,19 +186,19 @@ fn waiting_marks(db: &Path, session: Option<&str>) -> Result<Vec<Mark>> {
 }
 
 /// Takes the compactions waiting next to the database at `db` (#449,
-/// [`waiting_marks`]): those of Claude Code session `session` before
-/// anything works in its conversation (every hook that opens the
-/// database, the MCP server at each call, the nomd its agent runs), of
-/// every session at the start of one ([`maintenance`](super::notes::maintenance)). Each opens its
-/// session's new context window once, recorded in the database with the
-/// window ([`Store::take_compaction`]), however many processes take it;
-/// only then does its mark go, which is cleanup: a process that finds no
-/// mark finds the window open, and a mark left behind (the process died
-/// before removing it, or could not) opens nothing again. A compaction of
-/// a session the database does not know goes with nothing to open: the
-/// session was unknown when it was marked, so nothing had been given to
-/// its conversation here. Marks that cannot be read, or taken, fail: the
-/// caller does not go on by a window the conversation may have lost.
+/// [`waiting_marks`]): those of session `session` before anything works in its
+/// conversation (every hook that opens the database, the MCP server at each
+/// call, the nomd its agent runs), of every session at the start of one
+/// ([`maintenance`](super::notes::maintenance)). Each opens its session's new
+/// context window once, recorded in the database with the window
+/// ([`Store::take_compaction`]), however many processes take it; only then
+/// does its mark go, which is cleanup: a process that finds no mark finds the
+/// window open, and a mark left behind (the process died before removing it,
+/// or could not) opens nothing again. A compaction of a session the database
+/// does not know goes with nothing to open: the session was unknown when it
+/// was marked, so nothing had been given to its conversation here. Marks that
+/// cannot be read, or taken, fail: the caller does not go on by a window the
+/// conversation may have lost.
 ///
 /// With a session, the database is first noted as one it works in
 /// (`session_dbs::note`), before anything is read or given from it: the

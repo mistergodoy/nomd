@@ -94,11 +94,11 @@ pub(super) fn handoff(
     }
 }
 
-/// Records a handoff. The agent of a Claude Code session records its session's
-/// (joined before the command ran). Whoever else runs it, a person at a terminal
-/// above all, is not the agent of the session open in this worktree, and its
-/// handoff must not take the place of that session's (#260): it goes into a
-/// session of its own.
+/// Records a handoff. The agent of a harness's session records its session's
+/// (joined before the command ran). Whoever else runs it, a person at a
+/// terminal above all, is not the agent of the session open in this worktree,
+/// and its handoff must not take the place of that session's (#260): it goes
+/// into a session of its own.
 fn record(store: &mut Store, summary: &str, next: &str) -> Result<()> {
     if store.actor().session_id.is_some() {
         let id = store.record_session(summary, next)?;
@@ -115,7 +115,7 @@ fn record(store: &mut Store, summary: &str, next: &str) -> Result<()> {
         _ => None,
     };
     if let (Some(ext), Some(open)) = (ext, guess) {
-        // Run by Claude Code, but its session is not open here (it ended, or no
+        // Run in a harness's session that is not open here (it ended, or no
         // hook opened it): the newest open session of the worktree is a guess,
         // said as one (#61).
         store.set_session(Some(open));

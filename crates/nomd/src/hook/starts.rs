@@ -51,22 +51,24 @@ pub(crate) const START_TAIL: Duration = Duration::from_secs(3);
 /// How often a message waiting for its session's starts looks again.
 const START_POLL: Duration = Duration::from_millis(50);
 
-/// Waits for the SessionStart hooks of Claude Code session `session` still
-/// running (#700, [`starts`]): a session that opens with a message in Claude
-/// Code's desktop app gets it while a start slower than about 5 s still runs,
-/// and a start that ends after this hook is held back to the next turn. At
-/// most [`START_WAIT`] for them to decide whether they give their context;
-/// then those that have not are marked late ([`mark_late`]) and give nothing,
-/// and those giving it are waited for [`START_TAIL`] more. One whose decision
-/// this hook cannot make (said on stderr, once) is tried again at each look
-/// until then. None of it past `latest`, which leaves the relevance judge its
-/// least. Where the tests hold the hooks ([`GATES_ENV`]), the message gives up
-/// when they say, never by the clock (#728): on a loaded machine a start can
-/// take longer than all of it. Whether a start that decided to give its
-/// context still runs when the wait ends: it comes a turn late, recorded as
-/// given. One still undecided then, its decision never made here, is not: it
-/// may yet give its context, or give nothing (its own decision failed too),
-/// and only the second is likely, its folder failing both.
+/// Waits for the SessionStart hooks of session `session` still running (#700,
+/// [`starts`]): a session that opens with a message in Claude Code's desktop
+/// app gets it while a start slower than about 5 s still runs, and a start
+/// that ends after this hook is held back to the next turn. At most
+/// [`START_WAIT`] for them to decide whether they give their context; then
+/// those that have not are marked late ([`mark_late`]) and give nothing, and
+/// those giving it are waited for [`START_TAIL`] more. One whose decision this
+/// hook cannot make (said on stderr, once) is tried again at each look until
+/// then. None of it past `latest`, which leaves the relevance judge its least.
+/// Where the tests hold the hooks ([`GATES_ENV`]), the message gives up when
+/// they say, never by the clock (#728): on a loaded machine a start can take
+/// longer than all of it.
+///
+/// Returns whether a start that decided to give its context still runs when
+/// the wait ends: it comes a turn late, recorded as given. One still undecided
+/// then, its decision never made here, is not: it may yet give its context, or
+/// give nothing (its own decision failed too), and only the second is likely,
+/// its folder failing both.
 pub(super) fn wait_for_start(session: &str, latest: Instant) -> bool {
     let from = Instant::now();
     let decide_by = (from + START_WAIT).min(latest.checked_sub(START_TAIL).unwrap_or(from));

@@ -15,9 +15,9 @@
 //! couple hundred places, many of them outside a `Result`, and `print!`
 //! already unwound there; one place decides what a closed pipe means.
 //!
-//! The hooks keep `println!`: their stdout is Claude Code's, which reads it
-//! to the end, and their exit code is a verdict [`crate::hook`] chooses. The
-//! MCP server writes its stdout through its transport only; the crate's
+//! The hooks keep `println!`: their stdout is the harness's, which reads it to
+//! the end, and their exit code is a verdict [`crate::hook`] chooses. The MCP
+//! server writes its stdout through its transport only; the crate's
 //! `clippy::print_stdout` keeps `print!` out of everything else.
 
 use std::fmt::Arguments;

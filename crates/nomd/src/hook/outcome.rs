@@ -1,32 +1,29 @@
 //! How a hook ends: what it prints, its exit code, and what it leaves to do once
 //! its output is written.
 //!
-//! Context goes out as `hookSpecificOutput.additionalContext`, which
-//! Claude Code passes on whole up to 10,000 characters: the start, the
-//! longest, stays under `START_CHARS` with its `nomd verify` notes (#244),
-//! measured as the harness measures ([`Harness::hook_limit`](crate::harness::Harness::hook_limit): Codex counts
-//! bytes of UTF-8, #649). A hook waits for its database [`DB_WAIT`](super::place::DB_WAIT) in
-//! all, or what the harness leaves it ([`Harness::db_wait`](crate::harness::Harness::db_wait): Codex kills
-//! its SessionEnd at 3 s, so there no wait goes past that deadline, to the
-//! hook's end).
-//! Nor does a git that never ends hold a hook to the harness's limit
-//! (#629, `git::end_by`): its git calls end when the relevance judge must
-//! have answered (Codex's SessionEnd: when its waits for the database do),
-//! and it goes on without what they did not say, which it leaves for the
-//! session's next hook to record ([`GIT_CUT_SHORT`]); without the branch,
-//! it gives only [`git_failed`].
-//! Other failures exit 1: Claude Code shows them and carries on. A command
-//! line clap refuses, such as an event this nomd does not know (hooks a
-//! newer one installed), fails as its event does, not with clap's 2, which
-//! would block in Stop and PreToolUse too ([`refused`](super::command_line::refused), #289); a harness
-//! this nomd does not know (`--harness`, hooks a newer one installed) fails
-//! without blocking, whatever the event, as an event it does not know
-//! does, which is what a nomd from before `--harness` takes the harness
-//! for. Input the hook cannot read ([`BadInput`]: not JSON, no
-//! `session_id`) exits 1 in the message's hook too: it comes the same when
-//! the message is sent again (#334). Before that, little is refused: a
-//! field in a shape nomd does not expect is absent (`lenient`), and half
-//! an emoji's UTF-16 pair, escaped alone, is U+FFFD (`mend_surrogates`).
+//! Context goes out as `hookSpecificOutput.additionalContext`, which Claude
+//! Code passes on whole up to 10,000 characters: the start, the longest, stays
+//! under `START_CHARS` with its `nomd verify` notes (#244), measured as the
+//! harness measures
+//! ([`Harness::hook_limit`](crate::harness::Harness::hook_limit): Codex counts
+//! bytes of UTF-8, #649). A git that never ends does not hold a hook to the
+//! harness's limit (#629, `git::end_by`): its git calls end when the relevance
+//! judge must have answered (Codex's SessionEnd: when its waits for the
+//! database do), and it goes on without what they did not say, which it leaves
+//! for the session's next hook to record ([`GIT_CUT_SHORT`]); without the
+//! branch, it gives only [`git_failed`]. Other failures exit 1: Claude Code
+//! shows them and carries on. A command line clap refuses, such as an event
+//! this nomd does not know (hooks a newer one installed), fails as its event
+//! does, not with clap's 2, which would block in Stop and PreToolUse too
+//! ([`refused`](super::command_line::refused), #289); a harness this nomd does
+//! not know (`--harness`, hooks a newer one installed) fails without blocking,
+//! whatever the event, as an event it does not know does, which is what a nomd
+//! from before `--harness` takes the harness for. Input the hook cannot read
+//! ([`BadInput`]: not JSON, no `session_id`) exits 1 in the message's hook
+//! too: it comes the same when the message is sent again (#334). Before that,
+//! little is refused: a field in a shape nomd does not expect is absent
+//! (`lenient`), and half an emoji's UTF-16 pair, escaped alone, is U+FFFD
+//! (`mend_surrogates`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;

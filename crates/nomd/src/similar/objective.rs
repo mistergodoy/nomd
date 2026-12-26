@@ -39,37 +39,32 @@
 //! (`nomd round promote`, [`promote`](super::create::promote)) is checked with the request that
 //! asks whether it is already recorded.
 //!
-//! [`objective_unknown_judge`], #782). With no
-//! judge, while the project has an objective, the agent checks a new decision (the
-//! owner's answer of 20/12/2026 on #668): `create_item` and `nomd add`
-//! (and `update_item` and `nomd update` making an item a decision) refuse
-//! it without the agent's own reading against the objective
-//! ([`AgentReading`], [`undeclared`]), and one it reads as diverging goes
-//! to the owner as Jev's does ([`Asker::Agent`]); `nomd import-md` and
-//! `nomd round promote`, where no agent reads each decision, put every
-//! one to the owner ([`import_question`], [`Asker::Round`]). The
-//! reading names the version of the objective it is of
-//! (`nomd_core::objective_version`, shown with the objective), and one of
-//! another version than the objective's when the decision is written is
-//! refused, as Jev's reading of an objective that changed meanwhile is
-//! (review of fab0c21), and so is a reading given when there is no
-//! objective as the decision is written (cleared since it was read: review
-//! of 39a57ad). On an update that makes an item a decision, the reading
-//! names the version of the item's text it read too
-//! (`nomd_core::item_version`, which the refusals show with the text), and
-//! is refused when another write changed the text since (review of
-//! abed461: with no judge, nothing else read the text the decision is made
-//! with). With a judge, the agent's reading may
-//! come too: a divergence it reads goes to the owner even when Jev does
-//! not read one, and the question says what Jev read. A failure or a
-//! timeout never stops the creation, but for a decision while the judge
-//! was given an
-//! objective: not read against it, it is not recorded
-//! ([`objective_not_run`]), even if the objective is cleared meanwhile.
-//! No question or refusal says every decision is read against the
-//! objective before it is recorded (review of 39a57ad): with no judge, an
-//! import's and a promotion's go in with the question, and the owner reads
-//! them after.
+//! With no judge, while the project has an objective, the agent checks a new
+//! decision (the owner's answer of 20/12/2026 on #668): `create_item` and
+//! `nomd add` (and `update_item` and `nomd update` making an item a decision)
+//! refuse it without the agent's own reading against the objective
+//! ([`AgentReading`], [`undeclared`]), and one it reads as diverging goes to
+//! the owner as Jev's does ([`Asker::Agent`]); `nomd import-md` and `nomd
+//! round promote`, where no agent reads each decision, put every one to the
+//! owner ([`import_question`], [`Asker::Round`]). The reading names the
+//! version of the objective it is of (`nomd_core::objective_version`, shown
+//! with the objective), and one of another version than the objective's when
+//! the decision is written is refused, as Jev's reading of an objective that
+//! changed meanwhile is (review of fab0c21), and so is a reading given when
+//! there is no objective as the decision is written (cleared since it was
+//! read: review of 39a57ad). On an update that makes an item a decision, the
+//! reading names the version of the item's text it read too
+//! (`nomd_core::item_version`, which the refusals show with the text), and is
+//! refused when another write changed the text since (review of abed461: with
+//! no judge, nothing else read the text the decision is made with). With a
+//! judge, the agent's reading may come too: a divergence it reads goes to the
+//! owner even when Jev does not read one, and the question says what Jev read.
+//! A failure or a timeout never stops the creation, but for a decision while
+//! the judge was given an objective: not read against it, it is not recorded
+//! ([`objective_not_run`]), even if the objective is cleared meanwhile. No
+//! question or refusal says every decision is read against the objective
+//! before it is recorded (review of 39a57ad): with no judge, an import's and a
+//! promotion's go in with the question, and the owner reads them after.
 
 use nomd_core::render::one_line;
 use nomd_core::{AskOwner, Choice, Kind, OwnerQuestion};

@@ -1,37 +1,35 @@
-//! The databases each Claude Code session has worked in (#449), kept
-//! outside them, in nomd's folder of the user ([`state_dir`]):
-//! `sessions/<the session's id in hex>/`, one file per database, holding
-//! its path.
+//! The databases each session of a harness has worked in (#449), kept outside
+//! them, in nomd's folder of the user ([`state_dir`]): in `sessions/`, a
+//! folder named by the session's id in hex, with one file per database,
+//! holding its path.
 //!
-//! A session's context epoch lives in each database it works in, and the
-//! SessionStart hook after a compaction marks the compaction next to every
-//! database it may work in before it opens any (`hook::candidates`). Found
-//! from the session's current folder, those are the one there and the
-//! ones above it. A session that started in a repository nested in its
-//! project, with a database of its own (a clone in vendor/lib), and went
-//! up out of it (`cd ../..`) is compacted where neither is found: the
-//! nested one's database, where the MCP server Claude Code started for it
-//! goes on working (it stays in the folder it started in), and where its
-//! hooks and the nomd its agent runs go back if it goes back. So every
-//! process of a session notes here the database it opens, before it reads
-//! or gives anything from it (`hook::take_compactions`: the hooks, the MCP
-//! server at each call, the nomd the agent runs), and the start after a
-//! compaction marks it in every database noted for the session too. A
-//! database that gave the conversation something before the compaction
-//! was noted before it gave it, so before the compaction: it gets the
-//! mark, wherever the session is when it is compacted.
+//! A session's context epoch lives in each database it works in, and the hook
+//! after a compaction (SessionStart, or PostCompact in Kimi Code) marks the
+//! compaction next to every database it may work in before it opens any
+//! (`hook::candidates`). Found from the session's current folder, those are
+//! the one there and the ones above it. A session that started in a repository
+//! nested in its project, with a database of its own (a clone in vendor/lib),
+//! and went up out of it (`cd ../..`) is compacted where neither is found: the
+//! nested one's database, where the MCP server the harness started for it goes
+//! on working (it stays in the folder it started in), and where its hooks and
+//! the nomd its agent runs go back if it goes back. So every process of a
+//! session notes here the database it opens, before it reads or gives anything
+//! from it (`hook::take_compactions`: the hooks, the MCP server at each call,
+//! the nomd the agent runs), and the hook after a compaction marks it in every
+//! database noted for the session too. A database that gave the conversation
+//! something before the compaction was noted before it gave it, so before the
+//! compaction: it gets the mark, wherever the session is when it is compacted.
 //!
-//! A note is made once per session and database, under a name hashed from
-//! the database's own path, links followed (`hook::real_path`, #644;
-//! [`name_of`]), and written whole: a temporary file
-//! renamed, so that the start never reads half a path. A note that cannot
-//! be made, or a folder that cannot be read, is said on stderr and leaves
-//! that database out, without failing anything: what the process gives
-//! now goes by the right window, and only a later compaction from where
-//! that database is not found would miss it. In the shell of Codex's
-//! agent a note the system refuses is left out without a word: Codex's
-//! sandbox keeps the folder read-only there (#663). Nothing is removed:
-//! one small file per session and database.
+//! A note is made once per session and database, under a name hashed from the
+//! database's own path, links followed (`hook::real_path`, #644; [`name_of`]),
+//! and written whole: a temporary file renamed, so that no hook reads half a
+//! path. A note that cannot be made, or a folder that cannot be read, is said
+//! on stderr and leaves that database out, without failing anything: what the
+//! process gives now goes by the right window, and only a later compaction
+//! from where that database is not found would miss it. In the shell of
+//! Codex's agent a note the system refuses is left out without a word: Codex's
+//! sandbox keeps the folder read-only there (#663). Nothing is removed: one
+//! small file per session and database.
 
 use std::path::{Path, PathBuf};
 
@@ -42,9 +40,9 @@ pub(crate) const STATE_DIR_ENV: &str = "NOMD_STATE_DIR";
 
 /// nomd's folder of the user: [`STATE_DIR_ENV`]; otherwise, on Windows,
 /// `%LOCALAPPDATA%\nomd`, elsewhere `$XDG_STATE_HOME/nomd` or
-/// `~/.local/state/nomd`. `None` when no variable says where (only
-/// absolute paths count): nothing is noted, and the start marks only what
-/// it finds from the session's folder.
+/// `~/.local/state/nomd`. `None` when no variable says where (only absolute
+/// paths count): nothing is noted, and the hook after a compaction marks only
+/// what it finds from the session's folder.
 pub(crate) fn state_dir() -> Option<PathBuf> {
     let var = |name: &str| {
         std::env::var_os(name)
@@ -62,8 +60,8 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
     base.map(|b| b.join("nomd"))
 }
 
-/// The folder of nomd's state of Claude Code session `session`: its id in
-/// hex, as the compaction marks name it.
+/// The folder of nomd's state of session `session`: its id in hex, as the
+/// compaction marks name it.
 pub(crate) fn session_dir(session: &str) -> Option<PathBuf> {
     Some(
         state_dir()?
@@ -83,10 +81,10 @@ fn name_of(path: &str) -> String {
     format!("{hash:032x}")
 }
 
-/// Notes that Claude Code session `session` works in the database at `db`
-/// (see the module): once, the later calls finding the note made. Called
-/// before the process reads or gives anything from it. A note that cannot
-/// be made is said on stderr.
+/// Notes that session `session` works in the database at `db` (see the
+/// module): once, the later calls finding the note made. Called before the
+/// process reads or gives anything from it. A note that cannot be made is said
+/// on stderr.
 pub(crate) fn note(session: &str, db: &Path) {
     if let Err(e) = try_note(session, db) {
         if sandboxed(&e) {
@@ -143,8 +141,8 @@ fn try_note(session: &str, db: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The databases noted for Claude Code session `session` ([`note`]) that
-/// are still there. What cannot be read is said on stderr and left out.
+/// The databases noted for session `session` ([`note`]) that are still there.
+/// What cannot be read is said on stderr and left out.
 pub(crate) fn of(session: &str) -> Vec<PathBuf> {
     let Some(dir) = session_dir(session) else {
         return Vec::new();

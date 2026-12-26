@@ -13,14 +13,14 @@ use super::outcome::context_output;
 use super::place::{Opened, open_without_git};
 use crate::harness::Harness;
 
-/// PreToolUse on shell commands (#202, [`Harness::shell_tools`]): the rules whose
-/// command trigger matches the command the agent is about to run, once
-/// per conversation. It runs before every shell command, so it stays
-/// cheap: no git where the `.git` entries lead to the database
-/// ([`open_without_git`]; the actor has no branch: it writes only
-/// deliveries), and nothing at all
-/// for a command no rule names. A session the hooks did not open, or a
-/// call without a command (a Monitor on a WebSocket), gets nothing.
+/// PreToolUse on shell commands (#202, [`Harness::shell_tools`]): the rules
+/// whose command trigger matches the command the agent is about to run, once
+/// per conversation. It runs before every shell command, so it stays cheap: no
+/// git where the `.git` entries lead to the database ([`open_without_git`];
+/// the actor has no branch: it writes only deliveries and the runs of nomd the
+/// command makes), and no output for a command no rule names. A session the
+/// hooks did not open, or a call without a command (a Monitor on a WebSocket),
+/// gets nothing.
 ///
 /// But for a subagent that is a session of its own (ZCode,
 /// [`Harness::child_session`]): nomd has no session of it, and its hook

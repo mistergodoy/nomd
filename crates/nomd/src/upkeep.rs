@@ -5,11 +5,12 @@
 //! desktop app waits about 5 s for the start of a session opened with a
 //! message.
 //!
-//! The hook starts `nomd upkeep` as a detached process once its context is
-//! built ([`spawn`]), one at a time per database
-//! ([`Store::take_upkeep`], [`Store::begin_upkeep`]). What it finds and cannot repair is kept in the
-//! database for the next start ([`Store::upkeep_notes`]), which also says
-//! when a run never ended.
+//! The SessionStart hook starts `nomd upkeep` as a detached process once its
+//! context is built, and so does the MCP server for a session no hook opened
+//! (#539) ([`spawn`]), one at a time per database ([`Store::take_upkeep`],
+//! [`Store::begin_upkeep`]). What it finds and cannot repair is kept in the
+//! database for the next start ([`Store::upkeep_notes`]), which also says when
+//! a run never ended.
 //!
 //! `NOMD_UPKEEP=wait`: the start runs them itself and gives what they find
 //! at once, as before; the tests do, so that no process outlives them.
@@ -27,10 +28,9 @@ pub fn waited() -> bool {
     std::env::var("NOMD_UPKEEP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("wait"))
 }
 
-/// Starts them in the background on the database `db`, with git read in
-/// `cwd`, unless the start waited for them or they still run. Never fails
-/// the hook: a failure goes to stderr, and as a run that never ended, to
-/// the next start.
+/// Starts them in the background on the database `db`, with git read in `cwd`,
+/// unless the start waited for them or they still run. Never fails the caller:
+/// a failure goes to stderr, and as a run that never ended, to the next start.
 pub fn spawn(store: &mut Store, db: &Path, cwd: &Path) {
     if waited() {
         return;

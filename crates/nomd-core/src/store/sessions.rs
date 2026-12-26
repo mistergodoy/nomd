@@ -436,9 +436,9 @@ impl Store {
         Ok(id)
     }
 
-    /// Makes the session with `external_id` the actor's if it exists and
-    /// has not ended (a CLI command or the MCP server run by the agent of
-    /// that Claude Code session). Returns its id when it joined.
+    /// Makes the session with `external_id` the actor's if it exists and has
+    /// not ended (a CLI command or the MCP server run by the agent of that
+    /// session). Returns its id when it joined.
     pub fn join_open_session(&mut self, external_id: &str) -> Result<Option<i64>> {
         if external_id.trim().is_empty() {
             return Ok(None);
@@ -624,17 +624,16 @@ impl Store {
             .unwrap_or(0))
     }
 
-    /// Opens the new context window of Claude Code session `external_id`
-    /// for the compaction `token` names (#449), once: in one transaction,
-    /// the token goes into `compactions` and the epoch advances (the
-    /// conversation lost what was injected: everything relevant may be
-    /// injected again), unless the token is already there. Any
-    /// number of processes may take the same compaction, at the same time
-    /// or one after another: the epoch advances for the first only. One
-    /// taken before is known without the write lock: a token, once in,
-    /// never leaves. What it reads first decides the write: read with
-    /// nothing stranded (`Store::check_atomic`, review of edfadf8), not
-    /// a session or a token that the next write of the store undoes.
+    /// Opens the new context window of session `external_id` for the
+    /// compaction `token` names (#449), once: in one transaction, the token
+    /// goes into `compactions` and the epoch advances (the conversation lost
+    /// what was injected: everything relevant may be injected again), unless
+    /// the token is already there. Any number of processes may take the same
+    /// compaction, at the same time or one after another: the epoch advances
+    /// for the first only. One taken before is known without the write lock: a
+    /// token, once in, never leaves. What it reads first decides the write:
+    /// read with nothing stranded (`Store::check_atomic`, review of edfadf8),
+    /// not a session or a token that the next write of the store undoes.
     /// Telemetry, not an audited write.
     pub fn take_compaction(&mut self, external_id: &str, token: &str) -> Result<Compaction> {
         self.check_atomic()?;

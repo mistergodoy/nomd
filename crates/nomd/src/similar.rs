@@ -24,6 +24,7 @@
 //! ([`recorded`], #778, the owner's answer of 24/12/2026), for the agent to
 //! compare the two there: with the title alone, none of 21 items created
 //! again with `not_same_as` had the other opened first (#776).
+//!
 //! What it is asked a new item, an edited decision or a new rule contradicts is
 //! in `contradictions`, the project's objective and what goes to the owner in
 //! `objective`, and an update that makes an item a decision in `retype`.
@@ -32,7 +33,7 @@
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
 //! `off`, or `claude`, or without the key, no check; with an unknown value,
 //! none either, and the answer says so ([`unknown_judge`], #390;
-//! [`objective_unknown_judge`], #782). With no
+//! [`objective_unknown_judge`], #782).
 //!
 //! Asking both in one request was measured against asking each alone, on
 //! the requests the binary builds for this project's 216 live items, with

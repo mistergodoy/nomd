@@ -142,10 +142,10 @@ fn start_id() -> String {
     format!("{}-{began}", std::process::id())
 }
 
-/// Marks a SessionStart hook of Claude Code session `session` as running
-/// (#700), until the mark is dropped. `None` when there is no folder for
-/// it, or the mark cannot be made (said on stderr): the message hook then
-/// does not wait for this start, which gives its context.
+/// Marks a SessionStart hook of session `session` as running (#700), until the
+/// mark is dropped. `None` when there is no folder for it, or the mark cannot
+/// be made (said on stderr): the message hook then does not wait for this
+/// start, which gives its context.
 pub(super) fn start_begins(session: &str) -> Option<StartMark> {
     let dir = session_dir(session)?;
     match begins_in(dir, start_id()) {
@@ -182,12 +182,11 @@ impl Starts {
     }
 }
 
-/// The SessionStart hooks of Claude Code session `session` running
-/// ([`start_begins`]): their marks made less than [`TIMEOUT`] ago, not late.
-/// An older mark or decision was left by a hook that Claude Code killed at
-/// that limit, and no hook runs past it: it is removed. A mark gone before
-/// its time is read is a start that ended: marks are never renamed, only
-/// removed at the hook's end.
+/// The SessionStart hooks of session `session` running ([`start_begins`]):
+/// their marks made less than [`TIMEOUT`] ago, not late. An older mark or
+/// decision was left by a hook that Claude Code killed at that limit, and no
+/// hook runs past it: it is removed. A mark gone before its time is read is a
+/// start that ended: marks are never renamed, only removed at the hook's end.
 pub(super) fn starts(session: &str) -> Starts {
     session_dir(session).map_or_else(Starts::default, |dir| starts_in(&dir))
 }
@@ -240,11 +239,11 @@ fn starts_in(dir: &Path) -> Starts {
     found
 }
 
-/// Marks late start `id` of Claude Code session `session` (#700): the
-/// message hook waits for it no longer, and it gives nothing
-/// ([`StartMark::decide`]), unless it was decided before (the start decided
-/// to give its context, or another message hook marked it late). `Err` when
-/// its decision could not be made: the start may still decide.
+/// Marks late start `id` of session `session` (#700): the message hook waits
+/// for it no longer, and it gives nothing ([`StartMark::decide`]), unless it
+/// was decided before (the start decided to give its context, or another
+/// message hook marked it late). `Err` when its decision could not be made:
+/// the start may still decide.
 pub(super) fn mark_late(session: &str, id: &str) -> std::io::Result<()> {
     if let Some(dir) = session_dir(session) {
         decide_in(&dir, id, LATE)?;
