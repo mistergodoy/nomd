@@ -2,20 +2,19 @@
 //! order, for its page in `nomd web`, so a case can be followed there
 //! without going to the database. Three tables make it:
 //!
-//! - `calls`: each call of the session. A nomd tool over MCP, a command
-//!   its agent ran in the shell (the CLI joins the session by
-//!   `CLAUDE_CODE_SESSION_ID`, and a subagent's conversation by what the
-//!   hook before the command recorded, [`crate::shell_calls`]), and each
-//!   hook run but the one before every
-//!   tool call: the start (with its source), the message (with its start),
-//!   the end of a turn, a compaction, a subagent's start and end, the end
-//!   of the session. A call that reads without writing or giving context
-//!   (`search`, `list_items`, a `show` of what had not changed) is only
-//!   here. With its arguments, what it failed with, what its answer
-//!   weighed (MCP) and, for a hook, the commits HEAD moved by since the
-//!   session's previous hook. For a message, what the relevance judge did
-//!   on it ([`JudgeRun`], #503), its answer that kept nothing included,
-//!   which no injection tells.
+//! - `calls`: each call of the session. A nomd tool over MCP, a command its
+//!   agent ran in the shell (the CLI joins the session by
+//!   `CLAUDE_CODE_SESSION_ID`, and a subagent's conversation by what the hook
+//!   before the command recorded, [`crate::shell_calls`]), and each hook run
+//!   but the one before every tool call: the start (with its source), the
+//!   message (with its start), the end of a turn, a compaction, a subagent's
+//!   start and end, the end of the session. A call that reads without writing
+//!   or giving context (`search`, `list_items`, a `show` of what had not
+//!   changed) is only here. With its arguments, what it failed with, what its
+//!   answer weighed (MCP) and, for a hook, the commits HEAD moved by since the
+//!   session's previous hook. For a message, what the relevance judge did on
+//!   it ([`JudgeRun`], #503), its answer that kept nothing included, which no
+//!   injection tells.
 //! - `injections`: everything nomd put into the session's conversations
 //!   ([`crate::metrics::Injection`]).
 //! - `events`: everything the session wrote, and the claims nomd released

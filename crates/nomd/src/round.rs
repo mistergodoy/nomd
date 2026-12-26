@@ -349,8 +349,8 @@ fn say_rounds(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// The candidates of a round, one line each: all, or the ones with `verdict` and in
-/// `batch`.
+/// The candidates of a round, one line each: all, or the ones with `verdict`
+/// and in `batch`.
 fn say_candidates(
     store: &Store,
     round: i64,
@@ -372,8 +372,8 @@ fn say_candidates(
     Ok(())
 }
 
-/// Adds the candidates of `input`, or of the standard input, found by `by`, and says
-/// which are close to others of the round.
+/// Adds the candidates of `input`, or of the standard input, found by `by`,
+/// and says which are close to others of the round.
 fn add(
     store: &mut Store,
     round: i64,

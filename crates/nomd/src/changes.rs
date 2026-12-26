@@ -1,15 +1,15 @@
-//! What the MCP server and the command line both do of a change to an item, and
-//! say of it: the same steps and the same answer, each naming its own calls
-//! ([`Via`](crate::via::Via)).
+//! What the MCP server and the command line both do of a change to an item,
+//! and say of it: the same steps and the same answer, each naming its own
+//! calls ([`Via`](crate::via::Via)).
 //!
 //! `create` makes an item, `update` changes its fields, and `status` moves it
 //! from one status to another, closing its work, returning it from review and
 //! recording the owner's answer included.
 //!
-//! A judge may read a change for seconds before it is written. A command has its
-//! database open all the while; the server, which serves every conversation from
-//! one, takes it for each step and leaves it while the judge reads (#535).
-//! [`OnStore`] is what a change needs of either.
+//! A judge may read a change for seconds before it is written. A command has
+//! its database open all the while; the server, which serves every
+//! conversation from one, takes it for each step and leaves it while the judge
+//! reads (#535). [`OnStore`] is what a change needs of either.
 
 use nomd_core::{RefKind, RuleTrigger, Store, render};
 
@@ -69,8 +69,8 @@ pub fn file_refs(files: impl IntoIterator<Item = String>) -> Vec<(RefKind, Strin
     files.into_iter().map(|f| (RefKind::File, f)).collect()
 }
 
-/// The period of a due date, in `days`, as a patch takes it: 0 makes the item a
-/// one-off.
+/// The period of a due date, in `days`, as a patch takes it: 0 makes the item
+/// a one-off.
 pub fn period(days: Option<i64>) -> Option<Option<i64>> {
     days.map(|n| Some(n).filter(|n| *n != 0))
 }

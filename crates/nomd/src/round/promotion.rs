@@ -1,7 +1,8 @@
-//! `nomd round promote`: items made of the confirmed candidates, with the judge of
-//! what is already recorded (`similar`), which no other command of a round calls. A
-//! dry run asks no one, and checks each item as its creation would (a secret above
-//! all) and how close the candidates are to each other, without writing.
+//! `nomd round promote`: items made of the confirmed candidates, with the
+//! judge of what is already recorded (`similar`), which no other command of a
+//! round calls. A dry run asks no one, and checks each item as its creation
+//! would (a secret above all) and how close the candidates are to each other,
+//! without writing.
 
 use anyhow::{Result, bail};
 use nomd_core::render::one_line;
@@ -14,7 +15,8 @@ use crate::output::{out, outln};
 use crate::similar::{self, Act, Found, SimilarJudge};
 use crate::via::Via;
 
-/// `nomd round promote`: see [`RoundCommand::Promote`](super::RoundCommand::Promote).
+/// `nomd round promote`: see
+/// [`RoundCommand::Promote`](super::RoundCommand::Promote).
 pub(super) fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
     let r = store.round(round)?;
     if r.closed_at.is_some() {
@@ -75,7 +77,8 @@ pub(super) fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()
     Ok(())
 }
 
-/// The item a candidate becomes: its kind, its priority, its topics and its title.
+/// The item a candidate becomes: its kind, its priority, its topics and its
+/// title.
 fn becomes(item: &NewItem) -> String {
     let topics = if item.tags.is_empty() {
         "no topic".to_owned()
@@ -90,8 +93,8 @@ fn becomes(item: &NewItem) -> String {
     )
 }
 
-/// What the promotion of `c` would make, and the candidates close to it that are
-/// still to settle.
+/// What the promotion of `c` would make, and the candidates close to it that
+/// are still to settle.
 fn say_would_become(store: &Store, c: &Candidate, item: &NewItem) -> Result<()> {
     let to: Vec<String> = (c.cites.iter().map(|i| format!("#{i}")))
         .chain(c.related.iter().map(|i| format!("C{i}")))
@@ -120,8 +123,8 @@ fn say_would_become(store: &Store, c: &Candidate, item: &NewItem) -> Result<()> 
     Ok(())
 }
 
-/// Makes `c` the item `item`, unless the judge or the write refuses it, and says
-/// which. The item's id, or `None` for one left out.
+/// Makes `c` the item `item`, unless the judge or the write refuses it, and
+/// says which. The item's id, or `None` for one left out.
 fn promote_one(
     store: &mut Store,
     judge: Option<&dyn SimilarJudge>,
@@ -163,12 +166,12 @@ fn promote_one(
 }
 
 /// What the judge reads of `item`, the one `c` becomes, and for a decision the
-/// objective it was given (#668), which the write compares with the one it reads
-/// (review of 39a57ad: not one read again after the judge, which may have been
-/// cleared meanwhile and let the decision through unchecked). `None` for a
-/// candidate left out, and why is said: it is the same thing as what is already
-/// recorded, the items of `siblings` aside, or a decision that no judge could read
-/// against the objective.
+/// objective it was given (#668), which the write compares with the one it
+/// reads (review of 39a57ad: not one read again after the judge, which may
+/// have been cleared meanwhile and let the decision through unchecked). `None`
+/// for a candidate left out, and why is said: it is the same thing as what is
+/// already recorded, the items of `siblings` aside, or a decision that no
+/// judge could read against the objective.
 fn judged(
     store: &Store,
     judge: Option<&dyn SimilarJudge>,
@@ -181,8 +184,8 @@ fn judged(
     };
     let ask = similar::New::of(item);
     // A decision that diverges from the objective is the owner's to settle
-    // (#668), a promoted one too: one the judge could not read against it waits,
-    // confirmed, for the next promote.
+    // (#668), a promoted one too: one the judge could not read against it
+    // waits, confirmed, for the next promote.
     let waits = |why: &str| {
         outln!(
             "C{} {}",
@@ -195,9 +198,9 @@ fn judged(
         Ok(candidates) => candidates,
         // The search that fails is this candidate's check failing, not the
         // promote's (review of abed461). The judge was given no objective: a
-        // decision waits while the project has one; with none it goes as another
-        // kind does, and the write, which reads the objective again, puts it to
-        // the owner if one was set meanwhile (no judge read it).
+        // decision waits while the project has one; with none it goes as
+        // another kind does, and the write, which reads the objective again,
+        // puts it to the owner if one was set meanwhile (no judge read it).
         Err(e) => {
             let e = e.to_string();
             if item.kind == Kind::Decision {
@@ -230,9 +233,9 @@ fn judged(
     }
 }
 
-/// Whether the judge reads `c` as the same thing as what is already recorded, not
-/// counting what its verdict names (`--not-same-as`) and the items of `siblings`;
-/// says so, with what to do.
+/// Whether the judge reads `c` as the same thing as what is already recorded,
+/// not counting what its verdict names (`--not-same-as`) and the items of
+/// `siblings`; says so, with what to do.
 fn says_same(found: &Found, c: &Candidate, siblings: &[i64]) -> bool {
     let not_same = [&c.not_same_as[..], siblings].concat();
     let Some((first, _)) = found.repeated(&not_same).next() else {

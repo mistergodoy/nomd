@@ -1,9 +1,9 @@
-//! What nomd's setup of a harness leaves out of git (#649): the files it writes
-//! in the project name this machine's setup, not the project's, so each goes in
-//! the repository's `info/exclude`, unless git already leaves it out.
+//! What nomd's setup of a harness leaves out of git (#649): the files it
+//! writes in the project name this machine's setup, not the project's, so each
+//! goes in the repository's `info/exclude`, unless git already leaves it out.
 //!
-//! Codex's `.codex/` goes whole; of the other harnesses' folders, which a project
-//! may version, only what nomd writes: `.kimi-code/mcp.json`,
+//! Codex's `.codex/` goes whole; of the other harnesses' folders, which a
+//! project may version, only what nomd writes: `.kimi-code/mcp.json`,
 //! `.zcode/config.json`, `.opencode/plugins/nomd/`.
 
 use std::path::{Path, PathBuf};
@@ -69,17 +69,17 @@ pub(crate) enum Excluded {
 /// `entry`, a folder of the worktree's root (`.codex/`) or a file in one
 /// (`.zcode/config.json`), added to the repository's `info/exclude` (in its
 /// common dir, which every worktree reads), unless git already leaves it out.
-/// git itself is asked ([`git::ignored`]), so that its exclude sources are read
-/// as it reads them: in its order of precedence, the last matching line of each
-/// deciding, `!` taking back in what a line before it left out (a `.codex/`
-/// followed by `!/.codex/` leaves nothing out), and patterns other than the name
-/// (`.c*`). The line goes at the end of the file, after any line there that
-/// takes the entry back in; not when the file's last word on it is already that
-/// line ([`excludes`], its lines matched with or without case as git matches
-/// them, `core.ignoreCase`): a `.gitignore` that takes it back in would
-/// otherwise get the file one more line at each run (review of 5ccdc59). Then
-/// git is asked again: a `.gitignore` comes before `info/exclude`, and its
-/// `!/.codex/` still takes it back in ([`Excluded::Overridden`]).
+/// git itself is asked ([`git::ignored`]), so that its exclude sources are
+/// read as it reads them: in its order of precedence, the last matching line
+/// of each deciding, `!` taking back in what a line before it left out (a
+/// `.codex/` followed by `!/.codex/` leaves nothing out), and patterns other
+/// than the name (`.c*`). The line goes at the end of the file, after any line
+/// there that takes the entry back in; not when the file's last word on it is
+/// already that line ([`excludes`], its lines matched with or without case as
+/// git matches them, `core.ignoreCase`): a `.gitignore` that takes it back in
+/// would otherwise get the file one more line at each run (review of 5ccdc59).
+/// Then git is asked again: a `.gitignore` comes before `info/exclude`, and
+/// its `!/.codex/` still takes it back in ([`Excluded::Overridden`]).
 pub(crate) fn exclude(root: &Path, entry: &str) -> Result<Excluded> {
     let Some(common) = git::common_dir(root) else {
         return Ok(Excluded::NoGit);
@@ -108,9 +108,9 @@ pub(crate) fn exclude(root: &Path, entry: &str) -> Result<Excluded> {
 /// Whether the exclude file's text `text` has the line [`exclude`] writes for
 /// `entry` with no line after it that may take it back in ([`takes_back`]): a
 /// line there after it of another pattern could only leave the entry out as
-/// well, and a `!` of something else (`!keep.log`, review of 8739e19) leaves it
-/// as it is, so the file's last word on it is that line, and the same line at
-/// the end would change nothing. git ignores the spaces that end a line.
+/// well, and a `!` of something else (`!keep.log`, review of 8739e19) leaves
+/// it as it is, so the file's last word on it is that line, and the same line
+/// at the end would change nothing. git ignores the spaces that end a line.
 /// `ignore_case`: git matches without case ([`takes_back`]).
 fn excludes(text: &str, entry: &str, ignore_case: bool) -> bool {
     let mut excludes = false;
@@ -124,18 +124,18 @@ fn excludes(text: &str, entry: &str, ignore_case: bool) -> bool {
     excludes
 }
 
-/// Whether the line `line` of an exclude file is a negation (`!`) whose pattern
-/// may match `entry`, as git matches a pattern of `info/exclude` (gitignore(5)):
-/// a `/` at its end (folders only) or at its start (from the root) changes
-/// nothing for it, `*` and `?` take no `/`, `**/` takes any folders or none, and
-/// a pattern of a path under a folder left out (`!.codex/hooks.json`) cannot
-/// take back what is in it. Without a case when `ignore_case`, the repository's
-/// `core.ignoreCase` ([`git::ignore_case`]), as git matches then; with it
-/// otherwise (review of b6794c0: under `core.ignoreCase=false` a `!.CODEX/`
-/// takes nothing back, and taken to, it got the line written again). A pattern
-/// with no `/` in it matches the name of a file entry (`config.json`), another
-/// its path. One that is no pattern nomd can read may: then the line goes in
-/// again, at worst one more.
+/// Whether the line `line` of an exclude file is a negation (`!`) whose
+/// pattern may match `entry`, as git matches a pattern of `info/exclude`
+/// (gitignore(5)): a `/` at its end (folders only) or at its start (from the
+/// root) changes nothing for it, `*` and `?` take no `/`, `**/` takes any
+/// folders or none, and a pattern of a path under a folder left out
+/// (`!.codex/hooks.json`) cannot take back what is in it. Without a case when
+/// `ignore_case`, the repository's `core.ignoreCase` ([`git::ignore_case`]),
+/// as git matches then; with it otherwise (review of b6794c0: under
+/// `core.ignoreCase=false` a `!.CODEX/` takes nothing back, and taken to, it
+/// got the line written again). A pattern with no `/` in it matches the name
+/// of a file entry (`config.json`), another its path. One that is no pattern
+/// nomd can read may: then the line goes in again, at worst one more.
 fn takes_back(line: &str, entry: &str, ignore_case: bool) -> bool {
     let Some(pattern) = line.strip_prefix('!') else {
         return false;

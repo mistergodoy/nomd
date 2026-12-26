@@ -1,5 +1,5 @@
-//! The decisions and notes the work on an item needs, as a call brings them, and
-//! the one-line hints.
+//! The decisions and notes the work on an item needs, as a call brings them,
+//! and the one-line hints.
 
 use nomd_core::Store;
 use nomd_core::context::{DEFAULT_COUNTER, HINT_DONE, HINT_REVIEW, Piece, RelatedAsk, RelatedRead};
@@ -39,9 +39,10 @@ impl Nomd {
             .unwrap_or_else(|e| with_note(head.trim_end().to_owned(), Some(not_looked_up(&e))))
     }
 
-    /// The end of the answer of a call, `via`, that took an item to work on it, or
-    /// to review it: what it says, `head`, what is `related`, then how to end the
-    /// work (`hint`, of the two), the first time in this conversation.
+    /// The end of the answer of a call, `via`, that took an item to work on
+    /// it, or to review it: what it says, `head`, what is `related`, then how
+    /// to end the work (`hint`, of the two), the first time in this
+    /// conversation.
     pub(super) fn end_of_claim(
         store: &mut Store,
         head: &str,

@@ -100,11 +100,11 @@ fn memory_files(config: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-/// Adds to `found`, what [`scan`](super::inventory::scan) gave for the worktree at `root`, the
-/// files of Claude Code's auto memory of the project (#702; see the module
-/// docs), with what to do with each. `config` is Claude Code's folder
-/// (`~/.claude`); `exclude` matches the path the inventory gives them
-/// (`~/**`). Writes nothing.
+/// Adds to `found`, what [`scan`](super::inventory::scan) gave for the
+/// worktree at `root`, the files of Claude Code's auto memory of the project
+/// (#702; see the module docs), with what to do with each. `config` is Claude
+/// Code's folder (`~/.claude`); `exclude` matches the path the inventory gives
+/// them (`~/**`). Writes nothing.
 pub fn scan_memory(
     store: &Store,
     config: &Path,

@@ -85,10 +85,10 @@ fn files_to_import(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Imports the entries of one file. While the project has an objective, the judge
-/// of a creation reads each decision against it before it is written, as a new one
-/// (#668); with no judge, nothing reads it: it is written with a question to the
-/// owner, who reads it after (#782).
+/// Imports the entries of one file. While the project has an objective, the
+/// judge of a creation reads each decision against it before it is written, as
+/// a new one (#668); with no judge, nothing reads it: it is written with a
+/// question to the owner, who reads it after (#782).
 fn import(
     store: &mut Store,
     judge: Option<&dyn SimilarJudge>,
@@ -102,8 +102,8 @@ fn import(
     store.import_entries(source, entries, Some(&mut check))
 }
 
-/// What the import of one file recorded, and what it left to the owner; `judged`
-/// tells whether a judge read its decisions.
+/// What the import of one file recorded, and what it left to the owner;
+/// `judged` tells whether a judge read its decisions.
 fn say_imported(r: &ImportReport, judged: bool) {
     let brief = if r.brief { ", the brief" } else { "" };
     outln!(

@@ -48,10 +48,10 @@ const ALSO_MIN: f64 = 0.85;
 /// against 204 between the two grouped runs.
 const TOPIC_MIN: f64 = 0.8;
 
-/// The lines the answer to the creation of item `id`, a `kind`, adds for
-/// what the judge read before it existed ([`alongside`](super::alongside)): empty when there
-/// is no judge or it reads the item as the agent did. `tags`: the item's
-/// topics, as created; `via`: who reads them, for the calls they name
+/// The lines the answer to the creation of item `id`, a `kind`, adds for what
+/// the judge read before it existed ([`alongside`](super::alongside)): empty
+/// when there is no judge or it reads the item as the agent did. `tags`: the
+/// item's topics, as created; `via`: who reads them, for the calls they name
 /// (#378).
 pub fn second_opinion(reading: &Reading, id: i64, kind: Kind, tags: &[String], via: Via) -> String {
     match reading {

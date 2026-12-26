@@ -65,9 +65,9 @@
 //! refuses throws the reading away: one request spent.
 //!
 //! What goes out: the item's title and its whole body, and the project's
-//! topics with their descriptions. The judge reads all
-//! of it because the point is to take what belongs apart out of the text,
-//! wherever in it it was written (owner's decision, #235).
+//! topics with their descriptions. The judge reads all of it because the point
+//! is to take what belongs apart out of the text, wherever in it it was
+//! written (owner's decision, #235).
 //!
 //! Not recorded in the database: whether the agent took the advice shows
 //! in the item's history (its kind changed right after it was created, an

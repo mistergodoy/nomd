@@ -2,25 +2,25 @@
 //! project's `.codex/`, which Codex's CLI, its IDE extension and the
 //! ChatGPT desktop app (which runs Codex) read in a project they trust.
 //!
-//! - `.codex/hooks.json`: nomd's hooks, in Codex's format (Claude Code's,
-//!   with no `args`: Codex runs each `command` through a shell, `cmd /C` on
-//!   Windows with no window, `$SHELL -lc` elsewhere), each as
-//!   `nomd hook --harness codex <event>` ([`command`](hooks::command)), for the events of
-//!   [`Harness::events`](crate::harness::Harness::events): SessionStart for each source Codex has
-//!   ([`START_MATCHER`](needs::START_MATCHER)), `compact` (a new context window, as in Claude
-//!   Code) and `fork` included; and PreToolUse on nomd's tools
-//!   (`mcp__nomd__.*`), and on `Bash` once a rule has a command trigger
-//!   (#202): before that, it would put a shell of Codex's and a nomd
-//!   before each command of the agent's for nothing (`cmd /C` on Windows,
-//!   a login shell elsewhere, which reads the user's profile), and a
-//!   new command trigger adds it (`shell_hook.rs`).
-//!   SessionEnd asks for the most Codex gives it, [`SESSION_END_TIMEOUT`]
-//!   seconds (its default is 1); the others for `hook::TIMEOUT`. A hook that brings context asks for no
-//!   `additionalContextLimit` (0): Codex would otherwise put what passes
-//!   about 2,500 tokens in a file and give the agent its head and tail,
-//!   which the start never reaches in Codex's measure
-//!   (`nomd_core::context::HookLimit`), but a message's context in a
-//!   language of three bytes a character could.
+//! - `.codex/hooks.json`: nomd's hooks, in Codex's format (Claude Code's, with
+//!   no `args`: Codex runs each `command` through a shell, `cmd /C` on Windows
+//!   with no window, `$SHELL -lc` elsewhere), each as `nomd hook --harness
+//!   codex <event>` ([`command`](hooks::command)), for the events of
+//!   [`Harness::events`](crate::harness::Harness::events): SessionStart for
+//!   each source Codex has ([`START_MATCHER`](needs::START_MATCHER)),
+//!   `compact` (a new context window, as in Claude Code) and `fork` included;
+//!   and PreToolUse on nomd's tools (`mcp__nomd__.*`), and on `Bash` once a
+//!   rule has a command trigger (#202): before that, it would put a shell of
+//!   Codex's and a nomd before each command of the agent's for nothing (`cmd
+//!   /C` on Windows, a login shell elsewhere, which reads the user's profile),
+//!   and a new command trigger adds it (`shell_hook.rs`). SessionEnd asks for
+//!   the most Codex gives it, [`SESSION_END_TIMEOUT`] seconds (its default is
+//!   1); the others for `hook::TIMEOUT`. A hook that brings context asks for
+//!   no `additionalContextLimit` (0): Codex would otherwise put what passes
+//!   about 2,500 tokens in a file and give the agent its head and tail, which
+//!   the start never reaches in Codex's measure
+//!   (`nomd_core::context::HookLimit`), but a message's context in a language
+//!   of three bytes a character could.
 //! - `.codex/config.toml`: the MCP server, `[mcp_servers.nomd]`, as
 //!   `nomd mcp --harness codex`, with the environment nomd reads passed on
 //!   (`FORWARDED_ENV`): Codex gives a server only a few variables of its
@@ -39,20 +39,20 @@
 //! for, their matchers read as Codex reads them, and their commands as it
 //! runs them on this system (`commandWindows` on Windows), in
 //! [`install_hooks`]: one that runs where nomd needs it is kept as it is,
-//! under any matcher (`Bash|mcp__nomd__.*`, `*`, none) and with its
-//! options, and only what none runs for is added (a SessionStart of
-//! `startup` alone gets `resume|clear|compact|fork`), in groups at the end
-//! of their event's: none already there is taken out, moved or changed, as
-//! Codex keys each hook's trust by its place. A matcher of SubagentStart or
-//! SubagentStop runs for every subagent type only by its structure, never
-//! by names tried ([`Matcher::every`](matcher::Matcher::every)): under a regular expression nomd
-//! cannot tell does, nothing is added and `init` says so. nomd's server, already running `nomd mcp
-//! --harness codex`, gets the variables of `FORWARDED_ENV` its `env_vars`
-//! lacks, the user's kept ([`add_server`]). Each file is read and tried
-//! before anything is made ([`Setup::read`]): one nomd cannot merge into
-//! stops `init` with nothing changed. A `hooks.json` that begins with a
-//! byte order mark is written back without it: Codex does not read it with
-//! one.
+//! under any matcher (`Bash|mcp__nomd__.*`, `*`, none) and with its options,
+//! and only what none runs for is added (a SessionStart of `startup` alone
+//! gets `resume|clear|compact|fork`), in groups at the end of their event's:
+//! none already there is taken out, moved or changed, as Codex keys each
+//! hook's trust by its place. A matcher of SubagentStart or SubagentStop runs
+//! for every subagent type only by its structure, never by names tried
+//! ([`Matcher::every`](matcher::Matcher::every)): under a regular expression
+//! nomd cannot tell does, nothing is added and `init` says so. nomd's server,
+//! already running `nomd mcp --harness codex`, gets the variables of
+//! `FORWARDED_ENV` its `env_vars` lacks, the user's kept ([`add_server`]).
+//! Each file is read and tried before anything is made ([`Setup::read`]): one
+//! nomd cannot merge into stops `init` with nothing changed. A `hooks.json`
+//! that begins with a byte order mark is written back without it: Codex does
+//! not read it with one.
 //!
 //! Codex runs a project's hooks only once the user has reviewed them
 //! (`/hooks`), and again after one changes, since it trusts each by its
@@ -158,8 +158,8 @@ impl Setup {
     }
 
     /// Writes what is missing ([`install_hooks`], [`add_server`],
-    /// [`exclude`](crate::exclude::exclude)) and says what it did. `shell`: also the hook before
-    /// every shell command.
+    /// [`exclude`](crate::exclude::exclude)) and says what it did. `shell`:
+    /// also the hook before every shell command.
     pub fn install(self, shell: bool) -> Result<()> {
         let Setup {
             root,

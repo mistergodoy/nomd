@@ -27,11 +27,12 @@
 //! - which shell writes that command ([`Harness::command_shell`]): Codex's
 //!   `Bash` runs PowerShell on Windows, as Claude Code's `PowerShell` does,
 //!   and OpenCode's `shell` the one its plugin names;
-//! - where the PreToolUse input has the call's id ([`Harness::call_id_field`]):
-//!   `tool_use_id`, or `tool_call_id` in Kimi Code; and where the MCP
-//!   server gets it back, in the call's `_meta` ([`Harness::meta_call_id`]):
-//!   `claudecode/toolUseId`, or Codex's `callId`. OpenCode sends no call
-//!   id, but its session's: a subagent's, which SubagentStart records;
+//! - where the PreToolUse input has the call's id
+//!   ([`Harness::call_id_field`]): `tool_use_id`, or `tool_call_id` in Kimi
+//!   Code; and where the MCP server gets it back, in the call's `_meta`
+//!   ([`Harness::meta_call_id`]): `claudecode/toolUseId`, or Codex's `callId`.
+//!   OpenCode sends no call id, but its session's: a subagent's, which
+//!   SubagentStart records;
 //! - which messages the harness writes itself ([`Harness::automatic`]):
 //!   only Claude Code's are known. Codex runs UserPromptSubmit on what the
 //!   user (or, in a subagent's thread, the agent that started it) writes,
@@ -81,13 +82,13 @@
 //! `.zcode/` (`zcode.rs`, #652).
 //!
 //! OpenCode's plugin, which runs the hooks and registers the MCP server, is
-//! what `nomd init --harness opencode` writes (`opencode.rs`, #651).
-//! DeepSeek Harness (`dsh`, a preview) has nomd's MCP server alone (#656):
-//! its bridge for Claude Code's hooks is still experimental, and its
-//! configuration is the user's (`~/.dsh`), which `init` does not write but
-//! says. It names no session in `_meta` and gives the server none of its `DSH_*` variables: one server, which its
-//! conversations share, works in a session of its own. The agent's shell
-//! has `DSH_SESSION_ID`.
+//! what `nomd init --harness opencode` writes (`opencode.rs`, #651). DeepSeek
+//! Harness (`dsh`, a preview) has nomd's MCP server alone (#656): its bridge
+//! for Claude Code's hooks is still experimental, and its configuration is the
+//! user's (`~/.dsh`), which `init` does not write but says. It names no
+//! session in `_meta` and gives the server none of its `DSH_*` variables: one
+//! server, which its conversations share, works in a session of its own. The
+//! agent's shell has `DSH_SESSION_ID`.
 //!
 //! For a harness whose hooks it does not install (DeepSeek Harness),
 //! `init --harness <h>` makes the database and says what is left
@@ -100,28 +101,29 @@
 //! [`SESSION_ENV`]: a variable of nomd's own, which an adapter may set and
 //! which wins, then each harness's. A harness started from another's shell
 //! inherits that one's variable (#655): of several, a command takes the one
-//! whose session was opened last in the database and is still open,
-//! usually the inner harness's ([`sessions_from_env`], [`work_in`]), or the
-//! first in the list when none is open; the MCP server knows its harness
-//! (`--harness`) and passes over the others' ([`Harness::session_env`]). The processes nomd starts (the judges' `claude -p`, the summary)
-//! go without any of them ([`without_session`]): they are no session's.
-//! A tool call can also name its session in `_meta` ([`session_from_meta`]:
-//! [`META_SESSION`] for any harness, Codex's `sessionId` for Codex's
-//! server, ZCode's `root_session_id` or `session_id` for ZCode's), which the MCP server works in per call, before the
-//! environment's: it joins it while open, and otherwise opens it under
-//! that id, or reopens it; one an MCP server opened, the servers that work
-//! in it end, the last of them to stop (`mcp.rs`, `owners.rs`, #644).
-//! Codex's `CODEX_SESSION_ID` (the agent's shell), its `_meta` `sessionId`
-//! and its hooks' `session_id` are one id, the root session's, which a
-//! subagent shares (`exec_env.rs`, `mcp_tool_call.rs` and `hook_runtime.rs`
-//! of Codex rust-v0.178.0, where all three are `Session::session_id`); its
+//! whose session was opened last in the database and is still open, usually
+//! the inner harness's ([`sessions_from_env`], [`work_in`]), or the first in
+//! the list when none is open; the MCP server knows its harness (`--harness`)
+//! and passes over the others' ([`Harness::session_env`]). The processes nomd
+//! starts (the judges' `claude -p`, the summary) go without any of them
+//! ([`without_session`]): they are no session's. A tool call can also name its
+//! session in `_meta` ([`session_from_meta`]: [`META_SESSION`] for any
+//! harness, Codex's `sessionId` for Codex's server, ZCode's `root_session_id`
+//! or `session_id` for ZCode's), which the MCP server works in per call,
+//! before the environment's: it joins it while open, and otherwise opens it
+//! under that id, or reopens it; one an MCP server opened, the servers that
+//! work in it end, the last of them to stop (`mcp.rs`, `owners.rs`, #644).
+//! Codex's `CODEX_SESSION_ID` (the agent's shell), its `_meta` `sessionId` and
+//! its hooks' `session_id` are one id, the root session's, which a subagent
+//! shares (`exec_env.rs`, `mcp_tool_call.rs` and `hook_runtime.rs` of Codex
+//! rust-v0.178.0, where all three are `Session::session_id`); its
 //! `CODEX_THREAD_ID` is a subagent's own, and so is the `threadId` of the
 //! `_meta`. The `_meta`'s `callId` is the PreToolUse hook's `tool_use_id`
-//! (both the tool call's `call_id`). A real Codex 0.178.0 on Windows sent
-//! them so, and ran the hooks `init --harness codex` writes (#646); its
-//! agent's shell had the hooks' `session_id` as `CODEX_SESSION_ID`, and a
-//! subagent's shell had it too, with its own `agent_id` as
-//! `CODEX_THREAD_ID` (review of f1a6e3e).
+//! (both the tool call's `call_id`). A real Codex 0.178.0 on Windows sent them
+//! so, and ran the hooks `init --harness codex` writes (#646); its agent's
+//! shell had the hooks' `session_id` as `CODEX_SESSION_ID`, and a subagent's
+//! shell had it too, with its own `agent_id` as `CODEX_THREAD_ID` (review of
+//! f1a6e3e).
 //!
 //! A session keeps the harness whose hooks or MCP server opened it, and
 //! which of them ([`Harness::hook_opener`], [`Harness::mcp_opener`]): with
@@ -689,7 +691,8 @@ const ZCODE_META_SESSION: [&str; 2] = ["root_session_id", "session_id"];
 
 /// The session a tool call's `_meta` names, for the server of `harness`
 /// (Codex's [`CODEX_META_SESSION`] for Codex and [`ZCODE_META_SESSION`] for
-/// ZCode, then [`META_SESSION`]), trimmed; a key with no text, or with no string, names none.
+/// ZCode, then [`META_SESSION`]), trimmed; a key with no text, or with no
+/// string, names none.
 pub fn session_from_meta(
     meta: &serde_json::Map<String, serde_json::Value>,
     harness: Harness,

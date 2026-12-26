@@ -54,9 +54,10 @@ impl FormPage {
 }
 
 /// A POST: a form of one of [`FormPage`]'s pages ([`form_sent`]), written
-/// through a store `writes` opens for it ([`write()`]). Another path is refused
-/// (405), and so is a database `store` does not open for reading: opened for
-/// writing, one a newer nomd reindexed would be reindexed back (#429).
+/// through a store `writes` opens for it ([`write()`]). Another path is
+/// refused (405), and so is a database `store` does not open for reading:
+/// opened for writing, one a newer nomd reindexed would be reindexed back
+/// (#429).
 pub(super) fn post<S: Borrow<Store>>(
     request_line: &str,
     h: &Headers,

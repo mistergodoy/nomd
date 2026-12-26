@@ -72,9 +72,9 @@ pub(super) fn hidden(name: &str, value: impl Display) -> String {
     )
 }
 
-/// A field of many lines, `rows` of them shown. The line break after its tag is
-/// not of the text: a browser drops one there, and without it would drop the
-/// text's own.
+/// A field of many lines, `rows` of them shown. The line break after its tag
+/// is not of the text: a browser drops one there, and without it would drop
+/// the text's own.
 pub(super) fn text_area(name: &str, label: &str, rows: u8, text: &str) -> String {
     format!(
         "<label class=\"wide\">{label} <textarea name=\"{name}\" rows=\"{rows}\">\n{}</textarea></label>",

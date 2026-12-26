@@ -186,15 +186,14 @@ fn prepare(mut conn: Connection, patience: Patience) -> Result<Connection> {
     Ok(conn)
 }
 
-/// What a unit test does at a step of an open (`step`): when it met
-/// another connection's lock, before it decides whether to wait again
-/// (the other connection lets go, moves the version, or holds on); or,
-/// `"migrated"`, once a step of a migration
-/// committed, before the next one takes the lock (another connection moves
-/// the database on); or, `"opened"`, once a store opened with a deadline
-/// ([`crate::Store::open_within`], and so `open_until`) has the
-/// connection, before it reads the base branch (another connection takes
-/// the lock).
+/// What a unit test does at a step of an open (`step`): when it met another
+/// connection's lock, before it decides whether to wait again (the other
+/// connection lets go, moves the version, or holds on); or, `"migrated"`, once
+/// a step of a migration committed, before the next one takes the lock
+/// (another connection moves the database on); or, `"opened"`, once a store
+/// opened with a deadline ([`crate::Store::open_within`], and so `open_until`)
+/// has the connection, before it reads the base branch (another connection
+/// takes the lock).
 #[cfg(test)]
 pub(crate) fn meanwhile(step: &str) {
     let hook = tests::MEANWHILE.with(|m| m.borrow_mut().take());

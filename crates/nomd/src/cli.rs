@@ -1,5 +1,5 @@
-//! The command line: the commands, their arguments and help, and what a refused
-//! one says.
+//! The command line: the commands, their arguments and help, and what a
+//! refused one says.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,7 +18,8 @@ use super::{calibrate, hook, mcp, round, similar, usage, web};
     about = "Context manager for AI coding agents: project memory in SQLite, selected per message"
 )]
 pub(super) struct Cli {
-    /// Database file. Default: `<git-common-dir>/nomd/state.db`, or `.nomd/state.db` outside git.
+    /// Database file. Default: `<git-common-dir>/nomd/state.db`, or
+    /// `.nomd/state.db` outside git.
     #[arg(long, env = DB_ENV, global = true)]
     pub(super) db: Option<PathBuf>,
 
@@ -226,8 +227,8 @@ pub(super) enum Command {
         #[arg(long = "remove", group = "change")]
         remove: Vec<String>,
     },
-    /// Add or remove an item's file references:
-    /// `nomd file 3 --add src/retry.rs --remove docs/DESIGN.md`.
+    /// Add or remove an item's file references: `nomd file 3 --add
+    /// src/retry.rs --remove docs/DESIGN.md`.
     #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
     File {
         id: i64,
@@ -389,8 +390,8 @@ pub(super) enum Command {
     /// checksum and what would happen to it; `--apply` moves the files to
     /// convert into the nomd archive (next to the database, inside .git).
     /// Claude Code's auto memory of the project (~/.claude/projects/) is
-    /// copied there too, its files left where they are.
-    /// The next session is told and converts them, reading each in parts.
+    /// copied there too, its files left where they are. The next session is
+    /// told and converts them, reading each in parts.
     Md {
         #[command(subcommand)]
         command: MdCommand,
@@ -593,18 +594,16 @@ pub(super) enum Command {
     },
     /// Import TODO/HANDOFF/NOTES/CLAUDE.md-style files (dry run by default).
     ///
-    /// The file name decides what each file becomes:
-    /// CLAUDE/AGENTS/rules → `always` rules, one per list item or paragraph;
-    /// TODO/backlog/roadmap, debt, bug → one item per list line (`[x]` or a
-    /// "done" section closes it, unless it has open work under it; nesting
-    /// makes subtasks);
+    /// The file name decides what each file becomes: CLAUDE/AGENTS/rules →
+    /// `always` rules, one per list item or paragraph; TODO/backlog/roadmap,
+    /// debt, bug → one item per list line (`[x]` or a "done" section closes
+    /// it, unless it has open work under it; nesting makes subtasks);
     /// decision/adr → one decision per section (a file in an `adr` or
     /// `decisions` folder too, when it is numbered or its name says nothing);
     /// HANDOFF/progress/status → a past session's handoff (a "next step"
-    /// section becomes its next step);
-    /// brief/overview → the project brief (skipped when there is one already),
-    /// or a note when it is too long for one;
-    /// anything else → one note per section.
+    /// section becomes its next step); brief/overview → the project brief
+    /// (skipped when there is one already), or a note when it is too long for
+    /// one; anything else → one note per section.
     ///
     /// Checkboxes become tasks in any file. Everything gets the `imported`
     /// topic and a reference to its file, by its path from the root of the
@@ -891,16 +890,16 @@ pub(super) enum BranchCommand {
 pub(super) enum MdCommand {
     /// Inventory of the worktree's markdown files (dry run by default).
     ///
-    /// Every one moves to the archive with --apply, README included, but
-    /// the agent harnesses' own configuration (.claude/skills, commands,
+    /// Every one moves to the archive with --apply, README included, but the
+    /// agent harnesses' own configuration (.claude/skills, commands,
     /// agents...; .agents/skills; .kimi-code and .opencode skills, agents,
     /// commands, .opencode/skill/ and the other singular folders OpenCode
-    /// still reads; at any depth), what --exclude names, files
-    /// put back before, and a file that would not read whole as text (not
-    /// UTF-8: save it as UTF-8 and scan again; UTF-16 with a byte order
-    /// mark is read). The next session
-    /// reads each by its content, not its name, and converts it into the
-    /// database. Files stay archived: `nomd md restore` puts one back.
+    /// still reads; at any depth), what --exclude names, files put back
+    /// before, and a file that would not read whole as text (not UTF-8: save
+    /// it as UTF-8 and scan again; UTF-16 with a byte order mark is read). The
+    /// next session reads each by its content, not its name, and converts it
+    /// into the database. Files stay archived: `nomd md restore` puts one
+    /// back.
     Scan {
         /// Move the files to convert into the archive.
         #[arg(long)]

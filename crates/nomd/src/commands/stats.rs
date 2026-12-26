@@ -12,8 +12,8 @@ use nomd_core::{Store, render};
 use crate::output::outln;
 
 /// `nomd stats`: what the last `limit` sessions were given and what became of
-/// it, and the tokens of the `baseline` files, what a session would read without
-/// nomd.
+/// it, and the tokens of the `baseline` files, what a session would read
+/// without nomd.
 pub(super) fn run(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
     let sessions = store.session_stats(limit)?;
     if sessions.is_empty() {

@@ -1,5 +1,5 @@
-//! What the words of a new topic, alias or description are checked against: the
-//! topics there are, by name and by description.
+//! What the words of a new topic, alias or description are checked against:
+//! the topics there are, by name and by description.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

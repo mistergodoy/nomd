@@ -1,5 +1,5 @@
-//! The write of a new item, or of a review round's candidate, once its check is
-//! over.
+//! The write of a new item, or of a review round's candidate, once its check
+//! is over.
 
 use nomd_core::render::one_line;
 use nomd_core::{Item, Kind, NewItem, Store};

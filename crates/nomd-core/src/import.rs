@@ -21,8 +21,8 @@
 //! included: they are the title of the decision. Its `README.md`,
 //! `index.md` and `template.md` are none.
 //!
-//! What the lines of a file become is read in `parser`, and written in `write`:
-//! importing a file twice adds nothing new.
+//! What the lines of a file become is read in `parser`, and written in
+//! `write`: importing a file twice adds nothing new.
 
 use std::fmt::Write as _;
 use std::path::Path;

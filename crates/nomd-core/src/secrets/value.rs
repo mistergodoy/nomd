@@ -313,11 +313,11 @@ fn value_start(text: &str, after: Assignment<'_>) -> usize {
 
 /// Whether the backtick at a byte of the text closes the code span of markdown
 /// the value from byte `from` on is in ([`Nesting::code_closes`]), which ends
-/// the value, in quotes or not: the end of the code, as in
-/// `` `password="…"` `` left open. Any other is the value's own (the review of
-/// 8b1eecf: the first one ended it, and of a password of JSON with one in it
-/// only what came before it was masked, the rest shown). The text is read for
-/// it once a value, when the first backtick is met.
+/// the value, in quotes or not: the end of the code, as in `` `password="…"`
+/// `` left open. Any other is the value's own (the review of 8b1eecf: the
+/// first one ended it, and of a password of JSON with one in it only what came
+/// before it was masked, the rest shown). The text is read for it once a
+/// value, when the first backtick is met.
 fn closes_code(nesting: &Nesting<'_>, from: usize) -> impl Fn(usize) -> bool {
     let close = OnceCell::new();
     move |at| *close.get_or_init(|| nesting.code_closes(from)) == Some(at)

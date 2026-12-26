@@ -336,18 +336,17 @@ impl Store {
     /// undone first ([`Store::undo_stranded`]).
     ///
     /// Every write that goes around the Store's write path, made with the
-    /// connection directly (the record of a tool call, what the hooks note
-    /// of a session, the reads counted, the parts of an archived file
-    /// read, the contexts and texts recorded as given, a compaction taken,
-    /// the search index rebuilt),
-    /// asks here before it writes (review of 94dcce8): otherwise it
-    /// would write in the transaction doomed or stranded, say it wrote, and
-    /// be undone with it. And before it reads what decides the write
-    /// (review of 55f359a): a read in a transaction stranded sees what the
-    /// transaction wrote, which this check then undoes; the write decided
-    /// by it went on as if that had stayed (a part of an archived file
-    /// counted as read, a file closed without `force`, a session's
-    /// baseline left unset).
+    /// connection directly (the record of a tool call, what the hooks note of
+    /// a session, the reads counted, the parts of an archived file read, the
+    /// contexts and texts recorded as given, a compaction taken, the search
+    /// index rebuilt), asks here before it writes (review of 94dcce8):
+    /// otherwise it would write in the transaction doomed or stranded, say it
+    /// wrote, and be undone with it. And before it reads what decides the
+    /// write (review of 55f359a): a read in a transaction stranded sees what
+    /// the transaction wrote, which this check then undoes; the write decided
+    /// by it went on as if that had stayed (a part of an archived file counted
+    /// as read, a file closed without `force`, a session's baseline left
+    /// unset).
     pub(crate) fn check_atomic(&mut self) -> Result<()> {
         match &self.atomic {
             None => Ok(()),

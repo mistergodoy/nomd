@@ -19,20 +19,19 @@
 //!
 //! HEAD and files that moved while the session was idle, between its turns,
 //! were moved by someone else (another session in the same folder, the
-//! person): they are not the session's work, in the draft or for the Stop
-//! hook (`Store::note_idle`, #222). Idle is "no turn open"
-//! (`sessions.turn_open`): the UserPromptSubmit hook opens a turn; the Stop
-//! hook that lets it end, and the start and the end of the session's
-//! process, close it (the start only one opened before it began: its first
-//! message may open one while it runs, #700). So whichever hook first sees
-//! what moved while idle
-//! leaves it out, not only the next message: a resume, a `/compact` and the
-//! end of the session record HEAD before any message (#262). A turn that
-//! ends without the Stop hook (interrupted with Esc) stays open: what moved
-//! until the next message is the session's (#263), as is what moves while
-//! a message comes in the middle of a turn. The opposite limit: what
-//! someone else commits during the session's turn, or after a turn that
-//! was interrupted, counts as the session's.
+//! person): they are not the session's work, in the draft or for the Stop hook
+//! (`Store::note_idle`, #222). Idle is "no turn open" (`sessions.turn_open`):
+//! the UserPromptSubmit hook opens a turn; the Stop hook that lets it end, and
+//! the start and the end of the session's process, close it (the start only
+//! one opened before it began: its first message may open one while it runs,
+//! #700). So whichever hook first sees what moved while idle leaves it out,
+//! not only the next message: a resume, a `/compact` and the end of the
+//! session record HEAD before any message (#262). A turn that ends without the
+//! Stop hook (interrupted with Esc) stays open: what moved until the next
+//! message is the session's (#263), as is what moves while a message comes in
+//! the middle of a turn. The opposite limit: what someone else commits during
+//! the session's turn, or after a turn that was interrupted, counts as the
+//! session's.
 //!
 //! Each hook reads HEAD in the folder of its event, which follows the
 //! session's `cd` and EnterWorktree, and keeps the worktree it read it in

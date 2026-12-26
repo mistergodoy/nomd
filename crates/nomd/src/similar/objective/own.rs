@@ -1,5 +1,5 @@
-//! The agent's own reading of a decision against the project objective: what it
-//! names, when it does not count, and how to give it again.
+//! The agent's own reading of a decision against the project objective: what
+//! it names, when it does not count, and how to give it again.
 
 use super::Act;
 use crate::via::Via;

@@ -10,8 +10,8 @@ use super::recorded;
 use crate::harness;
 use crate::output::{out, outln};
 
-/// The text `--set`, `--file` or `--clear` gives what they replace; `None` when
-/// none is given, to show it.
+/// The text `--set`, `--file` or `--clear` gives what they replace; `None`
+/// when none is given, to show it.
 fn given_text(set: Option<String>, file: Option<PathBuf>, clear: bool) -> Result<Option<String>> {
     if let Some(text) = set {
         return Ok(Some(text));
@@ -108,8 +108,8 @@ fn record(store: &mut Store, summary: &str, next: &str) -> Result<()> {
     let ext = harness::session_from_env();
     // A session the hooks opened, of whichever harness: the variable does not
     // say which (ZCode sets Claude Code's). Not one an MCP server opened for a
-    // conversation of its own (#644). DeepSeek Harness has no hooks (#656): none
-    // open is its.
+    // conversation of its own (#644). DeepSeek Harness has no hooks (#656):
+    // none open is its.
     let guess = match ext {
         Some(_) if !harness::in_dsh() => store.newest_open_session(None)?,
         _ => None,

@@ -13,16 +13,15 @@
 //!
 //! So the hook before each shell command (PreToolUse, always installed in
 //! Claude Code, #688; in the other harnesses that have it, once a rule has a
-//! command trigger, #202), which Claude Code tells the subagent that makes
-//! the call (`agent_id`), records each command of the line whose program is
-//! nomd ([`Store::record_shell_call`]): a row of
-//! `shell_calls` with its words, written again as the shell that reads it
-//! quotes them, for the main conversation too. A word that holds a secret
-//! (a token in `--body`) is not kept: `$x` goes in its place, a value that
-//! matches any word, as does every word only the shell knows. The nomd
-//! that runs takes the newest row of its session whose words are its own
-//! command line ([`Store::take_shell_call`]), deletes it, and works in
-//! that conversation.
+//! command trigger, #202), which Claude Code tells the subagent that makes the
+//! call (`agent_id`), records each command of the line whose program is nomd
+//! ([`Store::record_shell_call`]): a row of `shell_calls` with its words,
+//! written again as the shell that reads it quotes them, for the main
+//! conversation too. A word that holds a secret (a token in `--body`) is not
+//! kept: `$x` goes in its place, a value that matches any word, as does every
+//! word only the shell knows. The nomd that runs takes the newest row of its
+//! session whose words are its own command line ([`Store::take_shell_call`]),
+//! deletes it, and works in that conversation.
 //!
 //! The newest, not the oldest: a row whose nomd never ran (a permission
 //! denied, a command before it that failed, the side of `||` that did not

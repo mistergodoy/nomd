@@ -358,15 +358,15 @@ pub fn read(dir: &Path) -> Result<Option<GitInfo>, Failed> {
 /// ([`write_branch`]).
 pub(crate) const DETACHED: &str = "detached@";
 
-/// The branch a write in `dir` belongs to (#184). The current branch,
-/// also before its first commit (#343): one other than the base is then
-/// registered with no `start_commit`, and its writes are pending. With a detached HEAD, the branch a rebase in progress is rewriting
-/// (`rebase-merge/head-name`, `rebase-apply/head-name`) or the one a
-/// bisect started from (`BISECT_START`), since both come back to it; a
-/// plain checkout of a commit gives `detached@<commit>`, a branch no ref
-/// will ever have: its writes stay pending until someone keeps them
-/// (`nomd branch merged`) or reverts them, never definitive in silence.
-/// [`Failed`] when git does not say which (#341).
+/// The branch a write in `dir` belongs to (#184). The current branch, also
+/// before its first commit (#343): one other than the base is then registered
+/// with no `start_commit`, and its writes are pending. With a detached HEAD,
+/// the branch a rebase in progress is rewriting (`rebase-merge/head-name`,
+/// `rebase-apply/head-name`) or the one a bisect started from
+/// (`BISECT_START`), since both come back to it; a plain checkout of a commit
+/// gives `detached@<commit>`, a branch no ref will ever have: its writes stay
+/// pending until someone keeps them (`nomd branch merged`) or reverts them,
+/// never definitive in silence. [`Failed`] when git does not say which (#341).
 pub fn write_branch(dir: &Path, info: &GitInfo) -> Result<String, Failed> {
     if let Some(b) = &info.branch {
         return Ok(b.clone());

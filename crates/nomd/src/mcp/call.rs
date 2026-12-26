@@ -1,5 +1,5 @@
-//! A tool call served: in its conversation, on a thread of its own, and recorded
-//! in the session's log.
+//! A tool call served: in its conversation, on a thread of its own, and
+//! recorded in the session's log.
 //!
 //! Each call also goes into the session's log (`calls`, #499,
 //! `nomd_core::session_log`) once answered: the tool, its arguments as JSON
@@ -146,15 +146,16 @@ impl State {
         self.store.settle().map_err(said)
     }
 
-    /// Enters the conversation `call` comes from, and says its session, and the
-    /// folder the call was made from when nomd's PreToolUse hook saw it.
+    /// Enters the conversation `call` comes from, and says its session, and
+    /// the folder the call was made from when nomd's PreToolUse hook saw it.
     ///
-    /// The conversation is the one the hook recorded: its session (#254) and its
-    /// subagent, if one made the call (#146). It holds after a /clear, when this
-    /// process goes on in another session and another conversation may have the
-    /// newest. Without the hook, the session the call names (#648, #644). Then the
-    /// harness's session, while open. After a /clear it has ended, and the server
-    /// guesses. Whichever way leads the call to its session, it goes in by
+    /// The conversation is the one the hook recorded: its session (#254) and
+    /// its subagent, if one made the call (#146). It holds after a /clear,
+    /// when this process goes on in another session and another conversation
+    /// may have the newest. Without the hook, the session the call names
+    /// (#648, #644). Then the harness's session, while open. After a /clear it
+    /// has ended, and the server guesses. Whichever way leads the call to its
+    /// session, it goes in by
     /// [`State::enter`]: one an MCP server opened makes this server one of its
     /// owners (#644).
     fn enter_call(
@@ -194,8 +195,8 @@ impl State {
     }
 
     /// Enters the session of a call that nothing names: the latest open one of
-    /// this server's worktree among those its harness's hooks opened (#61, #644),
-    /// or, with none, this server's own, opened now (#317).
+    /// this server's worktree among those its harness's hooks opened (#61,
+    /// #644), or, with none, this server's own, opened now (#317).
     fn guess(&mut self, harness: Harness) -> Result<i64, String> {
         let (id, started) = self
             .store
@@ -212,11 +213,12 @@ impl State {
     /// Takes the compactions of `session` waiting next to the database (#449):
     /// here too, not left to nomd's PreToolUse hook before the call, which may
     /// have failed (its failure blocks no call), not run, or not be installed.
-    /// What the call reads and gives goes by the conversation's current context
-    /// window, or the call fails, saying why. This server's database is noted as
-    /// one the session works in (`session_dbs`): when the session has gone where
-    /// its hooks do not find it (up out of a nested repository with a database of
-    /// its own), the start after a compaction still marks it here.
+    /// What the call reads and gives goes by the conversation's current
+    /// context window, or the call fails, saying why. This server's database
+    /// is noted as one the session works in (`session_dbs`): when the session
+    /// has gone where its hooks do not find it (up out of a nested repository
+    /// with a database of its own), the start after a compaction still marks
+    /// it here.
     fn take_compactions(&mut self, session: i64) -> Result<(), String> {
         let ext = match &self.external_id {
             Some((known, ext)) if *known == session => Some(ext.clone()),
@@ -233,11 +235,11 @@ impl State {
         Ok(())
     }
 
-    /// Where a call of `session` works (#454): this server stays in the folder it
-    /// started in, while the session goes to another worktree (`cd`,
-    /// EnterWorktree) or a subagent works in its own. The folder the hook saw the
-    /// call `made_in`; without it, the worktree the session's hooks last read HEAD
-    /// in (#261); without either, the server's own.
+    /// Where a call of `session` works (#454): this server stays in the folder
+    /// it started in, while the session goes to another worktree (`cd`,
+    /// EnterWorktree) or a subagent works in its own. The folder the hook saw
+    /// the call `made_in`; without it, the worktree the session's hooks last
+    /// read HEAD in (#261); without either, the server's own.
     fn folder(&self, session: i64, made_in: Option<String>) -> Result<PathBuf, String> {
         let seen = match made_in {
             Some(dir) => Some(dir),
@@ -246,9 +248,9 @@ impl State {
         Ok(seen.map_or_else(|| self.cwd.clone(), PathBuf::from))
     }
 
-    /// Notes in `slot` when the call started, in its conversation, the first time
-    /// it takes the store: the session's log records it once answered (#499),
-    /// before what it gave and wrote.
+    /// Notes in `slot` when the call started, in its conversation, the first
+    /// time it takes the store: the session's log records it once answered
+    /// (#499), before what it gave and wrote.
     fn call_started(&self, session: i64, slot: &Mutex<Option<CallStart>>) -> Result<(), String> {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
@@ -261,9 +263,9 @@ impl State {
         Ok(())
     }
 
-    /// Records the server's instructions, `text`, as given to the conversation of
-    /// the call: they are in every conversation it serves; recorded once per
-    /// conversation, at its first call (#103).
+    /// Records the server's instructions, `text`, as given to the conversation
+    /// of the call: they are in every conversation it serves; recorded once
+    /// per conversation, at its first call (#103).
     fn give_instructions(&mut self, session: i64, text: &str) -> Result<(), String> {
         let conversation = Some((session, self.store.actor().agent.clone()));
         if conversation == self.instructed {
@@ -375,10 +377,11 @@ fn answer_text(answer: &Result<CallToolResponse, ErrorData>) -> (String, bool) {
 }
 
 impl Nomd {
-    /// Serves one tool call, off the runtime's thread ([`rmcp::ServerHandler::call_tool`]):
-    /// the router's call, with the call's `tool_use_id` and cancellation at
-    /// hand ([`CALL`]) so [`Nomd::with`] knows which conversation it is in
-    /// and when to stop, then its record in the session's log.
+    /// Serves one tool call, off the runtime's thread
+    /// ([`rmcp::ServerHandler::call_tool`]): the router's call, with the
+    /// call's `tool_use_id` and cancellation at hand ([`CALL`]) so
+    /// [`Nomd::with`] knows which conversation it is in and when to stop, then
+    /// its record in the session's log.
     pub(super) fn serve_call(
         &self,
         runtime: &tokio::runtime::Handle,

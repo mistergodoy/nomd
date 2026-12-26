@@ -14,24 +14,23 @@ use crate::model::{
 use crate::search::{search_body, search_text};
 use crate::{Error, Result, db, secrets};
 
-/// The columns [`item_from_row`] reads. The one before the last lists
-/// the active branches that wrote to the item (`Item::pending_on`, #148):
-/// never the base branch, and none while the base is unknown (`nullif`
-/// makes the comparison NULL for both). It goes from the item's own events
-/// to their branches, never from every active branch to its events (#816:
-/// with 85 active, `nomd ls` ran for over a minute): `CROSS JOIN` keeps
-/// SQLite to that order, and the tags and references (`id:...`) come by
-/// range (`;` follows `:`), since a `LIKE` on an expression uses no index.
-/// The last one is `Item::unapproved`
-/// (#619): the status of the write that gave the item the resolution it
-/// has. A branch discard may put back the resolution and keep the status,
-/// changed elsewhere, or the reverse, so the status events alone do not
-/// tell. A write records its resolution (`r`) right after its status (`s`),
-/// before the next status event (`until`), and only when it changed: one
-/// that kept the text stands by its status event. It counts while not
-/// reverted and with the text the item has now, that of the last event
-/// (`c`). What a discard itself writes (`branch::DISCARD`) puts text back
-/// and submits or finishes nothing.
+/// The columns [`item_from_row`] reads. The one before the last lists the
+/// active branches that wrote to the item (`Item::pending_on`, #148): never
+/// the base branch, and none while the base is unknown (`nullif` makes the
+/// comparison NULL for both). It goes from the item's own events to their
+/// branches, never from every active branch to its events (#816: with 85
+/// active, `nomd ls` ran for over a minute): `CROSS JOIN` keeps SQLite to that
+/// order, and the tags and references (`id:...`) come by range (`;` follows
+/// `:`), since a `LIKE` on an expression uses no index. The last one is
+/// `Item::unapproved` (#619): the status of the write that gave the item the
+/// resolution it has. A branch discard may put back the resolution and keep
+/// the status, changed elsewhere, or the reverse, so the status events alone
+/// do not tell. A write records its resolution (`r`) right after its status
+/// (`s`), before the next status event (`until`), and only when it changed:
+/// one that kept the text stands by its status event. It counts while not
+/// reverted and with the text the item has now, that of the last event (`c`).
+/// What a discard itself writes (`branch::DISCARD`) puts text back and submits
+/// or finishes nothing.
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, i.blocked_reason, \
     i.priority, i.parent_id, i.archived, i.permanent, i.origin_branch, i.claimed_by, \
     i.claimed_at, i.created_at, i.updated_at, i.closed_at, i.due, i.every, i.resolution, \
@@ -75,13 +74,13 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.title, i.body, i.status, 
 pub(crate) const ITEM_COLUMN_COUNT: usize = 24;
 
 /// The version of an item's `title` and `body` (#668), as
-/// [`objective_version`](super::project::objective_version) is the objective's: the first 8 hex digits of
-/// their SHA-256, each trimmed, with no body and an empty one alike. An
-/// agent's own reading of an item an update makes a decision names the
-/// version of the text it read, and is refused when another write changed
-/// it since (review of abed461: with no judge, the reading of a note
-/// rewritten before the update made a decision of a text the agent never
-/// read).
+/// [`objective_version`](super::project::objective_version) is the
+/// objective's: the first 8 hex digits of their SHA-256, each trimmed, with no
+/// body and an empty one alike. An agent's own reading of an item an update
+/// makes a decision names the version of the text it read, and is refused when
+/// another write changed it since (review of abed461: with no judge, the
+/// reading of a note rewritten before the update made a decision of a text the
+/// agent never read).
 pub fn item_version(title: &str, body: Option<&str>) -> String {
     version_of(&format!(
         "{}\n\n{}",
@@ -93,13 +92,13 @@ pub fn item_version(title: &str, body: Option<&str>) -> String {
 impl Store {
     // ---------------------------------------------------------------- writes
 
-    /// What [`Store::create_item`] refuses, checked without writing: the
-    /// title (empty, or with a line break: #363), the priority, a secret in
-    /// the title, the body or a reference, the due date and its period, the
-    /// parent, the tags and the references. Run it
-    /// before the item goes anywhere else (#245): the judge of what is
-    /// already recorded sends the title and the body out of the machine,
-    /// and a secret has to be refused before that, not after.
+    /// What [`Store::create_item`] refuses, checked without writing: the title
+    /// (empty, or with a line break: #363), the priority, a secret in the
+    /// title, the body or a reference, the due date and its period, the
+    /// parent, the tags and the references. Run it before the item goes
+    /// anywhere else (#245): the judge of what is already recorded sends the
+    /// title and the body out of the machine, and a secret has to be refused
+    /// before that, not after.
     pub fn check_new_item(&self, new: &NewItem) -> Result<()> {
         self.checked_new(new).map(|_| ())
     }

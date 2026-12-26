@@ -8,8 +8,8 @@ use nomd_core::{Store, db, git};
 
 use crate::output::{out, outln};
 
-/// `nomd verify`: what is wrong with the database, checked against the repository
-/// that `dir` is in, and with `fix` the safe repairs.
+/// `nomd verify`: what is wrong with the database, checked against the
+/// repository that `dir` is in, and with `fix` the safe repairs.
 pub(super) fn verify(store: &mut Store, dir: &Path, fix: bool, quick: bool) -> Result<()> {
     let repo = git::info(dir).map(|g| g.toplevel);
     let findings = store.verify(repo.as_deref(), VerifyOptions { full: !quick, fix })?;
@@ -45,8 +45,8 @@ pub(super) fn verify(store: &mut Store, dir: &Path, fix: bool, quick: bool) -> R
     }
 }
 
-/// `nomd backup`: a copy of the database, the last `keep` kept, or with `list` the
-/// ones there are.
+/// `nomd backup`: a copy of the database, the last `keep` kept, or with `list`
+/// the ones there are.
 pub(super) fn backup(store: &Store, list: bool, keep: usize) -> Result<()> {
     let conn = store.connection();
     let dir = db::backup_dir(conn).context("this database has no file")?;

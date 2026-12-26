@@ -141,8 +141,8 @@ not show.
 Answer with JSON only, no prose: {\"done\": \"<what the session did and decided, at most 700 \
 characters>\", \"next\": \"<the concrete next step, at most 300 characters>\"}";
 
-/// The conversation from Claude Code's transcript (JSON lines): the first message
-/// and as many of the last as fit in `max` bytes.
+/// The conversation from Claude Code's transcript (JSON lines): the first
+/// message and as many of the last as fit in `max` bytes.
 fn transcript_text(raw: &str, max: usize) -> String {
     let messages: Vec<String> = raw
         .lines()
@@ -172,10 +172,11 @@ fn transcript_text(raw: &str, max: usize) -> String {
     out
 }
 
-/// A message of the transcript, after who wrote it: user and assistant text, tool
-/// calls as one bracketed line, no tool results, no thinking, no subagents. Keys are
-/// masked (`[secret: <kind>]`), as in what nomd records and what goes to the
-/// relevance judge (#389). `None` for a line that is no message, or an empty one.
+/// A message of the transcript, after who wrote it: user and assistant text,
+/// tool calls as one bracketed line, no tool results, no thinking, no
+/// subagents. Keys are masked (`[secret: <kind>]`), as in what nomd records
+/// and what goes to the relevance judge (#389). `None` for a line that is no
+/// message, or an empty one.
 fn message(line: &Value) -> Option<String> {
     let who = line["type"]
         .as_str()

@@ -141,14 +141,14 @@ pub(crate) fn attention(notes: &[String]) -> String {
     out
 }
 
-/// At session start: the compactions of other sessions still waiting next
-/// to the database `db` (#449: a session whose hooks never reached it
-/// again, which a resume would find) and the light checks of `verify
-/// --fix`, after the daily backup if it is due and they repair something. Returns what the agent should know (problems left, branches to
-/// ask about), with what the slow checks after the last start left: this
-/// start's run once its context is out (#706, `upkeep.rs`). Never fails
-/// the hook: a failure here becomes a note. The MCP server runs it too, for
-/// a session it opens (#539).
+/// At session start: the compactions of other sessions still waiting next to
+/// the database `db` (#449: a session whose hooks never reached it again,
+/// which a resume would find) and the light checks of `verify --fix`, after
+/// the daily backup if it is due and they repair something. Returns what the
+/// agent should know (problems left, branches to ask about), with what the
+/// slow checks after the last start left: this start's run once its context is
+/// out (#706, `upkeep.rs`). Never fails the hook: a failure here becomes a
+/// note. The MCP server runs it too, for a session it opens (#539).
 pub(crate) fn maintenance(store: &mut Store, db: &Path, cwd: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     if let Err(e) = take_compactions(db, store, None) {

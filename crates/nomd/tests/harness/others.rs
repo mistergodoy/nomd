@@ -3,13 +3,13 @@
 
 use super::*;
 
-/// #650: in Kimi Code no SessionStart follows a compaction: PostCompact
-/// opens the new context window, and the next message brings the start,
-/// once. A fork is a new session opened as a resume (#787): it gets the
-/// start whole, from SessionStart or, without it, from the message. A subagent's message brings the subagent's
-/// guide, and its Stop and PostCompact are not the session's. The Stop hook
-/// keeps the turn going the way Kimi Code reads. A project with no database
-/// is none of nomd's: nothing is said there.
+/// #650: in Kimi Code no SessionStart follows a compaction: PostCompact opens
+/// the new context window, and the next message brings the start, once. A fork
+/// is a new session opened as a resume (#787): it gets the start whole, from
+/// SessionStart or, without it, from the message. A subagent's message brings
+/// the subagent's guide, and its Stop and PostCompact are not the session's.
+/// The Stop hook keeps the turn going the way Kimi Code reads. A project with
+/// no database is none of nomd's: nothing is said there.
 #[test]
 fn kimi_codes_compaction_fork_and_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -123,13 +123,12 @@ fn kimi_codes_compaction_fork_and_stop() {
     }
 }
 
-/// #652: `init --harness zcode` writes ZCode's file, kept as it is by a
-/// second run, and says of an `.agents/mcp.json` ZCode then ignores; its
-/// server points to the guide the start brings. ZCode's hooks work with its
-/// input, and a call in the session `_meta` names; a subagent, a session of
-/// its own to ZCode, gets its guide and the rules its shell commands
-/// trigger (#795), opens none of nomd's, and its call is
-/// its parent session's, as its agent.
+/// #652: `init --harness zcode` writes ZCode's file, kept as it is by a second
+/// run, and says of an `.agents/mcp.json` ZCode then ignores; its server
+/// points to the guide the start brings. ZCode's hooks work with its input,
+/// and a call in the session `_meta` names; a subagent, a session of its own
+/// to ZCode, gets its guide and the rules its shell commands trigger (#795),
+/// opens none of nomd's, and its call is its parent session's, as its agent.
 #[test]
 fn zcodes_files_hooks_and_server() {
     let dir = tempfile::tempdir().unwrap();

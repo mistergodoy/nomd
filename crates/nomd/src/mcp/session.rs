@@ -11,31 +11,29 @@
 //! own (#146, `Actor::agent`): `show` gives it the whole item the first time
 //! even if the main conversation has it, and what it writes is its own.
 //!
-//! Without that record (no hook), the call works in the session its
-//! `_meta` names, where the harness sends one (OpenCode's
-//! `ai.opencode/sessionID`, ChatGPT's `openai/session`:
-//! `harness::META_SESSION`, #648; Codex's `sessionId` for Codex's server,
-//! #649), per call: one server serves every
-//! conversation of its folder there. Open, it is joined; otherwise the
-//! server opens it under that id, or reopens it if it ended, as
-//! SessionStart would (#644, below): with no hook, each conversation still
-//! has its session, however their calls interleave in the one process or
-//! go from one process to another. The `_meta` comes before the
-//! environment, which is the process's, not the call's, and may be
-//! inherited from another harness's shell (#655). Without a session in
-//! `_meta`, the open session whose id the harness passes in its
-//! environment (`Harness::session_env`: Claude Code's
-//! `CLAUDE_CODE_SESSION_ID`, undocumented, observed in Claude Code
-//! 2.1.337); if it ended (a `/clear`), the latest open session of its
-//! worktree that the hooks of the server's harness opened (`--harness`,
-//! Claude Code without it), which may be another conversation's, never
-//! another harness's nor one a server opened for a conversation of its own
-//! (a session keeps who opened it, schema v30, #644); without such hooks,
-//! it starts its own. It does so on the first tool call, not on
-//! `initialize`, so a health check opens no session. Every event it writes
-//! carries that session. A session it opens gets the maintenance the
-//! SessionStart hook does (#539, `State::maintain`): without hooks nothing
-//! else would back the database up or end the sessions of killed servers.
+//! Without that record (no hook), the call works in the session its `_meta`
+//! names, where the harness sends one (OpenCode's `ai.opencode/sessionID`,
+//! ChatGPT's `openai/session`: `harness::META_SESSION`, #648; Codex's
+//! `sessionId` for Codex's server, #649), per call: one server serves every
+//! conversation of its folder there. Open, it is joined; otherwise the server
+//! opens it under that id, or reopens it if it ended, as SessionStart would
+//! (#644, below): with no hook, each conversation still has its session,
+//! however their calls interleave in the one process or go from one process to
+//! another. The `_meta` comes before the environment, which is the process's,
+//! not the call's, and may be inherited from another harness's shell (#655).
+//! Without a session in `_meta`, the open session whose id the harness passes
+//! in its environment (`Harness::session_env`: Claude Code's
+//! `CLAUDE_CODE_SESSION_ID`, undocumented, observed in Claude Code 2.1.337);
+//! if it ended (a `/clear`), the latest open session of its worktree that the
+//! hooks of the server's harness opened (`--harness`, Claude Code without it),
+//! which may be another conversation's, never another harness's nor one a
+//! server opened for a conversation of its own (a session keeps who opened it,
+//! schema v30, #644); without such hooks, it starts its own. It does so on the
+//! first tool call, not on `initialize`, so a health check opens no session.
+//! Every event it writes carries that session. A session it opens gets the
+//! maintenance the SessionStart hook does (#539, `State::maintain`): without
+//! hooks nothing else would back the database up or end the sessions of killed
+//! servers.
 //!
 //! The server is told the harness that runs it (`nomd mcp --harness <h>`,
 //! Claude Code without it): its instructions point to the guide only where
@@ -81,22 +79,20 @@
 //! the process goes on (another OpenCode conversation of the folder) keeps
 //! its session, and its claims, open until then.
 //!
-//! Each call also works where its conversation is (#454): the server stays
-//! in the folder it started in, while the session goes into another
-//! worktree (`cd`, EnterWorktree) and a subagent may work in one of its
-//! own. The hook records the folder the call is made from, and git is read
-//! there: what the call writes takes that worktree's branch, as the CLI in
-//! the agent's shell does, so `nomd branch discard` reverts it with the
-//! rest of the branch's work; `todo` goes by that worktree's focus. An
-//! archived markdown file goes back into the worktree it was archived
-//! from, whichever asks (#421), and into the call's only when that one is
-//! gone or the file was archived before nomd kept the worktree (schema
-//! v28). Without the record, the
-//! worktree the session's hooks last read HEAD in (`commit_worktree`,
-//! #261), which lags a move made during the turn; without either, the
-//! server's folder. The branch is read again at each write, since it can
-//! change while the server runs; a read reads git only when the folder
-//! changed.
+//! Each call also works where its conversation is (#454): the server stays in
+//! the folder it started in, while the session goes into another worktree
+//! (`cd`, EnterWorktree) and a subagent may work in one of its own. The hook
+//! records the folder the call is made from, and git is read there: what the
+//! call writes takes that worktree's branch, as the CLI in the agent's shell
+//! does, so `nomd branch discard` reverts it with the rest of the branch's
+//! work; `todo` goes by that worktree's focus. An archived markdown file goes
+//! back into the worktree it was archived from, whichever asks (#421), and
+//! into the call's only when that one is gone or the file was archived before
+//! nomd kept the worktree (schema v28). Without the record, the worktree the
+//! session's hooks last read HEAD in (`commit_worktree`, #261), which lags a
+//! move made during the turn; without either, the server's folder. The branch
+//! is read again at each write, since it can change while the server runs; a
+//! read reads git only when the folder changed.
 
 use std::path::Path;
 

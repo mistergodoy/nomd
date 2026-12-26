@@ -470,10 +470,9 @@ fn only_claude_codes_transcript_is_noted() {
 /// #648: `init --harness` is repeatable; `claude` installs what `--hooks`
 /// does, `codex` Codex's hooks and server (#649), `kimi` Kimi Code's server
 /// and a plugin with its hooks (#650), `opencode` OpenCode's plugin (#651),
-/// and a harness whose hooks
-/// this nomd does not install gets the database and what is left to do,
-/// with nothing of Claude Code's written. `--keep-auto-memory` is Claude
-/// Code's.
+/// and a harness whose hooks this nomd does not install gets the database and
+/// what is left to do, with nothing of Claude Code's written.
+/// `--keep-auto-memory` is Claude Code's.
 #[test]
 fn init_sets_up_each_harness_given() {
     let fresh = || tempfile::tempdir().unwrap();

@@ -154,7 +154,8 @@ fn percent(x: f64) -> String {
 }
 
 /// The cases with a miss, noise or a judge that failed, or `all` of them: one
-/// line each, under a heading and before a blank line. Empty with none to show.
+/// line each, under a heading and before a blank line. Empty with none to
+/// show.
 pub(super) fn cases_table(scored: &[Scored<'_>], all: bool) -> String {
     let shown: Vec<&Scored> = scored
         .iter()

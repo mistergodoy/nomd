@@ -427,8 +427,9 @@ pub fn objective_check(
         .map(|p| ask_owner(title, objective, Asker::Jev(p))))
 }
 
-/// What the judge reads of a decision, `title` and `body`, against the
-/// project objective alone (#668): [`objective_check`] and [`retype_check`](super::retype::retype_check).
+/// What the judge reads of a decision, `title` and `body`, against the project
+/// objective alone (#668): [`objective_check`] and
+/// [`retype_check`](super::retype::retype_check).
 pub(super) fn objective_reading(
     judge: &dyn SimilarJudge,
     objective: &str,

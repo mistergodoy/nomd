@@ -90,7 +90,8 @@ impl Client {
         answer
     }
 
-    /// Its stdin closed, as by a client that goes: the server stops on its own.
+    /// Its stdin closed, as by a client that goes: the server stops on its
+    /// own.
     pub fn close(self) {
         let status = self.hang_up().wait().unwrap();
         assert!(status.success(), "nomd mcp exited with {status}");

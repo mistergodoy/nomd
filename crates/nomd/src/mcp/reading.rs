@@ -114,13 +114,13 @@ fn give(s: &mut Store, piece: Piece, text: &str) -> nomd_core::Result<()> {
     s.record_text("pulled", piece, Some("MCP todo"), text, &DEFAULT_COUNTER)
 }
 
-/// The guide the instructions point to, for `todo` to bring once, when the start
-/// that gives it never reached this conversation (#257): the SessionStart hook
-/// failed or timed out, or the message hook waited for it no more and it built
-/// nothing (#700). A subagent's conversation gets the subagent's; the main one,
-/// also the start's line on the markdown files still to convert (#133), as they
-/// are now (#700): without it a conversation asked to convert them does not know
-/// where they are.
+/// The guide the instructions point to, for `todo` to bring once, when the
+/// start that gives it never reached this conversation (#257): the
+/// SessionStart hook failed or timed out, or the message hook waited for it no
+/// more and it built nothing (#700). A subagent's conversation gets the
+/// subagent's; the main one, also the start's line on the markdown files still
+/// to convert (#133), as they are now (#700): without it a conversation asked
+/// to convert them does not know where they are.
 fn guide_missed(s: &mut Store) -> nomd_core::Result<String> {
     if s.guide_given()? {
         return Ok(String::new());
@@ -144,11 +144,11 @@ fn guide_missed(s: &mut Store) -> nomd_core::Result<String> {
     Ok(out)
 }
 
-/// The brief with the objective below it (#668), one piece, for `todo`. What the
-/// start context already put in this conversation is not sent again: one line
-/// stands for it. What it left out, or a start that never came, is sent (#244),
-/// and recorded: the next call does not send it again (#257). So are the handoffs
-/// ([`handoffs_section`]).
+/// The brief with the objective below it (#668), one piece, for `todo`. What
+/// the start context already put in this conversation is not sent again: one
+/// line stands for it. What it left out, or a start that never came, is sent
+/// (#244), and recorded: the next call does not send it again (#257). So are
+/// the handoffs ([`handoffs_section`]).
 fn project_section(s: &mut Store) -> nomd_core::Result<String> {
     let Some(project) = s.project_text()? else {
         return Ok(String::new());
@@ -165,8 +165,8 @@ fn project_section(s: &mut Store) -> nomd_core::Result<String> {
     Ok(format!("project:\n{project}\n\n"))
 }
 
-/// The handoffs not taken over yet, for `todo`: recorded as read now, so that this
-/// session's own takes them over.
+/// The handoffs not taken over yet, for `todo`: recorded as read now, so that
+/// this session's own takes them over.
 fn handoffs_section(s: &mut Store) -> nomd_core::Result<String> {
     // The last event before the handoffs are read: one rewritten after it is
     // not in this text, even in the same second (#252).

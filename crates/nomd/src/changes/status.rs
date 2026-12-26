@@ -25,10 +25,10 @@ pub fn kept(notes: Vec<i64>, no_notes: Option<String>) -> nomd_core::Result<Opti
     }
 }
 
-/// Closes the work of item `before`: `to` is done, which approves it when it was
-/// in review, or review. `summary` says what was done (#215, required on work) and
-/// `kept` what it leaves to remember. Returns what the change says, and the note
-/// on what the summary cites with no link (#239).
+/// Closes the work of item `before`: `to` is done, which approves it when it
+/// was in review, or review. `summary` says what was done (#215, required on
+/// work) and `kept` what it leaves to remember. Returns what the change says,
+/// and the note on what the summary cites with no link (#239).
 pub fn close(
     s: &mut Store,
     before: &Item,
@@ -69,10 +69,10 @@ pub enum Return {
     Read(Box<ReturnCheck>, ReturnPriority),
 }
 
-/// The return from review that moving item `id` to `to` with `reason` is, if it
-/// is one: with the `priority` given, or else the one Jev picks for what is left
-/// (#691). The return is checked first, so that nothing goes to the judge for one
-/// the write would refuse, and the write is of the submission checked.
+/// The return from review that moving item `id` to `to` with `reason` is, if
+/// it is one: with the `priority` given, or else the one Jev picks for what is
+/// left (#691). The return is checked first, so that nothing goes to the judge
+/// for one the write would refuse, and the write is of the submission checked.
 pub fn return_of<S: OnStore>(
     mut on: S,
     id: i64,
@@ -94,9 +94,9 @@ pub fn return_of<S: OnStore>(
     }))
 }
 
-/// Moves item `before` to `to` with `reason`, in a change that neither closes its
-/// work nor asks the owner: a return from review, `back`, or any other. Returns
-/// what it says.
+/// Moves item `before` to `to` with `reason`, in a change that neither closes
+/// its work nor asks the owner: a return from review, `back`, or any other.
+/// Returns what it says.
 pub fn moved(
     s: &mut Store,
     before: &Item,
@@ -125,27 +125,25 @@ pub fn moved(
     Ok(returned_line(s, id, to)? + &priority_line(&priority, id, via))
 }
 
-/// What became of item `id`, in review, after a status change to `to`
-/// other than done or awaiting_owner (#553). Returned (in_progress or
-/// open), where it went: back in progress to the conversation that
-/// submitted it, or open, in the to-do list, or out of it while it waits
-/// on another item: while any task, bug or debt, neither done nor
-/// discarded, blocks it or is under it, as the to-do list reads it. Said
-/// that way, not as the ways the wait ends: the list reads the links,
-/// parents, kinds and statuses as they are now, all at once, so an item
-/// that both blocks it and is under it still holds it with one of the
-/// two relations left, but only while it is a task, bug or debt, neither
-/// done nor discarded; done, discarded, or made a decision or note, it no
-/// longer holds it, both relations intact.
-/// Only where it went: never that start takes it, which start without an
-/// id does only as the first of the list, within the worktree's focus.
-/// Open, waiting or not, it says the focus of each worktree that leaves
-/// it out, this one first ([`Store::focus_leaving_out`]): `todo` and
-/// `start` without an id there do not see it. Waiting, also that they
-/// leave it out even once the wait ends, and that `todo` with all topics,
-/// which only lifts the focus, lists it in the to-do list only then.
-/// Discarded, only that: it is not returned, and nothing takes it again
-/// (#625).
+/// What became of item `id`, in review, after a status change to `to` other
+/// than done or awaiting_owner (#553). Returned (in_progress or open), where
+/// it went: back in progress to the conversation that submitted it, or open,
+/// in the to-do list, or out of it while it waits on another item: while any
+/// task, bug or debt, neither done nor discarded, blocks it or is under it, as
+/// the to-do list reads it. Said that way, not as the ways the wait ends: the
+/// list reads the links, parents, kinds and statuses as they are now, all at
+/// once, so an item that both blocks it and is under it still holds it with
+/// one of the two relations left, but only while it is a task, bug or debt,
+/// neither done nor discarded; done, discarded, or made a decision or note, it
+/// no longer holds it, both relations intact. Only where it went: never that
+/// start takes it, which start without an id does only as the first of the
+/// list, within the worktree's focus. Open, waiting or not, it says the focus
+/// of each worktree that leaves it out, this one first
+/// ([`Store::focus_leaving_out`]): `todo` and `start` without an id there do
+/// not see it. Waiting, also that they leave it out even once the wait ends,
+/// and that `todo` with all topics, which only lifts the focus, lists it in
+/// the to-do list only then. Discarded, only that: it is not returned, and
+/// nothing takes it again (#625).
 fn returned_line(s: &Store, id: i64, to: Status) -> nomd_core::Result<String> {
     let i = s.get_item(id)?;
     if !matches!(to, Status::InProgress | Status::Open) {

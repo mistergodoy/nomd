@@ -1,8 +1,8 @@
 //! How close two candidates of a round are ([`Store::similar_candidates`]),
-//! read by the terms the search uses, computed when asked: there is no index to
-//! keep current. It warns, it never refuses: the judge of what is already
-//! recorded runs only at the promotion, against the items that existed
-//! (`nomd round promote`).
+//! read by the terms the search uses, computed when asked: there is no index
+//! to keep current. It warns, it never refuses: the judge of what is already
+//! recorded runs only at the promotion, against the items that existed (`nomd
+//! round promote`).
 
 use std::cmp::Reverse;
 use std::collections::HashSet;

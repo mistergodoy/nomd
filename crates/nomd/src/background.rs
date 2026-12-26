@@ -1,6 +1,6 @@
-//! nomd in a process of its own, which whoever starts it does not wait for: the
-//! summary of a session that ended without a handoff (`summary.rs`), and what a
-//! session's start leaves for after it (`upkeep.rs`, #706).
+//! nomd in a process of its own, which whoever starts it does not wait for:
+//! the summary of a session that ended without a handoff (`summary.rs`), and
+//! what a session's start leaves for after it (`upkeep.rs`, #706).
 //!
 //! On Windows such a process would also get the hook's stdout and stderr,
 //! which the harness reads to the end, and hold them until it is over: `main`
@@ -10,9 +10,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// nomd on the database `db`, run by `exe`, for the caller to say which command:
-/// with no stdio, in the database's folder (a worktree could not be removed
-/// meanwhile, on Windows), and in no session of the one that starts it
+/// nomd on the database `db`, run by `exe`, for the caller to say which
+/// command: with no stdio, in the database's folder (a worktree could not be
+/// removed meanwhile, on Windows), and in no session of the one that starts it
 /// (`harness::without_session`): it would join that session.
 pub(crate) fn nomd(exe: &Path, db: &Path) -> Command {
     let db = whole(db);

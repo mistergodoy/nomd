@@ -13,15 +13,14 @@
 //! under two tasks) is two items, never one entry skipped as already
 //! there because of the other.
 //!
-//! A checked item closes after the import writes everything, children
-//! first, and one that waits on another the file checks after it (linked
-//! since) once that one closes. Work that waits on an item that stays open
-//! (a checked task over an unchecked subtask) cannot start, so it cannot
-//! close: it stays open, the
-//! report names it with what it waits on, and the rest closes. Importing
-//! the file again closes what it checks and an earlier import of it left
-//! open; an item closed and reopened since, or one someone started, is
-//! left as it is.
+//! A checked item closes after the import writes everything, children first,
+//! and one that waits on another the file checks after it (linked since) once
+//! that one closes. Work that waits on an item that stays open (a checked task
+//! over an unchecked subtask) cannot start, so it cannot close: it stays open,
+//! the report names it with what it waits on, and the rest closes. Importing
+//! the file again closes what it checks and an earlier import of it left open;
+//! an item closed and reopened since, or one someone started, is left as it
+//! is.
 //!
 //! The brief and the pending handoffs are read whole at the start of
 //! every session, up to `START_BUDGET` tokens (decision #172). A handoff,
@@ -30,19 +29,17 @@
 //! any session is, and the report names it (#279). Importing the file
 //! again finds that note and writes nothing.
 //!
-//! While the project has an objective, a decision goes through the check
-//! the caller gives before it is written (#668: one that diverges from it
-//! is the owner's to settle; [`Store::import_entries`]): `nomd
-//! import-md` gives its judge's, which reads it against the objective, or,
-//! with no judge, one that reads nothing and puts every decision to the
-//! owner, who reads it after (the owner's answer of 20/12/2026). One the
-//! check asks about comes in with a question to the owner, and the report
-//! names both. A
-//! check that does not run, or none given, stops the import there, since
-//! the decision would come in unchecked; importing the file again goes on
-//! from it. What the file checks before that decision (its checkboxes,
-//! entries before every section) closes all the same, and the refusal
-//! says what came of it.
+//! While the project has an objective, a decision goes through the check the
+//! caller gives before it is written (#668: one that diverges from it is the
+//! owner's to settle; [`Store::import_entries`]): `nomd import-md` gives its
+//! judge's, which reads it against the objective, or, with no judge, one that
+//! reads nothing and puts every decision to the owner, who reads it after (the
+//! owner's answer of 20/12/2026). One the check asks about comes in with a
+//! question to the owner, and the report names both. A check that does not
+//! run, or none given, stops the import there, since the decision would come
+//! in unchecked; importing the file again goes on from it. What the file
+//! checks before that decision (its checkboxes, entries before every section)
+//! closes all the same, and the refusal says what came of it.
 
 use std::collections::HashSet;
 

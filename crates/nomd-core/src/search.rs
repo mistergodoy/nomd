@@ -7,13 +7,13 @@
 //! tool. An item's `search_body` holds its body and its resolution
 //! ([`search_body`]).
 //!
-//! Pipeline per word: lowercase → strip accents → fold common plurals →
-//! turn a noun in -ção into its verb → Portuguese Snowball stemmer. Accents are stripped *before* stemming so
-//! that "configuração" and "configuracao" reach the same stem; the plural
-//! folding covers what Snowball misses (-ões/-ão, -ens/-em, English -s), and
-//! the verb of the noun what it knows only by the accent, and only in longer
-//! words (remarcação/remarcar, migração/migrar: #602).
-//! A word is a run of letters, digits and combining marks: an accent
+//! Pipeline per word: lowercase → strip accents → fold common plurals → turn a
+//! noun in -ção into its verb → Portuguese Snowball stemmer. Accents are
+//! stripped *before* stemming so that "configuração" and "configuracao" reach
+//! the same stem; the plural folding covers what Snowball misses (-ões/-ão,
+//! -ens/-em, English -s), and the verb of the noun what it knows only by the
+//! accent, and only in longer words (remarcação/remarcar, migração/migrar:
+//! #602). A word is a run of letters, digits and combining marks: an accent
 //! written apart from its letter (decomposed, NFD) stays in the word, and
 //! stripping the accents drops it (#367).
 
@@ -217,14 +217,13 @@ pub fn search_body(body: Option<&str>, resolution: Option<&str>) -> Option<Strin
 /// - `word*`: prefix search.
 /// - `"quoted phrase"`: words in that order; phrases are required.
 ///
-/// Beside a phrase, bare words and prefixes only rank (#287): an item with
-/// the phrases and none of them still comes. FTS5 has no optional operator,
-/// and BM25 only weighs the phrases written in the query, so the words go
-/// in a branch that adds nothing to what matches:
-/// `phrases OR (phrases AND (words))`. A phrase in an AND branch that fails
-/// on a row weighs nothing there, so an item without the words scores as
-/// on the phrases alone, and one with some scores the phrases twice plus
-/// the words.
+/// Beside a phrase, bare words and prefixes only rank (#287): an item with the
+/// phrases and none of them still comes. FTS5 has no optional operator, and
+/// BM25 only weighs the phrases written in the query, so the words go in a
+/// branch that adds nothing to what matches: `phrases OR (phrases AND
+/// (words))`. A phrase in an AND branch that fails on a row weighs nothing
+/// there, so an item without the words scores as on the phrases alone, and one
+/// with some scores the phrases twice plus the words.
 ///
 /// Returns `None` when there is nothing to search for.
 pub fn fts_query(input: &str) -> Option<String> {

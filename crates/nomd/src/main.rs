@@ -298,8 +298,8 @@ fn open_read_only(db: &Path) -> Result<Store> {
     Store::open_read_only(db).with_context(|| format!("opening {} read-only", db.display()))
 }
 
-/// Joins the session whose agent runs this command: what the command writes and
-/// reads belongs to it (handoff check, metrics). `sessions` are those the
+/// Joins the session whose agent runs this command: what the command writes
+/// and reads belongs to it (handoff check, metrics). `sessions` are those the
 /// environment names ([`harness::sessions_from_env`]), one or more.
 fn join_session(store: &mut Store, db: &Path, sessions: &[String]) -> Result<()> {
     // Of several, the one opened last is the inner harness's (#655); with none
@@ -318,17 +318,17 @@ fn join_session(store: &mut Store, db: &Path, sessions: &[String]) -> Result<()>
         store.set_session(Some(origin.session));
         store.set_agent(origin.agent);
     }
-    // Its conversation's compactions first (#449): what it reads and gives goes
-    // by the conversation's current context window, even when no hook of the
-    // session took them.
+    // Its conversation's compactions first (#449): what it reads and gives
+    // goes by the conversation's current context window, even when no hook of
+    // the session took them.
     hook::take_compactions(db, store, Some(&ext))?;
-    // Its conversation (#525): a subagent's shell has the session's id, not the
-    // subagent's. The hook before the shell command recorded whose command runs
-    // this nomd; without that record (no hook on shell commands, nomd started
-    // by a script), the main conversation's, as before. A record it cannot
-    // delete (a lock, or Codex's sandbox, where the database is read-only,
-    // #663) still says whose it is; a failure to read it leaves the command to
-    // the main conversation, not without its work.
+    // Its conversation (#525): a subagent's shell has the session's id, not
+    // the subagent's. The hook before the shell command recorded whose command
+    // runs this nomd; without that record (no hook on shell commands, nomd
+    // started by a script), the main conversation's, as before. A record it
+    // cannot delete (a lock, or Codex's sandbox, where the database is
+    // read-only, #663) still says whose it is; a failure to read it leaves the
+    // command to the main conversation, not without its work.
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
@@ -348,8 +348,8 @@ fn join_session(store: &mut Store, db: &Path, sessions: &[String]) -> Result<()>
 }
 
 /// Does the `work` of the command `name`. In a session, the command goes into
-/// its log (#499), with what it failed with; the time and the last event are of
-/// before it, so it comes before what it did.
+/// its log (#499), with what it failed with; the time and the last event are
+/// of before it, so it comes before what it did.
 fn logged(
     store: &mut Store,
     name: &str,

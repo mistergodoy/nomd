@@ -90,10 +90,10 @@ fn outside_strings(text: &str) -> bool {
         })
 }
 
-/// The kind of the secret that `raw`, the string of `name` (in its quotes)
-/// in a JSON object, is by its name. The spaces at its ends are not in what
-/// [`value_span`](super::value::value_span) gives (#737: asked for the whole string, a value with one
-/// went as it was).
+/// The kind of the secret that `raw`, the string of `name` (in its quotes) in
+/// a JSON object, is by its name. The spaces at its ends are not in what
+/// [`value_span`](super::value::value_span) gives (#737: asked for the whole
+/// string, a value with one went as it was).
 fn kind_by_name(name: &str, raw: &str) -> Option<&'static str> {
     let pair = format!("{{{name}:\"{raw}\"}}");
     let value = raw.trim();

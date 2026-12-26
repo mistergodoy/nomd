@@ -1,13 +1,13 @@
-//! Opening waits for the locks other connections hold (#476): each wait
-//! up to `BUSY_TIMEOUT`, and while another connection migrates, for as
-//! long as the version moves (`migrate_with`). A hook, which Claude Code
-//! stops at its time limit, opens with a deadline instead ([`open_until`](super::open_until)):
+//! Opening waits for the locks other connections hold (#476): each wait up to
+//! `BUSY_TIMEOUT`, and while another connection migrates, for as long as the
+//! version moves (`migrate_with`). A hook, which Claude Code stops at its time
+//! limit, opens with a deadline instead ([`open_until`](super::open_until)):
 //! no wait goes past it, however the version moves, the backup before a
 //! migration and the guard's look at the version
-//! ([`pending_migration`](super::pending_migration)) included. Its store keeps what is left of
-//! it for the waits of all its statements together (`wait_in_all`,
-//! [`crate::Store::open_until`]); one whose time limit covers all its work
-//! keeps the deadline for every statement after the open instead
+//! ([`pending_migration`](super::pending_migration)) included. Its store keeps
+//! what is left of it for the waits of all its statements together
+//! (`wait_in_all`, [`crate::Store::open_until`]); one whose time limit covers
+//! all its work keeps the deadline for every statement after the open instead
 //! ([`open_within`](super::open_within)).
 
 use std::time::{Duration, Instant};
@@ -60,9 +60,9 @@ pub(super) struct Patience {
     /// One wait: of a lock, or the whole of the WAL retry
     /// ([`BUSY_TIMEOUT`]; shorter in the unit tests).
     pub(super) window: Duration,
-    /// No wait goes past it, however another connection's migration
-    /// moves ([`open_until`](super::open_until)). `None`: [`open`](super::open), which waits while it
-    /// moves.
+    /// No wait goes past it, however another connection's migration moves
+    /// ([`open_until`](super::open_until)). `None`: [`open`](super::open),
+    /// which waits while it moves.
     pub(super) until: Option<Instant>,
 }
 

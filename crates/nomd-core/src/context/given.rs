@@ -8,24 +8,22 @@
 //! elsewhere.
 //!
 //! `sessions.context_epoch` starts at 0 and advances when the conversation
-//! loses what was injected (a compaction: the SessionStart hook after it
-//! marks it next to every database it may work in, before it opens any,
-//! and whichever process of the session opens the database first (that
-//! hook, or if it fails before, another hook, the MCP server, the nomd
-//! the agent runs) takes the mark and advances the epoch, once per
-//! compaction, which `compactions` records, #449; not the PreCompact
-//! hook, which may come long before the compaction or with none after
-//! it).
-//! Nothing already in `injections` for this session and epoch is injected
-//! again, unless the item or rule changed since (by its events, the item's
-//! tags and references included, which do not move `updated_at`) by another
-//! session or outside any: a change this session made itself (an update,
-//! a claim, a tag) is already in its conversation. What the agent pulled
-//! with `show` counts as seen. An item the session itself created in the
-//! current epoch, or a rule it wrote there (created, edited, switched on or
-//! off, or its triggers set), with no change from another session since, is
-//! not injected into it; a later compaction (`sessions.context_reset_at`)
-//! brings it back.
+//! loses what was injected (a compaction: the SessionStart hook after it marks
+//! it next to every database it may work in, before it opens any, and
+//! whichever process of the session opens the database first (that hook, or if
+//! it fails before, another hook, the MCP server, the nomd the agent runs)
+//! takes the mark and advances the epoch, once per compaction, which
+//! `compactions` records, #449; not the PreCompact hook, which may come long
+//! before the compaction or with none after it). Nothing already in
+//! `injections` for this session and epoch is injected again, unless the item
+//! or rule changed since (by its events, the item's tags and references
+//! included, which do not move `updated_at`) by another session or outside
+//! any: a change this session made itself (an update, a claim, a tag) is
+//! already in its conversation. What the agent pulled with `show` counts as
+//! seen. An item the session itself created in the current epoch, or a rule it
+//! wrote there (created, edited, switched on or off, or its triggers set),
+//! with no change from another session since, is not injected into it; a later
+//! compaction (`sessions.context_reset_at`) brings it back.
 //!
 //! "Since" goes by event id, not by time: times have one-second
 //! resolution, and a change in the same second as a delivery could not be

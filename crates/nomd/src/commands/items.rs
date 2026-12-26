@@ -1,5 +1,5 @@
-//! Writing items: one created, changed, given an image or moved from one status to
-//! another.
+//! Writing items: one created, changed, given an image or moved from one
+//! status to another.
 
 use std::path::Path;
 
@@ -199,7 +199,8 @@ pub(super) fn due(
     Ok(())
 }
 
-/// `nomd attach`: an image copied beside the database, and how a body names it.
+/// `nomd attach`: an image copied beside the database, and how a body names
+/// it.
 pub(super) fn attach(store: &mut Store, id: i64, file: &Path) -> Result<()> {
     let name = store.attach_image(id, file)?;
     outln!("#{id}: image {name}");

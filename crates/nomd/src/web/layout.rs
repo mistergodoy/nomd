@@ -33,8 +33,8 @@ const ITEM_TABS: &[(&str, &str, &str)] = &[
     ("note", "/items?kind=note", "Notes"),
 ];
 
-/// The page: `content` (HTML) in its frame, under its title and `intro`. `nav`:
-/// its entry in the menu, or its tab among the items'.
+/// The page: `content` (HTML) in its frame, under its title and `intro`.
+/// `nav`: its entry in the menu, or its tab among the items'.
 pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
     let title = esc(title);
     let in_items = nav == "item" || ITEM_TABS.iter().any(|(k, _, _)| *k == nav);
@@ -112,8 +112,9 @@ fn nav_link(href: &str, label: &str, active: bool) -> String {
 }
 
 /// The page with every link in its language: the pages build them from `/`,
-/// and in Portuguese they move under `/pt/`. Database text is escaped, so these
-/// are only the page's own. Then the language link, which goes out of it.
+/// and in Portuguese they move under `/pt/`. Database text is escaped, so
+/// these are only the page's own. Then the language link, which goes out of
+/// it.
 fn in_language(mut page: String) -> String {
     if i18n::lang() == Lang::Pt {
         page = page

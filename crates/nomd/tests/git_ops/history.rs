@@ -490,9 +490,8 @@ fn resetting_and_restoring() {
     assert!(!active(d, "kept"));
     assert_eq!(pending(d, "2"), None);
 
-    // The draft: files changed, then restored; a commit undone by
-    // reset --soft.
-    // Each in a turn of the session's: what moves between its turns is
+    // The draft: files changed, then restored; a commit undone by reset
+    // --soft. Each in a turn of the session's: what moves between its turns is
     // someone else's (#262).
     hook(d, "session-start", "cc-r");
     hook(d, "prompt", "cc-r");
@@ -594,13 +593,12 @@ fn git_at(dir: &Path, at: u64, args: &[&str]) {
     );
 }
 
-/// #346: a branch whose commits were made in another clone and came only
-/// by `git pull`. Merged once they are in the base, while it still exists,
-/// also when its branch on the remote was deleted after the merge and the
-/// fetch here pruned it. What its branch on the remote got from the base,
-/// pulled here, is not
-/// its own (#207 through the remote), and neither is what a push from here
-/// put there.
+/// #346: a branch whose commits were made in another clone and came only by
+/// `git pull`. Merged once they are in the base, while it still exists, also
+/// when its branch on the remote was deleted after the merge and the fetch
+/// here pruned it. What its branch on the remote got from the base, pulled
+/// here, is not its own (#207 through the remote), and neither is what a push
+/// from here put there.
 #[test]
 fn pulling_a_branch_worked_on_in_another_clone() {
     let tmp = repo();

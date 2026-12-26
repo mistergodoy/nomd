@@ -7,16 +7,14 @@
 //!   it goes back to open. **Content fields** (the others: title, body,
 //!   priority, kind, parent, `permanent`, …) go back only on non-permanent
 //!   `task`/`debt` items.
-//! - The restored value is the `old_value` of the branch's first event on
-//!   that field. Conflict: an event from elsewhere on the same field after
-//!   it (not a reverted one, nor another discard's undo), or a current
-//!   value different from the last one the branch wrote (compared masked,
-//!   as the history holds values, #176).
-//!   An item created on the branch and changed outside it is a conflict
-//!   too, and is not discarded.
-//!   A link follows the same rule, unless it is already as it was before
-//!   the branch (one it made that was removed elsewhere since, #803): then
-//!   there is nothing to undo, and no conflict.
+//! - The restored value is the `old_value` of the branch's first event on that
+//!   field. Conflict: an event from elsewhere on the same field after it (not
+//!   a reverted one, nor another discard's undo), or a current value different
+//!   from the last one the branch wrote (compared masked, as the history holds
+//!   values, #176). An item created on the branch and changed outside it is a
+//!   conflict too, and is not discarded. A link follows the same rule, unless
+//!   it is already as it was before the branch (one it made that was removed
+//!   elsewhere since, #803): then there is nothing to undo, and no conflict.
 //! - An `old_value` with a masked secret (`[secret: …]`) is a conflict
 //!   too (#344): text from before #169, or that the detector learned to
 //!   flag since, is in the history only masked, and the original is
@@ -67,9 +65,9 @@ use crate::store::{
 };
 use crate::{Result, db, secrets};
 
-/// Whether `field` is of the flow of the work: the status, with its reason, its
-/// alternatives and the mark of the owner's wait, the claim, the review note
-/// and the archiving. It is reverted on any item; the others are content,
+/// Whether `field` is of the flow of the work: the status, with its reason,
+/// its alternatives and the mark of the owner's wait, the claim, the review
+/// note and the archiving. It is reverted on any item; the others are content,
 /// reverted only on an item that [goes with the branch](goes_with_branch).
 fn is_workflow(field: &str) -> bool {
     matches!(

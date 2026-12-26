@@ -12,17 +12,16 @@
 //! | open blocker of a relevant item | +`BLOCKER` |
 //! | parent of a relevant item | +`PARENT` |
 //!
-//! An item enters at `THRESHOLD`. Closed tasks, debts and bugs, and
-//! discarded and archived items, only enter when cited; the full-text
-//! search leaves them out before it ranks (#249), so they neither take the
-//! `TEXT_CANDIDATES` places nor set the best BM25 score (closed work never
-//! leaves the index). A text match counts only if its
-//! ratio is at least `TEXT_MIN_RATIO` **and** the item has at least two
-//! of the prompt's terms (or the only one), or a matching term is written
-//! in its title as a name (two capitals, or a letter next to a digit:
-//! PostgreSQL, FTS5): one common word alone is noise. Paths match by suffix
-//! (`store.rs` matches `crates/nomd-core/src/store.rs`; `file.rs:42` and
-//! `file.rs:42:7`, line and column, count as `file.rs`).
+//! An item enters at `THRESHOLD`. Closed tasks, debts and bugs, and discarded
+//! and archived items, only enter when cited; the full-text search leaves them
+//! out before it ranks (#249), so they neither take the `TEXT_CANDIDATES`
+//! places nor set the best BM25 score (closed work never leaves the index). A
+//! text match counts only if its ratio is at least `TEXT_MIN_RATIO` **and**
+//! the item has at least two of the prompt's terms (or the only one), or a
+//! matching term is written in its title as a name (two capitals, or a letter
+//! next to a digit: PostgreSQL, FTS5): one common word alone is noise. Paths
+//! match by suffix (`store.rs` matches `crates/nomd-core/src/store.rs`;
+//! `file.rs:42` and `file.rs:42:7`, line and column, count as `file.rs`).
 //!
 //! Priority and in-progress bonuses only reorder; they are not signals
 //! (#250). The signals' points alone decide what reaches `THRESHOLD`:

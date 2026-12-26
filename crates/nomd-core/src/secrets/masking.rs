@@ -260,15 +260,14 @@ pub(super) fn head(text: &str, chars: usize) -> (&str, bool) {
     (&read[..kept], true)
 }
 
-/// [`mask`] for a value written after `fields` fields, each ended by a
-/// `:`, as an event's target names a reference (`N:kind:value`) or a topic
-/// (`N:topic`) (#498). The value is masked apart from the fields before
-/// it, whatever they hold: one that names a secret would otherwise take the
-/// value as its own (a topic `token`), and a value in quotes or with spaces
-/// around its `=` is read as it is alone. The
-/// fields are masked apart too, and the text whole when neither holds a
-/// secret (one across the cut); with fewer fields, the text is masked
-/// whole.
+/// [`mask`] for a value written after `fields` fields, each ended by a `:`, as
+/// an event's target names a reference (`N:kind:value`) or a topic (`N:topic`)
+/// (#498). The value is masked apart from the fields before it, whatever they
+/// hold: one that names a secret would otherwise take the value as its own (a
+/// topic `token`), and a value in quotes or with spaces around its `=` is read
+/// as it is alone. The fields are masked apart too, and the text whole when
+/// neither holds a secret (one across the cut); with fewer fields, the text is
+/// masked whole.
 pub fn mask_after(fields: usize, text: &str) -> Cow<'_, str> {
     let Some((at, _)) = fields
         .checked_sub(1)

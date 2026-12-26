@@ -60,15 +60,14 @@
 //!   (`HISTORY`), which rewrites those values, and, with a repository,
 //!   moving file references to a renamed file.
 //!
-//! The rest is reported. Each finding says whether `fix`
-//! has a repair for it ([`Finding::fixable`], #383), so `nomd verify`
-//! points to `--fix` only when it would change something, and a repair
-//! that failed is told apart from a finding with none, with why it failed
-//! ([`Finding::repair_error`], #585): a session's start gives it whatever
-//! the severity.
-//! The repairs are nomd's upkeep, signed by no session (#285): the session
-//! that runs them, at its start or by hand, did not work by them, and they
-//! are not in its draft nor make the Stop hook ask it for a handoff.
+//! The rest is reported. Each finding says whether `fix` has a repair for it
+//! ([`Finding::fixable`], #383), so `nomd verify` points to `--fix` only when
+//! it would change something, and a repair that failed is told apart from a
+//! finding with none, with why it failed ([`Finding::repair_error`], #585): a
+//! session's start gives it whatever the severity. The repairs are nomd's
+//! upkeep, signed by no session (#285): the session that runs them, at its
+//! start or by hand, did not work by them, and they are not in its draft nor
+//! make the Stop hook ask it for a handoff.
 
 use std::path::Path;
 
@@ -94,9 +93,9 @@ pub use upkeep::UpkeepRound;
 use checks::Part;
 
 /// Whether `path`, of a file or folder that was there, was removed: its folder
-/// is there and it is not. Not one whose folder is missing too (a drive that is
-/// just not mounted), nor one written on another system, such as a Windows path
-/// read from WSL, which is not absolute here.
+/// is there and it is not. Not one whose folder is missing too (a drive that
+/// is just not mounted), nor one written on another system, such as a Windows
+/// path read from WSL, which is not absolute here.
 fn gone(path: &str) -> bool {
     let path = Path::new(path);
     path.is_absolute() && path.parent().is_some_and(Path::is_dir) && !path.exists()

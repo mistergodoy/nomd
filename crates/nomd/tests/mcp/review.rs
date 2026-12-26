@@ -1079,16 +1079,15 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
     }
 }
 
-/// #625 over MCP, from review: work returned to the to-do list says so
-/// with the focus of each worktree that has none of its topics, this one
-/// first, then the others by their root, since todo and start without an
-/// id there leave it out; work that waits says it too, and that they leave
-/// it out even once the wait ends, while todo with all topics lists it in
-/// the to-do list only then; with a topic of every focus, only that it is
-/// in the list. Here todo leaves out the work
-/// outside this worktree's focus, todo with all topics lists it, and the
-/// loop's next subagent takes the first of the list within the focus, not
-/// the oldest of it.
+/// #625 over MCP, from review: work returned to the to-do list says so with
+/// the focus of each worktree that has none of its topics, this one first,
+/// then the others by their root, since todo and start without an id there
+/// leave it out; work that waits says it too, and that they leave it out even
+/// once the wait ends, while todo with all topics lists it in the to-do list
+/// only then; with a topic of every focus, only that it is in the list. Here
+/// todo leaves out the work outside this worktree's focus, todo with all
+/// topics lists it, and the loop's next subagent takes the first of the list
+/// within the focus, not the oldest of it.
 #[test]
 fn work_returned_out_of_a_worktrees_focus_says_so() {
     let (dir, db) = common::new_db();

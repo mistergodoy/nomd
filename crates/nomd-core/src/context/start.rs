@@ -28,70 +28,67 @@
 //! focus is chosen by whoever sets up the worktree, never inferred from a
 //! message (#75 still holds for the per-prompt injection).
 //!
-//! What was recorded is read whole (#172): the guide, the time, the brief,
-//! the `always` rules, the pending handoffs and the open sessions are
-//! never cut. `START_BUDGET` holds the brief, the objective and the pending
-//! handoffs together, and it is checked when they are written:
-//! `Store::set_brief`, `Store::set_objective` and `Store::record_session`
-//! refuse what would go past it, and the
-//! automatic handoff is cut to fit when written (`Writer::auto_handoff`),
-//! or written closed when the room left cannot hold a useful one (#286).
-//! A branch's discard puts back the handoffs from elsewhere it closed even
-//! past the budget (#345, [`branch`](crate::branch)): the budget is a guide,
-//! held where someone chooses what to write, and what the start cannot fit
-//! under the harness's limit is left out whole and named (see below).
-//! Only the title lines, a listing and not a record, have a room of their
-//! own: what the budget has left, and at least `START_TITLES_MIN_PERCENT`
-//! of it. The closing lines say, per section, how many did not fit and
-//! where they are listed (#310): `list_rules` for the rules, `list_items`
-//! by status for the items in progress, awaiting review, waiting on the
-//! owner or on something outside, `todo` for the to-do items; a line about
-//! several items (what waits on another, how many are outside the focus) is
-//! named, not counted as an item. Those items come as titles only (#92): the
-//! agent calls `show` for one it needs, and a message about one still brings
-//! its body. The title lines are recorded as `title_only`
+//! What was recorded is read whole (#172): the guide, the time, the brief, the
+//! `always` rules, the pending handoffs and the open sessions are never cut.
+//! `START_BUDGET` holds the brief, the objective and the pending handoffs
+//! together, and it is checked when they are written: `Store::set_brief`,
+//! `Store::set_objective` and `Store::record_session` refuse what would go
+//! past it, and the automatic handoff is cut to fit when written
+//! (`Writer::auto_handoff`), or written closed when the room left cannot hold
+//! a useful one (#286). A branch's discard puts back the handoffs from
+//! elsewhere it closed even past the budget (#345, [`branch`](crate::branch)):
+//! the budget is a guide, held where someone chooses what to write, and what
+//! the start cannot fit under the harness's limit is left out whole and named
+//! (see below). Only the title lines, a listing and not a record, have a room
+//! of their own: what the budget has left, and at least
+//! `START_TITLES_MIN_PERCENT` of it. The closing lines say, per section, how
+//! many did not fit and where they are listed (#310): `list_rules` for the
+//! rules, `list_items` by status for the items in progress, awaiting review,
+//! waiting on the owner or on something outside, `todo` for the to-do items; a
+//! line about several items (what waits on another, how many are outside the
+//! focus) is named, not counted as an item. Those items come as titles only
+//! (#92): the agent calls `show` for one it needs, and a message about one
+//! still brings its body. The title lines are recorded as `title_only`
 //! ([`builder`](super::builder)). A resume in the same epoch
 //! (`Store::context_start_within` with `resume`) brings only the `always`
-//! rules and the handoffs not given yet, or changed since (a handoff
-//! rewritten after it was given, #309, but for a model's rewrite of a draft,
-//! #333): the conversation still has the rest.
-//! The MCP tool `todo` does not send again what this put in the
-//! conversation (`Store::brief_given`, `Store::handoff_given`), and sends
-//! what it did not, recorded as given: the brief, the handoffs and, when
-//! the MCP server's instructions only point to the guide
-//! ([`GUIDE_POINTER`](super::guide::GUIDE_POINTER)), the guide (`Store::guide_given`). A start that
-//! never came (the SessionStart hook failed or timed out, and the message
-//! hook opened the session) has given none of them (#257): the message
-//! hook says so once per epoch and sends the agent to `todo`, and the
-//! `always` rules come with the message's context, as always. A start
-//! that the message hook waited for no more, before it decided to give its
-//! context, gives none of them either (#700, the hook's): it would reach
-//! the conversation a turn late; so does one that finds, when it would
+//! rules and the handoffs not given yet, or changed since (a handoff rewritten
+//! after it was given, #309, but for a model's rewrite of a draft, #333): the
+//! conversation still has the rest. The MCP tool `todo` does not send again
+//! what this put in the conversation (`Store::brief_given`,
+//! `Store::handoff_given`), and sends what it did not, recorded as given: the
+//! brief, the handoffs and, when the MCP server's instructions only point to
+//! the guide ([`GUIDE_POINTER`](super::guide::GUIDE_POINTER)), the guide
+//! (`Store::guide_given`). A start that never came (the SessionStart hook
+//! failed or timed out, and the message hook opened the session) has given
+//! none of them (#257): the message hook says so once per epoch and sends the
+//! agent to `todo`, and the `always` rules come with the message's context, as
+//! always. A start that the message hook waited for no more, before it decided
+//! to give its context, gives none of them either (#700, the hook's): it would
+//! reach the conversation a turn late; so does one that finds, when it would
 //! record its context, that the message hook already said it did not come
 //! (#707). A start that began after that notice (`Store::missed_start_since`)
 //! is of a later process, and gives them: what a start recorded as given is
 //! given, for `todo` too. A notice whose hook ended before writing it
 //! (`Store::missed_start_told`) is told again by the next message.
 //!
-//! Claude Code passes a hook's text on whole up to 10,000 characters;
-//! past that the agent gets a file path and the first 2,000 characters,
-//! and is not asked to read the file (#127). So the start stays under
-//! `START_CHARS` ([`utf16_len`](super::budget::utf16_len)), the start hook's notes included (#244).
-//! Codex passes on about 2,500 tokens, which it counts as a quarter of the
-//! text's bytes of UTF-8, and past that gives a preview and the path of
+//! Claude Code passes a hook's text on whole up to 10,000 characters; past
+//! that the agent gets a file path and the first 2,000 characters, and is not
+//! asked to read the file (#127). So the start stays under `START_CHARS`
+//! ([`utf16_len`](super::budget::utf16_len)), the start hook's notes included
+//! (#244). Codex passes on about 2,500 tokens, which it counts as a quarter of
+//! the text's bytes of UTF-8, and past that gives a preview and the path of
 //! the whole: there the start stays under `START_CHARS` bytes (#649). The
-//! harness that runs the hook says which ([`HookLimit`]).
-//! The title lines come last and give way first. A recorded piece that
-//! still does not fit (a pending handoff, an `always` rule, even the
-//! brief) is left out whole, never cut: it is not recorded, so nothing
-//! counts it as given, and the closing lines, which always fit in the room
-//! kept for them (`START_TAIL_CHARS`), name it and where it is (by id, the
-//! first `LEFT_OUT_IDS` of a kind, then how many more, if any: a discard
-//! may put back any number of handoffs, #345): `todo` brings the brief
-//! and the handoffs this conversation was not given, and the next message
-//! brings the `always` rules it was not given. An automatic handoff
-//! recorded closed, with no room beside the pending ones, is only named, in
-//! one line below them, while one of these is pending
+//! harness that runs the hook says which ([`HookLimit`]). The title lines come
+//! last and give way first. A recorded piece that still does not fit (a
+//! pending handoff, an `always` rule, even the brief) is left out whole, never
+//! cut: it is not recorded, so nothing counts it as given, and the closing
+//! lines, which always fit in the room kept for them (`START_TAIL_CHARS`),
+//! name it and where it is (by id, the first `LEFT_OUT_IDS` of a kind, then
+//! how many more, if any: a discard may put back any number of handoffs,
+//! #345): `todo` brings the brief and the handoffs this conversation was not
+//! given, and the next message brings the `always` rules it was not given. An
+//! automatic handoff recorded closed, with no room beside the pending ones, is
+//! only named, in one line below them, while one of these is pending
 //! (`Store::handoffs_crowded_out`, #489).
 
 use std::fmt::Write as _;
@@ -116,11 +113,11 @@ use crate::{Result, Store, db, render};
 /// title lines that did not fit are measured from the titles and kept on
 /// top of it (#310).
 const START_TAIL_CHARS: usize = 700;
-/// Ids the start names per kind of what it left out, at most; past that
-/// the closing lines say how many more (#345; with none past it, no
-/// count), and [`GUIDE`] says so with this number. They stay in `START_TAIL_CHARS` however many were left
-/// out: a branch's discard puts back any number of handoffs, even past
-/// `START_BUDGET`. Nothing is lost: `todo` brings every handoff the
+/// Ids the start names per kind of what it left out, at most; past that the
+/// closing lines say how many more (#345; with none past it, no count), and
+/// [`GUIDE`] says so with this number. They stay in `START_TAIL_CHARS` however
+/// many were left out: a branch's discard puts back any number of handoffs,
+/// even past `START_BUDGET`. Nothing is lost: `todo` brings every handoff the
 /// conversation was not given, and `list_rules` every rule.
 pub const LEFT_OUT_IDS: usize = 8;
 
@@ -144,9 +141,10 @@ struct LeftOut {
 }
 
 impl LeftOut {
-    /// The closing lines: what was left out and where it is, then the
-    /// title lines that did not fit (`titles`, from
-    /// [`TitleSection::place`](super::titles::TitleSection::place)). `None` when nothing was.
+    /// The closing lines: what was left out and where it is, then the title
+    /// lines that did not fit (`titles`, from
+    /// [`TitleSection::place`](super::titles::TitleSection::place)). `None`
+    /// when nothing was.
     fn note(&self, titles: &[String]) -> Option<String> {
         let mut whole = Vec::new();
         if !self.lines.is_empty() {
@@ -377,8 +375,8 @@ impl Store {
             self.start_beside(&mut b, &mut left)?;
         }
 
-        // The title lines come after it all: they give way first. Their
-        // room is what the budget has left, and at least `START_TITLES_MIN_PERCENT`
+        // The title lines come after it all: they give way first. Their room
+        // is what the budget has left, and at least `START_TITLES_MIN_PERCENT`
         // percent of it (#98), under the harness's limit less the room the
         // closing lines take.
         b.budget = budget.max(b.used + budget * START_TITLES_MIN_PERCENT / 100);

@@ -53,19 +53,18 @@ const SK_NAMES: &[&str] = &["learn", "hynix", "telecom", "innovation"];
 /// keys, if anything: its name, a region and a kind.
 const HELICONE_PARTS: &[&str] = &["helicone", "eu", "cp", "rl"];
 
-/// The kind of key `sk-` and `tail` make, if they make one: the rule
-/// before #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and
-/// 20 or more with a digit, but for a name that is no key ([`starts_as_name`]): the
-/// slug of an article on scikit-learn (`sk-learn-tutorial-2024-intro`),
-/// alone or in a URL (#280), is none. Nor is one in any other shape of
-/// key after a bare `sk-`: a slug of four words of 7 letters or digits is
-/// in the shape of Helicone's older keys
-/// (`sk-telecom-network-upgrade-2024_q3`, the review of 0e99d2e). What it
-/// lets go is a key whose body starts with a name and `-` or `_`: fewer than
-/// 2 in a billion bodies of 20 random characters of base64url, and about 1
-/// in a billion of Helicone's older keys (a first group that is `telecom`,
-/// or `learn` or `hynix`, `_` and one character), if their groups are of
-/// letters, digits and `_` in any case.
+/// The kind of key `sk-` and `tail` make, if they make one: the rule before
+/// #483, `sk-ant-` and 20 characters or more of base64url, `sk-` and 20 or
+/// more with a digit, but for a name that is no key ([`starts_as_name`]): the
+/// slug of an article on scikit-learn (`sk-learn-tutorial-2024-intro`), alone
+/// or in a URL (#280), is none. Nor is one in any other shape of key after a
+/// bare `sk-`: a slug of four words of 7 letters or digits is in the shape of
+/// Helicone's older keys (`sk-telecom-network-upgrade-2024_q3`, the review of
+/// 0e99d2e). What it lets go is a key whose body starts with a name and `-` or
+/// `_`: fewer than 2 in a billion bodies of 20 random characters of base64url,
+/// and about 1 in a billion of Helicone's older keys (a first group that is
+/// `telecom`, or `learn` or `hynix`, `_` and one character), if their groups
+/// are of letters, digits and `_` in any case.
 ///
 /// Any other slug after `sk-` is taken for a key (#483). Words joined by
 /// hyphens cannot be told by their shape from a random body of lower-case

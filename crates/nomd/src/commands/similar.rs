@@ -82,9 +82,9 @@ fn of_edit(store: &mut Store, id: i64, title: Option<String>, body: Option<Strin
     run_check(check, judge.as_deref())
 }
 
-/// Of a new rule or an edited decision: what it diverges from or contradicts, as
-/// `rule add` and `update` ask (#515); with no judge, what is close to it in
-/// words, as for an item (#809).
+/// Of a new rule or an edited decision: what it diverges from or contradicts,
+/// as `rule add` and `update` ask (#515); with no judge, what is close to it
+/// in words, as for an item (#809).
 fn run_check(check: ConflictCheck, judge: Option<&dyn SimilarJudge>) -> Result<()> {
     if judge.is_none() {
         let (c, note) = check

@@ -34,28 +34,27 @@
 //! candidate reaches none of them.
 //!
 //! Every write of a round records its events, as any write (decision #13,
-//! schema v34): opening and closing it (target `round`), making a batch
-//! and reserving it (`round_batch`), adding a candidate and each reference
-//! it is added with (the field named as the kind of reference in
-//! `round_refs`: `file`, `tag`, `item`, `candidate`), putting it in a
-//! batch, each field its verdict changes (`verdict_at` included) and each
-//! `not_same_as` it adds, and the item its promotion made
-//! (`round_candidate`), with the session, the conversation and the branch
-//! that wrote them. So the last event about a candidate is its revision
-//! ([`Candidate::revision`]): any write on it moves it on, a verdict given
-//! again the same, by the same reviewer, in the same second included; a
-//! promotion compares it to know the candidate was not written since it
-//! was read. The names the round keeps (`added_by`, `verdict_by`, a
-//! batch's holder) are the reviewers' own, given to the command: the events
-//! name a subagent's CLI command its conversation only where the hook on
-//! shell commands recorded it (#525, [`crate::shell_calls`]), and otherwise
-//! its session's main one. None of
-//! it is a branch's pending work: a round is not put back by a branch
-//! discard, and its writes neither register a branch nor make a resolved
-//! one active again (`write_with(false)`), so `verify` does not read them
-//! as a resolved branch's late writes. The items promoted have their
-//! events as any other. A closed round is kept, as the record of what was
-//! looked at, refuted and promoted.
+//! schema v34): opening and closing it (target `round`), making a batch and
+//! reserving it (`round_batch`), adding a candidate and each reference it is
+//! added with (the field named as the kind of reference in `round_refs`:
+//! `file`, `tag`, `item`, `candidate`), putting it in a batch, each field its
+//! verdict changes (`verdict_at` included) and each `not_same_as` it adds, and
+//! the item its promotion made (`round_candidate`), with the session, the
+//! conversation and the branch that wrote them. So the last event about a
+//! candidate is its revision ([`Candidate::revision`]): any write on it moves
+//! it on, a verdict given again the same, by the same reviewer, in the same
+//! second included; a promotion compares it to know the candidate was not
+//! written since it was read. The names the round keeps (`added_by`,
+//! `verdict_by`, a batch's holder) are the reviewers' own, given to the
+//! command: the events name a subagent's CLI command its conversation only
+//! where the hook on shell commands recorded it (#525,
+//! [`crate::shell_calls`]), and otherwise its session's main one. None of it
+//! is a branch's pending work: a round is not put back by a branch discard,
+//! and its writes neither register a branch nor make a resolved one active
+//! again (`write_with(false)`), so `verify` does not read them as a resolved
+//! branch's late writes. The items promoted have their events as any other. A
+//! closed round is kept, as the record of what was looked at, refuted and
+//! promoted.
 //!
 //! The rounds are here, opened and closed; the rest is in six parts:
 //!

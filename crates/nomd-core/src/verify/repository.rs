@@ -30,9 +30,8 @@ fn same_root(a: &str, b: &str) -> bool {
 impl Store {
     /// File references of open items whose path is not in the worktree of
     /// `repo` (#197). One renamed by `git mv`, staged or committed, is moved
-    /// to the new path with `fix`; one with no rename to a file that exists
-    /// is only reported.
-    /// Full run only: one git call per missing path.
+    /// to the new path with `fix`; one with no rename to a file that exists is
+    /// only reported. Full run only: one git call per missing path.
     pub(super) fn check_file_refs(&mut self, repo: &Path, run: &mut Run) -> Result<()> {
         let Some(root) = git::info(repo).map(|g| g.toplevel) else {
             return Ok(());

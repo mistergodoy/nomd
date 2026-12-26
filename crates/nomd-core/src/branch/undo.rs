@@ -2,11 +2,11 @@
 //!
 //! - An item's restored fields go in one `UPDATE`, with `closed_at`,
 //!   `claimed_at` and the search columns recomputed. Each item, link and
-//!   discard runs in a savepoint: what still fails once the others ran
-//!   (a trigger, a cycle in `blocks` or in the parents; see the order
-//!   below) becomes a conflict and the rest goes on.
-//!   The parent put back is checked as `update_item` checks it: a change
-//!   on another item, elsewhere, may have made it a child of this one.
+//!   discard runs in a savepoint: what still fails once the others ran (a
+//!   trigger, a cycle in `blocks` or in the parents; see the order below)
+//!   becomes a conflict and the rest goes on. The parent put back is checked
+//!   as `update_item` checks it: a change on another item, elsewhere, may have
+//!   made it a child of this one.
 //! - What is put back is not moving work (the `restoring` mark lets it past
 //!   the rules on starting and finishing), but it must be a state the write
 //!   path leaves (#271): a decision or note open or discarded, a claim only on
@@ -51,20 +51,19 @@ use crate::{Error, Result, db};
 
 /// `cur` with `changes` put back: the item [`restore_item`] writes.
 ///
-/// The `restoring` mark lets the whole `UPDATE` past the triggers of
-/// migration 0018, the rules on moving work (in progress with a claim, done
-/// with a resolution, done from in progress, waiting work) and the rules on
-/// the state an item stands in alike. Putting back is not moving work, but
-/// the state put back must be one the write path leaves (#271, #464):
-/// `set_status` and `update_item` keep a decision or note open or
-/// discarded, `claim` and `set_status` hold a claim only on a task, bug or
-/// debt in progress or waiting, or in review (#553). A branch that made a task in progress a
-/// note (released, then `kind`) would otherwise get back its status and
-/// claim: the kind is content, kept on what is knowledge now. Checked, as
-/// the triggers do, when the changes touch the fields of the rule, so a
-/// claim left on an open item before v18 (#295) does not stop a title from
-/// going back. The rule that reads another item, the parent, is
-/// [`under_closed_parent`] (#469).
+/// The `restoring` mark lets the whole `UPDATE` past the triggers of migration
+/// 0018, the rules on moving work (in progress with a claim, done with a
+/// resolution, done from in progress, waiting work) and the rules on the state
+/// an item stands in alike. Putting back is not moving work, but the state put
+/// back must be one the write path leaves (#271, #464): `set_status` and
+/// `update_item` keep a decision or note open or discarded, `claim` and
+/// `set_status` hold a claim only on a task, bug or debt in progress or
+/// waiting, or in review (#553). A branch that made a task in progress a note
+/// (released, then `kind`) would otherwise get back its status and claim: the
+/// kind is content, kept on what is knowledge now. Checked, as the triggers
+/// do, when the changes touch the fields of the rule, so a claim left on an
+/// open item before v18 (#295) does not stop a title from going back. The rule
+/// that reads another item, the parent, is [`under_closed_parent`] (#469).
 pub(super) fn put_back(cur: &Item, changes: &[FieldChange]) -> Result<Item> {
     let mut next = cur.clone();
     for c in changes {

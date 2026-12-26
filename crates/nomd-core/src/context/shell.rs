@@ -33,12 +33,14 @@ pub fn command_matches(pattern: &str, command: &str, shell: Shell) -> bool {
 /// Why command pattern `pattern` never matches (#332), or `None` when it
 /// can: [`command_matches`] matches it with each command of a line on its
 /// own, as [`command_text`] gives it. One that both shells split into
-/// commands (`curl * | sh`, `*&&*`, `if ($?) { git tag* }`) matches none
-/// of them; one that starts with what is taken off a command's front
-/// (`then git tag*`, `RUST_LOG=1 cargo run*`, `"git" tag*`), no command.
-/// A separator in quotes stays (`git commit -m "a|b"*`), and so does one
-/// that only one shell splits (Bash's `\;`). [`Store::create_rule_with`](crate::Store::create_rule_with)
-/// and [`Store::set_rule_triggers`](crate::Store::set_rule_triggers) refuse such a pattern.
+/// commands (`curl * | sh`, `*&&*`, `if ($?) { git tag* }`) matches none of
+/// them; one that starts with what is taken off a command's front (`then git
+/// tag*`, `RUST_LOG=1 cargo run*`, `"git" tag*`), no command. A separator in
+/// quotes stays (`git commit -m "a|b"*`), and so does one that only one
+/// shell splits (Bash's `\;`).
+/// [`Store::create_rule_with`](crate::Store::create_rule_with) and
+/// [`Store::set_rule_triggers`](crate::Store::set_rule_triggers) refuse such
+/// a pattern.
 pub(crate) fn command_pattern_problem(pattern: &str) -> Option<String> {
     let pattern = pattern.trim();
     if [Shell::Bash, Shell::PowerShell]

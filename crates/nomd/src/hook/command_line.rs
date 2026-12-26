@@ -1,5 +1,5 @@
-//! The command line of a hook that clap refused: which hook it is, and for which
-//! harness, so that it fails as its event does.
+//! The command line of a hook that clap refused: which hook it is, and for
+//! which harness, so that it fails as its event does.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -96,26 +96,26 @@ pub fn misplaced_harness() -> ExitCode {
     failure(None)
 }
 
-/// `nomd hook` with a command line clap refused: an event this nomd does
-/// not know (hooks installed by a newer one, #165), an empty `--db`, an
-/// option it does not take. Clap's message on stderr and the exit code of
-/// the event's other failures ([`failure`]), not clap's 2: an unknown
-/// event is never the message's, which every nomd knows. A harness this
-/// nomd does not know (`harness`, as [`invoked_harness`] reads it), or a
-/// `--harness` with none, fails without blocking whatever the event (#648):
-/// hooks a newer nomd installed for a harness this one cannot serve, which
-/// must not bar the message or the stop. So does a harness after the
-/// event ([`misplaced_harness`]), and any line clap refused that names a
-/// harness, one this nomd knows before the event included (review of
-/// 9fab4ef): the hooks of the other harnesses are written whole by `init`
-/// ([`Harness::hook_args`]), so a line of theirs clap refuses is one this
-/// nomd did not write, nor can read for sure, which must not bar the
-/// message either. A line clap takes is no refused line, with a harness
-/// or not: `nomd hook --harness codex prompt --db <missing>` runs the
-/// hook, which fails as Claude Code's does ([`respond`](super::outcome::respond), review of
-/// 83e0bb5): a `--db` (or `NOMD_DB`) that does not exist is an error
-/// someone fixes on the spot, and the message's hook blocks on it, as on
-/// a broken database (decision #200).
+/// `nomd hook` with a command line clap refused: an event this nomd does not
+/// know (hooks installed by a newer one, #165), an empty `--db`, an option it
+/// does not take. Clap's message on stderr and the exit code of the event's
+/// other failures ([`failure`]), not clap's 2: an unknown event is never the
+/// message's, which every nomd knows. A harness this nomd does not know
+/// (`harness`, as [`invoked_harness`] reads it), or a `--harness` with none,
+/// fails without blocking whatever the event (#648): hooks a newer nomd
+/// installed for a harness this one cannot serve, which must not bar the
+/// message or the stop. So does a harness after the event
+/// ([`misplaced_harness`]), and any line clap refused that names a harness,
+/// one this nomd knows before the event included (review of 9fab4ef): the
+/// hooks of the other harnesses are written whole by `init`
+/// ([`Harness::hook_args`]), so a line of theirs clap refuses is one this nomd
+/// did not write, nor can read for sure, which must not bar the message
+/// either. A line clap takes is no refused line, with a harness or not: `nomd
+/// hook --harness codex prompt --db <missing>` runs the hook, which fails as
+/// Claude Code's does ([`respond`](super::outcome::respond), review of
+/// 83e0bb5): a `--db` (or `NOMD_DB`) that does not exist is an error someone
+/// fixes on the spot, and the message's hook blocks on it, as on a broken
+/// database (decision #200).
 pub fn refused(e: &clap::Error, event: Option<&str>, harness: Option<&NamedHarness>) -> ExitCode {
     let _ = e.print();
     if let Some(named) = harness {
@@ -143,18 +143,18 @@ pub fn refused(e: &clap::Error, event: Option<&str>, harness: Option<&NamedHarne
     failure(known.filter(|_| harness.is_none()))
 }
 
-/// `nomd` with no word at all, which clap refuses for lacking a command,
-/// run as a hook: the hook `init --hooks` writes in exec form (`args`,
-/// #519) as a Claude Code older than 2.1.139 would run it, `command` alone
-/// through the shell, since it does not know `args`. Clap's 2 would bar
-/// the message and keep the agent from stopping; instead it is the hook of
-/// the event the input names (`hook_event_name`, sent since Claude Code
-/// 1.0.41), as if `nomd hook <event>` had run. A hook is told by
-/// `CLAUDE_PROJECT_DIR`, which Claude Code gives hooks (since 1.0.58) and
-/// the agent's commands do not have, and by its input on stdin, which is
-/// read only then: `nomd` typed in a terminal, or run from a script, gets
-/// clap's help as before (`None`). Input that names no event of nomd's, or
-/// that cannot be read ([`BadInput`](super::input::BadInput)), gets clap's message and the exit
+/// `nomd` with no word at all, which clap refuses for lacking a command, run
+/// as a hook: the hook `init --hooks` writes in exec form (`args`, #519) as a
+/// Claude Code older than 2.1.139 would run it, `command` alone through the
+/// shell, since it does not know `args`. Clap's 2 would bar the message and
+/// keep the agent from stopping; instead it is the hook of the event the input
+/// names (`hook_event_name`, sent since Claude Code 1.0.41), as if `nomd hook
+/// <event>` had run. A hook is told by `CLAUDE_PROJECT_DIR`, which Claude Code
+/// gives hooks (since 1.0.58) and the agent's commands do not have, and by its
+/// input on stdin, which is read only then: `nomd` typed in a terminal, or run
+/// from a script, gets clap's help as before (`None`). Input that names no
+/// event of nomd's, or that cannot be read
+/// ([`BadInput`](super::input::BadInput)), gets clap's message and the exit
 /// code of a failure that does not block (1). Claude Code's only: the other
 /// harnesses' hooks are written with `hook --harness <h> <event>` whole
 /// ([`Harness::hook_args`]).

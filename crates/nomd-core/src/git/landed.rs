@@ -144,21 +144,20 @@ fn in_base_at(dir: &Path, commit: &str, at: i64, base_refs: &[String]) -> bool {
 /// How many of the base's commits [`landed_in`] compares a squash with.
 const SQUASH_SEARCH: usize = 500;
 
-/// Where the work from `start` to `tip` landed in `base` without being
-/// merged (#186), by content, without the network: a commit of the base
-/// whose patch is the branch's whole diff (a squash merge, local or on
-/// GitHub), or, when every commit of the branch has an equivalent in the
-/// base (`git cherry`: a rebase merge or cherry-picks), the base itself.
-/// The whole diff is the one since `start` or, when the base came into
-/// the branch after it (`git merge` of the base, GitHub's "Update
-/// branch"), the one since the last base it took in, their merge base
-/// (#347): a squash then holds only the branch's own changes, and the diff
-/// since `start` also has the base's.
-/// `None` when the branch has no commit past `start` or nothing matches
-/// exactly; a squash with conflicts resolved differently is not found.
-/// Also `None` when every commit past `start` came into local branch
-/// `branch` by cherry-pick, by its reflog (#188): a fix taken from the
-/// base is in the base, but none of the branch's work is.
+/// Where the work from `start` to `tip` landed in `base` without being merged
+/// (#186), by content, without the network: a commit of the base whose patch
+/// is the branch's whole diff (a squash merge, local or on GitHub), or, when
+/// every commit of the branch has an equivalent in the base (`git cherry`: a
+/// rebase merge or cherry-picks), the base itself. The whole diff is the one
+/// since `start` or, when the base came into the branch after it (`git merge`
+/// of the base, GitHub's "Update branch"), the one since the last base it took
+/// in, their merge base (#347): a squash then holds only the branch's own
+/// changes, and the diff since `start` also has the base's. `None` when the
+/// branch has no commit past `start` or nothing matches exactly; a squash with
+/// conflicts resolved differently is not found. Also `None` when every commit
+/// past `start` came into local branch `branch` by cherry-pick, by its reflog
+/// (#188): a fix taken from the base is in the base, but none of the branch's
+/// work is.
 pub fn landed_in(
     dir: &Path,
     branch: Option<&str>,

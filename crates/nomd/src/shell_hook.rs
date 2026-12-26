@@ -1,6 +1,6 @@
 //! The hook that runs before shell commands, which a rule's command trigger
-//! needs (#202): added, where a harness's nomd hooks run without it, when a rule
-//! gets such a trigger ([`ensure`]).
+//! needs (#202): added, where a harness's nomd hooks run without it, when a
+//! rule gets such a trigger ([`ensure`]).
 
 use std::path::{Path, PathBuf};
 
@@ -148,10 +148,10 @@ pub(crate) fn ensure(root: &Path, db: &Path, triggers: &[RuleTrigger]) -> Option
 }
 
 /// Whether nomd's hooks at `root` open `db`, the rule's database. `Err` is the
-/// note that says they open another: the rule's was given with `--db`, which no
-/// hook carries. Where only `NOMD_DB` names it and `root` has a database of its
-/// own, they open the rule's only if the harness has the variable too, which is
-/// not known here: `Ok` then has the note that says so (#796).
+/// note that says they open another: the rule's was given with `--db`, which
+/// no hook carries. Where only `NOMD_DB` names it and `root` has a database of
+/// its own, they open the rule's only if the harness has the variable too,
+/// which is not known here: `Ok` then has the note that says so (#796).
 fn hooks_database(root: &Path, db: &Path) -> Result<Option<String>, String> {
     let own = location::find(root).ok().flatten();
     let set = db_from_env();

@@ -1,6 +1,6 @@
 //! Bringing the schema up to date: one transaction per migration, the copy
-//! before the first one of a database with something to keep, and the mark that
-//! tells a migration stopped or under way from the start of one.
+//! before the first one of a database with something to keep, and the mark
+//! that tells a migration stopped or under way from the start of one.
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
@@ -46,16 +46,16 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 /// opened the database again. The first read takes no lock: an
 /// up-to-date database, the common case, opens without the write lock.
 ///
-/// Waiting for the lock while another connection migrates lasts as long
-/// as the version moves (#476). SQLite's busy handler polls, it does not
-/// queue: the other connection takes the lock again right after each of
-/// its steps, before the waiting one wakes up to try, so the busy timeout
-/// (`BUSY_TIMEOUT`) ran over its whole migration, and a slow one (a
-/// debug build on a loaded machine) failed the wait with "database is
-/// locked". It gives up after a timeout in which the version did not go
-/// up: it stood still, or went back, which is no migration getting on.
-/// Opened with a deadline ([`open_until`](super::open_until)), it gives up at the deadline
-/// too, however the version moves: each wait is cut there.
+/// Waiting for the lock while another connection migrates lasts as long as the
+/// version moves (#476). SQLite's busy handler polls, it does not queue: the
+/// other connection takes the lock again right after each of its steps, before
+/// the waiting one wakes up to try, so the busy timeout (`BUSY_TIMEOUT`) ran
+/// over its whole migration, and a slow one (a debug build on a loaded
+/// machine) failed the wait with "database is locked". It gives up after a
+/// timeout in which the version did not go up: it stood still, or went back,
+/// which is no migration getting on. Opened with a deadline
+/// ([`open_until`](super::open_until)), it gives up at the deadline too,
+/// however the version moves: each wait is cut there.
 ///
 /// Before the first step it applies to a database with something to keep,
 /// a connection backs it up (`pre_migration_backup`), under the same lock.
@@ -114,13 +114,12 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
             Ok(tx) => tx,
             Err(e) if busy(&e) => {
                 meanwhile("migrate busy");
-                // The wait for the lock ran out (a window, or the
-                // deadline). Another connection migrating takes it again
-                // right after each of its steps, before this one wakes up
-                // to try: a window runs over its whole migration, not one
-                // step (#476).
-                // While the version goes up it is getting on: wait again,
-                // unless the deadline came.
+                // The wait for the lock ran out (a window, or the deadline).
+                // Another connection migrating takes it again right after each
+                // of its steps, before this one wakes up to try: a window runs
+                // over its whole migration, not one step (#476). While the
+                // version goes up it is getting on: wait again, unless the
+                // deadline came.
                 if patience.over() {
                     return Err(e.into());
                 }

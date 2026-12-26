@@ -35,19 +35,19 @@ use nomd_core::{Actor, Store, db, git, location};
 use super::compactions::take_compactions;
 use super::outcome::NoDatabase;
 
-/// How long a hook waits for the locks other connections hold on its
-/// database, in all (#476). By the clock from its start: asking the
-/// databases on the way up for its session ([`locate`]), a development
-/// build's look at the version of its own (`guard_migration`) and opening
-/// it, another connection's migration included, which a command or the
-/// MCP server waits for as long as its version moves (`db::open_until`),
-/// with the backup before it and the read of the base branch. Then what
-/// that left, for the waits of all its statements together, its writes
-/// (`Store::open_until`): what it does between them, git or the relevance
-/// judge, takes nothing from it. Before, each of those statements waited
-/// up to 5 s. Past it the hook fails with "database is locked", saying
-/// why, instead of being killed at [`TIMEOUT`](super::TIMEOUT) with nothing said; the
-/// message's relevance judge has what the rest leaves (`relevance.rs`).
+/// How long a hook waits for the locks other connections hold on its database,
+/// in all (#476). By the clock from its start: asking the databases on the way
+/// up for its session ([`locate`]), a development build's look at the version
+/// of its own (`guard_migration`) and opening it, another connection's
+/// migration included, which a command or the MCP server waits for as long as
+/// its version moves (`db::open_until`), with the backup before it and the
+/// read of the base branch. Then what that left, for the waits of all its
+/// statements together, its writes (`Store::open_until`): what it does between
+/// them, git or the relevance judge, takes nothing from it. Before, each of
+/// those statements waited up to 5 s. Past it the hook fails with "database is
+/// locked", saying why, instead of being killed at [`TIMEOUT`](super::TIMEOUT)
+/// with nothing said; the message's relevance judge has what the rest leaves
+/// (`relevance.rs`).
 pub const DB_WAIT: Duration = Duration::from_secs(5);
 
 /// Where a hook works (#261), and a command the agent runs (#455): what
@@ -206,15 +206,15 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The database at `db` by its own path, as the system resolves it
 /// (`std::fs::canonicalize`): absolute (a relative path is the process's
-/// folder's), with links followed, and on Windows the final path of the
-/// file, by its handle. Two paths to one database, a link to it among
-/// them (`--db alias.db`, which SQLite opens as the file it points to),
-/// are one path here (#644). What nomd keeps beside a database goes by
-/// it, the same in the hooks, the MCP server and the CLI: the MCP servers
-/// that work in its sessions (`owners`), the compactions waiting
-/// ([`marks_dir`](super::compactions::marks_dir), #449) and the note of the databases a session works in
-/// (`session_dbs`). As given, made absolute, when it cannot be resolved (no
-/// file there).
+/// folder's), with links followed, and on Windows the final path of the file,
+/// by its handle. Two paths to one database, a link to it among them (`--db
+/// alias.db`, which SQLite opens as the file it points to), are one path here
+/// (#644). What nomd keeps beside a database goes by it, the same in the
+/// hooks, the MCP server and the CLI: the MCP servers that work in its
+/// sessions (`owners`), the compactions waiting
+/// ([`marks_dir`](super::compactions::marks_dir), #449) and the note of the
+/// databases a session works in (`session_dbs`). As given, made absolute, when
+/// it cannot be resolved (no file there).
 pub(crate) fn real_path(db: &Path) -> PathBuf {
     std::fs::canonicalize(db)
         .or_else(|_| std::path::absolute(db))

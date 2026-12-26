@@ -1,8 +1,9 @@
-//! What each command does on the database: [`dispatch`] gives it to its function,
-//! in a file per subject: the ones of the MCP server's tools (`items`, `work`,
-//! `reading`, `rules`, `topics`, `project`, `archive`), and the command line's own,
-//! `similar`, `context`, `import`, `stats`, `branches` and `database`. What a
-//! change to an item does and says as the server's is in `changes.rs`.
+//! What each command does on the database: [`dispatch`] gives it to its
+//! function, in a file per subject: the ones of the MCP server's tools
+//! (`items`, `work`, `reading`, `rules`, `topics`, `project`, `archive`), and
+//! the command line's own, `similar`, `context`, `import`, `stats`, `branches`
+//! and `database`. What a change to an item does and says as the server's is
+//! in `changes.rs`.
 
 use std::path::Path;
 
@@ -30,9 +31,9 @@ mod stats;
 mod topics;
 mod work;
 
-/// The text of a file: UTF-8, or UTF-16 with its byte order mark, which the `>`
-/// of Windows PowerShell 5.1 writes; the mark taken off. What does not read
-/// whole is refused, never recorded with letters lost (#351).
+/// The text of a file: UTF-8, or UTF-16 with its byte order mark, which the
+/// `>` of Windows PowerShell 5.1 writes; the mark taken off. What does not
+/// read whole is refused, never recorded with letters lost (#351).
 pub(crate) fn read_whole(path: &Path) -> Result<String> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let Text { text, lost } = decode(&raw);
@@ -68,8 +69,9 @@ pub(super) fn command_line() -> String {
         .join(" ")
 }
 
-/// What a command that only reads records of itself in the session: not in Codex's
-/// sandbox, where the database is read-only (#663), and what was shown stays shown.
+/// What a command that only reads records of itself in the session: not in
+/// Codex's sandbox, where the database is read-only (#663), and what was shown
+/// stays shown.
 fn recorded<T>(result: nomd_core::Result<T>) -> Result<()> {
     match result {
         Err(e) if !codex::sandboxed(&e) => Err(e.into()),
@@ -79,8 +81,8 @@ fn recorded<T>(result: nomd_core::Result<T>) -> Result<()> {
 
 /// Runs a command other than init, hook, web, mcp, eval and calibrate, on the
 /// database of `place`, where git and the project's files are read (#455). The
-/// paths the command line gives are from `cwd`, and recorded from the project's
-/// root ([`Place::root`]).
+/// paths the command line gives are from `cwd`, and recorded from the
+/// project's root ([`Place::root`]).
 pub(super) fn dispatch(
     command: Command,
     store: &mut Store,

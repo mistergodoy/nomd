@@ -88,9 +88,10 @@ pub const RELATED_MIN: f64 = 0.9;
 ///   the first run and 4 in the second.
 /// - A rule: of 12 written to contradict a decision or a rule, 11 named it,
 ///   from 0.89; the other's decision was not close to it in words. (With 3
-///   rules asked about, one more was missed: [`RULE_CANDIDATES_OF_RULE`](super::candidates::RULE_CANDIDATES_OF_RULE).)
-///   12 written to agree: at most 0.27. The 8 active rules: one, #591 for
-///   R13, at 0.72 and 0.67.
+///   rules asked about, one more was missed:
+///   [`RULE_CANDIDATES_OF_RULE`](super::candidates::RULE_CANDIDATES_OF_RULE).)
+///   12 written to agree: at most 0.27. The 8 active rules: one, #591 for R13,
+///   at 0.72 and 0.67.
 /// - A decision edited, 10 to contradict another item and 10 to agree with
 ///   one. With the change put before the old body, which still says the
 ///   opposite, 6 were named from 0.90, one at 0.69 and 0.70, one at 0.56

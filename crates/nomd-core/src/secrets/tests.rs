@@ -41,18 +41,17 @@ pub(super) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
 /// after 6, what is linear was at 1.88 on a machine that built others).
 const ROUNDS: usize = 20;
 
-/// Fails when `long` takes over 1.75 times as long as `times` runs of
-/// `short`. Timed against each other, not against a clock (#699): the
-/// two sides do about the same work, so they last about as long and a
-/// busy machine slows both alike (one short run could fit in a quiet
-/// moment that a long one never gets), and by the work of the thread, not
-/// the time that went by ([`worked`]). The short runs go half before
-/// and half after the long one, and a round over the limit is measured
-/// again, the fastest of each side kept, up to [`ROUNDS`] times: what is
-/// slower only by chance gets there, what grows faster never does. Measured in a debug build with
-/// the CPU at 100%: up to 1.26 for what is linear; from 2.2 with the
-/// search of df63ddd put back in [`scan`] (a square on top of a linear
-/// part).
+/// Fails when `long` takes over 1.75 times as long as `times` runs of `short`.
+/// Timed against each other, not against a clock (#699): the two sides do
+/// about the same work, so they last about as long and a busy machine slows
+/// both alike (one short run could fit in a quiet moment that a long one never
+/// gets), and by the work of the thread, not the time that went by
+/// ([`worked`]). The short runs go half before and half after the long one,
+/// and a round over the limit is measured again, the fastest of each side
+/// kept, up to [`ROUNDS`] times: what is slower only by chance gets there,
+/// what grows faster never does. Measured in a debug build with the CPU at
+/// 100%: up to 1.26 for what is linear; from 2.2 with the search of df63ddd
+/// put back in [`scan`] (a square on top of a linear part).
 fn assert_keeps_pace(
     what: &str,
     times: u32,

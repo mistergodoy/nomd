@@ -63,8 +63,8 @@
 //! a second branch that changed the same field is not a conflict.
 //!
 //! `nomd branch discard <name>` only shows the plan; `--yes` applies it. What
-//! goes back, what is kept and what is a conflict are decided in `plan`, and put
-//! back in `undo`. What the repository says of each branch, by which `nomd
+//! goes back, what is kept and what is a conflict are decided in `plan`, and
+//! put back in `undo`. What the repository says of each branch, by which `nomd
 //! verify` resolves the merged ones, is told in `review`.
 
 use std::collections::BTreeMap;

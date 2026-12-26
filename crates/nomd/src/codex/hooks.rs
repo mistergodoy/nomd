@@ -1,5 +1,5 @@
-//! nomd's hooks in a `hooks.json` of Codex's: installing them, and whether they
-//! are there.
+//! nomd's hooks in a `hooks.json` of Codex's: installing them, and whether
+//! they are there.
 //!
 //! Whether nomd's start hook runs for a worktree is looked for in its
 //! `.codex/hooks.json` and in Codex's home (`$CODEX_HOME`, by default
@@ -140,11 +140,11 @@ fn codex_home() -> Option<PathBuf> {
     harness::home().map(|h| h.join(DIR))
 }
 
-/// Whether Codex runs nomd's SessionStart hook for the worktree at `root`,
-/// for each of its sources ([`START_MATCHER`](super::needs::START_MATCHER)), by its `.codex/hooks.json`
-/// and Codex's home's together, their matchers read as Codex reads them
-/// ([`Need::left`]): what `init` would leave as it is. The MCP server then
-/// leaves the guide to the start context (#82).
+/// Whether Codex runs nomd's SessionStart hook for the worktree at `root`, for
+/// each of its sources ([`START_MATCHER`](super::needs::START_MATCHER)), by
+/// its `.codex/hooks.json` and Codex's home's together, their matchers read as
+/// Codex reads them ([`Need::left`]): what `init` would leave as it is. The
+/// MCP server then leaves the guide to the start context (#82).
 pub fn start_hook_installed(root: &Path) -> bool {
     hook_installed(root, Event::SessionStart, &start_need())
 }

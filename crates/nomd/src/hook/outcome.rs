@@ -1,5 +1,5 @@
-//! How a hook ends: what it prints, its exit code, and what it leaves to do once
-//! its output is written.
+//! How a hook ends: what it prints, its exit code, and what it leaves to do
+//! once its output is written.
 //!
 //! Context goes out as `hookSpecificOutput.additionalContext`, which Claude
 //! Code passes on whole up to 10,000 characters: the start, the longest, stays
@@ -43,7 +43,8 @@ pub(super) struct Pending {
     /// A SessionStart hook's mark that it runs (#700).
     pub(super) start: Option<StartMark>,
     /// The store of a message hook that says the start did not come
-    /// ([`missed_start`](super::starts::missed_start)), to record that it was written (#707).
+    /// ([`missed_start`](super::starts::missed_start)), to record that it was
+    /// written (#707).
     pub(super) missed_start: Option<Store>,
 }
 

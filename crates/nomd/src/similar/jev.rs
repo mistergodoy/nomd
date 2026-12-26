@@ -15,8 +15,8 @@ use crate::kind_judge::{jev_client, picked_from_env};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The judge of the checks of this module, if any: Jev, by `NOMD_KIND_JUDGE`,
-/// with the key. An unknown value is none too ([`unknown_judge`](super::unknown_judge)
-/// says so).
+/// with the key. An unknown value is none too
+/// ([`unknown_judge`](super::unknown_judge) says so).
 pub fn from_env() -> Option<Box<dyn SimilarJudge>> {
     if picked_from_env() != Ok(Some(Which::Jev)) {
         return None;

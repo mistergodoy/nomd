@@ -124,8 +124,9 @@ fn rule_typed(form: &Params) -> Fields {
 
 /// What rule `r`'s edit form changes (#717), as one patch
 /// ([`Store::update_rule`]): the fields the owner changed in it. One that
-/// someone else changed since the page was made is refused, named, as in
-/// an item's form ([`edit_patch`](super::item_edit::edit_patch)). `r` is the rule as the write finds it.
+/// someone else changed since the page was made is refused, named, as in an
+/// item's form ([`edit_patch`](super::item_edit::edit_patch)). `r` is the rule
+/// as the write finds it.
 fn rule_patch(r: &Rule, form: &Params) -> nomd_core::Result<RulePatch> {
     let mut now = rule_fields(r);
     let mut patch = RulePatch::default();

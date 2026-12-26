@@ -6,11 +6,11 @@ use super::OnStore;
 use crate::similar::{self, AgentReading, CheckedRetype, ConflictsRead, Created};
 use crate::via::Via;
 
-/// Applies the patch `patch` makes to item `id`, and says what it did, as `via`
-/// names the calls. An item it makes a decision is checked against the project
-/// objective as a new one is (#668, review of aff91a9), with the agent's reading
-/// `own` ([`similar::retype`]), and a decision whose title or body it changes is
-/// asked what it contradicts (#515, [`similar::edited`]).
+/// Applies the patch `patch` makes to item `id`, and says what it did, as
+/// `via` names the calls. An item it makes a decision is checked against the
+/// project objective as a new one is (#668, review of aff91a9), with the
+/// agent's reading `own` ([`similar::retype`]), and a decision whose title or
+/// body it changes is asked what it contradicts (#515, [`similar::edited`]).
 pub fn update_item<S: OnStore>(
     mut on: S,
     id: i64,
@@ -38,9 +38,9 @@ pub fn update_item<S: OnStore>(
 /// as they were), and says so: `updated #N`, with the next due date when
 /// reviewed, or `#N: nothing changed`; then, for an item the patch makes a
 /// decision, the note that an unknown `NOMD_KIND_JUDGE` left it with no judge
-/// (#782) and the one on its question to the owner, if it went to them, what an
-/// edited decision contradicts, and what a new title or body cites with no link
-/// (#239). `check` and `edit` are what the judge read of the two.
+/// (#782) and the one on its question to the owner, if it went to them, what
+/// an edited decision contradicts, and what a new title or body cites with no
+/// link (#239). `check` and `edit` are what the judge read of the two.
 fn write(
     s: &mut Store,
     id: i64,

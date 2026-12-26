@@ -68,17 +68,16 @@ pub(super) fn command_rules(
     Ok(context_output(Event::PreToolUse, &ctx.text))
 }
 
-/// PreToolUse on nomd's MCP tools: records which conversation makes the
-/// call (`tool_calls`, by its id `call`: Claude Code's `tool_use_id`, or
-/// where the harness puts it, [`Harness::call_id_field`]): the session, and
-/// the subagent when one makes it (#146). The MCP server reads it back
-/// from the call's `_meta`: after a `/clear` its process goes on in
-/// another session than the one it started in, and only the call says
-/// which (#254). Also the folder git is read in for it ([`locate`](super::place::locate)): the
-/// server stays in the folder it started in, and what the call writes
-/// takes the branch of the worktree the conversation is in (#454). No
-/// output: the call goes on as Claude Code would let it. A session the
-/// hooks did not open records nothing.
+/// PreToolUse on nomd's MCP tools: records which conversation makes the call
+/// (`tool_calls`, by its id `call`: Claude Code's `tool_use_id`, or where the
+/// harness puts it, [`Harness::call_id_field`]): the session, and the subagent
+/// when one makes it (#146). The MCP server reads it back from the call's
+/// `_meta`: after a `/clear` its process goes on in another session than the
+/// one it started in, and only the call says which (#254). Also the folder git
+/// is read in for it ([`locate`](super::place::locate)): the server stays in
+/// the folder it started in, and what the call writes takes the branch of the
+/// worktree the conversation is in (#454). No output: the call goes on as
+/// Claude Code would let it. A session the hooks did not open records nothing.
 pub(super) fn record_call(
     cwd: &Path,
     db: Option<PathBuf>,

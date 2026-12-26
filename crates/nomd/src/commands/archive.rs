@@ -137,8 +137,8 @@ fn scan(
     Ok(())
 }
 
-/// The files found, one line each: its lines, its parts, its checksum and what is
-/// done with it.
+/// The files found, one line each: its lines, its parts, its checksum and what
+/// is done with it.
 fn say_found(found: &[Found]) {
     let shown: Vec<String> = found
         .iter()

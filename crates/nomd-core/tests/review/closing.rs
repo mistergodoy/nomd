@@ -219,9 +219,9 @@ fn done_and_review_see_the_item_as_their_write_finds_it() {
 }
 
 /// Start reads the item under the lock of its write (#321): work another
-/// process puts to the owner between the call and
-/// its write (here, as the write is about to start) is refused with what it
-/// waits for, not started over it.
+/// process puts to the owner between the call and its write (here, as the
+/// write is about to start) is refused with what it waits for, not started
+/// over it.
 #[test]
 fn start_sees_the_item_as_its_write_finds_it() {
     use std::sync::{Arc, Mutex};

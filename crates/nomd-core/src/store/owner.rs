@@ -191,13 +191,14 @@ impl Store {
         .map(drop)
     }
 
-    /// Records the owner's answer to an item waiting on them (#554), in
-    /// its body with the question (`via`: where it was given, as `web`,
-    /// `chat` or [`Event::AT_TERMINAL`](crate::model::Event::AT_TERMINAL)), and sends the item back to work:
-    /// open, in the to-do list, or, with `start`, in progress for the actor. An alternative is what
-    /// to do; another answer ([`OwnerAnswer::Other`]) asks for the
-    /// proposal to be made again with it. The owner's answer is theirs to
-    /// give in any conversation: a claim on the item does not stop it.
+    /// Records the owner's answer to an item waiting on them (#554), in its
+    /// body with the question (`via`: where it was given, as `web`, `chat` or
+    /// [`Event::AT_TERMINAL`](crate::model::Event::AT_TERMINAL)), and sends
+    /// the item back to work: open, in the to-do list, or, with `start`, in
+    /// progress for the actor. An alternative is what to do; another answer
+    /// ([`OwnerAnswer::Other`]) asks for the proposal to be made again with
+    /// it. The owner's answer is theirs to give in any conversation: a claim
+    /// on the item does not stop it.
     ///
     /// An alternative that defers the item ([`Choice::wait`], #595) does
     /// not send it back to work, `start` or not: it is left blocked, the

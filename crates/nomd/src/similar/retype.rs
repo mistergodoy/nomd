@@ -279,32 +279,31 @@ fn made_meanwhile(id: i64, jev: Option<f64>, own: Option<Stance>, via: Via) -> S
     )
 }
 
-/// Applies `patch` to item `id` once the check of what it makes a
-/// decision is over (#668, review of aff91a9: `nomd update --kind
-/// decision` and `update_item` made an open note a decision with no check,
-/// one that diverges from the objective included), as [`create`](super::create::create) writes a
+/// Applies `patch` to item `id` once the check of what it makes a decision is
+/// over (#668, review of aff91a9: `nomd update --kind decision` and
+/// `update_item` made an open note a decision with no check, one that diverges
+/// from the objective included), as [`create`](super::create::create) writes a
 /// new decision: `check` is what [`retype_check`] made of it (`None`: the
-/// update does not make it a decision), `own` the agent's reading. Written
-/// by [`Store::update_decision_with`], with [`decide`] against the
-/// objective read in the transaction. An item that became another kind
-/// meanwhile, so that the update now makes it a decision unchecked, is
-/// refused: try again. So is one whose title or body, as the update
-/// leaves it, another write changed while the check read it (review of
-/// 39a57ad: the decision would be written with a text the check did not
-/// read, a divergence in it unasked), and one discarded when the check
-/// began and reopened since (the judge was not asked about it). So is one
-/// another write made a decision while the check read it (review of
+/// update does not make it a decision), `own` the agent's reading. Written by
+/// [`Store::update_decision_with`], with [`decide`] against the objective read
+/// in the transaction. An item that became another kind meanwhile, so that the
+/// update now makes it a decision unchecked, is refused: try again. So is one
+/// whose title or body, as the update leaves it, another write changed while
+/// the check read it (review of 39a57ad: the decision would be written with a
+/// text the check did not read, a divergence in it unasked), and one discarded
+/// when the check began and reopened since (the judge was not asked about it).
+/// So is one another write made a decision while the check read it (review of
 /// abed461: the update no longer made it one, and what it gives, its text
-/// included, was written over that decision with no word of the check),
-/// and one that was a decision already as the update began
-/// ([`already_a_decision`], review of fc18780: another write may have
-/// made it one before, and the update was an edit, the agent's reading
-/// taken by nothing). Neither refusal sends to an edit what the agent or
-/// Jev read as diverging from the objective ([`owner_first`], review of
-/// 4455366: the edit would write it with no question to the owner). The
-/// agent's reading names the version of the text the update leaves
-/// ([`Text`]). Returns whether anything changed and, when the decision
-/// went to the owner, the task and who asked.
+/// included, was written over that decision with no word of the check), and
+/// one that was a decision already as the update began
+/// ([`already_a_decision`], review of fc18780: another write may have made it
+/// one before, and the update was an edit, the agent's reading taken by
+/// nothing). Neither refusal sends to an edit what the agent or Jev read as
+/// diverging from the objective ([`owner_first`], review of 4455366: the edit
+/// would write it with no question to the owner). The agent's reading names
+/// the version of the text the update leaves ([`Text`]). Returns whether
+/// anything changed and, when the decision went to the owner, the task and who
+/// asked.
 pub fn retype(
     store: &mut Store,
     id: i64,

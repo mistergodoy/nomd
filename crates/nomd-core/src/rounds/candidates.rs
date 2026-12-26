@@ -1,5 +1,5 @@
-//! What the reviewers of a round write: a finding or a lead, checked as an item
-//! would be, kept with what it points at, and read back.
+//! What the reviewers of a round write: a finding or a lead, checked as an
+//! item would be, kept with what it points at, and read back.
 
 use std::collections::BTreeSet;
 

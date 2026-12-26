@@ -47,9 +47,8 @@ fn sharing_enough<T>(
 }
 
 impl Store {
-    /// Full-text search over title, body and resolution (#288), most
-    /// relevant first.
-    /// Includes closed and archived items.
+    /// Full-text search over title, body and resolution (#288), most relevant
+    /// first. Includes closed and archived items.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Item>> {
         self.search_tagged(query, &[], false, limit)
     }
@@ -134,8 +133,8 @@ impl Store {
 
     /// Active rules whose text is close to `title` and `body`, most alike
     /// first, at most `max`: the rules a new decision, note or rule may
-    /// contradict (#494, #515). A rule shares at least three of the new text's terms, as an
-    /// item does in [`Store::similar_items`].
+    /// contradict (#494, #515). A rule shares at least three of the new text's
+    /// terms, as an item does in [`Store::similar_items`].
     pub fn conflict_rules(&self, title: &str, body: Option<&str>, max: usize) -> Result<Vec<Rule>> {
         let Some((terms, q)) = new_terms(title, body) else {
             return Ok(Vec::new());

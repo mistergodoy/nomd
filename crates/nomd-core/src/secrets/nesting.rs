@@ -71,36 +71,34 @@ impl<'a> Nesting<'a> {
 /// before left the password after it as prose, and a `{` in markdown's code
 /// before a label in a sentence made it a key):
 /// - not in a string: in quotes opened after a space or a delimiter (not an
-///   apostrophe, after a letter), up to the closing quote not escaped with
-///   `\` or the end of the line. Out of braces it is a quote of prose, which
-///   may be stray, and the braces in it count, from where they are (more
-///   open, never fewer): a quote that reads as opening one ([`opens`]) does
-///   not close it, and opens another; if it closes, or the code span it is
-///   in does, those it left open close with it (`Type "{", then …`), and if
-///   it does not, at the end of its line, at that quote or where a code span
+///   apostrophe, after a letter), up to the closing quote not escaped with `\`
+///   or the end of the line. Out of braces it is a quote of prose, which may
+///   be stray, and the braces in it count, from where they are (more open,
+///   never fewer): a quote that reads as opening one ([`opens`]) does not
+///   close it, and opens another; if it closes, or the code span it is in
+///   does, those it left open close with it (`Type "{", then …`), and if it
+///   does not, at the end of its line, at that quote or where a code span
 ///   opens in it, they stand open past it (`say "hi {user: bob, password:
-///   "…"}`). The review of 1c4741f: those of a quote of prose that closed
-///   were dropped, and of `The log printed "{password: '…'}", before` the
-///   mapping in it was not read as one, nor the one after a quote that read
-///   as opening one and held it up to an apostrophe that closed it
-///   (`'Config: ', followed by {password: "…"} isn't`): their passwords of
-///   letters went as prose. In a mapping in it, an [`apostrophe`] does not
-///   close it (#718: of `'{user: bob, it's on, password: "…"}'` the one of
-///   `it's` closed the mapping too, and the password of letters went as
-///   prose), and a string in the other
-///   quotes has its own braces, and once it closes, a `{` left open that
-///   prose only names counts for nothing ([`Held`], the review of e3ffb76:
-///   the `}` of `"{note: '}', password: '…'}"` closed the mapping, and the
-///   password went as prose; and a label in `"Press { to expand, Password:
-///   'Required', …"` was refused as an entry). A string's
-///   backticks are its own, but for the run that closes the code span it is
-///   in, which ends it, and out of braces a run that opens one (the review
-///   of c050453: in a mapping in flow, two backticks in a string ended it,
-///   the `}` after them in it closed the mapping, and a password of letters
-///   on the next line went as prose; the review of a131fd3: out of braces a
-///   backtick that opens and closes nothing ended it, and a `{` in a quote
-///   of prose after one stood open on the next line, where a label of a form
-///   after a comma was refused as an entry);
+///   "…"}`). The review of 1c4741f: those of a quote of prose that closed were
+///   dropped, and of `The log printed "{password: '…'}", before` the mapping
+///   in it was not read as one, nor the one after a quote that read as opening
+///   one and held it up to an apostrophe that closed it (`'Config: ', followed
+///   by {password: "…"} isn't`): their passwords of letters went as prose. In
+///   a mapping in it, an [`apostrophe`] does not close it (#718: of `'{user:
+///   bob, it's on, password: "…"}'` the one of `it's` closed the mapping too,
+///   and the password of letters went as prose), and a string in the other
+///   quotes has its own braces, and once it closes, a `{` left open that prose
+///   only names counts for nothing ([`Held`], the review of e3ffb76: the `}`
+///   of `"{note: '}', password: '…'}"` closed the mapping, and the password
+///   went as prose; and a label in `"Press { to expand, Password: 'Required',
+///   …"` was refused as an entry). A string's backticks are its own, but for
+///   the run that closes the code span it is in, which ends it, and out of
+///   braces a run that opens one (the review of c050453: in a mapping in flow,
+///   two backticks in a string ended it, the `}` after them in it closed the
+///   mapping, and a password of letters on the next line went as prose; the
+///   review of a131fd3: out of braces a backtick that opens and closes nothing
+///   ended it, and a `{` in a quote of prose after one stood open on the next
+///   line, where a label of a form after a comma was refused as an entry);
 /// - not in a regular expression of JS, where a value may be in a mapping,
 ///   nor do the quotes in one open or close a string ([`regex_end`], the
 ///   review of 4d10376: the `'` of `"{pattern: /'/, nested: {note: 'ok'},
@@ -305,31 +303,30 @@ fn read_nesting(text: &str) -> Read {
     }
 }
 
-/// Whether a quote between the characters `prev` and `next` (none at the
-/// end of the text) reads as opening a string rather than closing one, in a
-/// quote of prose ([`read_nesting`]), with `sign` the last character before it on
-/// its line that is no space or tab, and `open` whether a `{` of the quote
-/// of prose stands open: before a letter or a digit, after no letter or
-/// digit; in a mapping in it, also after a `:`, a `=`, a `,`, a `(` or a
-/// `[` there, which a value follows, before any character but a line break,
-/// and after a space before a sign. The review of a1dd8d1: only a letter or
-/// a digit after it opened one, and of `say "{user: bob, password: "!…"}`
-/// the quote before a password that starts with a sign closed the quote of
-/// prose, whose `{` was dropped, and the password of letters went as prose;
-/// the review of 27c7322: so did the quote of `password: " !…"`, before a
-/// space. The review of 2fdbee7: the sign counted out of a mapping too, and
-/// of `the 'Config: ' {password: "…"} but isn't` the quote after `: ` stood
-/// open past the mapping, which it held, and dropped it at the apostrophe of
-/// `isn't`, which closed it: the password of letters went as prose. The
-/// review of 1c4741f: so did the quote after a space before a sign, out of
-/// a mapping (`'Config: ', followed by {…} isn't`). A quote at the end of
-/// its line closes one, and so do one before a space after no such sign or
-/// out of a mapping, one after another sign before a sign and one out of a
-/// mapping before a sign (`Type "{", then …`, `Type "{ " and …`,
-/// `the 'Config:'. {…}`, `the 'Config: ', then {…}`). Assumed: a quote of
-/// prose that ends in such a sign and a space in a mapping
-/// (`He typed "{a: " and left`) is read as opening a string at its last
-/// quote, and its `{` stands open.
+/// Whether a quote between the characters `prev` and `next` (none at the end
+/// of the text) reads as opening a string rather than closing one, in a quote
+/// of prose ([`read_nesting`]), with `sign` the last character before it on
+/// its line that is no space or tab, and `open` whether a `{` of the quote of
+/// prose stands open: before a letter or a digit, after no letter or digit; in
+/// a mapping in it, also after a `:`, a `=`, a `,`, a `(` or a `[` there,
+/// which a value follows, before any character but a line break, and after a
+/// space before a sign. The review of a1dd8d1: only a letter or a digit after
+/// it opened one, and of `say "{user: bob, password: "!…"}` the quote before a
+/// password that starts with a sign closed the quote of prose, whose `{` was
+/// dropped, and the password of letters went as prose; the review of 27c7322:
+/// so did the quote of `password: " !…"`, before a space. The review of
+/// 2fdbee7: the sign counted out of a mapping too, and of `the 'Config: '
+/// {password: "…"} but isn't` the quote after `: ` stood open past the
+/// mapping, which it held, and dropped it at the apostrophe of `isn't`, which
+/// closed it: the password of letters went as prose. The review of 1c4741f: so
+/// did the quote after a space before a sign, out of a mapping (`'Config: ',
+/// followed by {…} isn't`). A quote at the end of its line closes one, and so
+/// do one before a space after no such sign or out of a mapping, one after
+/// another sign before a sign and one out of a mapping before a sign (`Type
+/// "{", then …`, `Type "{ " and …`, `the 'Config:'. {…}`, `the 'Config: ',
+/// then {…}`). Assumed: a quote of prose that ends in such a sign and a space
+/// in a mapping (`He typed "{a: " and left`) is read as opening a string at
+/// its last quote, and its `{` stands open.
 fn opens(prev: char, sign: char, next: Option<char>, open: bool) -> bool {
     let Some(next) = next.filter(|n| !matches!(n, '\n' | '\r')) else {
         return false;
@@ -409,9 +406,9 @@ impl Held {
         }
     }
 
-    /// The braces that count in the quote of prose, which closed at byte
-    /// `end` of `text`: all but a `{` nothing closes in it that reads as a character prose
-    /// names ([`named_brace`]).
+    /// The braces that count in the quote of prose, which closed at byte `end`
+    /// of `text`: all but a `{` nothing closes in it that reads as a character
+    /// prose names ([`named_brace`]).
     fn closed(self, text: &str, end: usize) -> Vec<(usize, char)> {
         let mut open = Vec::new();
         for (i, &(_, c)) in self.braces.iter().enumerate() {
@@ -436,19 +433,20 @@ impl Held {
 }
 
 /// Whether the `{` at byte `at` of `text`, which nothing closes, is a
-/// character prose names rather than the start of a mapping cut short:
-/// right before a `,`, or before a space and more than one word of prose up
-/// to a `,` (`Press { to expand, …`), after a word or in a quote of prose
-/// that is not `cut` (ends in no `...`). One word may be a field of JS
-/// (`{user, password: …`), and a `:` or a `=` comes after a name. An
-/// [`apostrophe`] is of its word (`Press { if it isn't open, …`, #718).
-/// The review of 4d10376: more than one word was enough, and the `{` of
-/// `"{... defaults, password: '…', po..."` was dropped, and the password of
-/// letters went as prose. The review of a50fa4b: only after a word was a `{`
-/// named, and the label of `"{ to expand, Password: 'Required', then …"` was
-/// refused. Assumed: `config { first name, password: …` cut short reads as
-/// prose, and so does `"{ first name, password: …"` cut with no `...`. It reads up to the next brace at most, and back
-/// over the spaces before this one, so many cost what reading them once does.
+/// character prose names rather than the start of a mapping cut short: right
+/// before a `,`, or before a space and more than one word of prose up to a `,`
+/// (`Press { to expand, …`), after a word or in a quote of prose that is not
+/// `cut` (ends in no `...`). One word may be a field of JS (`{user, password:
+/// …`), and a `:` or a `=` comes after a name. An [`apostrophe`] is of its
+/// word (`Press { if it isn't open, …`, #718). The review of 4d10376: more
+/// than one word was enough, and the `{` of `"{... defaults, password: '…',
+/// po..."` was dropped, and the password of letters went as prose. The review
+/// of a50fa4b: only after a word was a `{` named, and the label of `"{ to
+/// expand, Password: 'Required', then …"` was refused. Assumed: `config {
+/// first name, password: …` cut short reads as prose, and so does `"{ first
+/// name, password: …"` cut with no `...`. It reads up to the next brace at
+/// most, and back over the spaces before this one, so many cost what reading
+/// them once does.
 fn named_brace(text: &str, at: usize, cut: bool) -> bool {
     let rest = &text[at + 1..];
     let mut prev = '{';
@@ -547,8 +545,8 @@ struct Code {
     depth: u32,
 }
 
-/// The braces open as [`read_nesting`] reads them: out of code, and in the code
-/// span open; and where how many stand open changed.
+/// The braces open as [`read_nesting`] reads them: out of code, and in the
+/// code span open; and where how many stand open changed.
 struct Count {
     outer: u32,
     code: Option<Code>,

@@ -158,9 +158,9 @@ pub(super) struct Pair {
     until: Option<usize>,
 }
 
-/// The pairs of the word `tok`, at `pos` in `text`, whose name sounds secret: those of [`pairs`],
-/// then those after a prefix ([`prefixed_pairs`]). The separator is not that
-/// of a path: `token::decode` is none (#283).
+/// The pairs of the word `tok`, at `pos` in `text`, whose name sounds secret:
+/// those of [`pairs`], then those after a prefix ([`prefixed_pairs`]). The
+/// separator is not that of a path: `token::decode` is none (#283).
 ///
 /// In a word of more than [`MANY_PAIRS`] of them, the value of each ends
 /// before the next, as after a prefix: read to the end of the word at each
@@ -216,15 +216,16 @@ pub(super) fn named_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
 /// within this many times the word.
 const MANY_PAIRS: usize = 8;
 
-/// The pairs of the word `tok`, at `pos` in `text`, that start after a `:` in it and whose name
-/// sounds secret (#690: `config:senha=…`, `1:file:password=…`), but not
-/// after the `::` of a path nor the `:` of a URL's scheme, nor where an ARN
-/// says its kind of resource ([`arn_resource`]). The name goes to
-/// the next `=` or `:`, and holds no `?`, `&` or `#`, which start a pair of
-/// their own ([`pairs`]). The value goes as far as that of the pair the `:`
-/// is in: to the end of the word (but see `form_value`) or, past a `?`,
-/// `&` or `#`, to the next `&`; and it ends before the next of these pairs,
-/// so a word of many costs what reading it once does.
+/// The pairs of the word `tok`, at `pos` in `text`, that start after a `:` in
+/// it and whose name sounds secret (#690: `config:senha=…`,
+/// `1:file:password=…`), but not after the `::` of a path nor the `:` of a
+/// URL's scheme, nor where an ARN says its kind of resource
+/// ([`arn_resource`]). The name goes to the next `=` or `:`, and holds no `?`,
+/// `&` or `#`, which start a pair of their own ([`pairs`]). The value goes as
+/// far as that of the pair the `:` is in: to the end of the word (but see
+/// `form_value`) or, past a `?`, `&` or `#`, to the next `&`; and it ends
+/// before the next of these pairs, so a word of many costs what reading it
+/// once does.
 fn prefixed_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
     let query = tok.find(['?', '&', '#']).unwrap_or(tok.len());
     let mut out: Vec<Pair> = Vec::new();

@@ -346,8 +346,8 @@ impl SetStatus {
     }
 
     /// The owner's answer it records on item `before`: to its question, or,
-    /// for one they told to wait (#664), their go-ahead, in words alone (a pick
-    /// there, with nothing left to pick, the store refuses).
+    /// for one they told to wait (#664), their go-ahead, in words alone (a
+    /// pick there, with nothing left to pick, the store refuses).
     fn owner_answer(&self, before: &Item) -> nomd_core::Result<OwnerAnswer> {
         let released = before.waits_for_owner_release();
         match self.choice.as_deref() {

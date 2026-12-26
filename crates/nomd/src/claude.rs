@@ -1,21 +1,23 @@
-//! Claude Code's setup: what `nomd init --hooks` (or `--harness claude`) writes
-//! in the worktree's `.claude/settings.local.json` (personal, not committed).
+//! Claude Code's setup: what `nomd init --hooks` (or `--harness claude`)
+//! writes in the worktree's `.claude/settings.local.json` (personal, not
+//! committed).
 //!
 //! - nomd's hooks, each in exec form ([`install_hooks`], #519): `"command":
 //!   "nomd"` with `"args": ["hook", "<event>"]`, which Claude Code starts
 //!   directly. In shell form (`"command": "nomd hook <event>"`, what it wrote
-//!   before) the command goes through a shell first: Git Bash on Windows, about
-//!   50 ms more per hook, and the PreToolUse hook runs before every shell
-//!   command. A Claude Code older than 2.1.139, which does not know `args`, would
-//!   run `nomd` alone through the shell: that is the hook its input names
-//!   (`hook::bare`), not clap's 2.
-//! - `autoMemoryEnabled: false`, unless the user keeps it on: Claude Code's auto
-//!   memory would be a second memory beside the database. What it already wrote
-//!   is told, for `nomd md scan` to archive ([`memory_note`]).
+//!   before) the command goes through a shell first: Git Bash on Windows,
+//!   about 50 ms more per hook, and the PreToolUse hook runs before every
+//!   shell command. A Claude Code older than 2.1.139, which does not know
+//!   `args`, would run `nomd` alone through the shell: that is the hook its
+//!   input names (`hook::bare`), not clap's 2.
+//! - `autoMemoryEnabled: false`, unless the user keeps it on: Claude Code's
+//!   auto memory would be a second memory beside the database. What it already
+//!   wrote is told, for `nomd md scan` to archive ([`memory_note`]).
 //!
 //! The file is merged, never overwritten, and keeps its byte order mark; one
 //! nomd cannot merge into stops `init` with nothing changed ([`Setup::read`]).
-//! The MCP server is the user's to register (`claude mcp add`): `init` says how.
+//! The MCP server is the user's to register (`claude mcp add`): `init` says
+//! how.
 //!
 //! Whether nomd's hooks run for a worktree is looked for in that file, in the
 //! worktree's `.claude/settings.json` and in the user's
@@ -136,9 +138,9 @@ fn has_command(groups: &[Value], event: Event, matcher: Option<&str>) -> bool {
 /// The tools Claude Code runs nomd's hook of `event` for, one settings group
 /// each (the `matcher`); `[None]`: the event has no matcher. PreToolUse also
 /// runs before every shell command, whatever the rules (#688: the nomd a
-/// subagent runs there is told apart only by it, #525), one group per tool that
-/// runs one ([`Harness::shell_tools`]): an install from before #264, with only
-/// `Bash`, gets the others.
+/// subagent runs there is told apart only by it, #525), one group per tool
+/// that runs one ([`Harness::shell_tools`]): an install from before #264, with
+/// only `Bash`, gets the others.
 fn matchers(event: Event) -> Vec<Option<&'static str>> {
     match event {
         Event::PreToolUse => std::iter::once(NOMD_TOOLS)
@@ -169,10 +171,10 @@ pub fn shell_hook_installed(root: &Path) -> bool {
         .all(|&tool| hook_installed(root, Event::PreToolUse, Some(tool)))
 }
 
-/// Adds the hook on shell commands to the `.claude/settings.local.json` of
-/// the worktree at `root`, for each tool no hook of nomd's runs for in any
-/// of Claude Code's files ([`hook_installed`]), and nothing else: what
-/// `init --hooks` writes besides may be in another of them. Gives the file back.
+/// Adds the hook on shell commands to the `.claude/settings.local.json` of the
+/// worktree at `root`, for each tool no hook of nomd's runs for in any of
+/// Claude Code's files ([`hook_installed`]), and nothing else: what `init
+/// --hooks` writes besides may be in another of them. Gives the file back.
 pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
     let mut settings = Settings::read(root)?;
     let event = Event::PreToolUse;
@@ -310,7 +312,8 @@ impl Settings {
     }
 }
 
-/// The worktree's settings file, read and tried before anything is made (#375).
+/// The worktree's settings file, read and tried before anything is made
+/// (#375).
 pub struct Setup {
     /// The worktree's root, where an earlier nomd wrote the handoff skill too.
     root: PathBuf,
@@ -318,10 +321,10 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// The file of the worktree `cwd` is in (or of `cwd`, outside git): refused,
-    /// with nothing made or changed, when the hooks cannot go into it. It cannot
-    /// be read, is not JSON, or is JSON of another shape (what [`install_hooks`]
-    /// refuses, tried on a copy).
+    /// The file of the worktree `cwd` is in (or of `cwd`, outside git):
+    /// refused, with nothing made or changed, when the hooks cannot go into
+    /// it. It cannot be read, is not JSON, or is JSON of another shape (what
+    /// [`install_hooks`] refuses, tried on a copy).
     pub fn read(cwd: &Path) -> Result<Setup> {
         let refused = "the hooks were not installed, and nothing was changed";
         let root = location::root(cwd, None);
@@ -333,9 +336,9 @@ impl Setup {
     }
 
     /// Adds nomd's hooks, keeping whatever else is there, turns Claude Code's
-    /// auto memory off unless `keep_auto_memory`, takes out the handoff skill's
-    /// file of an earlier nomd, and says what it did. `db` is the project's
-    /// database.
+    /// auto memory off unless `keep_auto_memory`, takes out the handoff
+    /// skill's file of an earlier nomd, and says what it did. `db` is the
+    /// project's database.
     pub fn install(self, keep_auto_memory: bool, db: &Path) -> Result<()> {
         // An explicit true in the file is respected: still loaded.
         let memory_off =
@@ -350,8 +353,8 @@ impl Setup {
     }
 }
 
-/// Writes the hooks `settings` lacks and, with `no_auto_memory`, turns the auto
-/// memory off in it; says what it did.
+/// Writes the hooks `settings` lacks and, with `no_auto_memory`, turns the
+/// auto memory off in it; says what it did.
 fn update(mut settings: Settings, no_auto_memory: bool) -> Result<()> {
     let Installed { added, converted } = install_hooks(&mut settings.value)
         .with_context(|| format!("updating {}", settings.path.display()))?;

@@ -1,5 +1,5 @@
-//! Who reads an answer, and how they make the calls it names: the MCP tools and
-//! the commands name the same call each in its own words.
+//! Who reads an answer, and how they make the calls it names: the MCP tools
+//! and the commands name the same call each in its own words.
 
 use nomd_core::Kind;
 

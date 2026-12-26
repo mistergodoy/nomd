@@ -9,9 +9,10 @@ use crate::harness::Harness;
 use crate::output::outln;
 use crate::{actor_in, claude, codex, guard_migration, hook, kimi, opencode, zcode};
 
-/// `nomd init`, run in `cwd`: the database, at `db` or where the project's goes
-/// ([`location::default_path`]), and nomd's setup for each of `harnesses`, with
-/// `hooks` for Claude Code too. What stops it stops it before anything is made.
+/// `nomd init`, run in `cwd`: the database, at `db` or where the project's
+/// goes ([`location::default_path`]), and nomd's setup for each of
+/// `harnesses`, with `hooks` for Claude Code too. What stops it stops it
+/// before anything is made.
 pub(super) fn run(
     cwd: &Path,
     db: Option<PathBuf>,
@@ -49,16 +50,17 @@ pub(super) fn run(
     let setups = Setups::read(&asked, cwd)?;
     create_database(&path, cwd, actor)?;
     setups.install(&path, keep_auto_memory)?;
-    // The harnesses whose hooks this nomd does not install yet: what is left to
-    // the user (#648).
+    // The harnesses whose hooks this nomd does not install yet: what is left
+    // to the user (#648).
     for left in asked.into_iter().filter_map(Harness::left_to_do) {
         outln!("{left}");
     }
     Ok(())
 }
 
-/// The setup of each harness asked for: its files, read before anything is made.
-/// One the hooks cannot go into stops `init` with no database made (#375, #649).
+/// The setup of each harness asked for: its files, read before anything is
+/// made. One the hooks cannot go into stops `init` with no database made
+/// (#375, #649).
 struct Setups {
     claude: Option<claude::Setup>,
     codex: Option<codex::Setup>,
@@ -89,8 +91,8 @@ impl Setups {
 
     /// Writes them, for the database at `db`; each says what it did.
     fn install(self, db: &Path, keep_auto_memory: bool) -> Result<()> {
-        // The hook before every shell command only when a rule needs it (#202),
-        // but for Claude Code's, always installed (#688).
+        // The hook before every shell command only when a rule needs it
+        // (#202), but for Claude Code's, always installed (#688).
         let shell = || -> Result<bool> { Ok(Store::open_read_only(db)?.has_command_triggers()?) };
         if let Some(claude) = self.claude {
             claude.install(keep_auto_memory, db)?;

@@ -1,6 +1,6 @@
-//! The candidates of `nomd round add`, read as JSON from the standard input, or from
-//! a file: UTF-8, or UTF-16 with its byte order mark, which Windows PowerShell 5.1
-//! writes.
+//! The candidates of `nomd round add`, read as JSON from the standard input,
+//! or from a file: UTF-8, or UTF-16 with its byte order mark, which Windows
+//! PowerShell 5.1 writes.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::commands::text_file;
 
-/// The candidates of `path`, or of the standard input: one JSON object, or a list
-/// of them.
+/// The candidates of `path`, or of the standard input: one JSON object, or a
+/// list of them.
 pub(super) fn candidates(path: Option<&Path>) -> Result<Vec<NewCandidate>> {
     let text = read_input(path)?;
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))

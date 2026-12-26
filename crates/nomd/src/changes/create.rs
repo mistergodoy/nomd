@@ -28,9 +28,9 @@ pub struct CreatedItem<T> {
 /// secret in them is refused before it leaves the machine, as invalid input is
 /// before a call.
 ///
-/// `own` is the agent's reading of a decision against the project objective, and
-/// `not_same_as` the items it looked at and says are something else. `read` is
-/// what the caller reads of the item in the step that writes it.
+/// `own` is the agent's reading of a decision against the project objective,
+/// and `not_same_as` the items it looked at and says are something else.
+/// `read` is what the caller reads of the item in the step that writes it.
 pub fn create_item<S: OnStore, T>(
     mut on: S,
     new: impl FnOnce(&Store) -> NewItem,
@@ -112,10 +112,10 @@ pub fn create_item<S: OnStore, T>(
 }
 
 /// What the judge read of a new item, and that it did not read it, for the
-/// answer to say. `Err`, why the item is not created: the judge reads it as one
-/// already recorded, or could not read it when it was given the objective to read
-/// it against (`objective`), and a decision that diverges from the objective is
-/// the owner's to settle (#668).
+/// answer to say. `Err`, why the item is not created: the judge reads it as
+/// one already recorded, or could not read it when it was given the objective
+/// to read it against (`objective`), and a decision that diverges from the
+/// objective is the owner's to settle (#668).
 fn verdict(
     checked: Option<Result<Found, String>>,
     objective: bool,
@@ -139,10 +139,10 @@ impl<T> CreatedItem<T> {
         self.created.id
     }
 
-    /// What the answer says under `created #N`: that the check did not run, the
-    /// question to the owner (#668), what a decision contradicts (#494), what the
-    /// item bears on, what it cites with no link (`cited`), then what the second
-    /// opinion read. `tags`: the topics it was created with.
+    /// What the answer says under `created #N`: that the check did not run,
+    /// the question to the owner (#668), what a decision contradicts (#494),
+    /// what the item bears on, what it cites with no link (`cited`), then what
+    /// the second opinion read. `tags`: the topics it was created with.
     pub fn notes(&self, tags: &[String], cited: &[Item], via: Via) -> String {
         let id = self.id();
         let mut notes = self.warn.clone();

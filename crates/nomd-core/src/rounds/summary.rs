@@ -1,5 +1,5 @@
-//! Where a round stands, counted from its candidates, and the text that sums it
-//! up.
+//! Where a round stands, counted from its candidates, and the text that sums
+//! it up.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

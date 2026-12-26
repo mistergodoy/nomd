@@ -616,12 +616,12 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
     assert_eq!(writer, a());
 }
 
-/// #165: a newer nomd migrates the database while this server runs. The
-/// server refuses every call instead of reading or writing a schema it
-/// does not know, and says to restart it.
-/// #431: while a review round is open, an item a subagent creates is
-/// created, with a word on where a finding of the round goes; the main
-/// conversation's, or any once the round is closed, comes as before.
+/// #165: a newer nomd migrates the database while this server runs. The server
+/// refuses every call instead of reading or writing a schema it does not know,
+/// and says to restart it. #431: while a review round is open, an item a
+/// subagent creates is created, with a word on where a finding of the round
+/// goes; the main conversation's, or any once the round is closed, comes as
+/// before.
 #[test]
 fn a_subagent_creating_an_item_during_a_round_is_told_where_findings_go() {
     let (_dir, db) = common::new_db();

@@ -189,8 +189,8 @@ fn suggested(measures: &[(Group, Measure)]) -> Option<f64> {
         .map(|r| (r * 10.0).floor() / 10.0)
 }
 
-/// The samples to count: of what nomd injected, up to `per_group` of a kind, and
-/// `files`.
+/// The samples to count: of what nomd injected, up to `per_group` of a kind,
+/// and `files`.
 fn gathered(store: &Store, per_group: usize, files: &[PathBuf]) -> Result<Samples> {
     let mut out = samples(&store.injected_texts()?, per_group);
     for f in files {

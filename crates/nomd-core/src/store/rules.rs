@@ -238,14 +238,13 @@ impl Store {
         })
     }
 
-    /// Changes rule `id` (#717): the fields given, in one write, with an
-    /// event for each that is not already so. False when none is. The new
-    /// text, scope and triggers are checked as a new rule's are (a secret
-    /// in any is refused, #725, and so is a new scope that is not a valid
-    /// glob, #308), and the rule as it ends is
-    /// refused when a command trigger would bring it and it is too long
-    /// to come whole before the command (#251). A conversation that got
-    /// the rule before gets it again, by the events.
+    /// Changes rule `id` (#717): the fields given, in one write, with an event
+    /// for each that is not already so. False when none is. The new text,
+    /// scope and triggers are checked as a new rule's are (a secret in any is
+    /// refused, #725, and so is a new scope that is not a valid glob, #308),
+    /// and the rule as it ends is refused when a command trigger would bring
+    /// it and it is too long to come whole before the command (#251). A
+    /// conversation that got the rule before gets it again, by the events.
     pub fn update_rule(&mut self, id: i64, patch: RulePatch) -> Result<bool> {
         let given = |v: Option<String>, what: &str| match v.map(|v| v.trim().to_owned()) {
             Some(v) if v.is_empty() => Err(Error::invalid(format!(

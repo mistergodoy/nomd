@@ -29,11 +29,12 @@
 //! schema refuses unknown keys in `hooks`, `events` and a group: only its
 //! own are written.
 //!
-//! A subagent in ZCode is a session of its own, whose hooks run with its
-//! own id ([`child_session`]) and no word of the parent's: its start gives
-//! the subagent's guide, its shell commands the rules they trigger, before
-//! each one, as no session records them given (#795), and its other hooks
-//! nothing (`hook::handle`). Its tool calls name the parent's session too, and work in it, as its agent.
+//! A subagent in ZCode is a session of its own, whose hooks run with its own
+//! id ([`child_session`]) and no word of the parent's: its start gives the
+//! subagent's guide, its shell commands the rules they trigger, before each
+//! one, as no session records them given (#795), and its other hooks nothing
+//! (`hook::handle`). Its tool calls name the parent's session too, and work in
+//! it, as its agent.
 //!
 //! ZCode shows the user nothing of a Stop hook's `systemMessage` (#554): it
 //! drops it, or, beside a `decision: block`, gives it to the agent

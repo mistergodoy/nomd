@@ -79,9 +79,9 @@ const WRITTEN: &[TextColumns] = &[
 /// The text written on purpose that no command writes again as it is (#769):
 /// the summary of closed work, short of reopening it, and what tells a topic
 /// from another, which stays when its description changes. A secret is
-/// reported by name in any run, as in [`WRITTEN`], and masked by `--fix` in the
-/// full one ([`Store::mask_unwritable`]): not by the quick one that follows a
-/// session's start, which nobody asked for.
+/// reported by name in any run, as in [`WRITTEN`], and masked by `--fix` in
+/// the full one ([`Store::mask_unwritable`]): not by the quick one that
+/// follows a session's start, which nobody asked for.
 const UNWRITABLE: &[TextColumns] = &[
     TextColumns {
         table: "items",
@@ -186,8 +186,9 @@ impl Store {
     }
 
     /// Where the text written on purpose, in `texts`, holds a secret, if
-    /// anywhere: `item #12 body (a GitHub token)`, never the value. With `what`
-    /// to do about it, or was done by `repair`, which comes after it is read.
+    /// anywhere: `item #12 body (a GitHub token)`, never the value. With
+    /// `what` to do about it, or was done by `repair`, which comes after it is
+    /// read.
     fn secrets_written(
         &self,
         texts: &[TextColumns],

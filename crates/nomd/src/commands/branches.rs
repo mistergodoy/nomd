@@ -1,5 +1,5 @@
-//! `nomd branch`: the branches with writes in the database, and what becomes of
-//! them.
+//! `nomd branch`: the branches with writes in the database, and what becomes
+//! of them.
 
 use std::path::Path;
 

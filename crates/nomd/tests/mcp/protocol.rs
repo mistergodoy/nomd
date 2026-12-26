@@ -248,8 +248,7 @@ fn full_agent_flow_over_stdio() {
             .contains("Done: Did it (abc1234)")
     );
 
-    // Claims carry the session.
-    // Claiming an open item starts it.
+    // Claims carry the session. Claiming an open item starts it.
     let claimed = c.ok("claim", json!({"id": 1}));
     assert!(claimed.starts_with("#1 claimed by session-1"), "{claimed}");
     let shown = c.ok("show", json!({"id": 1}));

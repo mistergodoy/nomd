@@ -10,39 +10,36 @@
 //!
 //! - `session-start`: opens (or resumes) the session under Claude Code's
 //!   `session_id` and injects the start context; after a compaction the
-//!   deduplication starts over (a new context epoch). The compaction is
-//!   marked next to every database the hook may work in before any is
-//!   opened ([`candidates`]) and next to every one the session worked in,
-//!   found from where it is now or not (`session_dbs`: a nested
-//!   repository it left, where its MCP server stays). Whichever process
-//!   of the session opens a database first takes the mark there and
-//!   advances the epoch, once: this hook, or the next one, the MCP server
-//!   or the nomd the agent runs if this one fails before (#449,
-//!   [`mark_compaction`], [`take_compactions`]). A resume of a session
-//!   whose conversation still has its start (the guide in its current
+//!   deduplication starts over (a new context epoch). The compaction is marked
+//!   next to every database the hook may work in before any is opened
+//!   ([`candidates`]) and next to every one the session worked in, found from
+//!   where it is now or not (`session_dbs`: a nested repository it left, where
+//!   its MCP server stays). Whichever process of the session opens a database
+//!   first takes the mark there and advances the epoch, once: this hook, or
+//!   the next one, the MCP server or the nomd the agent runs if this one fails
+//!   before (#449, [`mark_compaction`], [`take_compactions`]). A resume of a
+//!   session whose conversation still has its start (the guide in its current
 //!   epoch) gets only what is new (`Store::context_start_within` with
 //!   `resume`). While it runs, the session's folder of nomd's own holds its
-//!   mark (`start_marks`, #700), for the first message to wait for, until
-//!   its output is written ([`finished`]). Before it builds its context it
-//!   decides, against that message, whether it gives it
-//!   (`StartMark::decide`): one the message waited for no more builds and
-//!   gives nothing, its notes included ([`LATE_START`]), which Claude Code
-//!   would hold back to the next turn, and `todo` brings it then. Whatever
-//!   it decides, it ends only a turn opened before it
-//!   began, never that message's (`Store::close_turn_before`, #716). One
-//!   that gives records its context and its notes as given in one
-//!   transaction, or nothing: never a guide recorded and not written. Nor
-//!   does it record anything, or give it, if it finds there that a message
-//!   it was not waited for by (no mark, or not made yet) already said the
-//!   start did not come ([`TOLD_START`], #707): the message tells it in a
-//!   transaction too, so of the two only the first counts. A resume that
-//!   began after the notice is not what it is about, and gives its start
-//!   (`Store::missed_start_since`). The daily
-//!   backup and the slow checks of `nomd verify` are not waited for: they
-//!   run after it in the background, and the next start gives what they
-//!   left (#706, `upkeep.rs`). The start is to take under the 5 s Claude
-//!   Code's desktop app waits for it; a test counts the git processes it
-//!   runs, most of its time.
+//!   mark (`start_marks`, #700), for the first message to wait for, until its
+//!   output is written ([`finished`]). Before it builds its context it
+//!   decides, against that message, whether it gives it (`StartMark::decide`):
+//!   one the message waited for no more builds and gives nothing, its notes
+//!   included ([`LATE_START`]), which Claude Code would hold back to the next
+//!   turn, and `todo` brings it then. Whatever it decides, it ends only a turn
+//!   opened before it began, never that message's (`Store::close_turn_before`,
+//!   #716). One that gives records its context and its notes as given in one
+//!   transaction, or nothing: never a guide recorded and not written. Nor does
+//!   it record anything, or give it, if it finds there that a message it was
+//!   not waited for by (no mark, or not made yet) already said the start did
+//!   not come ([`TOLD_START`], #707): the message tells it in a transaction
+//!   too, so of the two only the first counts. A resume that began after the
+//!   notice is not what it is about, and gives its start
+//!   (`Store::missed_start_since`). The daily backup and the slow checks of
+//!   `nomd verify` are not waited for: they run after it in the background,
+//!   and the next start gives what they left (#706, `upkeep.rs`). The start is
+//!   to take under the 5 s Claude Code's desktop app waits for it; a test
+//!   counts the git processes it runs, most of its time.
 //! - `prompt` (UserPromptSubmit): injects what the message points at. A broken
 //!   database blocks the message (exit 2) instead of letting the agent work
 //!   without its memory; input the hook cannot read does not (#334). A message
@@ -95,20 +92,19 @@
 //!   nothing: the next message brings the start.
 //! - `pre-tool-use` (PreToolUse) on shell commands, which `init --hooks`
 //!   always installs (#688; in the other harnesses, only once a rule has a
-//!   command trigger): the rules the command about to run
-//!   triggers, as context, once per conversation (#202, [`command_rules`]).
-//!   For every tool of the harness's that runs one
-//!   ([`Harness::shell_tools`]): in Claude Code, Bash, PowerShell (the main
-//!   shell on Windows, #264) and Monitor; the command read as the shell
-//!   that runs it writes it ([`Harness::command_shell`]: Codex's Bash is
-//!   PowerShell on Windows). It runs before every shell command, so it
-//!   finds the database from the `.git` entries and starts git only when
-//!   they lead to none, or when git's environment sets the repository
-//!   ([`locate`]). It also records whose
-//!   conversation each run of nomd in the command is (`shell_calls`, with
-//!   the subagent's `agent_id` when one makes the call): the nomd it starts
-//!   has the session in its environment, not the subagent, and takes it
-//!   from that record (#525, `nomd_core::shell_calls`).
+//!   command trigger): the rules the command about to run triggers, as
+//!   context, once per conversation (#202, [`command_rules`]). For every tool
+//!   of the harness's that runs one ([`Harness::shell_tools`]): in Claude
+//!   Code, Bash, PowerShell (the main shell on Windows, #264) and Monitor; the
+//!   command read as the shell that runs it writes it
+//!   ([`Harness::command_shell`]: Codex's Bash is PowerShell on Windows). It
+//!   runs before every shell command, so it finds the database from the `.git`
+//!   entries and starts git only when they lead to none, or when git's
+//!   environment sets the repository ([`locate`]). It also records whose
+//!   conversation each run of nomd in the command is (`shell_calls`, with the
+//!   subagent's `agent_id` when one makes the call): the nomd it starts has
+//!   the session in its environment, not the subagent, and takes it from that
+//!   record (#525, `nomd_core::shell_calls`).
 //! - `pre-tool-use` (PreToolUse) on nomd's MCP tools: records which
 //!   conversation makes the call (`tool_calls`, by Claude Code's
 //!   `tool_use_id`, or the field the harness puts it in,
@@ -116,11 +112,10 @@
 //!   and the folder it is made from. The MCP server reads the call's id in its
 //!   `_meta` and works in that conversation, on the branch of that folder's
 //!   worktree, not of the one the server started in (#454). Its process
-//!   outlives a `/clear`, after which Claude
-//!   Code goes on in another session (#254); a subagent shares the session
-//!   and the MCP server with the agent that started it, not what it was
-//!   given or what it wrote (#146). It finds the database as the one on
-//!   shell commands does.
+//!   outlives a `/clear`, after which Claude Code goes on in another session
+//!   (#254); a subagent shares the session and the MCP server with the agent
+//!   that started it, not what it was given or what it wrote (#146). It finds
+//!   the database as the one on shell commands does.
 //! - `subagent-start` (SubagentStart): a subagent's conversation starts
 //!   without the session's context; it gets a short guide to nomd as a
 //!   subagent ([`SUBAGENT_GUIDE`], #150), recorded in its conversation.
@@ -173,11 +168,12 @@
 //! and the last event of when it started.
 //!
 //! Where a hook works is in `place`, what it reads in `input`, what each event
-//! does in `events` (before a tool call, in `tool_calls`), what it says besides
-//! the context in `notes` and how it ends in `outcome`; the compactions it
-//! takes are in `compactions`, the wait for a start still running in `starts`,
-//! and a command line clap refused in `command_line`. What installs the hooks is
-//! in each harness's module (`claude.rs`, `codex.rs`).
+//! does in `events` (before a tool call, in `tool_calls`), what it says
+//! besides the context in `notes` and how it ends in `outcome`; the
+//! compactions it takes are in `compactions`, the wait for a start still
+//! running in `starts`, and a command line clap refused in `command_line`.
+//! What installs the hooks is in each harness's module (`claude.rs`,
+//! `codex.rs`).
 //!
 //! [`candidates`]: place::candidates
 //! [`wait_for_start`]: starts::wait_for_start
@@ -233,8 +229,8 @@ pub(crate) const PROGRAM: &str = "nomd";
 /// `nomd` (what `init` registers), for Claude Code and Codex.
 pub(crate) const NOMD_TOOLS: &str = "mcp__nomd__.*";
 
-/// The time limit `init` gives each hook. A harness kills a hook that passes it
-/// and takes nothing from it: what a hook waits for (the relevance judge,
+/// The time limit `init` gives each hook. A harness kills a hook that passes
+/// it and takes nothing from it: what a hook waits for (the relevance judge,
 /// `relevance.rs`) stays well under it (#265).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -322,8 +318,8 @@ fn answer(event: Event, harness: Harness, db: Option<PathBuf>, input: Result<Inp
     code
 }
 
-/// What the hook of `event` says, for the agent or the user. What waits for its
-/// output to be written goes in `pending`, for the caller to end with
+/// What the hook of `event` says, for the agent or the user. What waits for
+/// its output to be written goes in `pending`, for the caller to end with
 /// ([`finished`]).
 fn handle(
     event: Event,

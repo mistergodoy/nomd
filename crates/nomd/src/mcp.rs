@@ -10,10 +10,10 @@
 //! answer of success.
 //!
 //! The tools are in a file per subject (`items`, `work`, `reading`, `rules`,
-//! `topics`, `project`, `archive`), each with the parameters it takes. How a call
-//! is served is in `call`, the session it works in in `session`, and what comes
-//! related to an item in `related`. What a change does and says as the CLI's is
-//! in `changes.rs`.
+//! `topics`, `project`, `archive`), each with the parameters it takes. How a
+//! call is served is in `call`, the session it works in in `session`, and what
+//! comes related to an item in `related`. What a change does and says as the
+//! CLI's is in `changes.rs`.
 //!
 //! The tools' annotations (#661) speak only of what a call writes in the
 //! project, by the owner's decision (#805). `open_world_hint` is false in

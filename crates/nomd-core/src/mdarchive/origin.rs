@@ -44,10 +44,10 @@ use crate::location::absent;
 /// than go into the wrong checkout.
 ///
 /// The folder it goes into comes held ([`Root`]), never as a path to open
-/// again: the worktree it was archived from is held before anything is
-/// checked of it, and what [`origin`] checks is read by the folder held,
-/// which is the one [`write_back`](super::put_back::write_back) writes in. Along with it, what is said
-/// of where it went; `Err` says why it cannot go back.
+/// again: the worktree it was archived from is held before anything is checked
+/// of it, and what [`origin`] checks is read by the folder held, which is the
+/// one [`write_back`](super::put_back::write_back) writes in. Along with it,
+/// what is said of where it went; `Err` says why it cannot go back.
 pub(super) fn home(root: &Path, f: &MdFile) -> std::result::Result<(Root, String), String> {
     let asking = |said: String| match Root::open(root) {
         Ok(held) => Ok((held, said)),

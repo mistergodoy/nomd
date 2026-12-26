@@ -95,15 +95,15 @@
 //!   is still asked about, a live one stays active and pending, and
 //!   nothing becomes merged or discarded by itself. Neither touches
 //!   `.git/nomd`.
-//! - A rename (#182) is read from the new branch's reflog, where `git
-//!   branch -m old new` writes "Branch: renamed refs/heads/old to
-//!   refs/heads/new" (`git::branch_renames`): the old name's record follows the
-//!   new branch's tip, and the new name, at its first write, starts
-//!   tracking where the old one started (`branches.start_commit`), not at
-//!   its HEAD then. The two records stay apart (events keep the branch
-//!   they were written on): merging resolves both, and discarding the new
-//!   one leaves the old one to discard by its own name. Without a reflog
-//!   (expired or turned off) the old name is gone and verify asks.
+//! - A rename (#182) is read from the new branch's reflog, where `git branch
+//!   -m old new` writes "Branch: renamed refs/heads/old to refs/heads/new"
+//!   (`git::branch_renames`): the old name's record follows the new branch's
+//!   tip, and the new name, at its first write, starts tracking where the old
+//!   one started (`branches.start_commit`), not at its HEAD then. The two
+//!   records stay apart (events keep the branch they were written on): merging
+//!   resolves both, and discarding the new one leaves the old one to discard
+//!   by its own name. Without a reflog (expired or turned off) the old name is
+//!   gone and verify asks.
 //! - A squash merge (local, or GitHub's "Squash and merge") or a rebase
 //!   merge leaves no commit of the branch in the base's history. Without
 //!   the network, `git::landed_in` looks for its work by content, from
@@ -122,10 +122,11 @@
 //! - A branch reset to the base (`git reset --hard <base>`, #189) is inside
 //!   it past its start, but its reflog shows no commit of its own in that
 //!   range: still pending.
-//! - A merge reverted afterwards (`git revert -m 1`), or the base reset
-//!   to before it (#189), leaves the branch merged (#188): the revert is new work on the base, and what the
-//!   branch recorded (a bug found, a decision, a task done) is not taken
-//!   back. Whoever reverts reopens what needs reopening.
+//! - A merge reverted afterwards (`git revert -m 1`), or the base reset to
+//!   before it (#189), leaves the branch merged (#188): the revert is new work
+//!   on the base, and what the branch recorded (a bug found, a decision, a
+//!   task done) is not taken back. Whoever reverts reopens what needs
+//!   reopening.
 //! - The state of the PR on GitHub is not consulted: this runs after every
 //!   session's start and must not depend on the network.
 
@@ -386,7 +387,8 @@ impl Store {
 /// The base branch in a repository.
 struct Base<'a> {
     name: &'a str,
-    /// The refs it goes by ([`Store::base_refs`]), and the commits they are at.
+    /// The refs it goes by ([`Store::base_refs`]), and the commits they are
+    /// at.
     refs: Vec<String>,
     commits: Vec<String>,
 }

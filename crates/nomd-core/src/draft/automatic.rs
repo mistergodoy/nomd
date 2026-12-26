@@ -1,16 +1,16 @@
 //! The handoff nomd makes for a session that left none: from its draft when it
 //! ends, and from a model's summary after that.
 //!
-//! A session resumed after nomd wrote its automatic handoff gets a new one
-//! at its end when it did something since, as [`Draft::did_something`](super::Draft::did_something)
-//! counts work (#362): it wrote, committed (as the Stop hook counts both),
-//! or its own changed files are not those the handoff named
-//! (`handoff_files`). Only a write counted before, and one that only
-//! edited files and committed kept the handoff of before the resume. The
-//! files of the handoff that leave the status while the session is idle
-//! leave what it names, as HEAD moved while idle moves the commit it names
-//! (`Store::note_idle`). Names, not contents: more changes to a file the
-//! handoff already named are not seen.
+//! A session resumed after nomd wrote its automatic handoff gets a new one at
+//! its end when it did something since, as
+//! [`Draft::did_something`](super::Draft::did_something) counts work (#362):
+//! it wrote, committed (as the Stop hook counts both), or its own changed
+//! files are not those the handoff named (`handoff_files`). Only a write
+//! counted before, and one that only edited files and committed kept the
+//! handoff of before the resume. The files of the handoff that leave the
+//! status while the session is idle leave what it names, as HEAD moved while
+//! idle moves the commit it names (`Store::note_idle`). Names, not contents:
+//! more changes to a file the handoff already named are not seen.
 
 use std::collections::BTreeSet;
 
@@ -235,11 +235,11 @@ fn changed_since_handoff(conn: &Connection, id: i64, only: &str) -> Result<bool>
 }
 
 /// Whether session `id` did something after its last handoff, as
-/// [`Draft::did_something`](super::Draft::did_something) counts work (#362): it wrote or committed
-/// ([`wrote_or_committed_since_handoff`]), or its own changed files are
-/// not those the handoff named (`handoff_files`). Names only: more
-/// changes to a file the handoff named are not seen. Files alone do not
-/// make the Stop hook ask for a handoff: only the end counts them, whose
+/// [`Draft::did_something`](super::Draft::did_something) counts work (#362):
+/// it wrote or committed ([`wrote_or_committed_since_handoff`]), or its own
+/// changed files are not those the handoff named (`handoff_files`). Names
+/// only: more changes to a file the handoff named are not seen. Files alone do
+/// not make the Stop hook ask for a handoff: only the end counts them, whose
 /// draft takes the place of an automatic handoff.
 fn worked_since_handoff(conn: &Connection, id: i64) -> Result<bool> {
     if wrote_or_committed_since_handoff(conn, id)? {

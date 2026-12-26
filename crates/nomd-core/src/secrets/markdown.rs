@@ -4,12 +4,13 @@
 
 use std::collections::HashMap;
 
-/// Where the runs of backticks of `text` start that a run as long follows
-/// in their block, in order: those that open a code span of markdown, as
-/// CommonMark has it (`read_nesting`). A run is read whole. The blocks are those
-/// of text, where a span may be (a paragraph, a heading, a row of a table),
-/// read line by line as CommonMark lays them out ([`Blocks`]); a line of
-/// code, in a fence or indented, is in none, and its backticks open nothing.
+/// Where the runs of backticks of `text` start that a run as long follows in
+/// their block, in order: those that open a code span of markdown, as
+/// CommonMark has it (`read_nesting`). A run is read whole. The blocks are
+/// those of text, where a span may be (a paragraph, a heading, a row of a
+/// table), read line by line as CommonMark lays them out ([`Blocks`]); a line
+/// of code, in a fence or indented, is in none, and its backticks open
+/// nothing.
 ///
 /// The review of 8b1eecf: a backtick none closed in a heading of `#` and the
 /// one of a contraction in a mapping on the next line were read as a span,

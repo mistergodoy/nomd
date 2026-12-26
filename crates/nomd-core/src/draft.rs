@@ -12,8 +12,8 @@
 //! a handoff, and a session resumed with nothing new asked for one again
 //! and lost, in its new draft, the items it still held.
 //!
-//! What the hooks keep of a session as it goes is in `activity`, and the handoff
-//! made from its draft in `automatic`.
+//! What the hooks keep of a session as it goes is in `activity`, and the
+//! handoff made from its draft in `automatic`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

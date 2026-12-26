@@ -74,10 +74,10 @@ fn held_fields(d: &ItemDetail) -> Fields {
 /// The files an edit form sent (`typed`), masked as the page shows those the
 /// item has (#498), for the form to show them again after a refusal: one with
 /// a secret typed there is not written back into the page. They come as they
-/// were typed, in their order: a secret may take many lines (a private key), so
-/// they are masked together, then line by line, as [`item_fields`] masks each.
-/// Those the form shows anyway (`shown`) stay: a key left without its end would
-/// take them with it.
+/// were typed, in their order: a secret may take many lines (a private key),
+/// so they are masked together, then line by line, as [`item_fields`] masks
+/// each. Those the form shows anyway (`shown`) stay: a key left without its
+/// end would take them with it.
 fn masked_files(typed: &str, shown: &str) -> String {
     let known: BTreeSet<&str> = shown.lines().collect();
     let (kept, typed): (Vec<&str>, Vec<&str>) = typed
@@ -121,15 +121,15 @@ fn changed_since(field: &str, held: &Fields, form: &Params) -> bool {
 }
 
 /// What item `d`'s edit form changes (#667), as one patch
-/// ([`Store::update_item`], one write): each field the owner changed in
-/// the form ([`item_typed`]), unless it is already so. A field someone else
+/// ([`Store::update_item`], one write): each field the owner changed in the
+/// form ([`item_typed`]), unless it is already so. A field someone else
 /// changed since the page was made is refused, named: what the owner typed
 /// would be written over it unseen; so is Reviewed when the due date or its
 /// period changed since. The fields the owner did not touch are left out, so a
-/// change an agent made to them stays. A file with a secret is a masked line in
-/// the form (#498): taken off, it takes off the file; a value of it someone
-/// else changed since, under the same mask, is a change as any other. `d`
-/// is the item as the write finds it, read in its transaction
+/// change an agent made to them stays. A file with a secret is a masked line
+/// in the form (#498): taken off, it takes off the file; a value of it someone
+/// else changed since, under the same mask, is a change as any other. `d` is
+/// the item as the write finds it, read in its transaction
 /// ([`Store::atomically`]).
 pub(super) fn edit_patch(d: &ItemDetail, form: &Params) -> nomd_core::Result<ItemPatch> {
     let now = item_fields(d);
@@ -330,9 +330,9 @@ pub(super) fn edit_form(store: &Store, d: &ItemDetail, refused: Option<&Refused>
 }
 
 /// Puts back in `shown`, the fields as the item has them, what the owner typed
-/// in the edit form just refused, masked, and returns what the form carries for
-/// the masks left in it ([`left_mask_input`]). The files have a check of their
-/// own ([`change_files`]).
+/// in the edit form just refused, masked, and returns what the form carries
+/// for the masks left in it ([`left_mask_input`]). The files have a check of
+/// their own ([`change_files`]).
 fn typed_again(form: &Params, shown: &mut Fields) -> String {
     let mut left_masks = String::new();
     for (field, value) in item_typed(form) {

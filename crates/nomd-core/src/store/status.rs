@@ -37,38 +37,36 @@ fixed or implemented, with commits and files";
 impl Store {
     /// Changes the status. `blocked` requires a reason, of one line (#363),
     /// and so does `awaiting_owner`, whose reason is the question for the
-    /// owner ([`Store::ask_owner`] gives the alternatives too). Returning
-    /// work from review to in_progress or open requires one too: what the
-    /// review found missing (#553); [`Store::return_review`] takes with it
-    /// the priority of what is left (#659). `discarded` may take one, why
-    /// (#711), also later, on an item already discarded; any other change
-    /// refuses it.
-    /// Closing releases a claim; reopening unarchives.
-    /// A task, bug or debt moved to in_progress is claimed for the actor
-    /// if no one holds it, and one closed as done goes through
-    /// [`Store::finish_item`], with what was done (#225); one submitted for
-    /// review, through [`Store::submit_review`].
+    /// owner ([`Store::ask_owner`] gives the alternatives too). Returning work
+    /// from review to in_progress or open requires one too: what the review
+    /// found missing (#553); [`Store::return_review`] takes with it the
+    /// priority of what is left (#659). `discarded` may take one, why (#711),
+    /// also later, on an item already discarded; any other change refuses it.
+    /// Closing releases a claim; reopening unarchives. A task, bug or debt
+    /// moved to in_progress is claimed for the actor if no one holds it, and
+    /// one closed as done goes through [`Store::finish_item`], with what was
+    /// done (#225); one submitted for review, through
+    /// [`Store::submit_review`].
     ///
-    /// Work returned from review with in_progress goes back in progress to
-    /// the main conversation that submitted it while that one is open and
-    /// the work waits on no other item, and to open otherwise: when a
-    /// subagent submitted it (#625), when that conversation is over, or
-    /// when it waits on another item (a task, bug or debt, neither done
-    /// nor discarded, that blocks it or is under it:
-    /// [`Store::waiting_reason`]), the main conversation's work included.
-    /// Returned with open, it is open whoever submitted it: the main
-    /// conversation's work too, with its session open and nothing to wait
-    /// on. Open, it is in the to-do list, which `todo` and `start` without
-    /// an id read within the worktree's focus (one with a focus leaves out
-    /// an item with none of its topics: [`Store::focus_leaving_out`]), or
-    /// out of it while it waits:
-    /// while any task, bug or debt, neither done nor discarded, blocks it
-    /// or is under it ([`Store::waiting_reason`]). The list reads the
-    /// links, parents, kinds and statuses as they are now, all at once: an
-    /// item that both blocks it and is under it still holds it with one of
-    /// the two relations left, but only while it is a task, bug or debt,
-    /// neither done nor discarded; done, discarded, or made a decision or
-    /// note, it no longer holds it, both relations intact.
+    /// Work returned from review with in_progress goes back in progress to the
+    /// main conversation that submitted it while that one is open and the work
+    /// waits on no other item, and to open otherwise: when a subagent
+    /// submitted it (#625), when that conversation is over, or when it waits
+    /// on another item (a task, bug or debt, neither done nor discarded, that
+    /// blocks it or is under it: [`Store::waiting_reason`]), the main
+    /// conversation's work included. Returned with open, it is open whoever
+    /// submitted it: the main conversation's work too, with its session open
+    /// and nothing to wait on. Open, it is in the to-do list, which `todo` and
+    /// `start` without an id read within the worktree's focus (one with a
+    /// focus leaves out an item with none of its topics:
+    /// [`Store::focus_leaving_out`]), or out of it while it waits: while any
+    /// task, bug or debt, neither done nor discarded, blocks it or is under it
+    /// ([`Store::waiting_reason`]). The list reads the links, parents, kinds
+    /// and statuses as they are now, all at once: an item that both blocks it
+    /// and is under it still holds it with one of the two relations left, but
+    /// only while it is a task, bug or debt, neither done nor discarded; done,
+    /// discarded, or made a decision or note, it no longer holds it, both
+    /// relations intact.
     pub fn set_status(&mut self, id: i64, status: Status, reason: Option<&str>) -> Result<()> {
         self.set_status_with(id, status, reason, false)
     }
@@ -151,16 +149,17 @@ impl Store {
     /// nothing. The item closes, and a finding written only in it no
     /// longer reaches later work. Both go into the resolution.
     ///
-    /// Work of a kind whose review is required ([`Store::review_kinds`])
-    /// is not done from in progress: it is submitted
-    /// ([`Store::submit_review`]). Work in review is approved here (#553):
-    /// by another conversation than the one that submitted it, or by a
-    /// person (no session). `summary` is then what the review checked,
-    /// added to the resolution with who reviewed; `kept` is optional, the
-    /// notes the review itself recorded. Without a session, who reviewed
-    /// is the owner and where from (#593): an agent's `nomd` run without
-    /// its session's variable passes for them, so the item says it came
-    /// from a terminal ([`Event::AT_TERMINAL`](crate::model::Event::AT_TERMINAL)) and not from the web page.
+    /// Work of a kind whose review is required ([`Store::review_kinds`]) is
+    /// not done from in progress: it is submitted ([`Store::submit_review`]).
+    /// Work in review is approved here (#553): by another conversation than
+    /// the one that submitted it, or by a person (no session). `summary` is
+    /// then what the review checked, added to the resolution with who
+    /// reviewed; `kept` is optional, the notes the review itself recorded.
+    /// Without a session, who reviewed is the owner and where from (#593): an
+    /// agent's `nomd` run without its session's variable passes for them, so
+    /// the item says it came from a terminal
+    /// ([`Event::AT_TERMINAL`](crate::model::Event::AT_TERMINAL)) and not from
+    /// the web page.
     pub fn finish_item(
         &mut self,
         id: i64,
@@ -699,8 +698,9 @@ pub(crate) struct StatusChange<'a> {
     /// The owner's answer: the claim of another session does not stop it.
     pub(crate) over_claim: bool,
     /// Left blocked by the owner's choice to wait (#664,
-    /// [`Item::owner_wait`](crate::model::Item::owner_wait)): only the answer that picked an alternative
-    /// deferring the item. Any other change takes the mark off.
+    /// [`Item::owner_wait`](crate::model::Item::owner_wait)): only the answer
+    /// that picked an alternative deferring the item. Any other change takes
+    /// the mark off.
     pub(crate) owner_wait: bool,
     /// Done without the review the kind requires (an import).
     pub(crate) unreviewed: bool,

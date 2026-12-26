@@ -371,31 +371,29 @@ impl Written {
     }
 }
 
-/// Writes the archived copy at `copy`, of SHA-256 `sha256`, back as `rel`
-/// in the worktree whose folder is `into`, held since it was taken for
-/// that one ([`home`]) (#421, #415), by the way to it held open folder by
-/// folder ([`Way`], [`folder`]): each folder is opened by its name in the
-/// one above, never followed if it is a link (symbolic, or a junction),
-/// which would take the copy where it points, out of the worktree or into
-/// another one; one missing is made, and opened as it is made. The file is
-/// made under a fresh name in the last folder, and gets
-/// its own by a rename that replaces nothing: so two put backs going to
-/// one path, from two worktrees or two processes, never write over each
-/// other, nor over what someone put there meanwhile, and the file is
-/// there whole or not at all.
+/// Writes the archived copy at `copy`, of SHA-256 `sha256`, back as `rel` in
+/// the worktree whose folder is `into`, held since it was taken for that one
+/// ([`home`]) (#421, #415), by the way to it held open folder by folder
+/// ([`Way`], [`folder`]): each folder is opened by its name in the one above,
+/// never followed if it is a link (symbolic, or a junction), which would take
+/// the copy where it points, out of the worktree or into another one; one
+/// missing is made, and opened as it is made. The file is made under a fresh
+/// name in the last folder, and gets its own by a rename that replaces
+/// nothing: so two put backs going to one path, from two worktrees or two
+/// processes, never write over each other, nor over what someone put there
+/// meanwhile, and the file is there whole or not at all.
 ///
-/// Before a byte goes in, after the last one, and once the file has its
-/// name, it is checked to be where it was made and as it was made
-/// ([`Written::alone`]): the worktree's folder no longer at its path (a
-/// file at its root included), a folder on its way moved or made a link,
-/// the file moved, or another name (a hard link) given to it, and it is
-/// emptied and taken back ([`Written::undo`]), and the put back refused;
-/// on Windows no other process can do any of that while the folders and
-/// the file are held. What is at its path already, if it is its archived
-/// copy, a file of its own there ([`found_there`]), is [`Back::Found`].
-/// A copy that no longer has that SHA-256 is not written (#724): it would
-/// pass for the original. On any failure, what was made is taken back, and what of it stays is
-/// said.
+/// Before a byte goes in, after the last one, and once the file has its name,
+/// it is checked to be where it was made and as it was made
+/// ([`Written::alone`]): the worktree's folder no longer at its path (a file
+/// at its root included), a folder on its way moved or made a link, the file
+/// moved, or another name (a hard link) given to it, and it is emptied and
+/// taken back ([`Written::undo`]), and the put back refused; on Windows no
+/// other process can do any of that while the folders and the file are held.
+/// What is at its path already, if it is its archived copy, a file of its own
+/// there ([`found_there`]), is [`Back::Found`]. A copy that no longer has that
+/// SHA-256 is not written (#724): it would pass for the original. On any
+/// failure, what was made is taken back, and what of it stays is said.
 pub(super) fn write_back(
     into: Root,
     rel: &str,
@@ -530,40 +528,38 @@ fn found_there(way: &Way, name: &OsStr, sha256: &str) -> bool {
 impl Store {
     /// Puts archived file `id` back at its path in the worktree it was
     /// archived from (documentation for people, or a mistake), whichever
-    /// worktree `root`, the one asking, is (#421); into `root` when the
-    /// row does not say (archived before v28) or that worktree is gone, as
-    /// `git worktree list` read in `root` says; refused when that cannot
-    /// be told (git failing, a worktree git would prune with a folder made
-    /// again where it was, a folder there that is not its checkout, a
-    /// locked one with no folder, a link where it was, a folder that cannot
-    /// be read). Refused if a file is there now, or a link, even one
-    /// pointing nowhere, or if a folder on the way is a link (symbolic, or
-    /// a junction): the copy would be written where it points. The file
-    /// goes in by the folders held open, and a change on its way while it
-    /// goes back (a folder moved or made a link, another name given to the
-    /// file) refuses it, the file emptied and taken back (see the module
-    /// docs). The archived copy itself there, a file of its own (left by a
-    /// put back that could not finish, or not yet taken out by the scan
-    /// that recorded it), is taken as put back, and the answer says so: the
-    /// scan takes its file out under the same lock, the rows read again, and
-    /// leaves a file put back meanwhile where it is, by this row or by
-    /// another of its path and content, a second scan's (`take_out`, #474).
-    /// An archived copy that no longer matches its checksum is refused, as
-    /// it is when read (#724), and the error says where it is.
-    /// The row and the file change together (#415): the row is updated in a
-    /// transaction that takes the database first, reads the status again
-    /// under it (another put back of the row, from another worktree or
-    /// process, may have gone first) and commits once the file is back,
-    /// created new, and a failure undoes both, saying what of the file
-    /// stays if it cannot be taken back. A converted file keeps what it
-    /// became (#348):
-    /// `note`, why it goes back, comes after the note of the conversion,
-    /// which stays, as do when and by which session it was converted. A
-    /// pending file, put back before its conversion, hands it to its first
-    /// duplicate still archived, in the same transaction (`hand_over`,
-    /// #474). Returns where it went: the path, and the worktree when it is
-    /// not `root`; then, when a duplicate took its place, which one is now
-    /// the copy to convert.
+    /// worktree `root`, the one asking, is (#421); into `root` when the row
+    /// does not say (archived before v28) or that worktree is gone, as `git
+    /// worktree list` read in `root` says; refused when that cannot be told
+    /// (git failing, a worktree git would prune with a folder made again where
+    /// it was, a folder there that is not its checkout, a locked one with no
+    /// folder, a link where it was, a folder that cannot be read). Refused if
+    /// a file is there now, or a link, even one pointing nowhere, or if a
+    /// folder on the way is a link (symbolic, or a junction): the copy would
+    /// be written where it points. The file goes in by the folders held open,
+    /// and a change on its way while it goes back (a folder moved or made a
+    /// link, another name given to the file) refuses it, the file emptied and
+    /// taken back (see the module docs). The archived copy itself there, a
+    /// file of its own (left by a put back that could not finish, or not yet
+    /// taken out by the scan that recorded it), is taken as put back, and the
+    /// answer says so: the scan takes its file out under the same lock, the
+    /// rows read again, and leaves a file put back meanwhile where it is, by
+    /// this row or by another of its path and content, a second scan's
+    /// (`take_out`, #474). An archived copy that no longer matches its
+    /// checksum is refused, as it is when read (#724), and the error says
+    /// where it is. The row and the file change together (#415): the row is
+    /// updated in a transaction that takes the database first, reads the
+    /// status again under it (another put back of the row, from another
+    /// worktree or process, may have gone first) and commits once the file is
+    /// back, created new, and a failure undoes both, saying what of the file
+    /// stays if it cannot be taken back. A converted file keeps what it became
+    /// (#348): `note`, why it goes back, comes after the note of the
+    /// conversion, which stays, as do when and by which session it was
+    /// converted. A pending file, put back before its conversion, hands it to
+    /// its first duplicate still archived, in the same transaction
+    /// (`hand_over`, #474). Returns where it went: the path, and the worktree
+    /// when it is not `root`; then, when a duplicate took its place, which one
+    /// is now the copy to convert.
     pub fn md_restore(
         &mut self,
         root: &Path,
@@ -647,9 +643,9 @@ impl Store {
 }
 
 /// Records in `tx`, the transaction of its put back, that file `id` goes back
-/// to a worktree, by `session` and because of `note`. What it was is read under
-/// the lock, and returned: it may have been converted since it was read, or put
-/// back by another, which is refused.
+/// to a worktree, by `session` and because of `note`. What it was is read
+/// under the lock, and returned: it may have been converted since it was read,
+/// or put back by another, which is refused.
 fn mark_restored(
     tx: &Connection,
     id: i64,

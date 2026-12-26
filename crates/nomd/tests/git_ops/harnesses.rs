@@ -76,11 +76,10 @@ fn codexs_folder_is_kept_out_of_git() {
         "*.log\n.codex/\n"
     );
 
-    // Review of f1a6e3e: the lines read as git reads them. One that takes
-    // it back in after the one that leaves it out: the line goes after
-    // both. A pattern other than its name, or a .gitignore's line, that
-    // leaves it out: nothing added.
-    // What git shows of .codex/ is said.
+    // Review of f1a6e3e: the lines read as git reads them. One that takes it
+    // back in after the one that leaves it out: the line goes after both. A
+    // pattern other than its name, or a .gitignore's line, that leaves it out:
+    // nothing added. What git shows of .codex/ is said.
     let init = |d: &Path| {
         let out = ok(d, &["init", "--harness", "codex"]);
         let status = git_out(d, &["status", "--porcelain", "--untracked-files=all"]);

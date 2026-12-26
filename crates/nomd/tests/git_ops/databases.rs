@@ -868,13 +868,11 @@ fn a_repository_without_a_database_does_not_use_one_above_it() {
 }
 
 /// #194, #290: a database made before `git init` (`.nomd/state.db` at the
-/// root) is the repository's: found from a subfolder and from every
-/// worktree, inside the main one (`.claude/worktrees/`) or beside it, by
-/// the hooks too (#299), and `nomd init` in a worktree does not make a
-/// second one in git. A
-/// repository nested in it is not the project's (#196): a session that
-/// starts there has no database, one that went into it keeps the
-/// project's (#261).
+/// root) is the repository's: found from a subfolder and from every worktree,
+/// inside the main one (`.claude/worktrees/`) or beside it, by the hooks too
+/// (#299), and `nomd init` in a worktree does not make a second one in git. A
+/// repository nested in it is not the project's (#196): a session that starts
+/// there has no database, one that went into it keeps the project's (#261).
 #[test]
 fn a_database_made_before_git_init_serves_every_worktree() {
     let tmp = tempfile::tempdir().unwrap();

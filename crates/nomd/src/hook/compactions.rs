@@ -101,9 +101,9 @@ pub(super) fn mark_compaction(db: &Path, session: &str, token: &str) {
 /// session): next to every one the hook may work in, found without SQLite or
 /// git ([`candidates`], `db` the one given), and every one the session worked
 /// in, wherever it is now (`session_dbs`: that of a nested repository it left,
-/// where its MCP server stays). If the hook goes no further, the next process of
-/// the session that opens the database opens the context window this one did not
-/// (#449). The compaction's token, and the databases it is marked at.
+/// where its MCP server stays). If the hook goes no further, the next process
+/// of the session that opens the database opens the context window this one
+/// did not (#449). The compaction's token, and the databases it is marked at.
 pub(super) fn mark_compactions(
     cwd: &Path,
     db: Option<&Path>,

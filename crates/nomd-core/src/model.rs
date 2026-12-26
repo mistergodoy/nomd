@@ -393,9 +393,9 @@ pub struct ItemPatch {
     pub due: Option<Option<String>>,
     /// `Some(None)`: no longer recurring.
     pub every: Option<Option<i64>>,
-    /// A recurring item was reviewed: its due date moves on by its period,
-    /// as [`crate::Store::recurring_reviewed`] does, in the same write as the other
-    /// fields, so what the review found goes with it (#316). Not with
+    /// A recurring item was reviewed: its due date moves on by its period, as
+    /// [`crate::Store::recurring_reviewed`] does, in the same write as the
+    /// other fields, so what the review found goes with it (#316). Not with
     /// `due` or `every`.
     pub reviewed: bool,
     /// References to take off, as stored; before `add_refs`.

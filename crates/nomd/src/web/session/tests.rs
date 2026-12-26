@@ -44,9 +44,8 @@ fn sessions_and_their_context_history() {
     assert!(p.body.contains("Did the first part"), "the handoff");
     assert!(p.body.contains("<section id=\"log\">"));
     assert!(p.body.contains("rule R1"), "{}", p.body);
-    // What: exactly the text that went in.
-    // #1 is to do at P1: a title line at start, then in full for the
-    // message (two lines of body, folded).
+    // What: exactly the text that went in. #1 is to do at P1: a title line at
+    // start, then in full for the message (two lines of body, folded).
     assert!(
         p.body.contains(
             "<a href=\"/item/1\">#1</a> <span class=\"muted\">title line only</span>\
