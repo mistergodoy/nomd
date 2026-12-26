@@ -7,16 +7,22 @@ use std::path::Path;
 
 use nomd_core::process;
 
-/// Every test file makes its git and its nomd with `common::command`.
+/// Every test file, a part of one in its folder too, makes its git and its
+/// nomd with `common::command`.
 #[test]
 fn every_git_and_nomd_of_the_tests_comes_from_common() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut read = 0;
-    for dir in ["nomd-core/tests", "nomd/tests"] {
-        for entry in std::fs::read_dir(crates.join(dir)).unwrap() {
+    let mut folders = ["nomd-core/tests", "nomd/tests"]
+        .map(|dir| crates.join(dir))
+        .to_vec();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
             if path.is_dir() {
+                if !path.ends_with("common") {
+                    folders.push(path);
+                }
                 continue;
             }
             read += 1;
@@ -25,11 +31,11 @@ fn every_git_and_nomd_of_the_tests_comes_from_common() {
                 concat!("process::comm", "and(\"git\")"),
                 concat!("process::comm", "and(env!("),
             ] {
-                assert!(!text.contains(made), "{dir}/{name}: {made}");
+                assert!(!text.contains(made), "{}: {made}", path.display());
             }
         }
     }
-    assert!(read > 20, "{read} files read");
+    assert!(read > 60, "{read} files read");
 }
 
 /// Every test of these files that has a repository, or reads git with nomd

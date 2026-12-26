@@ -16,7 +16,7 @@ mod store;
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 pub use callers_env::{
@@ -50,6 +50,17 @@ pub fn state_dir() -> PathBuf {
         static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
     }
     DIR.with(|d| d.path().to_owned())
+}
+
+/// The source of the test binary `name`: its file in the `tests` of the
+/// package that runs, and the parts in the folder of the same name.
+pub fn source_of(name: &str) -> String {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let parts = std::fs::read_dir(tests.join(name)).unwrap();
+    std::iter::once(tests.join(format!("{name}.rs")))
+        .chain(parts.map(|part| part.unwrap().path()))
+        .map(|file| std::fs::read_to_string(file).unwrap())
+        .collect()
 }
 
 /// Writes `input` to the piped stdin of `child` and closes it. A command
