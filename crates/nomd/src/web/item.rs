@@ -1,14 +1,15 @@
 //! `/item/N`: the whole item, with its links and the forms that change it.
 //!
 //! The forms (#667) do to one item what the CLI's `update`, `status`,
-//! `link`, `unlink` and `release` do, chosen from the commands for what a
-//! person does by hand: its fields (title, body, kind, priority, parent, due
-//! date and period, permanent, topics, files: [`edit_patch`]); its status,
+//! `link`, `unlink`, `archive` and `release` do, chosen from the commands for
+//! what a person does by hand: its fields (title, body, kind, priority, parent,
+//! due date and period, permanent, topics, files: [`edit_patch`]); its status,
 //! with the moves that fit the one it is in ([`status_forms`]: unblock, back
 //! to the to-do list, block with what it waits on, close as done, approve or
-//! return work in review, reopen, discard); its links; and the claim of a
-//! session that left it. What only an agent does (start, submit for review,
-//! ask the owner, create with the judge) stays out.
+//! return work in review, reopen, discard); its links; the archive, for a
+//! closed one; and the claim of a session that left it. What only an agent
+//! does (start, submit for review, ask the owner, create with the judge) stays
+//! out.
 //!
 //! A form carries what it was made from: the status it saw, the holder of the
 //! claim, a fingerprint of each field (of what it shows, and of what it holds:
@@ -92,6 +93,10 @@ fn said(i: &Item, q: &Params, refused: Option<&Refused>) -> String {
         Some("status") => Some(tf("Status changed: now {}.", &[&status_badge(i.status)])),
         Some("link") => Some(t("Link added.").to_owned()),
         Some("unlink") => Some(t("Link removed.").to_owned()),
+        Some("archive") => {
+            Some(t("Archived: out of the lists; the search still finds it.").to_owned())
+        }
+        Some("unarchive") => Some(t("Taken out of the archive.").to_owned()),
         Some("release") => Some(t("Claim released: no one holds it.").to_owned()),
         _ => None,
     };
@@ -385,7 +390,7 @@ fn children(store: &Store, children: &[Item]) -> Res {
 /// store opened for it, and says what it did as the query of the page it
 /// goes back to (`done=…`). Each is what the CLI's command does, through
 /// the same call of the store: `update` ([`edit`]), `status`
-/// ([`status_change`]), `link`, `unlink` and `release`. Run inside
+/// ([`status_change`]), `link`, `unlink`, `archive` and `release`. Run inside
 /// [`Store::atomically`]: what it reads to check the form against is what
 /// it writes over, and a refusal anywhere writes nothing.
 pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
@@ -394,6 +399,8 @@ pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::R
         "status" => status_change(w, id, form).map(|()| "done=status".to_owned()),
         "link" => add_link(w, id, form),
         "unlink" => remove_link(w, id, form),
+        "archive" => w.archive(id).map(|()| "done=archive".to_owned()),
+        "unarchive" => w.unarchive(id).map(|()| "done=unarchive".to_owned()),
         "release" => release(w, id, form),
         what => Err(Error::Invalid(format!(
             "the form asks for {what:?}, which this page does not do"

@@ -76,6 +76,11 @@ pub(super) fn put_back(cur: &Item, changes: &[FieldChange]) -> Result<Item> {
     if next.status != Status::Blocked {
         next.owner_wait = false;
     }
+    // Reopened, an item leaves the archive, as the write path does (#867),
+    // wherever it was archived (the schema holds the archive to closed items).
+    if !next.status.is_closed() {
+        next.archived = false;
+    }
     let (kind, status) = (next.kind, next.status);
     if touches(changes, &["status", "kind"])
         && !kind.is_work()
@@ -276,19 +281,21 @@ fn restore_item(w: &Writer<'_>, id: i64, changes: &[FieldChange]) -> Result<()> 
         ],
     )?;
     db::set_meta(w.conn, "restoring", None)?;
-    // The mark of the owner's wait is recorded as it was written: `put_back`
-    // may take it off with the status.
-    for c in changes.iter().filter(|c| c.field != "owner_wait") {
-        w.changed("item", id, &c.field, c.from.as_deref(), c.to.as_deref())?;
+    // The mark of the owner's wait and the archive are recorded as they were
+    // written: `put_back` may take them off with the status.
+    let with_status = [
+        ("owner_wait", cur.owner_wait, next.owner_wait),
+        ("archived", cur.archived, next.archived),
+    ];
+    for c in changes {
+        if with_status.iter().all(|(field, ..)| c.field != *field) {
+            w.changed("item", id, &c.field, c.from.as_deref(), c.to.as_deref())?;
+        }
     }
-    if next.owner_wait != cur.owner_wait {
-        w.changed(
-            "item",
-            id,
-            "owner_wait",
-            Some(flag(cur.owner_wait)),
-            Some(flag(next.owner_wait)),
-        )?;
+    for (field, was, is) in with_status {
+        if was != is {
+            w.changed("item", id, field, Some(flag(was)), Some(flag(is)))?;
+        }
     }
     Ok(())
 }

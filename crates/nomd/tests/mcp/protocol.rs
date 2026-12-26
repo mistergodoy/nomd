@@ -109,6 +109,7 @@ fn full_agent_flow_over_stdio() {
     assert_eq!(
         names,
         [
+            "archive_item",
             "claim",
             "close_handoff",
             "create_item",

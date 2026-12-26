@@ -313,7 +313,10 @@ impl Store {
         })
     }
 
-    /// Archives a closed item (hides it from default listings).
+    /// Archives a closed item: out of the lists, the topic counts and what a
+    /// new item is compared with, still found by the search and by its number.
+    /// Reopening takes it out of the archive ([`Store::set_status`]);
+    /// [`Store::unarchive`] does too, and leaves it closed.
     pub fn archive(&mut self, id: i64) -> Result<()> {
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
@@ -327,6 +330,17 @@ impl Store {
                 )));
             }
             w.set_field(id, "archived", &true, Some("0"), Some("1"))?;
+            w.touch(id)
+        })
+    }
+
+    /// Takes an item out of the archive, closed as it is.
+    pub fn unarchive(&mut self, id: i64) -> Result<()> {
+        self.write(|w| {
+            if !get_item(w.conn, id)?.archived {
+                return Err(Error::invalid(format!("item {id} is not archived")));
+            }
+            w.set_field(id, "archived", &false, Some("1"), Some("0"))?;
             w.touch(id)
         })
     }

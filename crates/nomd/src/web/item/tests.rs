@@ -304,3 +304,71 @@ fn an_items_page_writes_only_over_what_it_saw() {
     let due = read.get_item(3).unwrap().due.unwrap();
     assert!(due > agents, "{due} after {agents}");
 }
+
+/// #859: the page of a closed item archives it and takes it back; an open
+/// one has no such button, and a form sent for it all the same is refused.
+#[test]
+fn an_items_page_archives_a_closed_item() {
+    let (_dir, path) = form_db(&["Ship it"]);
+    let read = Store::open_read_only(&path).unwrap();
+    let page = |lang: &str| get(&read, &format!("{lang}/item/1")).body;
+    let archived = || read.get_item(1).unwrap().archived;
+    let open = page("");
+    assert!(!open.contains("rchive</button>"), "{open}");
+    // Another form of the page, asking for the archive.
+    let forged =
+        |to: &str| browser_form(&open, "status", 0, &[]).replace("do=status", &format!("do={to}"));
+    for (to, why) in [
+        (
+            "archive",
+            "item 1 is open: only done or discarded items can be archived",
+        ),
+        ("unarchive", "item 1 is not archived"),
+    ] {
+        let r = send(&read, "/item/1", &forged(to));
+        assert_eq!(r.status, 400, "{to}");
+        assert!(r.body.contains(why), "{to}: {}", r.body);
+    }
+
+    Store::open(&path, Actor::default())
+        .unwrap()
+        .set_status(1, Status::Discarded, None)
+        .unwrap();
+    let p = page("");
+    assert!(p.contains(">Archive</button>"), "{p}");
+    assert!(!p.contains(">Unarchive</button>"), "{p}");
+    assert!(page("/pt").contains(">Arquivar</button>"));
+    let form = browser_form(&p, "archive", 0, &[]);
+    let r = send(&read, "/item/1", &form);
+    assert_eq!(
+        r.location.as_deref(),
+        Some("/item/1?done=archive"),
+        "{}",
+        r.body
+    );
+    assert!(archived());
+    let said = get(&read, "/item/1?done=archive").body;
+    assert!(said.contains("Archived: out of the lists"), "{said}");
+    // The list has it only with the filter that includes the archived.
+    let listed = |q: &str| get(&read, &format!("/items?{q}")).body.contains("Ship it");
+    assert!(!listed("closed=1"));
+    assert!(listed("closed=1&archived=1"));
+    // The page was open in another tab: archived already.
+    let r = send(&read, "/item/1", &form);
+    assert_eq!(r.status, 400);
+    assert!(r.body.contains("item 1 is already archived"), "{}", r.body);
+
+    let p = page("");
+    assert!(p.contains(">Unarchive</button>"), "{p}");
+    assert!(!p.contains(">Archive</button>"), "{p}");
+    assert!(page("/pt").contains(">Desarquivar</button>"));
+    let r = send(&read, "/item/1", &browser_form(&p, "unarchive", 0, &[]));
+    assert_eq!(
+        r.location.as_deref(),
+        Some("/item/1?done=unarchive"),
+        "{}",
+        r.body
+    );
+    assert!(!archived());
+    assert_eq!(read.get_item(1).unwrap().status, Status::Discarded);
+}

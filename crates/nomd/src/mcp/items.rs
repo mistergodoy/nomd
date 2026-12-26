@@ -213,6 +213,16 @@ pub(super) struct UpdateItem {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ArchiveItem {
+    #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
+    id: i64,
+    /// Take it out of the archive; it stays closed (reopening does too).
+    #[serde(default)]
+    undo: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SetStatus {
     #[serde(alias = "item", alias = "item_id", deserialize_with = "flex::id")]
     id: i64,
@@ -552,6 +562,18 @@ impl Nomd {
             let related = Self::related(s, read, via);
             Ok(Self::end_of_claim(s, done, related, via, hint))
         }))
+    }
+
+    #[tool(
+        description = "Archive a done or discarded item: out of the lists, still found by search and show.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn archive_item(&self, Parameters(p): Parameters<ArchiveItem>) -> ToolResult {
+        self.with(true, |s| changes::archive_item(s, p.id, p.undo))
     }
 
     #[tool(

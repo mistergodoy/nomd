@@ -164,6 +164,22 @@ pub(super) const MCP: &[Entry] = &[
         ],
     },
     Entry {
+        name: "archive_item",
+        pt: "Arquiva um item pronto ou descartado: sai das listas, e a busca e o show ainda o acham",
+        examples: &[
+            ex(
+                r#"{"id": 12}"#,
+                "#12 leaves the lists and the topic counts.",
+                "O #12 sai das listas e da contagem dos assuntos.",
+            ),
+            ex(
+                r#"{"id": 12, "undo": true}"#,
+                "Back in the lists, closed as it was.",
+                "Volta às listas, fechado como estava.",
+            ),
+        ],
+    },
+    Entry {
         name: "link",
         pt: "Liga dois itens (src blocks/related/supersedes/duplicates dst) ou remove o link",
         examples: &[ex(

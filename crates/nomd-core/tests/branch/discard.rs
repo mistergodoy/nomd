@@ -586,3 +586,52 @@ fn an_undone_change_is_not_a_change_elsewhere_for_the_next_discard() {
     assert_eq!(s.get_item(x).unwrap().priority, 2, "before both");
     assert_eq!(s.get_item(z).unwrap().status, Status::Discarded);
 }
+
+/// #867: a discard leaves no open item in the archive. One the branch closed
+/// and main archived leaves it as it reopens; one the branch unarchived and
+/// main reopened stays out of it; one still closed goes back into it.
+#[test]
+fn a_discard_leaves_no_open_item_archived() {
+    let mut s = store();
+    let closed_there = task(&mut s, Kind::Task, "Closed on the branch");
+    let reopened = task(&mut s, Kind::Task, "Reopened on main");
+    let closed = task(&mut s, Kind::Task, "Closed all along");
+    for id in [reopened, closed] {
+        done(&mut s, id).unwrap();
+        s.archive(id).unwrap();
+    }
+
+    on(&mut s, "feat");
+    done(&mut s, closed_there).unwrap();
+    s.unarchive(reopened).unwrap();
+    s.unarchive(closed).unwrap();
+
+    on(&mut s, "main");
+    s.archive(closed_there).unwrap();
+    s.set_status(reopened, Status::Open, None).unwrap();
+    let plan = s.discard_plan("feat").unwrap();
+    assert!(
+        plan.restore
+            .iter()
+            .all(|c| c.item != reopened || c.field != "archived"),
+        "{:?}",
+        plan.restore
+    );
+    let undone = s.discard_branch("feat").unwrap();
+    assert!(undone.conflicts.is_empty(), "{:?}", undone.conflicts);
+    let now = |id: i64| {
+        let i = s.get_item(id).unwrap();
+        (i.status, i.archived)
+    };
+    assert_eq!(now(closed_there), (Status::Open, false));
+    assert_eq!(now(reopened), (Status::Open, false));
+    assert_eq!(now(closed), (Status::Done, true));
+    // Taken out of the archive with the status: in the history too.
+    let events = s.show(closed_there).unwrap().events;
+    let last = events
+        .iter()
+        .filter(|e| e.field.as_deref() == Some("archived"))
+        .max_by_key(|e| e.id)
+        .unwrap();
+    assert_eq!(last.new_value.as_deref(), Some("0"), "{events:?}");
+}

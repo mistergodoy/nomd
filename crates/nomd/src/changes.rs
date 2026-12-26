@@ -4,7 +4,8 @@
 //!
 //! `create` makes an item, `update` changes its fields, and `status` moves it
 //! from one status to another, closing its work, returning it from review and
-//! recording the owner's answer included.
+//! recording the owner's answer included; `archive` puts a closed one in the
+//! archive, and takes it out.
 //!
 //! A judge may read a change for seconds before it is written. A command has
 //! its database open all the while; the server, which serves every
@@ -13,10 +14,12 @@
 
 use nomd_core::{RefKind, RuleTrigger, Store, render};
 
+mod archive;
 mod create;
 mod status;
 mod update;
 
+pub use archive::archive_item;
 pub use create::create_item;
 pub use status::{
     answer, choice_from_line, close, kept, moved, owner_answer, return_of, review_taken_line,

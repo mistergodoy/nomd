@@ -407,8 +407,8 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   edits its fields (title, body, kind, priority, parent, due date, topics,
   files), moves its status the ways that fit the one it is in (unblock,
   block, back to the to-do list, close as done, approve or return work in
-  review, reopen, discard), adds and removes its links and lets go of a
-  claim. On **Rules**, each rule's text, scope, triggers, always and active
+  review, reopen, discard), archives a closed one, adds and removes its links
+  and lets go of a claim. On **Rules**, each rule's text, scope, triggers, always and active
   are edited the same way. A form made before an agent changed the item does not undo that
   change: the fields you did not touch are left alone, one you changed
   that the agent changed too is refused, with what you typed kept, and so
@@ -1118,6 +1118,7 @@ From the CLI:
 nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
 nomd update 12 --append --body-file found.md   # complement an item: the text goes at the end of its body
+nomd archive 12                      # a closed item, out of the lists (--undo brings it back)
 nomd todo                            # to do: no open blocker, no open child
 nomd todo 3                          # only the next 3, and how many more
 nomd todo --tag upload               # only the items of a topic
@@ -1158,10 +1159,10 @@ message works the same way for the open items about that file:
 in the message's 2,000 tokens, the rest come as title lines and the agent
 calls `show` for them.
 
-The agent gets 26 MCP tools:
+The agent gets 27 MCP tools:
 
-- items: `create_item`, `update_item`, `set_status`, `link`, `claim`,
-  `start`, `todo`, `list_items`, `search`, `show`;
+- items: `create_item`, `update_item`, `set_status`, `archive_item`, `link`,
+  `claim`, `start`, `todo`, `list_items`, `search`, `show`;
 - sessions, the brief and the objective: `record_session`,
   `close_handoff`, `set_brief`, `set_objective`;
 - rules: `list_rules`, `create_rule`, `update_rule`, `set_rule_active`,
@@ -1398,8 +1399,8 @@ The main ones:
   the next one started from that handoff, and the `Stop` hook made it record
   its own before finishing, US$ 0.007, one extra turn.
 - **Fixed cost**: the MCP tool list (names, descriptions and argument
-  schemas) is ~32 KB per session with its 26 tools (24/12/2026): ~11k tokens
-  at the 2.84 characters per token of the English README, ~16k at the 2.0 of
+  schemas) is ~35 KB per session with its 27 tools (26/12/2026): ~12k tokens
+  at the 2.84 characters per token of the English README, ~18k at the 2.0 of
   nomd's estimate (both below). It was ~11 KB with 19 tools. The brief and the pending handoffs are held to 3,500 tokens when written, each
   message gets up to 2,000, and an unrelated message injects nothing.
 - **Against the same memory in markdown** (this repository, 07/12/2026, real

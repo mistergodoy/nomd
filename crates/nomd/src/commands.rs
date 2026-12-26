@@ -15,7 +15,7 @@ use nomd_core::render::History;
 use crate::cli::Command;
 use crate::hook::Place;
 use crate::output::outln;
-use crate::{codex, round, summary, upkeep, watch};
+use crate::{changes, codex, round, summary, upkeep, watch};
 
 mod archive;
 mod branches;
@@ -127,6 +127,7 @@ pub(super) fn dispatch(
             reviewed,
         } => items::due(store, id, date, every, clear, reviewed)?,
         Command::Status(args) => items::status(store, args)?,
+        Command::Archive { id, undo } => outln!("{}", changes::archive_item(store, id, undo)?),
         Command::Link { src, kind, dst } => {
             store.link(src, kind, dst)?;
             outln!("#{src} {kind} #{dst}");

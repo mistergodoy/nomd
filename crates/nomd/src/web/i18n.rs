@@ -553,6 +553,10 @@ fn pt(en: &str) -> Option<&'static str> {
         "Status changed: now {}." => "Status alterado: agora {}.",
         "Link added." => "Link adicionado.",
         "Link removed." => "Link removido.",
+        "Archived: out of the lists; the search still finds it." => {
+            "Arquivado: fora das listas; a busca ainda o acha."
+        }
+        "Taken out of the archive." => "Tirado do arquivo.",
         "Claim released: no one holds it." => "Claim solto: ninguém está com ele.",
         "The new text cites {} with no link: link the ones it bears on, below." => {
             "O texto novo cita {} sem link: ligue abaixo os que têm a ver com ele."
@@ -599,6 +603,8 @@ fn pt(en: &str) -> Option<&'static str> {
         ", Jev's pick ({})" => ", escolha do Jev ({})",
         "Reopen" => "Reabrir",
         "Discard" => "Descartar",
+        "Archive" => "Arquivar",
+        "Unarchive" => "Desarquivar",
         "Release the claim" => "Soltar o claim",
         "Every (days)" => "A cada (dias)",
         "Permanent: kept if its branch is discarded" => {

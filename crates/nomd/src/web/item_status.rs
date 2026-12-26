@@ -38,8 +38,8 @@ fn status_moves(i: &Item, review: bool) -> Vec<Status> {
 /// The status moves of an item's page (#667), [`status_moves`], each a
 /// form that says what status it saw (`from`): those with nothing to fill
 /// in as buttons, the others each in a `<details>` with what goes with
-/// them. Then the button that lets go of the claim, with the holder it
-/// saw.
+/// them. Then the button that archives a closed item, or takes it out of the
+/// archive, and the one that lets go of the claim, with the holder it saw.
 pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
     let id = i.id;
     let from = hidden("from", i.status);
@@ -159,6 +159,17 @@ pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
             }
             _ => {}
         }
+    }
+    if i.status.is_closed() {
+        let (what, label) = if i.archived {
+            ("unarchive", t("Unarchive"))
+        } else {
+            ("archive", t("Archive"))
+        };
+        buttons.push(format!(
+            "{}<button type=\"submit\" class=\"quiet\">{label}</button></form>",
+            item_form(id, what, "inline")
+        ));
     }
     if let Some(holder) = &i.claimed_by {
         buttons.push(format!(

@@ -1135,3 +1135,42 @@ fn one_line_commands_say_what_they_did_or_fail() {
     assert_eq!(ok(d, &db, &["reindex"]), "search index rebuilt\n");
     assert!(ok(d, &db, &["search", "ship"]).contains("#2"));
 }
+
+/// #859: a closed item is archived out of the lists and taken back, still
+/// found by its number and the search; an open one, or one archived already,
+/// is refused.
+#[test]
+fn archive_takes_a_closed_item_out_of_the_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let d = dir.path();
+    let refused = |args: &[&str], why: &str| {
+        let out = nomd(d, &db, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains(why), "{args:?}: {err}");
+    };
+    ok(d, &db, &["init"]);
+    ok(d, &db, &["add", "Retry uploads"]);
+    refused(
+        &["archive", "1"],
+        "item 1 is open: only done or discarded items can be archived",
+    );
+    refused(&["archive", "1", "--undo"], "item 1 is not archived");
+    ok(d, &db, &["status", "1", "discarded"]);
+
+    let list = ["ls", "--status", "discarded"];
+    assert!(ok(d, &db, &list).contains("Retry uploads"));
+    assert_eq!(ok(d, &db, &["archive", "1"]), "#1 archived\n");
+    assert!(!ok(d, &db, &list).contains("Retry uploads"));
+    refused(&["archive", "1"], "item 1 is already archived");
+    assert!(ok(d, &db, &["ls", "--all"]).contains("[archived]"));
+    assert!(ok(d, &db, &["show", "1"]).contains("(archived)"));
+    assert!(ok(d, &db, &["search", "uploads"]).contains("#1"));
+
+    assert_eq!(
+        ok(d, &db, &["archive", "1", "--undo"]),
+        "#1 is no longer archived\n"
+    );
+    assert!(ok(d, &db, &list).contains("Retry uploads"));
+}

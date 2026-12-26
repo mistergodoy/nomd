@@ -424,7 +424,7 @@ branch base main` a troca à mão.
   pai, prazo, assuntos, arquivos), muda o status pelos caminhos que cabem no
   status em que ele está (desbloquear, bloquear, voltar para a lista, fechar
   como done, aprovar ou devolver trabalho em revisão, reabrir, descartar),
-  acrescenta e remove ligações e solta um claim. Em **Regras**, o texto, o
+  arquiva um fechado, acrescenta e remove ligações e solta um claim. Em **Regras**, o texto, o
   escopo, os gatilhos, o always e o ativa de cada regra são editados do mesmo
   jeito. Um formulário feito antes de um agente mudar o item não desfaz essa
   mudança: os campos que você não tocou são deixados em paz, um que você mudou
@@ -1144,6 +1144,7 @@ Pela CLI:
 nomd add "Repetir o upload no 503" -k bug -p 1 --file src/upload.rs
 nomd link 3 blocks 5
 nomd update 12 --append --body-file achado.md   # complementa um item: o texto vai no fim do corpo
+nomd archive 12                      # um item fechado, fora das listas (--undo traz de volta)
 nomd todo                            # a fazer: sem bloqueio aberto, sem filho aberto
 nomd todo 3                          # só os 3 próximos, e quantos mais há
 nomd todo --tag upload               # só os itens de um assunto
@@ -1184,10 +1185,10 @@ funciona do mesmo jeito para os itens abertos sobre aquele arquivo:
 nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
 chama `show` para eles.
 
-O agente recebe 26 ferramentas MCP:
+O agente recebe 27 ferramentas MCP:
 
-- itens: `create_item`, `update_item`, `set_status`, `link`, `claim`,
-  `start`, `todo`, `list_items`, `search`, `show`;
+- itens: `create_item`, `update_item`, `set_status`, `archive_item`, `link`,
+  `claim`, `start`, `todo`, `list_items`, `search`, `show`;
 - sessões, o brief e o objetivo: `record_session`, `close_handoff`,
   `set_brief`, `set_objective`;
 - regras: `list_rules`, `create_rule`, `update_rule`, `set_rule_active`,
@@ -1427,8 +1428,8 @@ módulo. As principais:
   seguinte partiu daquele handoff, e o hook `Stop` a fez gravar o seu antes de
   terminar, US$ 0,007, um turno a mais.
 - **Custo fixo**: a lista de ferramentas MCP (nomes, descrições e esquemas dos
-  argumentos) tem ~32 KB por sessão com as 26 ferramentas (24/12/2026): ~11 mil
-  tokens pelos 2,84 caracteres por token do README em inglês, ~16 mil pelos
+  argumentos) tem ~35 KB por sessão com as 27 ferramentas (26/12/2026): ~12 mil
+  tokens pelos 2,84 caracteres por token do README em inglês, ~18 mil pelos
   2,0 da estimativa do nomd (os dois abaixo). Tinha ~11 KB com 19 ferramentas.
   O brief e os handoffs pendentes são limitados a 3.500 tokens na
   gravação, cada mensagem recebe até 2.000, e uma mensagem sem relação com

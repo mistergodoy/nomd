@@ -542,6 +542,17 @@ pub(super) enum Command {
         #[arg(long = "file", value_name = "FILE", num_args = 1..)]
         files: Vec<PathBuf>,
     },
+    /// Archive a done or discarded item: out of the lists, not deleted.
+    ///
+    /// It leaves `ls`, the items page and the topic counts, and a new item
+    /// is no longer compared with it. `show`, `search`, `ls --all` and a
+    /// #N in a message still find it. Reopening it takes it out too.
+    Archive {
+        id: i64,
+        /// Take it out of the archive; it stays done or discarded.
+        #[arg(long)]
+        undo: bool,
+    },
     /// Release an item's claim (whoever holds it).
     Release { id: i64 },
     /// Attach an image (PNG, JPEG, GIF, WebP) to an item: copied into
@@ -640,8 +651,9 @@ pub(super) enum Command {
     /// Local web page over the database (rules, handoff, sessions, to-do,
     /// items with filters, rounds, topics, and docs of every command), on
     /// 127.0.0.1. It writes only through its forms: the owner's answers on
-    /// Waiting on you, on an item's page its fields, status, links and
-    /// claim (#667), and on Rules each rule (#717), as this terminal writes.
+    /// Waiting on you, on an item's page its fields, status, links,
+    /// archive and claim (#667), and on Rules each rule (#717), as this
+    /// terminal writes.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,

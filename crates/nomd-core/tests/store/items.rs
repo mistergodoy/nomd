@@ -432,12 +432,55 @@ fn nothing_is_deleted_and_events_are_append_only() {
 fn archive_only_closed_and_reopen_unarchives() {
     let mut s = store();
     let a = task(&mut s, "a");
-    invalid(s.archive(a));
+    let why = invalid(s.archive(a));
+    assert!(why.contains("item 1 is open: only done or"), "{why}");
     done(&mut s, a).unwrap();
+    let closed = ItemFilter {
+        statuses: vec![Status::Done, Status::Discarded],
+        ..ItemFilter::default()
+    };
+    assert_eq!(s.list_items(&closed).unwrap().len(), 1);
     s.archive(a).unwrap();
-    assert!(s.list_items(&ItemFilter::default()).unwrap().is_empty());
+    assert!(s.list_items(&closed).unwrap().is_empty());
+    let why = invalid(s.archive(a));
+    assert!(why.contains("item 1 is already archived"), "{why}");
+    // Closed another way, it stays in the archive.
+    s.set_status(a, Status::Discarded, None).unwrap();
+    assert!(s.get_item(a).unwrap().archived);
     s.set_status(a, Status::Open, None).unwrap();
     assert!(!s.get_item(a).unwrap().archived);
+}
+
+/// #867: out of the archive without reopening: closed when it was, as it was,
+/// with the change in the history.
+#[test]
+fn unarchive_leaves_the_item_closed() {
+    let mut s = store();
+    let a = task(&mut s, "a");
+    let why = invalid(s.unarchive(a));
+    assert!(why.contains("item 1 is not archived"), "{why}");
+    done(&mut s, a).unwrap();
+    let before = s.get_item(a).unwrap();
+    s.archive(a).unwrap();
+    s.unarchive(a).unwrap();
+    let after = s.get_item(a).unwrap();
+    assert!(!after.archived);
+    assert_eq!(
+        (after.status, after.closed_at, after.resolution),
+        (before.status, before.closed_at, before.resolution)
+    );
+    let events = s.show(a).unwrap().events;
+    let archived: Vec<_> = events
+        .iter()
+        .filter(|e| e.field.as_deref() == Some("archived"))
+        .map(|e| (e.old_value.as_deref(), e.new_value.as_deref()))
+        .collect();
+    assert_eq!(
+        archived,
+        [(Some("0"), Some("1")), (Some("1"), Some("0"))],
+        "{events:?}"
+    );
+    invalid(s.unarchive(a));
 }
 
 #[test]

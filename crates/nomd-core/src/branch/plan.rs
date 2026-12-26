@@ -298,6 +298,22 @@ impl Planner<'_> {
                 ));
             }
         }
+        // An item the branch took out of the archive, open now or once the
+        // branch is undone, stays out of it: only what is closed is archived,
+        // and reopening unarchives (#867).
+        let status = changes
+            .iter()
+            .find(|(c, _)| c.field == "status")
+            .and_then(|(c, _)| c.to.as_deref())
+            .map_or(Ok(item.status), str::parse)?;
+        let archive = changes
+            .iter()
+            .position(|(c, _)| c.field == "archived" && c.to.as_deref() == Some("1"));
+        if let Some(archive) = archive
+            && !status.is_closed()
+        {
+            self.plan.noop_events.extend(changes.remove(archive).1);
+        }
         Ok(changes)
     }
 

@@ -59,7 +59,8 @@
 //! - `/owner`: the owner's answer to each question, and the go-ahead on an
 //!   item they told to wait (`owner`);
 //! - `/item/N` (#667): the fields of the item (`item_edit`), its status
-//!   (`item_status`), its links and the claim of a session that left it;
+//!   (`item_status`), its links, the archive and the claim of a session that
+//!   left it;
 //! - `/rules` (#717): a rule's text, scope, always, triggers and whether it is
 //!   active (`rules`).
 //!

@@ -964,6 +964,22 @@ pub(super) const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "archive",
+        pt: "Arquiva um item pronto ou descartado: sai das listas, sem ser apagado",
+        examples: &[
+            ex(
+                "nomd archive 12",
+                "#12 leaves the lists; show, search and ls --all still find it.",
+                "O #12 sai das listas; show, search e ls --all ainda o acham.",
+            ),
+            ex(
+                "nomd archive 12 --undo",
+                "Back in the lists, closed as it was.",
+                "Volta às listas, fechado como estava.",
+            ),
+        ],
+    },
+    Entry {
         name: "release",
         pt: "Solta o claim de um item (de quem quer que seja)",
         examples: &[ex(

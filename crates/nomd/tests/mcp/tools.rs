@@ -908,3 +908,37 @@ fn a_discard_takes_a_reason_and_a_topic_refusal_says_one_at_a_time() {
     assert!(err.contains("one at a time, not in parallel"), "{err}");
     c.close();
 }
+
+/// #859: archive_item takes a closed item out of the lists, and back with
+/// undo, as `nomd archive` does; an open one, or one archived already, is
+/// refused.
+#[test]
+fn a_closed_item_is_archived_and_taken_back_over_mcp() {
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, "Ship"))
+        .unwrap();
+    drop(s);
+    let mut c = Client::spawn(&db);
+    let err = c.refused("archive_item", json!({"id": 1}));
+    assert!(
+        err.contains("item 1 is open: only done or discarded items can be archived"),
+        "{err}"
+    );
+    let err = c.refused("archive_item", json!({"id": 1, "undo": true}));
+    assert!(err.contains("item 1 is not archived"), "{err}");
+    c.ok("set_status", json!({"id": 1, "status": "discarded"}));
+
+    let closed = json!({"status": ["discarded"]});
+    assert_eq!(c.ok("archive_item", json!({"id": 1})), "#1 archived");
+    assert!(!c.ok("list_items", closed.clone()).contains("Ship"));
+    assert!(c.ok("search", json!({"query": "ship"})).contains("#1"));
+    let err = c.refused("archive_item", json!({"id": 1}));
+    assert!(err.contains("item 1 is already archived"), "{err}");
+    assert_eq!(
+        c.ok("archive_item", json!({"id": 1, "undo": true})),
+        "#1 is no longer archived"
+    );
+    assert!(c.ok("list_items", closed).contains("Ship"));
+    c.close();
+}
