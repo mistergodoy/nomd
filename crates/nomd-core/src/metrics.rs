@@ -104,6 +104,16 @@ pub struct SignalCounts {
     pub noise: i64,
 }
 
+impl SignalCounts {
+    /// Adds another session's.
+    pub fn merge(&mut self, other: &SignalCounts) {
+        self.given += other.given;
+        self.hits += other.hits;
+        self.read += other.read;
+        self.noise += other.noise;
+    }
+}
+
 /// The relevance judge over a session's messages (#503), by what the
 /// message hook's calls keep of it; messages from before v43 are in none
 /// of the counts.

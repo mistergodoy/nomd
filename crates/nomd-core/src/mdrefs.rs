@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::git;
-use crate::mdarchive::{Action, Found, MdFile, is_markdown, markdown_files};
+use crate::mdarchive::{Found, MdFile, is_markdown, markdown_files};
 
 /// How many files are listed for each archived file, code and citations
 /// each, and how many lines of each.
@@ -63,7 +63,7 @@ pub type References = BTreeMap<String, Vec<Mention>>;
 pub fn of_scan(root: &Path, found: &[Found]) -> Option<References> {
     let ours = || found.iter().filter(|f| f.memory.is_none());
     let targets = ours()
-        .filter(|f| !matches!(f.action, Action::Keep(_)))
+        .filter(|f| f.to_archive())
         .map(|f| f.path.clone())
         .collect();
     references(root, &targets, ours().map(|f| f.path.clone()))

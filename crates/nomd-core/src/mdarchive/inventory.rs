@@ -79,6 +79,11 @@ impl Found {
     pub(super) fn at(&self, root: &Path) -> PathBuf {
         self.memory.clone().unwrap_or_else(|| root.join(&self.path))
     }
+
+    /// Whether it goes to the archive.
+    pub fn to_archive(&self) -> bool {
+        !matches!(self.action, Action::Keep(_))
+    }
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {

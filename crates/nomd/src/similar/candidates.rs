@@ -98,7 +98,7 @@ impl Candidates {
         (kind == Kind::Decision).then(|| self.objective.clone())
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.same.is_empty()
             && self.related.is_empty()
             && self.conflict.is_empty()

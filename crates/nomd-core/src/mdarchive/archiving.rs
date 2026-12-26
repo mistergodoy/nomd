@@ -117,14 +117,11 @@ pub fn archive_files(
     // from the archive its relative target would point elsewhere (#273).
     let mut linked: HashMap<&str, std::io::Result<Vec<u8>>> = found
         .iter()
-        .filter(|f| !matches!(f.action, Action::Keep(_)) && is_symlink(&f.at(root)))
+        .filter(|f| f.to_archive() && is_symlink(&f.at(root)))
         .map(|f| (f.path.as_str(), std::fs::read(f.at(root))))
         .collect();
     let mut written = Vec::new();
-    for f in found {
-        if matches!(f.action, Action::Keep(_)) {
-            continue;
-        }
+    for f in found.iter().filter(|f| f.to_archive()) {
         let link = linked.remove(f.path.as_str());
         let done = archive_one(store, f, root, archive_root, link).map_err(|why| {
             let before = match written.len() {

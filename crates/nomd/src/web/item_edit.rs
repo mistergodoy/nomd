@@ -36,6 +36,7 @@ use super::i18n::t;
 use super::item::item_form;
 use super::layout::{checked, esc, kind_label};
 use super::query::Query;
+use crate::changes::file_refs;
 
 /// The fields of an item's edit form (#667), in its order, each carried
 /// as the text [`item_fields`] makes of it.
@@ -223,7 +224,7 @@ pub(super) fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<Item
                     })
                     .cloned()
                     .collect();
-                patch.add_refs = added.into_iter().map(|f| (RefKind::File, f)).collect();
+                patch.add_refs = file_refs(added);
             }
             _ => patch.body = Some(Some(value.clone()).filter(|v| !v.is_empty())),
         }

@@ -186,8 +186,7 @@ fn say_unanswered(found: &Found) {
 
 /// What is close in words, with no judge to say more.
 fn say_close(c: &Candidates) {
-    let diverging = !c.conflict.is_empty() || !c.rules.is_empty();
-    if c.same.is_empty() && c.related.is_empty() && !diverging && c.objective.is_none() {
+    if c.is_empty() {
         outln!("(nothing alike)");
     }
     for i in &c.same {
@@ -199,7 +198,7 @@ fn say_close(c: &Candidates) {
     for i in &c.related {
         outln!("#{} {}: {}", i.id, i.kind, one_line(&i.title));
     }
-    if diverging {
+    if !c.conflict.is_empty() || !c.rules.is_empty() {
         outln!("{DIVERGING}");
     }
     say_close_conflicts(c);

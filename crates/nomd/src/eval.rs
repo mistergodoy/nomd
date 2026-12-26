@@ -66,11 +66,10 @@ use nomd_core::context::{
     DEFAULT_COUNTER, PROMPT_BUDGET, RelevanceAsk, RelevanceJudge, START_BUDGET, TokenCounter,
 };
 use nomd_core::topics::{NewTopic, NoJudge};
-use nomd_core::{
-    Actor, Kept, Kind, LinkKind, NewItem, RefKind, RuleTrigger, Status, Store, render,
-};
+use nomd_core::{Actor, Kept, Kind, LinkKind, NewItem, RuleTrigger, Status, Store, render};
 use serde::{Deserialize, Serialize};
 
+use crate::changes::file_refs;
 use crate::output::{out, outln};
 use crate::relevance;
 
@@ -359,7 +358,7 @@ fn build(store: &mut Store, corpus: &Corpus) -> Result<()> {
         new.priority = i.priority;
         new.parent_id = i.parent;
         new.tags = i.tags.clone();
-        new.refs = i.files.iter().map(|f| (RefKind::File, f.clone())).collect();
+        new.refs = file_refs(i.files.iter().cloned());
         let id = store
             .create_item(new)
             .with_context(|| format!("item #{}", i.id))?;

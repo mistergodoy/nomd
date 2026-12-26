@@ -335,21 +335,14 @@ pub fn md_scan(
             &f.sha256[..12]
         );
     }
-    let to_archive = |f: &&mdarchive::Found| !matches!(f.action, Action::Keep(_));
-    let copying = found
-        .iter()
-        .filter(to_archive)
-        .filter(|f| f.memory.is_some())
-        .count();
-    let moving = found.iter().filter(to_archive).count() - copying;
+    let to_archive = || found.iter().filter(|f| f.to_archive());
+    let copying = to_archive().filter(|f| f.memory.is_some()).count();
+    let moving = to_archive().count() - copying;
     if moving + copying == 0 {
         outln!("\nnothing to archive.");
         return Ok(());
     }
-    if found
-        .iter()
-        .any(|f| f.link.is_some() && !matches!(f.action, Action::Keep(_)))
-    {
+    if to_archive().any(|f| f.link.is_some()) {
         outln!(
             "\na symbolic link (->) is archived by the content it points to: the link leaves \
              the worktree, and what it points to stays unless it is archived on its own line."
@@ -416,9 +409,7 @@ fn changed_since_scan(
     rows: &[nomd_core::mdarchive::Archived],
 ) -> Vec<String> {
     use nomd_core::mdarchive::{Action, EMPTY_NOTE};
-    let archived = found
-        .iter()
-        .filter(|f| !matches!(f.action, Action::Keep(_)));
+    let archived = found.iter().filter(|f| f.to_archive());
     let id_of = |path: &str| rows.iter().find(|a| a.row.path == path).map(|a| a.row.id);
     let mut out = Vec::new();
     for (f, a) in archived.zip(rows) {
@@ -485,13 +476,7 @@ pub fn import_md(
     let judge = crate::similar::from_env();
     let mut unchecked = false;
     for file in files {
-        let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        // UTF-16 read as text; what does not read whole is refused, never
-        // imported with letters lost (#351).
-        let nomd_core::mdarchive::Text { text, lost } = nomd_core::mdarchive::decode(&raw);
-        if let Some(why) = lost {
-            bail!("{}: {why}; save it as UTF-8", file.display());
-        }
+        let text = crate::commands::read_whole(&file)?;
         let source = source_path(root, cwd, &file);
         let path = Path::new(&source);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -675,11 +660,7 @@ pub fn stats(store: &Store, limit: usize, baseline: &[PathBuf]) -> Result<()> {
             Default::default();
         for s in &sessions {
             for (signal, o) in &s.by_signal {
-                let t = by_signal.entry(*signal).or_default();
-                t.given += o.given;
-                t.hits += o.hits;
-                t.read += o.read;
-                t.noise += o.noise;
+                by_signal.entry(*signal).or_default().merge(o);
             }
         }
         if !by_signal.is_empty() {

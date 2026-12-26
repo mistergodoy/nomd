@@ -5,10 +5,10 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use nomd_core::import::file_ref;
-use nomd_core::{Choice, ItemPatch, NewItem, RefKind, Status, Store};
+use nomd_core::{Choice, ItemPatch, NewItem, Status, Store};
 
 use super::text_file;
-use crate::changes::{self, file_refs, given};
+use crate::changes::{self, file_refs, given, period};
 use crate::cli::{AddArgs, StatusArgs, UpdateArgs};
 use crate::output::{out, outln};
 use crate::similar::{AgentReading, Via};
@@ -31,11 +31,7 @@ pub(super) fn add(store: &mut Store, a: AddArgs, root: &Path, cwd: &Path) -> Res
     };
     new.parent_id = a.parent;
     new.permanent = a.permanent;
-    new.refs = a
-        .files
-        .iter()
-        .map(|f| (RefKind::File, file_ref(root, Some(cwd), f)))
-        .collect();
+    new.refs = file_refs(a.files.iter().map(|f| file_ref(root, Some(cwd), f)));
     new.tags = a.tags;
     let text = new.text();
     let created = changes::create_item(
@@ -102,7 +98,7 @@ pub(super) fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) 
         } else {
             a.due.map(Some)
         },
-        every: a.every.map(|n| Some(n).filter(|n| *n != 0)),
+        every: period(a.every),
         reviewed: a.reviewed,
         remove_refs: file_refs(a.remove_files),
         add_refs: file_refs(a.add_files),
@@ -184,7 +180,7 @@ pub(super) fn due(
     }
     let patch = ItemPatch {
         due: if clear { Some(None) } else { date.map(Some) },
-        every: every.map(|n| Some(n).filter(|n| *n != 0)),
+        every: period(every),
         ..Default::default()
     };
     if !store.update_item(id, patch)? {

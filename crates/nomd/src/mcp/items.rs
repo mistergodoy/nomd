@@ -3,14 +3,14 @@
 use nomd_core::context::Piece;
 use nomd_core::import::file_ref;
 use nomd_core::{
-    Choice, Error, Item, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, RefKind, Status, Store,
+    Choice, Error, Item, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, Status, Store,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 
 use super::{Nomd, ToolResult, flex, parse};
-use crate::changes::{self, file_refs, given};
+use crate::changes::{self, file_refs, given, period};
 use crate::similar::{AgentReading, OwnReading, Via};
 
 /// One alternative for the owner (#554), as the schema shows it.
@@ -407,11 +407,7 @@ impl Nomd {
             self,
             |s| {
                 let root = self.root_for(s);
-                new.refs = p
-                    .files
-                    .iter()
-                    .map(|f| (RefKind::File, file_ref(&root, None, f)))
-                    .collect();
+                new.refs = file_refs(p.files.iter().map(|f| file_ref(&root, None, f)));
                 new
             },
             own.as_ref(),
@@ -472,7 +468,7 @@ impl Nomd {
             parent_id,
             permanent: p.permanent,
             due: p.due.map(|d| given(Some(d))),
-            every: p.every.map(|n| Some(n).filter(|n| *n != 0)),
+            every: period(p.every),
             // With the other fields, in the same write (#316): what the
             // review found is not dropped.
             reviewed: p.reviewed,

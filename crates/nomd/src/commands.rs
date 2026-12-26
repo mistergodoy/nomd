@@ -26,17 +26,23 @@ mod similar;
 mod topics;
 mod work;
 
-/// The text of a file given for a body (`--body-file`): UTF-8, or UTF-16
-/// with its byte order mark, which the `>` of Windows PowerShell 5.1
-/// writes; the mark taken off and CRLF read as LF, as a body typed in
-/// would come. What does not read whole is refused, never recorded with
-/// letters lost (as `import-md` does, #351), and so is a file with no text.
-pub(crate) fn text_file(path: &Path) -> Result<String> {
+/// The text of a file: UTF-8, or UTF-16 with its byte order mark, which the `>`
+/// of Windows PowerShell 5.1 writes; the mark taken off. What does not read
+/// whole is refused, never recorded with letters lost (#351).
+pub(crate) fn read_whole(path: &Path) -> Result<String> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mdarchive::Text { text, lost } = mdarchive::decode(&raw);
     if let Some(why) = lost {
         bail!("{}: {why}; save it as UTF-8", path.display());
     }
+    Ok(text)
+}
+
+/// The text of a file given for a body (`--body-file`), read whole
+/// ([`read_whole`]) and CRLF as LF, as a body typed in would come. One with no
+/// text is refused.
+pub(crate) fn text_file(path: &Path) -> Result<String> {
+    let text = read_whole(path)?;
     if text.trim().is_empty() {
         bail!("{} has no text", path.display());
     }

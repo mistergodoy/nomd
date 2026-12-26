@@ -65,8 +65,14 @@ pub fn given(text: Option<String>) -> Option<String> {
 }
 
 /// References to `files`, as an item takes them.
-pub fn file_refs(files: Vec<String>) -> Vec<(RefKind, String)> {
+pub fn file_refs(files: impl IntoIterator<Item = String>) -> Vec<(RefKind, String)> {
     files.into_iter().map(|f| (RefKind::File, f)).collect()
+}
+
+/// The period of a due date, in `days`, as a patch takes it: 0 makes the item a
+/// one-off.
+pub fn period(days: Option<i64>) -> Option<Option<i64>> {
+    days.map(|n| Some(n).filter(|n| *n != 0))
 }
 
 /// What brings rule `id` once its triggers are `triggers` (#202).
