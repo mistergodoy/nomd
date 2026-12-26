@@ -280,6 +280,7 @@
 //! - The state of the PR on GitHub is not consulted: verify runs at the
 //!   start of every session and must not depend on the network.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -332,6 +333,16 @@ pub struct LinkChange {
     pub kind: LinkKind,
     pub dst: i64,
     pub recreate: bool,
+}
+
+impl LinkChange {
+    /// The conflict of a link that cannot be put back, by `why`.
+    fn not_restored(&self, why: &Error) -> String {
+        format!(
+            "link #{} {} #{}: not restored: {why}",
+            self.src, self.kind, self.dst
+        )
+    }
 }
 
 /// What discarding a branch does. `nomd branch discard` shows it before
@@ -488,9 +499,53 @@ fn touched_elsewhere(
     )?)
 }
 
+/// What discarding `branch` does now.
 fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
-    // Only what it wrote since it was last resolved (#219).
-    let events = db::rows(
+    let events = written(conn, branch)?;
+    let mut by_item: BTreeMap<i64, Vec<&Ev>> = BTreeMap::new();
+    let mut by_link: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
+    for e in &events {
+        match e.target_type.as_str() {
+            "item" => {
+                if let Ok(id) = e.target_id.parse() {
+                    by_item.entry(id).or_default().push(e);
+                }
+            }
+            "link" => by_link.entry(&e.target_id).or_default().push(e),
+            _ => {}
+        }
+    }
+    let mut planner = Planner {
+        conn,
+        branch,
+        events: &events,
+        by_item: &by_item,
+        plan: DiscardPlan {
+            branch: branch.to_owned(),
+            ..DiscardPlan::default()
+        },
+    };
+    for (&id, evs) in &by_item {
+        planner.item(id, evs)?;
+    }
+    // Children before parents, as they usually come: closing a parent with
+    // open children fails. Not always (#339): `apply` runs again what had
+    // to wait.
+    planner
+        .plan
+        .discard
+        .sort_by_key(|i| std::cmp::Reverse(i.id));
+    for (lid, evs) in by_link {
+        planner.link(lid, &evs)?;
+    }
+    planner.rules();
+    planner.handoffs()?;
+    Ok(planner.plan)
+}
+
+/// The events `branch` wrote since it was last resolved (#219), not reverted.
+fn written(conn: &Connection, branch: &str) -> Result<Vec<Ev>> {
+    db::rows(
         conn,
         &format!(
             "SELECT id, target_type, target_id, action, field, old_value, new_value
@@ -510,113 +565,117 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
                 new: r.get(6)?,
             })
         },
-    )?;
+    )
+}
 
-    let mut p = DiscardPlan {
-        branch: branch.to_owned(),
-        ..DiscardPlan::default()
-    };
+/// The ids of `evs`.
+fn ids(evs: &[&Ev]) -> Vec<i64> {
+    evs.iter().map(|e| e.id).collect()
+}
 
-    // ---- items
-    let mut by_item: BTreeMap<i64, Vec<&Ev>> = BTreeMap::new();
-    for e in events.iter().filter(|e| e.target_type == "item") {
-        if let Ok(id) = e.target_id.parse() {
-            by_item.entry(id).or_default().push(e);
-        }
+/// A [`DiscardPlan`] being made, one thing the branch changed at a time.
+struct Planner<'a> {
+    conn: &'a Connection,
+    branch: &'a str,
+    /// What the branch wrote ([`written`]).
+    events: &'a [Ev],
+    /// Its events on items, by item.
+    by_item: &'a BTreeMap<i64, Vec<&'a Ev>>,
+    plan: DiscardPlan,
+}
+
+/// What becomes of a field the branch changed.
+enum Field {
+    Back(FieldChange),
+    /// Kept as it is now: a conflict.
+    Held,
+    /// Already as it was before the branch.
+    Same,
+}
+
+impl Planner<'_> {
+    fn conflict(&mut self, why: String) {
+        self.plan.conflicts.push(why);
     }
-    for (&id, evs) in &by_item {
-        let item = get_item(conn, id)?;
-        let created = evs.iter().find(|e| e.action == "create");
 
-        if let Some(c) = created {
+    fn touched_elsewhere(
+        &self,
+        target_type: &str,
+        target_id: &str,
+        field: Option<&str>,
+        after: i64,
+    ) -> Result<bool> {
+        touched_elsewhere(self.conn, self.branch, target_type, target_id, field, after)
+    }
+
+    /// Whether the branch made or removed the link of id `lid`.
+    fn touched_link(&self, lid: &str) -> bool {
+        self.events
+            .iter()
+            .any(|e| e.target_type == "link" && e.target_id == lid)
+    }
+
+    /// Item `id`, on which the branch wrote `evs`.
+    fn item(&mut self, id: i64, evs: &[&Ev]) -> Result<()> {
+        let item = get_item(self.conn, id)?;
+        if let Some(created) = evs.iter().find(|e| e.action == "create") {
             if is_work(&item) {
-                if touched_elsewhere(conn, branch, "item", &c.target_id, None, c.id)? {
-                    p.conflicts.push(format!(
-                        "#{id} \"{}\" was created on {branch} and then changed elsewhere: \
-                         not discarded",
-                        item.title
-                    ));
-                } else if item.status == Status::Discarded {
-                    p.noop_events.extend(evs.iter().map(|e| e.id));
-                } else {
-                    p.item_events.insert(id, evs.iter().map(|e| e.id).collect());
-                    p.discard.push(item);
-                }
-                continue;
+                return self.created_work(item, created, evs);
             }
-            p.kept_items.push(item.clone());
+            self.plan.kept_items.push(item.clone());
         }
+        let (changes, reverts): (Vec<FieldChange>, Vec<Vec<i64>>) =
+            self.fields(&item, evs)?.into_iter().unzip();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        match self.fits(&item, &changes) {
+            Ok(()) => {
+                self.plan.restore.extend(changes);
+                let events = self.plan.item_events.entry(id).or_default();
+                events.extend(reverts.into_iter().flatten());
+            }
+            Err(e) => self.conflict(format!("#{id}: not restored: {e}")),
+        }
+        Ok(())
+    }
 
+    /// A task or debt the branch created: discarded, unless it was changed
+    /// elsewhere since.
+    fn created_work(&mut self, item: Item, created: &Ev, evs: &[&Ev]) -> Result<()> {
+        if self.touched_elsewhere("item", &created.target_id, None, created.id)? {
+            self.conflict(format!(
+                "#{} \"{}\" was created on {} and then changed elsewhere: not discarded",
+                item.id, item.title, self.branch
+            ));
+        } else if item.status == Status::Discarded {
+            self.plan.noop_events.extend(ids(evs));
+        } else {
+            self.plan.item_events.insert(item.id, ids(evs));
+            self.plan.discard.push(item);
+        }
+        Ok(())
+    }
+
+    /// The fields of `item` that go back, each with the events that reverts.
+    fn fields(&mut self, item: &Item, evs: &[&Ev]) -> Result<Vec<(FieldChange, Vec<i64>)>> {
         let mut fields: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
         for e in evs.iter().filter(|e| e.action == "update") {
             if let Some(f) = e.field.as_deref() {
                 fields.entry(f).or_default().push(e);
             }
         }
-        let mut changes: Vec<FieldChange> = Vec::new();
-        let mut reverts: Vec<i64> = Vec::new();
-        // The fields kept as changed elsewhere, and the events of the mark
-        // of the owner's wait put back (#664), checked once all are read.
+        let mut changes: Vec<(FieldChange, Vec<i64>)> = Vec::new();
         let mut held: Vec<&str> = Vec::new();
-        let mut marked: Option<(i64, Vec<i64>)> = None;
-        for (field, fevs) in fields {
-            if !is_workflow(field) && !is_work(&item) {
+        for (field, evs) in fields {
+            if !is_workflow(field) && !is_work(item) {
                 continue; // knowledge: kept
             }
-            let first = fevs[0];
-            let last = fevs[fevs.len() - 1];
-            let current = field_value(&item, field);
-            // The history holds values masked (#176): the current one is
-            // compared, and shown, as the history would hold it.
-            let masked = secrets::mask_opt(current.as_deref());
-            let ids: Vec<i64> = fevs.iter().map(|e| e.id).collect();
-            if touched_elsewhere(
-                conn,
-                branch,
-                "item",
-                &first.target_id,
-                Some(field),
-                first.id,
-            )? || masked.as_deref() != last.new.as_deref()
-            {
-                p.conflicts.push(format!(
-                    "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
-                    masked.as_deref().unwrap_or("-")
-                ));
-                held.push(field);
-                continue;
+            match self.field(item, field, &evs)? {
+                Field::Back(change) => changes.push((change, ids(&evs))),
+                Field::Held => held.push(field),
+                Field::Same => self.plan.noop_events.extend(ids(&evs)),
             }
-            if first.old == current {
-                p.noop_events.extend(ids);
-                continue;
-            }
-            // A secret in the value before the branch (text from before
-            // #169, or one the detector learned since) is in the history
-            // only masked (#344): that is not the value the item had, and
-            // the original is nowhere else.
-            if first
-                .old
-                .as_deref()
-                .is_some_and(|v| v.contains(secrets::MASK_PREFIX))
-            {
-                p.conflicts.push(format!(
-                    "#{id} {field}: its value before {branch} is in the history only with a \
-                     secret masked, not as it was; kept (to put it back by hand: show \
-                     --full-history)"
-                ));
-                held.push(field);
-                continue;
-            }
-            if field == "owner_wait" && first.old.as_deref() == Some("1") {
-                marked = Some((first.id, ids.clone()));
-            }
-            changes.push(FieldChange {
-                item: id,
-                field: field.to_owned(),
-                from: masked.map(std::borrow::Cow::into_owned),
-                to: first.old.clone(),
-            });
-            reverts.extend(ids);
         }
         // The mark of the owner's wait goes back only with the wait it
         // marked (#664): the status and its reason as the branch found
@@ -624,158 +683,190 @@ fn plan(conn: &Connection, branch: &str) -> Result<DiscardPlan> {
         // (main blocked the item on a supplier after the branch's release)
         // keeps it off: put back alone, it would let the owner release a
         // wait from outside.
-        if let Some((since, ids)) = marked {
-            let sid = id.to_string();
+        let mark = changes
+            .iter()
+            .position(|(c, _)| c.field == "owner_wait" && c.to.as_deref() == Some("1"));
+        if let Some(mark) = mark {
+            let id = item.id.to_string();
+            let since = changes[mark].1[0];
             let changed = held
                 .iter()
                 .any(|f| matches!(*f, "status" | "blocked_reason"))
-                || touched_elsewhere(conn, branch, "item", &sid, Some("status"), since)?
-                || touched_elsewhere(conn, branch, "item", &sid, Some("blocked_reason"), since)?;
+                || self.touched_elsewhere("item", &id, Some("status"), since)?
+                || self.touched_elsewhere("item", &id, Some("blocked_reason"), since)?;
             if changed {
-                changes.retain(|c| c.field != "owner_wait");
-                reverts.retain(|e| !ids.contains(e));
-                p.conflicts.push(format!(
-                    "#{id} owner_wait: the wait it marked was changed elsewhere after \
-                     {branch}; kept off (the mark goes back only with the owner's wait)"
+                changes.remove(mark);
+                self.conflict(format!(
+                    "#{id} owner_wait: the wait it marked was changed elsewhere after {}; kept \
+                     off (the mark goes back only with the owner's wait)",
+                    self.branch
                 ));
             }
         }
-        if changes.is_empty() {
-            continue;
-        }
-        // An item the write path would not leave so (#271) is a conflict
-        // the plan already shows, as applying it would find. Open under a
-        // closed parent too (#469), when the branch did not touch the
-        // parent: nothing in this discard changes it then. One it touched
-        // may be reopened by it, and `apply` checks the child once that
-        // ran.
-        // So is one reopened while another replaces it (#322), by a link
-        // the branch did not touch.
-        let fits = put_back(&item, &changes).and_then(|next| {
-            if let Some(parent) = next.parent_id
-                && !by_item.contains_key(&parent)
-            {
-                under_closed_parent(conn, &next, &changes)?;
-            }
-            reopened_while_replaced(conn, &item, &next, |lid| {
-                !events
-                    .iter()
-                    .any(|e| e.target_type == "link" && e.target_id == lid)
-            })
-        });
-        match fits {
-            Ok(()) => {
-                p.restore.extend(changes);
-                p.item_events.entry(id).or_default().extend(reverts);
-            }
-            Err(e) => p.conflicts.push(format!("#{id}: not restored: {e}")),
-        }
+        Ok(changes)
     }
-    // Children before parents, as they usually come: closing a parent with
-    // open children fails. Not always (#339): `apply` runs again what had
-    // to wait.
-    p.discard.sort_by_key(|i| std::cmp::Reverse(i.id));
 
-    // ---- links
-    let mut by_link: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
-    for e in events.iter().filter(|e| e.target_type == "link") {
-        by_link.entry(&e.target_id).or_default().push(e);
+    /// `field` of `item`, which the branch changed by `evs`.
+    fn field(&mut self, item: &Item, field: &str, evs: &[&Ev]) -> Result<Field> {
+        let (id, branch) = (item.id, self.branch);
+        let first = evs[0];
+        let last = evs[evs.len() - 1];
+        let current = field_value(item, field);
+        // The history holds values masked (#176): the current one is
+        // compared, and shown, as the history would hold it.
+        let masked = secrets::mask_opt(current.as_deref());
+        if self.touched_elsewhere("item", &first.target_id, Some(field), first.id)?
+            || masked.as_deref() != last.new.as_deref()
+        {
+            self.conflict(format!(
+                "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
+                masked.as_deref().unwrap_or("-")
+            ));
+            return Ok(Field::Held);
+        }
+        if first.old == current {
+            return Ok(Field::Same);
+        }
+        // A secret in the value before the branch (text from before #169, or
+        // one the detector learned since) is in the history only masked
+        // (#344): that is not the value the item had, and the original is
+        // nowhere else.
+        if first
+            .old
+            .as_deref()
+            .is_some_and(|v| v.contains(secrets::MASK_PREFIX))
+        {
+            self.conflict(format!(
+                "#{id} {field}: its value before {branch} is in the history only with a secret \
+                 masked, not as it was; kept (to put it back by hand: show --full-history)"
+            ));
+            return Ok(Field::Held);
+        }
+        Ok(Field::Back(FieldChange {
+            item: id,
+            field: field.to_owned(),
+            from: masked.map(std::borrow::Cow::into_owned),
+            to: first.old.clone(),
+        }))
     }
-    for (lid, levs) in by_link {
+
+    /// Whether `item` may stand with `changes` put back. An item the write path
+    /// would not leave so (#271) is a conflict the plan already shows, as
+    /// applying it would find. Open under a closed parent too (#469), when the
+    /// branch did not touch the parent: nothing in this discard changes it
+    /// then. One it touched may be reopened by it, and [`apply`] checks the
+    /// child once that ran. So is one reopened while another replaces it
+    /// (#322), by a link the branch did not touch.
+    fn fits(&self, item: &Item, changes: &[FieldChange]) -> Result<()> {
+        let next = put_back(item, changes)?;
+        if let Some(parent) = next.parent_id
+            && !self.by_item.contains_key(&parent)
+        {
+            under_closed_parent(self.conn, &next, changes)?;
+        }
+        reopened_while_replaced(self.conn, item, &next, |lid| !self.touched_link(lid))
+    }
+
+    /// The link of id `lid`, which the branch made or removed by `evs`.
+    fn link(&mut self, lid: &str, evs: &[&Ev]) -> Result<()> {
         let Some((src, dst, kind)) = parse_link(lid) else {
-            continue;
+            return Ok(());
         };
         let change = LinkChange {
             src,
             kind,
             dst,
-            recreate: levs[0].action == "delete",
+            recreate: evs[0].action == "delete",
         };
-        let ids: Vec<i64> = levs.iter().map(|e| e.id).collect();
         // As it was before the branch already: nothing to keep or undo,
         // whoever else changed it since (#803).
-        if link_exists(conn, src, kind, dst)? == change.recreate {
-            p.noop_events.extend(ids);
-            continue;
+        if link_exists(self.conn, src, kind, dst)? == change.recreate {
+            self.plan.noop_events.extend(ids(evs));
+            return Ok(());
         }
-        if touched_elsewhere(conn, branch, "link", lid, None, levs[0].id)? {
-            p.conflicts.push(format!(
-                "link #{src} {kind} #{dst}: changed elsewhere after {branch}; kept"
+        if self.touched_elsewhere("link", lid, None, evs[0].id)? {
+            self.conflict(format!(
+                "link #{src} {kind} #{dst}: changed elsewhere after {}; kept",
+                self.branch
             ));
-            continue;
+            return Ok(());
         }
         // Made the other way round elsewhere since (#331); one the branch
         // made itself goes with this discard, and `apply` waits for it.
-        if change.recreate && kind != LinkKind::Blocks && mirrored(conn, src, kind, dst)? {
-            let mirror = link_id(dst, kind, src);
-            let own = events
-                .iter()
-                .any(|e| e.target_type == "link" && e.target_id == mirror);
-            if !own && kind == LinkKind::Related {
-                p.noop_events.extend(ids);
-                continue;
+        if change.recreate
+            && kind != LinkKind::Blocks
+            && mirrored(self.conn, src, kind, dst)?
+            && !self.touched_link(&link_id(dst, kind, src))
+        {
+            if kind == LinkKind::Related {
+                self.plan.noop_events.extend(ids(evs));
+                return Ok(());
             }
-            if !own && let Err(e) = refuse_mirrored(conn, src, kind, dst) {
-                p.conflicts
-                    .push(format!("link #{src} {kind} #{dst}: not restored: {e}"));
-                continue;
+            if let Err(e) = refuse_mirrored(self.conn, src, kind, dst) {
+                self.conflict(change.not_restored(&e));
+                return Ok(());
             }
         }
         // Over an item reopened elsewhere since (#322): `apply` finds it
         // too, and is the one to tell when the branch touched the item.
         if change.recreate
-            && replaced_by_link(src, kind, dst).is_some_and(|r| !by_item.contains_key(&r))
-            && let Err(e) = refuse_open_replaced(conn, src, kind, dst)
+            && replaced_by_link(src, kind, dst).is_some_and(|r| !self.by_item.contains_key(&r))
+            && let Err(e) = refuse_open_replaced(self.conn, src, kind, dst)
         {
-            p.conflicts
-                .push(format!("link #{src} {kind} #{dst}: not restored: {e}"));
-            continue;
+            self.conflict(change.not_restored(&e));
+            return Ok(());
         }
-        p.links.push(change.clone());
-        p.link_events.push((change, ids));
+        self.plan.links.push(change.clone());
+        self.plan.link_events.push((change, ids(evs)));
+        Ok(())
     }
 
-    // ---- rules: knowledge, kept
-    for e in events
-        .iter()
-        .filter(|e| e.target_type == "rule" && e.action == "create")
-    {
-        if let Ok(id) = e.target_id.parse() {
-            p.kept_rules.push((id, e.new.clone().unwrap_or_default()));
-        }
-    }
-
-    // ---- handoffs from elsewhere this branch took over or closed: the
-    // work that carried them on is undone, so they are pending again. Only
-    // while they still stand as this branch left them; the branch's own
-    // handoffs, taken over or closed here, stay as they are: their next
-    // step was on the work the discard reverts (module docs, #149). A
-    // handoff closed here, written again by its session (#211) and closed
-    // here again has one event each time, all reverted, but is put back
-    // once (#345). All of them, with no measure of the start's budget
-    // (#345, module docs).
-    for e in events
-        .iter()
-        .filter(|e| e.target_type == "session" && e.field.as_deref() == Some("taken_over"))
-    {
-        let Ok(id) = e.target_id.parse::<i64>() else {
-            continue;
-        };
-        let still: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sessions
-                             WHERE id = ?1 AND branch IS NOT ?2 AND taken_over_at IS NOT NULL
-                               AND coalesce(CAST(taken_over_by AS TEXT), 'closed') IS ?3)",
-            params![id, branch, e.new],
-            |r| r.get(0),
-        )?;
-        if still {
-            if !p.handoffs.contains(&id) {
-                p.handoffs.push(id);
+    /// The rules the branch created: knowledge, kept.
+    fn rules(&mut self) {
+        for e in self.events {
+            if e.target_type == "rule"
+                && e.action == "create"
+                && let Ok(id) = e.target_id.parse()
+            {
+                let text = e.new.clone().unwrap_or_default();
+                self.plan.kept_rules.push((id, text));
             }
-            p.handoff_events.push(e.id);
         }
     }
-    Ok(p)
+
+    /// The handoffs from elsewhere this branch took over or closed: the work
+    /// that carried them on is undone, so they are pending again. Only while
+    /// they still stand as this branch left them; the branch's own handoffs,
+    /// taken over or closed here, stay as they are: their next step was on the
+    /// work the discard reverts (module docs, #149). A handoff closed here,
+    /// written again by its session (#211) and closed here again has one event
+    /// each time, all reverted, but is put back once (#345). All of them, with
+    /// no measure of the start's budget (#345, module docs).
+    fn handoffs(&mut self) -> Result<()> {
+        for e in self
+            .events
+            .iter()
+            .filter(|e| e.target_type == "session" && e.field.as_deref() == Some("taken_over"))
+        {
+            let Ok(id) = e.target_id.parse::<i64>() else {
+                continue;
+            };
+            let still: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sessions
+                                 WHERE id = ?1 AND branch IS NOT ?2 AND taken_over_at IS NOT NULL
+                                   AND coalesce(CAST(taken_over_by AS TEXT), 'closed') IS ?3)",
+                params![id, self.branch, e.new],
+                |r| r.get(0),
+            )?;
+            if still {
+                if !self.plan.handoffs.contains(&id) {
+                    self.plan.handoffs.push(id);
+                }
+                self.plan.handoff_events.push(e.id);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `cur` with `changes` put back: the item [`restore_item`] writes.
@@ -1100,7 +1191,7 @@ impl Step<'_> {
                 format!("#{} \"{}\": not discarded: {e}", item.id, item.title)
             }
             Step::Restore(id, _) => format!("#{id}: not restored: {e}"),
-            Step::Link(l) => format!("link #{} {} #{}: not restored: {e}", l.src, l.kind, l.dst),
+            Step::Link(l) => l.not_restored(e),
         }
     }
 }
@@ -1391,109 +1482,109 @@ impl Store {
     /// against itself it would be merged on every run, by a merge that is
     /// refused; verify takes the row out.
     pub fn review_branches(&self, dir: &Path) -> Result<Vec<(BranchInfo, Verdict)>> {
-        let base_refs = self.base_refs(dir);
-        let bases = commits_of(dir, &base_refs);
-        let Some(base) = self.base_branch().filter(|_| !bases.is_empty()) else {
+        let refs = self.base_refs(dir);
+        let commits = commits_of(dir, &refs);
+        let Some(name) = self.base_branch().filter(|_| !commits.is_empty()) else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
+        let base = Base {
+            name,
+            refs,
+            commits,
+        };
         // Read once, and only if some branch is gone.
-        let mut renames: Option<Vec<git::Rename>> = None;
-        for b in self
-            .list_branches()?
+        let renames = OnceCell::new();
+        self.list_branches()?
             .into_iter()
-            .filter(|b| b.state == "active" && b.name != base)
-        {
-            let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
-            // Gone: what was seen under its name counts only from when
-            // this branch began (#413); before, the name may have been
-            // another branch's.
-            let since = match tip {
-                None => self.tracked_since(&b.name)?,
-                Some(_) => None,
-            };
+            .filter(|b| b.state == "active" && b.name != name)
+            .map(|b| {
+                let verdict = self.verdict(dir, &b, &base, &renames)?;
+                Ok((b, verdict))
+            })
+            .collect()
+    }
+
+    /// What the repository in `dir` says about branch `b`. `renames`: the
+    /// branches renamed there, once read.
+    fn verdict(
+        &self,
+        dir: &Path,
+        b: &BranchInfo,
+        base: &Base<'_>,
+        renames: &OnceCell<Vec<git::Rename>>,
+    ) -> Result<Verdict> {
+        let mut tip = git::commit_of(dir, &format!("refs/heads/{}", b.name));
+        // Gone: what was seen under its name counts only from when
+        // this branch began (#413); before, the name may have been
+        // another branch's.
+        let since = match tip {
+            None => self.tracked_since(&b.name)?,
+            Some(_) => None,
+        };
+        // Gone under its name, maybe renamed: it is the branch it
+        // became, and asking whether to discard it would revert live
+        // work.
+        let mut renamed = None;
+        if tip.is_none() {
             let since_at = since.as_ref().and_then(|(_, at)| *at);
-            // Gone under its name, maybe renamed: it is the branch it
-            // became, and asking whether to discard it would revert live
-            // work.
-            let mut renamed = None;
-            if tip.is_none() {
-                let renames = renames.get_or_insert_with(|| git::renames(dir));
-                if let Some(r) = renames
-                    .iter()
-                    .find(|r| r.from == b.name && since_at.is_none_or(|s| r.at >= s))
-                {
-                    tip = git::commit_of(dir, &format!("refs/heads/{}", r.to));
-                    renamed = Some(r.to.clone());
-                }
+            if let Some(r) = renames
+                .get_or_init(|| git::renames(dir))
+                .iter()
+                .find(|r| r.from == b.name && since_at.is_none_or(|s| r.at >= s))
+            {
+                tip = git::commit_of(dir, &format!("refs/heads/{}", r.to));
+                renamed = Some(r.to.clone());
             }
-            let exists = tip.is_some();
-            // What the branch last reached: its tip; once it is gone,
-            // what was last seen of it (`last_reached`).
-            let last: Vec<String> = match tip {
-                Some(t) => vec![t],
-                None => self.last_reached(dir, &b, since.as_ref())?,
-            };
-            // A branch holding no commit of its own is inside the base
-            // after the base is merged into it (#185) or after a rebase
-            // dropped its commits (#187), and not merged. Commits made on
-            // it in another clone and pulled are its own (#346).
-            let ref_name = renamed.as_deref().unwrap_or(&b.name);
-            let own = match (exists, last.first(), &b.start_commit) {
-                (true, Some(tip), Some(start)) => {
-                    git::has_own_commits(dir, ref_name, start, tip, base, &base_refs) != Some(false)
-                }
-                _ => true,
-            };
-            let start = b.start_commit.as_deref();
+        }
+        let exists = tip.is_some();
+        // What the branch last reached: its tip; once it is gone,
+        // what was last seen of it (`last_reached`).
+        let last: Vec<String> = match tip {
+            Some(t) => vec![t],
+            None => self.last_reached(dir, b, since.as_ref())?,
+        };
+        // A branch holding no commit of its own is inside the base
+        // after the base is merged into it (#185) or after a rebase
+        // dropped its commits (#187), and not merged. Commits made on
+        // it in another clone and pulled are its own (#346).
+        let ref_name = renamed.as_deref().unwrap_or(&b.name);
+        let start = b.start_commit.as_deref();
+        let own = match (exists, last.first(), start) {
+            (true, Some(tip), Some(start)) => {
+                git::has_own_commits(dir, ref_name, start, tip, base.name, &base.refs)
+                    != Some(false)
+            }
+            _ => true,
+        };
+        if own {
             // Merged: what it last reached went past its start and is in
             // the base (each, when which came last is unknown).
-            let in_history: Vec<bool> = last
+            let outside: Vec<&String> = last
                 .iter()
-                .map(|c| {
-                    bases.iter().any(|base| git::is_ancestor(dir, c, base))
-                        && went_past(dir, c, start)
-                })
+                .filter(|c| !(base.holds(dir, c) && went_past(dir, c, start)))
                 .collect();
-            let merged =
-                (own && !last.is_empty() && in_history.iter().all(|m| *m)).then(|| last[0].clone());
+            if let (Some(commit), true) = (last.first(), outside.is_empty()) {
+                return Ok(Verdict::Merged {
+                    commit: commit.clone(),
+                });
+            }
             // Not merged by history: maybe by content (#186), each one
             // that is not in the base's history.
-            let mut landed = None;
-            if merged.is_none() && own {
-                for (c, _) in last.iter().zip(&in_history).filter(|(_, m)| !**m) {
-                    let found = bases.iter().find_map(|base| {
-                        let start = b
-                            .start_commit
-                            .clone()
-                            .or_else(|| git::merge_base(dir, c, base))?;
-                        git::landed_in(dir, exists.then_some(ref_name), &start, c, base)
-                    });
-                    match found {
-                        Some(at) => {
-                            landed.get_or_insert(at);
-                        }
-                        None => {
-                            landed = None;
-                            break;
-                        }
-                    }
-                }
+            let landed: Option<Vec<String>> = outside
+                .into_iter()
+                .map(|c| base.landed(dir, exists.then_some(ref_name), start, c))
+                .collect();
+            if let Some(commit) = landed.and_then(|at| at.into_iter().next()) {
+                return Ok(Verdict::Landed { commit });
             }
-            let verdict = match (merged, landed, exists) {
-                (Some(commit), ..) => Verdict::Merged { commit },
-                (None, Some(commit), _) => Verdict::Landed { commit },
-                (None, None, true) => match renamed {
-                    Some(to) => Verdict::Renamed { to },
-                    None => Verdict::Pending,
-                },
-                (None, None, false) => Verdict::Gone {
-                    last_commit: last.into_iter().next(),
-                },
-            };
-            out.push((b, verdict));
         }
-        Ok(out)
+        Ok(match (exists, renamed) {
+            (true, Some(to)) => Verdict::Renamed { to },
+            (true, None) => Verdict::Pending,
+            (false, _) => Verdict::Gone {
+                last_commit: last.into_iter().next(),
+            },
+        })
     }
 
     /// When branch `name` began (#413): its first write, or the one that
@@ -1574,6 +1665,41 @@ impl Store {
                 .or(l.map(|(c, _)| c))
                 .into_iter()
                 .collect(),
+        })
+    }
+}
+
+/// The base branch in a repository.
+struct Base<'a> {
+    name: &'a str,
+    /// The refs it goes by ([`Store::base_refs`]), and the commits they are at.
+    refs: Vec<String>,
+    commits: Vec<String>,
+}
+
+impl Base<'_> {
+    /// Whether commit `c` is in its history.
+    fn holds(&self, dir: &Path, c: &str) -> bool {
+        self.commits
+            .iter()
+            .any(|base| git::is_ancestor(dir, c, base))
+    }
+
+    /// The commit of its history that holds, by content, the work of a branch
+    /// from `start` to `c` ([`git::landed_in`]); `branch`, its name, while it
+    /// exists.
+    fn landed(
+        &self,
+        dir: &Path,
+        branch: Option<&str>,
+        start: Option<&str>,
+        c: &str,
+    ) -> Option<String> {
+        self.commits.iter().find_map(|base| {
+            let start = start
+                .map(str::to_owned)
+                .or_else(|| git::merge_base(dir, c, base))?;
+            git::landed_in(dir, branch, &start, c, base)
         })
     }
 }
