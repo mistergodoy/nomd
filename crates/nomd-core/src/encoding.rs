@@ -49,6 +49,14 @@ fn line_after(before: &[u8]) -> usize {
     before.iter().filter(|b| **b == b'\n').count() + 1
 }
 
+/// What follows the first of what does not read: how many more there are.
+fn and_more(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(", and {n} more"),
+    }
+}
+
 /// `raw` as UTF-8, and where it is not.
 fn utf8(raw: &[u8]) -> (String, Option<String>) {
     match std::str::from_utf8(raw) {
@@ -61,10 +69,7 @@ fn utf8(raw: &[u8]) -> (String, Option<String>) {
                 .filter(|c| !c.invalid().is_empty())
                 .count()
                 - 1;
-            let more = match more {
-                0 => String::new(),
-                n => format!(", and {n} more"),
-            };
+            let more = and_more(more);
             (
                 String::from_utf8_lossy(raw).into_owned(),
                 Some(format!(
@@ -98,10 +103,7 @@ fn utf16(raw: &[u8], unit: fn([u8; 2]) -> u16, name: &str) -> (String, Option<St
         push_bad(&mut text);
     }
     let lost = first.map(|line| {
-        let more = match bad - 1 {
-            0 => String::new(),
-            n => format!(", and {n} more"),
-        };
+        let more = and_more(bad - 1);
         format!("not {name}: a unit that is not text on line {line}{more}")
     });
     (text, lost)

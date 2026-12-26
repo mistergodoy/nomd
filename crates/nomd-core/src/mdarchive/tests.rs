@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::inventory::is_symlink;
 use super::origin::Root;
 use super::put_back::{Back, NotBack, write_back};
 #[cfg(windows)]
@@ -54,7 +53,7 @@ pub(super) fn folder_link(target: &Path, link: &Path) {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    assert!(is_symlink(link), "{} is a link", link.display());
+    assert!(link.is_symlink(), "{} is a link", link.display());
 }
 
 /// Takes away the link [`folder_link`] made, not what it points to.

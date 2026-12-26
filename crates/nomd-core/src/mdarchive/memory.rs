@@ -18,11 +18,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::inventory::{Action, Found, exclusions, is_markdown};
-use super::parts::{PART_CHARS, is_empty_text, split_parts};
-use super::rows::first_copy;
-use crate::encoding::{Text, decode};
-use crate::text::sha256_hex;
+use super::inventory::{Found, exclusions, is_markdown};
+use crate::file_refs::slashed;
 use crate::{Result, Store, git};
 
 /// Where Claude Code keeps what it knows of each project, as the inventory
@@ -93,8 +90,7 @@ fn memory_files(config: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
                     && is_markdown(&entry.file_name().to_string_lossy())
                     && let Ok(rel) = path.strip_prefix(&top)
                 {
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    out.push((memory_label(&key, &rel), path));
+                    out.push((memory_label(&key, &slashed(rel)), path));
                 }
             }
         }
@@ -118,45 +114,23 @@ pub fn scan_memory(
     let excluded = exclusions(exclude)?;
     for (path, at) in memory_files(config, root)? {
         let raw = std::fs::read(&at)?;
-        let Text { text, lost } = decode(&raw);
-        let sha = sha256_hex(&raw);
-        // It never leaves, so every scan finds it again.
-        let before: Option<i64> = store
-            .connection()
-            .query_row(
-                "SELECT id FROM md_files WHERE sha256 = ?1 AND path = ?2 ORDER BY id LIMIT 1",
-                params![sha, path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let action = if excluded.is_match(&path) {
-            Action::Keep("--exclude".to_owned())
-        } else if let Some(id) = before {
-            Action::Keep(format!("already archived as md #{id}"))
-        } else if is_empty_text(&text) {
-            Action::Empty
-        } else if let Some(id) = first_copy(store.connection(), &sha)? {
-            Action::Duplicate(format!("md #{id}"))
-        } else if let Some(first) = found
-            .iter()
-            .find(|f| f.sha256 == sha && f.action == Action::Archive)
-        {
-            Action::Duplicate(first.path.clone())
-        } else if let Some(why) = lost {
-            Action::Keep(format!("{why}; save it as UTF-8 and scan again"))
-        } else {
-            Action::Archive
-        };
-        found.push(Found {
-            bytes: raw.len() as u64,
-            lines: text.lines().count(),
-            parts: split_parts(&text, PART_CHARS).len(),
-            path,
-            sha256: sha,
-            action,
-            link: None,
-            memory: Some(at),
-        });
+        let mut file = Found::of(store, path, &raw, found, |path, sha256| {
+            if excluded.is_match(path) {
+                return Ok(Some("--exclude".to_owned()));
+            }
+            // It never leaves, so every scan finds it again.
+            let before: Option<i64> = store
+                .connection()
+                .query_row(
+                    "SELECT id FROM md_files WHERE sha256 = ?1 AND path = ?2 ORDER BY id LIMIT 1",
+                    params![sha256, path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(before.map(|id| format!("already archived as md #{id}")))
+        })?;
+        file.memory = Some(at);
+        found.push(file);
     }
     Ok(())
 }

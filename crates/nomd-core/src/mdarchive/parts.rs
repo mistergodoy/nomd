@@ -64,6 +64,18 @@ struct Block {
 }
 
 impl Block {
+    /// Text that starts with `line`, line `first_line` of the file, below the
+    /// headings `under`.
+    fn new(line: &str, first_line: usize, under: &[(usize, String)]) -> Block {
+        Block {
+            text: line.to_owned(),
+            first_line,
+            heading: None,
+            code: false,
+            under: under.iter().map(|(_, h)| h.clone()).collect(),
+        }
+    }
+
     fn chars(&self) -> usize {
         self.text.chars().count()
     }
@@ -82,83 +94,42 @@ fn blocks(text: &str) -> Vec<Block> {
     let mut under: Vec<(usize, String)> = Vec::new();
     let mut cur: Option<Block> = None;
     let mut fences = Fences::default();
-    let trail = |under: &[(usize, String)]| under.iter().map(|(_, h)| h.clone()).collect();
     for (n, line) in text.split_inclusive('\n').enumerate() {
-        let line_no = n + 1;
         let bare = line.trim_end_matches(['\n', '\r']);
         let read = fences.read(bare);
-        let fenced = read.fenced;
-        if matches!(fenced, Fenced::Inside | Fenced::Close) {
+        if matches!(read.fenced, Fenced::Inside | Fenced::Close) {
             let b = cur.as_mut().expect("a fence is inside a block");
             b.text.push_str(line);
             continue;
         }
-        if fenced == Fenced::Open {
-            if let Some(b) = cur.take() {
-                out.push(b);
-            }
-            cur = Some(Block {
-                text: line.to_owned(),
-                first_line: line_no,
-                heading: None,
+        let block = || Block::new(line, n + 1, &under);
+        if read.fenced == Fenced::Open {
+            out.extend(cur.replace(Block {
                 code: true,
-                under: trail(&under),
-            });
-            continue;
-        }
-        let blank = bare.trim().is_empty();
-        if blank {
+                ..block()
+            }));
+        } else if bare.trim().is_empty() {
             match cur.as_mut().or(out.last_mut()) {
                 Some(b) => b.text.push_str(line),
-                None => {
-                    cur = Some(Block {
-                        text: line.to_owned(),
-                        first_line: line_no,
-                        heading: None,
-                        code: false,
-                        under: Vec::new(),
-                    });
-                }
+                None => cur = Some(block()),
             }
-            if let Some(b) = cur.take() {
-                out.push(b);
-            }
-            continue;
-        }
-        if let Some((level, _)) = read.heading {
-            if let Some(b) = cur.take() {
-                out.push(b);
-            }
+            out.extend(cur.take());
+        } else if let Some((level, _)) = read.heading {
+            out.extend(cur.take());
             out.push(Block {
-                text: line.to_owned(),
-                first_line: line_no,
                 heading: Some(level),
-                code: false,
-                under: trail(&under),
+                ..block()
             });
             under.retain(|(l, _)| *l < level);
             under.push((level, bare.trim().to_owned()));
-            continue;
-        }
-        match cur.as_mut() {
-            Some(b) if !b.code => b.text.push_str(line),
-            _ => {
-                if let Some(b) = cur.take() {
-                    out.push(b);
-                }
-                cur = Some(Block {
-                    text: line.to_owned(),
-                    first_line: line_no,
-                    heading: None,
-                    code: false,
-                    under: trail(&under),
-                });
+        } else {
+            match cur.as_mut() {
+                Some(b) if !b.code => b.text.push_str(line),
+                _ => out.extend(cur.replace(block())),
             }
         }
     }
-    if let Some(b) = cur.take() {
-        out.push(b);
-    }
+    out.extend(cur);
     out
 }
 

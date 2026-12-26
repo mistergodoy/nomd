@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
 use super::rows::{first_copy, put_back_row};
 use crate::encoding::{Text, decode};
+use crate::file_refs::slashed;
 use crate::text::sha256_hex;
 use crate::{Error, Result, Store, git};
 
@@ -74,6 +75,52 @@ pub struct Found {
 }
 
 impl Found {
+    /// The file `path` of content `raw`, and what to do with it, the files
+    /// found `before` it known. `keep`, given its path and its checksum, says
+    /// why it stays whatever is in it.
+    pub(super) fn of(
+        store: &Store,
+        path: String,
+        raw: &[u8],
+        before: &[Found],
+        keep: impl FnOnce(&str, &str) -> Result<Option<String>>,
+    ) -> Result<Found> {
+        let Text { text, lost } = decode(raw);
+        let sha256 = sha256_hex(raw);
+        let action = if let Some(why) = keep(&path, &sha256)? {
+            Action::Keep(why)
+        } else if is_empty_text(&text) {
+            // Before the duplicates: every file of zero bytes has the same
+            // checksum, and "empty" says more than "same content as md #N".
+            Action::Empty
+        } else if let Some(id) = first_copy(store.connection(), &sha256)? {
+            // What the archive will most likely point it at: chosen again when
+            // the row is written, under the database's lock (`insert_md`).
+            Action::Duplicate(format!("md #{id}"))
+        } else if let Some(first) = before
+            .iter()
+            .find(|f| f.action == Action::Archive && f.sha256 == sha256)
+        {
+            Action::Duplicate(first.path.clone())
+        } else if let Some(why) = lost {
+            // Archived, it would be read with what is not text lost (#351):
+            // the agent would convert the rest without knowing.
+            Action::Keep(format!("{why}; save it as UTF-8 and scan again"))
+        } else {
+            Action::Archive
+        };
+        Ok(Found {
+            bytes: raw.len() as u64,
+            lines: text.lines().count(),
+            parts: split_parts(&text, PART_CHARS).len(),
+            path,
+            sha256,
+            action,
+            link: None,
+            memory: None,
+        })
+    }
+
     /// Where the file is, for the worktree at `root`.
     pub(super) fn at(&self, root: &Path) -> PathBuf {
         self.memory.clone().unwrap_or_else(|| root.join(&self.path))
@@ -198,7 +245,7 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
                 && path.is_file()
                 && let Ok(rel) = path.strip_prefix(root)
             {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                out.push(slashed(rel));
             }
         }
     }
@@ -221,9 +268,8 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             a.strip_prefix(&r).ok().map(Path::to_path_buf)
         })
-        .map(|p| format!("{}/", p.to_string_lossy().replace('\\', "/")));
-    let mut seen: Vec<(String, String)> = Vec::new();
-    let mut out = Vec::new();
+        .map(|p| format!("{}/", slashed(&p)));
+    let mut out: Vec<Found> = Vec::new();
     for path in markdown_files(root)? {
         if inside.as_deref().is_some_and(|a| path.starts_with(a)) {
             continue;
@@ -231,52 +277,21 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         let full = root.join(&path);
         // Through a link: what it points to is what Claude Code reads.
         let raw = std::fs::read(&full)?;
-        let link = is_symlink(&full).then(|| {
-            std::fs::read_link(&full).map_or_else(
-                |_| "?".to_owned(),
-                |t| t.to_string_lossy().replace('\\', "/"),
-            )
-        });
-        let Text { text, lost } = decode(&raw);
-        let sha = sha256_hex(&raw);
-        let back = put_back_row(store.connection(), &sha, &path)?;
-        // What the archive will most likely point it at: chosen again when
-        // the row is written, under the database's lock (`insert_md`).
-        let known = first_copy(store.connection(), &sha)?;
-        let action = if let Some(why) = kept_by_rule(&path) {
-            Action::Keep(why.to_owned())
-        } else if excluded.is_match(&path) {
-            Action::Keep("--exclude".to_owned())
-        } else if let Some(id) = back {
-            Action::Keep(format!("put back before (md #{id})"))
-        } else if is_empty_text(&text) {
-            // Before the duplicates: every file of zero bytes has the same
-            // checksum, and "empty" says more than "same content as md #N".
-            Action::Empty
-        } else if let Some(id) = known {
-            Action::Duplicate(format!("md #{id}"))
-        } else if let Some((first, _)) = seen.iter().find(|(_, s)| *s == sha) {
-            Action::Duplicate(first.clone())
-        } else if let Some(why) = lost {
-            // Archived, it would be read with what is not text lost
-            // (#351): the agent would convert the rest without knowing.
-            Action::Keep(format!("{why}; save it as UTF-8 and scan again"))
-        } else {
-            Action::Archive
-        };
-        if action == Action::Archive {
-            seen.push((path.clone(), sha.clone()));
-        }
-        out.push(Found {
-            bytes: raw.len() as u64,
-            lines: text.lines().count(),
-            parts: split_parts(&text, PART_CHARS).len(),
-            path,
-            sha256: sha,
-            action,
-            link,
-            memory: None,
-        });
+        let link = full
+            .is_symlink()
+            .then(|| std::fs::read_link(&full).map_or_else(|_| "?".to_owned(), |t| slashed(&t)));
+        let mut found = Found::of(store, path, &raw, &out, |path, sha256| {
+            if let Some(why) = kept_by_rule(path) {
+                return Ok(Some(why.to_owned()));
+            }
+            if excluded.is_match(path) {
+                return Ok(Some("--exclude".to_owned()));
+            }
+            let back = put_back_row(store.connection(), sha256, path)?;
+            Ok(back.map(|id| format!("put back before (md #{id})")))
+        })?;
+        found.link = link;
+        out.push(found);
     }
     Ok(out)
 }
@@ -292,10 +307,4 @@ pub(super) fn exclusions(exclude: &[String]) -> Result<globset::GlobSet> {
     builder
         .build()
         .map_err(|err| Error::invalid(format!("--exclude: {err}")))
-}
-
-/// Whether `path` is a symbolic link itself (not followed).
-pub(super) fn is_symlink(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
 }

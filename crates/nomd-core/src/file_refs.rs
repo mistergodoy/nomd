@@ -8,6 +8,11 @@ use crate::location::lexical;
 use crate::model::{ItemPatch, RefKind};
 use crate::{Result, Store, secrets};
 
+/// `path` with forward slashes, as git names a file and the database keeps it.
+pub(crate) fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// How `file` is recorded, a path as the command line gave it (relative to
 /// `cwd`, or absolute): from `root`, the root of the worktree, with
 /// forward slashes, as git names it (#352). For an import, it is the
@@ -24,8 +29,7 @@ use crate::{Result, Store, secrets};
 pub fn source_path(root: &Path, cwd: &Path, file: &Path) -> String {
     let given = cwd.join(file);
     let canonical = |p: &Path| std::fs::canonicalize(p).ok();
-    let is_link = std::fs::symlink_metadata(&given).is_ok_and(|m| m.file_type().is_symlink());
-    let resolved = if is_link {
+    let resolved = if given.is_symlink() {
         given
             .parent()
             .and_then(canonical)
@@ -41,7 +45,7 @@ pub fn source_path(root: &Path, cwd: &Path, file: &Path) -> String {
         .and_then(|(f, r)| f.strip_prefix(r).ok())
         .or_else(|| lexical.strip_prefix(root).ok());
     let path = inside.unwrap_or_else(|| resolved.as_deref().unwrap_or(&lexical));
-    let text = path.to_string_lossy().replace('\\', "/");
+    let text = slashed(path);
     // `canonicalize` gives `\\?\C:\...` on Windows: the drive is enough.
     match text.strip_prefix("//?/") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),

@@ -43,6 +43,14 @@ pub fn is_agent_file(path: &str) -> bool {
     )
 }
 
+impl MdFile {
+    /// Whether its skim has still to say what it is: an agent file is not
+    /// skimmed.
+    pub(super) fn unclassified(&self) -> bool {
+        !is_agent_file(&self.path) && self.category.is_none()
+    }
+}
+
 /// Where a file comes in the conversion (#136), lowest first: the agent
 /// files (0), then by category (1 to 4), then the files not skimmed yet
 /// (5). Ties go by folder depth, then id.
@@ -77,8 +85,17 @@ pub(super) struct Step<'a> {
 /// The name of the step that classifies, where no part is read.
 const CLASSIFY: &str = "classification";
 
-/// How many files a step or a refusal names.
-const STEP_LISTED: usize = 6;
+/// How many files a step, a refusal or the line of the pending ones names.
+const LISTED: usize = 6;
+
+/// The first [`LISTED`] of `files`, each as `say` names it, and how many more.
+pub(super) fn listed(files: &[&MdFile], say: impl Fn(&MdFile) -> String) -> String {
+    let mut names: Vec<String> = files.iter().take(LISTED).map(|f| say(f)).collect();
+    if files.len() > LISTED {
+        names.push(format!("{} more", files.len() - LISTED));
+    }
+    names.join(", ")
+}
 
 impl<'a> Step<'a> {
     /// The step `files` are at, or `None` with nothing left to read. A
@@ -92,7 +109,7 @@ impl<'a> Step<'a> {
             (!open.is_empty()).then_some(Step { name, open })
         };
         of("AGENTS.md and CLAUDE.md", &|f| is_agent_file(&f.path))
-            .or_else(|| of(CLASSIFY, &|f| f.category.is_none()))
+            .or_else(|| of(CLASSIFY, &MdFile::unclassified))
             .or_else(|| {
                 MdCategory::ALL
                     .iter()
@@ -100,18 +117,15 @@ impl<'a> Step<'a> {
             })
     }
 
-    /// Its open files, the first [`STEP_LISTED`] by name.
+    /// The step `files` are at, to follow a sentence: empty with nothing left
+    /// to read.
+    pub(super) fn said(files: &[MdFile]) -> String {
+        Step::now(files).map_or_else(String::new, |s| format!(" {}", s.line()))
+    }
+
+    /// Its open files.
     fn names(&self) -> String {
-        let mut names: Vec<String> = self
-            .open
-            .iter()
-            .take(STEP_LISTED)
-            .map(|f| format!("md #{} {}", f.id, f.path))
-            .collect();
-        if self.open.len() > STEP_LISTED {
-            names.push(format!("{} more", self.open.len() - STEP_LISTED));
-        }
-        names.join(", ")
+        listed(&self.open, |f| format!("md #{} {}", f.id, f.path))
     }
 
     /// The step, and that the order is enforced, in one sentence.

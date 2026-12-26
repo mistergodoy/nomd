@@ -36,12 +36,12 @@ use std::path::Path;
 
 use rusqlite::params;
 
-use super::order::{MdCategory, Step, is_agent_file, queue, step_label};
+use super::order::{MdCategory, Step, is_agent_file, listed, queue, step_label};
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
 use super::{EMPTY_NOTE, MdFile, MdStatus, meanwhile};
 use crate::encoding::{Text, decode};
 use crate::markdown::Fences;
-use crate::text::sha256_hex;
+use crate::text::{ids, sha256_hex};
 use crate::{Error, Result, Store, db};
 
 /// How to convert, for the agent: said with the inventory (#136).
@@ -195,10 +195,7 @@ impl Store {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        let unread: Vec<String> = (1..=total)
-            .filter(|k| !read.contains(k))
-            .map(|k| k.to_string())
-            .collect();
+        let unread = unread(&read, total);
         if unread.is_empty() {
             let next = self.md_next(id)?;
             let batch = !self.md_read_by_others(id, total)?.is_empty();
@@ -213,10 +210,19 @@ impl Store {
         } else {
             out.push_str(&format!(
                 "\n(md #{id}: part(s) {} not read yet)\n",
-                unread.join(", ")
+                ids("", &unread)
             ));
         }
         Ok(out)
+    }
+
+    /// Archived file `id`, refused unless it is still to convert.
+    fn md_to_convert(&self, id: i64) -> Result<MdFile> {
+        let f = self.md_file(id)?;
+        if f.status != MdStatus::Pending {
+            return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
+        }
+        Ok(f)
     }
 
     /// Refuses pending file `f` when another session is converting it
@@ -246,10 +252,7 @@ impl Store {
     /// read, and the one converting it would be refused.
     pub fn md_take_over(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
         self.atomically(|s| {
-            let f = s.md_file(id)?;
-            if f.status != MdStatus::Pending {
-                return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
-            }
+            s.md_to_convert(id)?;
             s.md_hold(id)?;
             s.md_part(archive_root, id, part)
         })
@@ -338,29 +341,27 @@ impl Store {
     /// `id` (#709), as the reader of the part is told.
     fn md_other_readers(&self, id: i64, part: i64) -> Result<Vec<String>> {
         let who = self.actor();
-        let mut stmt = self.connection().prepare(
+        let readers: Vec<(Option<i64>, Option<String>)> = db::rows(
+            self.connection(),
             "SELECT session_id, agent FROM md_reads
               WHERE md_id = ?1 AND part = ?2 AND NOT (session_id IS ?3 AND agent IS ?4)
               ORDER BY id",
+            params![id, part, who.session_id, who.agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let rows = stmt.query_map(params![id, part, who.session_id, who.agent], |r| {
-            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (session, agent) = row?;
+        let said = |(session, agent): (Option<i64>, Option<String>)| {
             let of = match session {
                 Some(_) if session == who.session_id => "this session".to_owned(),
                 Some(n) => format!("session-{n}"),
                 None => "no session (the CLI)".to_owned(),
             };
-            out.push(match agent {
+            match agent {
                 Some(a) => format!("subagent {a} of {of}"),
                 None if session.is_some() => format!("the main conversation of {of}"),
                 None => of,
-            });
-        }
-        Ok(out)
+            }
+        };
+        Ok(readers.into_iter().map(said).collect())
     }
 
     /// The parts of file `id`, up to `total`, that other conversations read
@@ -387,15 +388,15 @@ impl Store {
             return Ok(" It is the last file to convert.".to_owned());
         };
         let next = if !is_agent_file(&next.path)
-            && pending.iter().any(|f| {
-                f.id != id && f.parts > 0 && !is_agent_file(&f.path) && f.category.is_none()
-            }) {
+            && pending
+                .iter()
+                .any(|f| f.id != id && f.parts > 0 && f.unclassified())
+        {
             " Next in the order: classify the files not classified yet.".to_owned()
         } else {
             format!(" Next in the order: md #{} {}.", next.id, next.path)
         };
-        let step = Step::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
-        Ok(next + &step)
+        Ok(next + &Step::said(&pending))
     }
 
     /// What reading or skimming empty file `f` says (#354): nothing to
@@ -478,10 +479,7 @@ impl Store {
     /// [`Store::md_part`] does.
     pub fn md_classify(&mut self, id: i64, category: &str, summary: &str) -> Result<MdCategory> {
         self.check_atomic()?;
-        let f = self.md_file(id)?;
-        if f.status != MdStatus::Pending {
-            return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
-        }
+        self.md_to_convert(id)?;
         let given = category.trim().to_lowercase();
         let category: MdCategory = given.parse().map_err(|_| {
             Error::invalid(format!(
@@ -518,17 +516,11 @@ impl Store {
 
     /// [`Store::md_done`], in its transaction.
     fn md_convert(&mut self, id: i64, note: &str, force: bool) -> Result<()> {
-        let f = self.md_file(id)?;
-        if f.status != MdStatus::Pending {
-            return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
-        }
+        let f = self.md_to_convert(id)?;
         if !force {
             self.md_not_held(&f, ", or force")?;
         }
-        let unread: Vec<String> = (1..=f.parts)
-            .filter(|k| !f.parts_read.contains(k))
-            .map(|k| k.to_string())
-            .collect();
+        let unread = unread(&f.parts_read, f.parts);
         if !unread.is_empty() && !force {
             // A subagent with a batch, before the others read theirs, was
             // told to read them or force, and closed the file with a note
@@ -542,13 +534,12 @@ impl Store {
             };
             return Err(Error::invalid(format!(
                 "md #{id}: part(s) {} not read{how}",
-                unread.join(", ")
+                ids("", &unread)
             )));
         }
         if self.actor().agent.is_some() && !force {
             let others = self.md_read_by_others(id, f.parts)?;
             if !others.is_empty() {
-                let others: Vec<String> = others.iter().map(i64::to_string).collect();
                 return Err(Error::invalid(format!(
                     "md #{id}: part(s) {} were read by other conversations, not by you: report \
                      what your parts became and what you dropped to the agent that started you, \
@@ -556,7 +547,7 @@ impl Store {
                      to finish (a conversion that another conversation stopped halfway), read \
                      those parts too, `search` before recording from them, and close it; with \
                      every batch's report in hand, force",
-                    others.join(", ")
+                    ids("", &others)
                 )));
             }
         }
@@ -583,48 +574,39 @@ impl Store {
             return Ok(None);
         }
         let q = queue(&pending);
-        const LISTED: usize = 6;
-        let mut names: Vec<String> = q
-            .iter()
-            .take(LISTED)
-            .map(|f| {
-                let parts = match f.parts {
-                    // Archived by an older version (#354).
-                    0 => "empty".to_owned(),
-                    1 => "1 part".to_owned(),
-                    n => format!("{n} parts"),
-                };
-                format!("md #{} {} ({parts}{})", f.id, f.path, converting_by(f))
-            })
-            .collect();
-        if q.len() > LISTED {
-            names.push(format!("{} more", q.len() - LISTED));
-        }
-        let unskimmed = q
-            .iter()
-            .filter(|f| !is_agent_file(&f.path) && f.category.is_none())
-            .count();
-        let unskimmed = if unskimmed == 0 {
-            String::new()
-        } else {
-            format!(" {unskimmed} not classified yet.")
+        let names = listed(&q, |f| {
+            let parts = match f.parts {
+                // Archived by an older version (#354).
+                0 => "empty".to_owned(),
+                1 => "1 part".to_owned(),
+                n => format!("{n} parts"),
+            };
+            format!("md #{} {} ({parts}{})", f.id, f.path, converting_by(f))
+        });
+        let unclassified = match q.iter().filter(|f| f.unclassified()).count() {
+            0 => String::new(),
+            n => format!(" {n} not classified yet."),
         };
-        let step = Step::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
+        let step = Step::said(&pending);
         let memory = match q.iter().filter(|f| f.is_memory()).count() {
             0 => String::new(),
             n => format!(" ({n} copied from Claude Code's auto memory)"),
         };
         Ok(Some(format!(
             "{} markdown file(s) archived from the worktree{memory} wait to be converted into the \
-             database: {}.{unskimmed}{step} Start with `md_read` without an id: the inventory and \
-             the order (AGENTS.md and CLAUDE.md first, then a subagent classifies the rest); \
-             then read each file with `md_read` (id and part) and close it with `md_done`. \
-             The inventory also lists the tracked files that cite or read them: fix those \
-             before committing the removal.\n",
-            q.len(),
-            names.join(", ")
+             database: {names}.{unclassified}{step} Start with `md_read` without an id: the \
+             inventory and the order (AGENTS.md and CLAUDE.md first, then a subagent classifies \
+             the rest); then read each file with `md_read` (id and part) and close it with \
+             `md_done`. The inventory also lists the tracked files that cite or read them: fix \
+             those before committing the removal.\n",
+            q.len()
         )))
     }
+}
+
+/// The parts up to `total` that are not among those `read`.
+fn unread(read: &[i64], total: i64) -> Vec<i64> {
+    (1..=total).filter(|k| !read.contains(k)).collect()
 }
 
 /// Who is converting `f`, for the lists of pending files (#422).

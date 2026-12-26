@@ -363,16 +363,7 @@ pub(super) fn write_back(
     copy: &Path,
     sha256: &str,
 ) -> std::result::Result<Back, NotBack> {
-    let mut names = Vec::new();
-    for c in Path::new(rel).components() {
-        match c {
-            std::path::Component::Normal(n) => names.push(n),
-            _ => return Err(NotBack::Cannot("not a path inside the worktree".into())),
-        }
-    }
-    let Some((name, folders)) = names.split_last() else {
-        return Err(NotBack::Cannot("no path".into()));
-    };
+    let (folders, name) = folder::names(rel).map_err(NotBack::Cannot)?;
     // The copy first: missing, nothing in the worktree changes. What is
     // checked is what is written, not the copy read again.
     let content = std::fs::read(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
@@ -385,34 +376,27 @@ pub(super) fn write_back(
         at.push(n);
         if let Err(why) = way.enter(n, &at) {
             let shown: Vec<_> = folders[..=i].iter().map(|n| n.to_string_lossy()).collect();
-            let left = what_stays(way.unmake());
-            return Err(NotBack::Cannot(format!("{} {why}{left}", shown.join("/"))));
+            return Err(back_out(way, format!("{} {why}", shown.join("/"))));
         }
     }
     meanwhile("walked");
     match way.last().look(name) {
         Ok(None) => {}
         Ok(Some(_)) => return there_already(way, name, sha256),
-        Err(e) => {
-            let left = what_stays(way.unmake());
-            return Err(NotBack::Cannot(format!("{e}{left}")));
-        }
+        Err(e) => return Err(back_out(way, e.to_string())),
     }
     // Only now: the file as archived, there already, is put back whatever
     // became of the copy.
     if sha256_hex(&content) != sha256 {
-        let left = what_stays(way.unmake());
-        return Err(NotBack::Cannot(format!(
-            "the archived copy at {} changed since it was archived (checksum){left}",
+        let why = format!(
+            "the archived copy at {} changed since it was archived (checksum)",
             copy.display()
-        )));
+        );
+        return Err(back_out(way, why));
     }
     let (temp, file) = match way.last().create() {
         Ok(made) => made,
-        Err(e) => {
-            let left = what_stays(way.unmake());
-            return Err(NotBack::Cannot(format!("{e}{left}")));
-        }
+        Err(e) => return Err(back_out(way, e.to_string())),
     };
     let mut written = Written {
         at: at.join(&temp),
@@ -448,10 +432,9 @@ pub(super) fn write_back(
             if left.is_empty() {
                 return there_already(way, name, sha256);
             }
-            let left = what_stays(left) + &what_stays(way.unmake());
-            return Err(NotBack::Cannot(format!(
-                "its name was taken while it was put back{left}"
-            )));
+            let left = what_stays(left);
+            let why = format!("its name was taken while it was put back{left}");
+            return Err(back_out(way, why));
         }
         Err(e) => {
             return Err(taken(
@@ -483,6 +466,12 @@ fn there_already(
     } else {
         Err(NotBack::There)
     }
+}
+
+/// The put back refused because `why`, with no file made or left: the folders
+/// made for it are taken back, and what stays of them is said.
+fn back_out(way: Way, why: String) -> NotBack {
+    NotBack::Cannot(why + &what_stays(way.unmake()))
 }
 
 /// The put back refused because `why`, and what was made taken back

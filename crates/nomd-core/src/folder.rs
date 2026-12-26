@@ -35,7 +35,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Which file or folder an entry is, by whatever name or link it is
 /// reached: its device and inode; on Windows its volume and its 128-bit id
@@ -125,6 +125,20 @@ pub(crate) fn random_hex() -> String {
 /// (the process killed) may leave one beside where the file goes.
 fn fresh() -> OsString {
     format!(".nomd-put-back-{}", random_hex()).into()
+}
+
+/// The folders of `rel`, a path relative to the worktree, and its last name;
+/// `Err` says why when it could lead out of it.
+pub(crate) fn names(rel: &str) -> Result<(Vec<&OsStr>, &OsStr), String> {
+    let mut names = Vec::new();
+    for c in Path::new(rel).components() {
+        match c {
+            Component::Normal(n) => names.push(n),
+            _ => return Err("not a path inside the worktree".to_owned()),
+        }
+    }
+    let name = names.pop().ok_or("no path")?;
+    Ok((names, name))
 }
 
 impl Id {

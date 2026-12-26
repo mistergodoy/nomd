@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::params;
 
-use super::inventory::{Action, Found, is_symlink};
+use super::inventory::{Action, Found};
 use super::origin::canonical;
 use super::rows::{duplicate_note, first_copy, md_lock, md_row, put_back_row};
 use super::{MdFile, MdStatus, meanwhile};
@@ -100,7 +100,7 @@ pub fn archive(
     // from the archive its relative target would point elsewhere (#273).
     let mut linked: HashMap<&str, std::io::Result<Vec<u8>>> = found
         .iter()
-        .filter(|f| f.to_archive() && is_symlink(&f.at(root)))
+        .filter(|f| f.to_archive() && f.at(root).is_symlink())
         .map(|f| (f.path.as_str(), std::fs::read(f.at(root))))
         .collect();
     let mut written = Vec::new();
@@ -391,16 +391,7 @@ fn remove(root: &Path, f: &Found, is_link: bool) -> std::result::Result<(), Stri
         format!("cannot remove {what} ({e})")
     };
     let changed = || "it changed while it was archived".to_owned();
-    let mut names: Vec<&std::ffi::OsStr> = Vec::new();
-    for c in Path::new(&f.path).components() {
-        match c {
-            std::path::Component::Normal(n) => names.push(n),
-            _ => return Err("not a path inside the worktree".to_owned()),
-        }
-    }
-    let Some((name, folders)) = names.split_last() else {
-        return Err("no path".to_owned());
-    };
+    let (folders, name) = folder::names(&f.path)?;
     // The root may be a link itself, given so by who runs the scan: the
     // folder it leads to. All are held to the end, so that on Windows none
     // moves.
