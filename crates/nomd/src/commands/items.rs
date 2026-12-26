@@ -54,39 +54,11 @@ pub(super) fn add(store: &mut Store, a: AddArgs, root: &Path, cwd: &Path) -> Res
 /// `nomd update` (#378): the patch the MCP tool update_item would make of
 /// the same fields, applied and answered as that tool does
 /// ([`changes::update_item`]).
-pub(super) fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) -> Result<()> {
-    let text = match (a.body, a.body_file) {
-        // An empty --body would clear the body by mistake (an empty
-        // variable); and Windows PowerShell 5.1 drops an empty argument.
-        (Some(t), _) if t.trim().is_empty() => {
-            bail!("--body is empty: to remove the body, use --clear-body")
-        }
-        (Some(t), _) => Some(t),
-        (None, Some(path)) => Some(text_file(&path)?),
-        (None, None) => None,
-    };
-    let body = match text {
-        // The body read, then written whole, as an agent of the MCP tool
-        // does: a body changed in between is replaced (its history keeps
-        // it).
-        Some(t) if a.append => {
-            let cur = store.get_item(a.id)?.body.unwrap_or_default();
-            let cur = cur.trim_end();
-            let t = t.trim();
-            Some(Some(if cur.is_empty() {
-                t.to_owned()
-            } else {
-                format!("{cur}\n\n{t}")
-            }))
-        }
-        Some(t) => Some(Some(t)),
-        None if a.clear_body => Some(None),
-        None => None,
-    };
+pub(super) fn update(store: &mut Store, mut a: UpdateArgs, root: &Path, cwd: &Path) -> Result<()> {
     let mut patch = ItemPatch {
+        body: new_body(store, &mut a)?,
         kind: a.kind,
         title: a.title,
-        body,
         priority: a.priority,
         parent_id: if a.clear_parent {
             Some(None)
@@ -121,6 +93,34 @@ pub(super) fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) 
     let done = changes::update_item(store, a.id, placed, own.as_ref(), Via::Cli)?;
     outln!("{done}");
     Ok(())
+}
+
+/// What `nomd update` does to the body, as [`ItemPatch::body`]: the text
+/// given, or added after the one there with `--append`; `--clear-body` leaves
+/// none.
+fn new_body(store: &Store, a: &mut UpdateArgs) -> Result<Option<Option<String>>> {
+    let text = match (a.body.take(), a.body_file.take()) {
+        // An empty --body would clear the body by mistake (an empty
+        // variable); and Windows PowerShell 5.1 drops an empty argument.
+        (Some(t), _) if t.trim().is_empty() => {
+            bail!("--body is empty: to remove the body, use --clear-body")
+        }
+        (Some(t), _) => t,
+        (None, Some(path)) => text_file(&path)?,
+        (None, None) => return Ok(a.clear_body.then_some(None)),
+    };
+    if !a.append {
+        return Ok(Some(Some(text)));
+    }
+    // The body read, then written whole, as an agent of the MCP tool does: a
+    // body changed in between is replaced (its history keeps it).
+    let cur = store.get_item(a.id)?.body.unwrap_or_default();
+    let (cur, text) = (cur.trim_end(), text.trim());
+    Ok(Some(Some(if cur.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{cur}\n\n{text}")
+    })))
 }
 
 /// Applies `patch` to item `id`, and says whether it changed anything.

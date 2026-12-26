@@ -340,12 +340,8 @@ impl Store {
 
     /// What brings rule `id` now: its triggers, none while it is inactive.
     pub fn active_triggers(&self, id: i64) -> Result<Vec<RuleTrigger>> {
-        Ok(self
-            .list_rules(false)?
-            .into_iter()
-            .find(|r| r.id == id)
-            .map(|r| r.triggers)
-            .unwrap_or_default())
+        let r = self.rule(id)?;
+        Ok(if r.active { r.triggers } else { Vec::new() })
     }
 
     /// Rule `id`, active or not.

@@ -35,12 +35,11 @@
 //! the events of their second. Calls of different conversations made in
 //! the same second may interleave: each entry says whose it is.
 //!
-//! A call is recorded when it is over ([`Store::log_call`]), with the time
-//! and the last event and injection of when it started
-//! ([`Store::call_mark`], taken before its work), so it comes before what
-//! it did. What the call is
-//! given is the caller's: `mcp.rs` (the tool and its arguments as JSON),
-//! `main.rs` (the command line) and `hook.rs`. Telemetry, not audited
+//! A call is recorded when it is over ([`Store::log_call`]), with the time and
+//! the last event and injection of when it started ([`Store::call_mark`],
+//! taken before its work), so it comes before what it did. What the call is
+//! given is the caller's: `mcp/call.rs` (the tool and its arguments as JSON),
+//! `main.rs` (the command line) and `hook/events.rs`. Telemetry, not audited
 //! data: no events; nothing for a call outside a session.
 
 use std::borrow::Cow;
@@ -48,7 +47,6 @@ use std::borrow::Cow;
 use rusqlite::params;
 
 use crate::context::{Context, DEFAULT_COUNTER, TokenCounter};
-
 use crate::metrics::Injection;
 use crate::store::{EVENT_COLUMN_COUNT, EVENT_COLUMNS, NOW, event_from_row};
 use crate::text::cut;
@@ -57,7 +55,7 @@ use crate::{Event, Result, Store, db, secrets, session_holder};
 /// How much of a call's arguments is kept.
 const ARGS_CHARS: usize = 600;
 /// How much of what a call failed with is kept.
-pub const ERROR_CHARS: usize = 600;
+const ERROR_CHARS: usize = 600;
 /// How many commits a hook keeps of a move of HEAD.
 pub const COMMITS_MAX: usize = 20;
 

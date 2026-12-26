@@ -1,16 +1,15 @@
 //! The session each call works in, and the end of those the server opened.
 //!
-//! Each tool call works in the conversation that makes it. Claude Code
-//! sends the call's `tool_use_id` in `_meta` (`claudecode/toolUseId`;
-//! Codex's `callId`, `Harness::meta_call_id`, #649), and
-//! nomd's PreToolUse hook, which Claude Code gives the call's session,
-//! records which conversation made it (`hook.rs`): the session, and the
-//! subagent if one did. The server's process lives as long as Claude
-//! Code's, which after a `/clear` goes on in another session (#254): only
-//! the call says which. A subagent calls the same server, in the same
-//! session, but has a conversation of its own (#146, `Actor::agent`):
-//! `show` gives it the whole item the first time even if the main
-//! conversation has it, and what it writes is its own.
+//! Each tool call works in the conversation that makes it. Claude Code sends
+//! the call's `tool_use_id` in `_meta` (`claudecode/toolUseId`; Codex's
+//! `callId`, `Harness::meta_call_id`, #649), and nomd's PreToolUse hook, which
+//! Claude Code gives the call's session, records which conversation made it
+//! (`hook/tool_calls.rs`): the session, and the subagent if one did. The
+//! server's process lives as long as Claude Code's, which after a `/clear`
+//! goes on in another session (#254): only the call says which. A subagent
+//! calls the same server, in the same session, but has a conversation of its
+//! own (#146, `Actor::agent`): `show` gives it the whole item the first time
+//! even if the main conversation has it, and what it writes is its own.
 //!
 //! Without that record (no hook), the call works in the session its
 //! `_meta` names, where the harness sends one (OpenCode's
@@ -588,7 +587,7 @@ mod tests {
                 } = server_a(&db);
                 on("seen", move || {
                     if end == "hook" {
-                        // As the SessionEnd hook does (`hook.rs`).
+                        // As the SessionEnd hook does (`hook/events.rs`).
                         assert_eq!(a.attach_session("ses_a").unwrap(), Some(id));
                         a.set_turn_open(false).unwrap();
                         a.end_session_by_hook(None).unwrap();

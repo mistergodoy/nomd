@@ -30,13 +30,13 @@
 //!   interrupted (#790): what tells the plugin to look for a compaction, and
 //!   that a turn with no idle hook is over.
 //!
-//! A subagent is a session of its own in OpenCode (`parentID`). For nomd it
-//! is its parent's subagent, as in every other harness: the plugin gives
-//! SubagentStart the first session's id and the subagent's as `agent_id`,
-//! and that hook records the subagent's id as the origin of its calls
-//! (`hook.rs`, `Store::record_call`): each call's `_meta` has it
-//! ([`Harness::meta_call_id`](crate::harness::Harness::meta_call_id)), and
-//! so has the `OPENCODE_SESSION_ID` of its shell.
+//! A subagent is a session of its own in OpenCode (`parentID`). For nomd it is
+//! its parent's subagent, as in every other harness: the plugin gives
+//! SubagentStart the first session's id and the subagent's as `agent_id`, and
+//! that hook records the subagent's id as the origin of its calls
+//! (`hook/events.rs`, `Store::record_call`): each call's `_meta` has it
+//! ([`Harness::meta_call_id`](crate::harness::Harness::meta_call_id)), and so
+//! has the `OPENCODE_SESSION_ID` of its shell.
 //!
 //! A hook that fails never stops OpenCode: there a plugin that fails stops
 //! the user's message as a defect. The message then goes on with a note

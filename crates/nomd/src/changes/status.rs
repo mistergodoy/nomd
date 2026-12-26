@@ -268,12 +268,12 @@ fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<String
     } else {
         format!(", P{now} now")
     };
+    let before = if p.before == after {
+        "its priority before the review".to_owned()
+    } else {
+        format!("P{} before the review", p.before)
+    };
     if let Some(PriorityBy::Jev(probability)) = p.by {
-        let before = if p.before == after {
-            "its priority before the review".to_owned()
-        } else {
-            format!("P{} before the review", p.before)
-        };
         return Ok(format!(
             "returned from review at P{after}, Jev's pick for what is left ({probability:.2}), \
              {before}{since}\n"
@@ -281,15 +281,10 @@ fn returned_start_line(s: &Store, id: i64, via: Via) -> nomd_core::Result<String
     }
     if p.before == after && now == after {
         return Ok(format!(
-            "returned from review at P{after}, its priority before the review: what was urgent \
-             may be what was fixed, and what is left worth less. Reassess it ({set})\n"
+            "returned from review at P{after}, {before}: what was urgent may be what was fixed, \
+             and what is left worth less. Reassess it ({set})\n"
         ));
     }
-    let before = if p.before == after {
-        "its priority before the review".to_owned()
-    } else {
-        format!("P{} before the review", p.before)
-    };
     Ok(format!(
         "returned from review at P{after}, {before}{since}: reassess it if what is left calls \
          for another ({set})\n"

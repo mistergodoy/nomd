@@ -37,7 +37,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// The folder next to the database where the owners are kept, as
-/// `compactions/` (`hook.rs`).
+/// `compactions/` (`hook/compactions.rs`).
 const OWNERS_DIR: &str = "owners";
 
 /// The file of the lock of a database's folder of owners.
