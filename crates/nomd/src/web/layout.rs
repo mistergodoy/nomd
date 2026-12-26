@@ -86,7 +86,8 @@ fn menu(store: &Store, nav: &str) -> String {
         out,
         "<form method=\"get\" action=\"/items\" class=\"quick\">\
          <input type=\"search\" name=\"q\" placeholder=\"{0}\" aria-label=\"{0}\">\
-         <input type=\"hidden\" name=\"closed\" value=\"1\"></form>{LANG_LINK}</nav>",
+         <input type=\"hidden\" name=\"closed\" value=\"1\">\
+         <input type=\"hidden\" name=\"archived\" value=\"1\"></form>{LANG_LINK}</nav>",
         t("Search items")
     );
     out

@@ -298,23 +298,61 @@ impl Planner<'_> {
                 ));
             }
         }
-        // An item the branch took out of the archive, open now or once the
-        // branch is undone, stays out of it: only what is closed is archived,
-        // and reopening unarchives (#867).
-        let status = changes
-            .iter()
-            .find(|(c, _)| c.field == "status")
-            .and_then(|(c, _)| c.to.as_deref())
-            .map_or(Ok(item.status), str::parse)?;
-        let archive = changes
+        self.archive(item, &mut changes)?;
+        Ok(changes)
+    }
+
+    /// The archive of `item` as its status leaves it with `changes` put back
+    /// (#867). Only what is closed is archived, and one closed anew is not
+    /// archived again: an item the branch took out of the archive goes back
+    /// into it only with the status as the branch left it, and one the
+    /// changes reopen leaves it, wherever it was archived.
+    fn archive(&mut self, item: &Item, changes: &mut Vec<(FieldChange, Vec<i64>)>) -> Result<()> {
+        let id = item.id;
+        let into = changes
             .iter()
             .position(|(c, _)| c.field == "archived" && c.to.as_deref() == Some("1"));
-        if let Some(archive) = archive
-            && !status.is_closed()
-        {
-            self.plan.noop_events.extend(changes.remove(archive).1);
+        if let Some(into) = into {
+            let since = changes[into].1[0];
+            if self.touched_elsewhere("item", &id.to_string(), Some("status"), since)? {
+                changes.remove(into);
+                self.conflict(format!(
+                    "#{id} archived: its status was changed elsewhere after {}; kept out of the \
+                     archive",
+                    self.branch
+                ));
+            }
         }
-        Ok(changes)
+        let status = changes.iter().position(|(c, _)| c.field == "status");
+        let left: Status = status
+            .and_then(|s| changes[s].0.to.as_deref())
+            .map_or(Ok(item.status), str::parse)?;
+        if left.is_closed() {
+            return Ok(());
+        }
+        let archive = changes.iter().position(|(c, _)| c.field == "archived");
+        match archive {
+            // It would stand open and archived: the branch's change is undone
+            // with the status, and the item stays out.
+            Some(a) if changes[a].0.to.as_deref() == Some("1") => {
+                let events = std::mem::take(&mut changes[a].1);
+                if let Some(s) = status {
+                    changes[s].1.extend(events);
+                }
+                changes.remove(a);
+            }
+            None if item.archived => changes.push((
+                FieldChange {
+                    item: id,
+                    field: "archived".to_owned(),
+                    from: Some("1".to_owned()),
+                    to: Some("0".to_owned()),
+                },
+                Vec::new(),
+            )),
+            _ => {}
+        }
+        Ok(())
     }
 
     /// `field` of `item`, which the branch changed by `evs`.

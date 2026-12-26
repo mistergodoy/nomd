@@ -588,14 +588,20 @@ fn an_undone_change_is_not_a_change_elsewhere_for_the_next_discard() {
 }
 
 /// #867: a discard leaves no open item in the archive. One the branch closed
-/// and main archived leaves it as it reopens; one the branch unarchived and
-/// main reopened stays out of it; one still closed goes back into it.
+/// and main archived leaves it as it reopens, and the plan says so; one the
+/// branch unarchived and main reopened stays out of it; one still closed goes
+/// back into it.
 #[test]
 fn a_discard_leaves_no_open_item_archived() {
     let mut s = store();
     let closed_there = task(&mut s, Kind::Task, "Closed on the branch");
     let reopened = task(&mut s, Kind::Task, "Reopened on main");
     let closed = task(&mut s, Kind::Task, "Closed all along");
+    let both = task(
+        &mut s,
+        Kind::Task,
+        "Closed there, archived here, unarchived there",
+    );
     for id in [reopened, closed] {
         done(&mut s, id).unwrap();
         s.archive(id).unwrap();
@@ -603,22 +609,32 @@ fn a_discard_leaves_no_open_item_archived() {
 
     on(&mut s, "feat");
     done(&mut s, closed_there).unwrap();
+    done(&mut s, both).unwrap();
     s.unarchive(reopened).unwrap();
     s.unarchive(closed).unwrap();
 
     on(&mut s, "main");
     s.archive(closed_there).unwrap();
+    s.archive(both).unwrap();
     s.set_status(reopened, Status::Open, None).unwrap();
+    on(&mut s, "feat");
+    s.unarchive(both).unwrap();
+    on(&mut s, "main");
     let plan = s.discard_plan("feat").unwrap();
-    assert!(
-        plan.restore
-            .iter()
-            .all(|c| c.item != reopened || c.field != "archived"),
-        "{:?}",
-        plan.restore
-    );
+    let archive: Vec<(i64, Option<&str>)> = plan
+        .restore
+        .iter()
+        .filter(|c| c.field == "archived")
+        .map(|c| (c.item, c.to.as_deref()))
+        .collect();
+    assert_eq!(archive, [(closed_there, Some("0")), (closed, Some("1"))]);
     let undone = s.discard_branch("feat").unwrap();
-    assert!(undone.conflicts.is_empty(), "{:?}", undone.conflicts);
+    assert_eq!(undone.conflicts.len(), 1, "{:?}", undone.conflicts);
+    assert!(
+        undone.conflicts[0].starts_with(&format!("#{reopened} archived: its status was changed")),
+        "{:?}",
+        undone.conflicts
+    );
     let now = |id: i64| {
         let i = s.get_item(id).unwrap();
         (i.status, i.archived)
@@ -626,6 +642,7 @@ fn a_discard_leaves_no_open_item_archived() {
     assert_eq!(now(closed_there), (Status::Open, false));
     assert_eq!(now(reopened), (Status::Open, false));
     assert_eq!(now(closed), (Status::Done, true));
+    assert_eq!(now(both), (Status::Open, false));
     // Taken out of the archive with the status: in the history too.
     let events = s.show(closed_there).unwrap().events;
     let last = events
@@ -634,4 +651,39 @@ fn a_discard_leaves_no_open_item_archived() {
         .max_by_key(|e| e.id)
         .unwrap();
     assert_eq!(last.new_value.as_deref(), Some("0"), "{events:?}");
+}
+
+/// Review of 58231a1 (#867): an item closed anew on main is not archived by the
+/// discard, whether the branch reopened it or only took it out of the archive:
+/// what main finished stays in the lists, and the conflict says so.
+#[test]
+fn a_discard_does_not_archive_an_item_closed_anew() {
+    let mut s = store();
+    let reopened = task(&mut s, Kind::Task, "Reopened there, finished here");
+    let unarchived = task(&mut s, Kind::Task, "Unarchived there, redone here");
+    for id in [reopened, unarchived] {
+        done(&mut s, id).unwrap();
+        s.archive(id).unwrap();
+    }
+    on(&mut s, "feat");
+    s.set_status(reopened, Status::Open, None).unwrap();
+    s.unarchive(unarchived).unwrap();
+    on(&mut s, "main");
+    s.set_status(unarchived, Status::Open, None).unwrap();
+    for id in [reopened, unarchived] {
+        done(&mut s, id).unwrap();
+    }
+    let undone = s.discard_branch("feat").unwrap();
+    for id in [reopened, unarchived] {
+        let i = s.get_item(id).unwrap();
+        assert_eq!((i.status, i.archived), (Status::Done, false), "#{id}");
+        assert!(
+            undone
+                .conflicts
+                .iter()
+                .any(|c| c.starts_with(&format!("#{id} archived:"))),
+            "#{id}: {:?}",
+            undone.conflicts
+        );
+    }
 }

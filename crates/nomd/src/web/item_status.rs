@@ -167,7 +167,7 @@ pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
             ("archive", t("Archive"))
         };
         buttons.push(format!(
-            "{}<button type=\"submit\" class=\"quiet\">{label}</button></form>",
+            "{}{from}<button type=\"submit\" class=\"quiet\">{label}</button></form>",
             item_form(id, what, "inline")
         ));
     }
@@ -182,6 +182,26 @@ pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
     (buttons.concat(), forms.concat())
 }
 
+/// Refuses a form that saw item `cur` in another status than the one it is in
+/// (`from`): someone changed it since the page was loaded.
+pub(super) fn as_seen(cur: &Item, form: &Params) -> nomd_core::Result<()> {
+    let Some(from) = form.get("from") else {
+        return Err(Error::Invalid(
+            "the form does not say what status it saw the item in: reload the page and send \
+             it again"
+                .into(),
+        ));
+    };
+    if from != cur.status.as_str() {
+        return Err(Error::Invalid(format!(
+            "#{} is {} now, not {from} as this page showed it: someone changed it since the \
+             page was loaded; it is shown as it is now",
+            cur.id, cur.status
+        )));
+    }
+    Ok(())
+}
+
 /// The status form of item `id`'s page (#667, [`status_forms`]): to
 /// `status`, with what goes with it, as `nomd status` writes it. `from`,
 /// the status the page showed, goes with it: a form made before someone
@@ -192,21 +212,8 @@ pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
 /// ([`Store::atomically`]): the item checked is the one written.
 pub(super) fn status_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<()> {
     let to: Status = form.get("status").unwrap_or_default().parse()?;
-    let Some(from) = form.get("from") else {
-        return Err(Error::Invalid(
-            "the form does not say what status it saw the item in: reload the page and send \
-             it again"
-                .into(),
-        ));
-    };
     let cur = w.get_item(id)?;
-    if from != cur.status.as_str() {
-        return Err(Error::Invalid(format!(
-            "#{id} is {} now, not {from} as this page showed it: someone changed it since the \
-             page was loaded; it is shown as it is now",
-            cur.status
-        )));
-    }
+    as_seen(&cur, form)?;
     let review = w.review_kinds()?.contains(&cur.kind);
     if !status_moves(&cur, review).contains(&to) {
         return Err(Error::Invalid(if cur.waits_for_owner_release() {

@@ -38,7 +38,7 @@ use super::form::{Refused, done, hidden, item_form, refusal};
 use super::history::event_table;
 use super::i18n::{t, tf};
 use super::item_edit::{edit_form, edit_patch};
-use super::item_status::{status_change, status_forms};
+use super::item_status::{as_seen, status_change, status_forms};
 use super::items::item_table;
 use super::layout::layout;
 use super::markdown::markdown;
@@ -399,7 +399,10 @@ pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::R
         "status" => status_change(w, id, form).map(|()| "done=status".to_owned()),
         "link" => add_link(w, id, form),
         "unlink" => remove_link(w, id, form),
-        "archive" => w.archive(id).map(|()| "done=archive".to_owned()),
+        "archive" => {
+            as_seen(&w.get_item(id)?, form)?;
+            w.archive(id).map(|()| "done=archive".to_owned())
+        }
         "unarchive" => w.unarchive(id).map(|()| "done=unarchive".to_owned()),
         "release" => release(w, id, form),
         what => Err(Error::Invalid(format!(

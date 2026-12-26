@@ -349,14 +349,33 @@ fn an_items_page_archives_a_closed_item() {
     assert!(archived());
     let said = get(&read, "/item/1?done=archive").body;
     assert!(said.contains("Archived: out of the lists"), "{said}");
-    // The list has it only with the filter that includes the archived.
+    // The list has it only with the filter that includes the archived, which
+    // the search box of every page sends.
     let listed = |q: &str| get(&read, &format!("/items?{q}")).body.contains("Ship it");
     assert!(!listed("closed=1"));
     assert!(listed("closed=1&archived=1"));
+    let boxed = said.split("class=\"quick\">").nth(1).unwrap();
+    let boxed = boxed.split("</form>").next().unwrap();
+    let hidden: Vec<String> = ["closed", "archived"]
+        .into_iter()
+        .filter(|f| boxed.contains(&format!("name=\"{f}\" value=\"1\"")))
+        .map(|f| format!("{f}=1"))
+        .collect();
+    assert!(listed(&format!("q=ship&{}", hidden.join("&"))), "{boxed}");
     // The page was open in another tab: archived already.
     let r = send(&read, "/item/1", &form);
     assert_eq!(r.status, 400);
     assert!(r.body.contains("item 1 is already archived"), "{}", r.body);
+
+    // Made when the item was closed another way: refused.
+    let done = form.replace("from=discarded", "from=done");
+    let r = send(&read, "/item/1", &done);
+    assert_eq!(r.status, 400);
+    assert!(
+        r.body.contains("#1 is discarded now, not done"),
+        "{}",
+        r.body
+    );
 
     let p = page("");
     assert!(p.contains(">Unarchive</button>"), "{p}");
