@@ -4,7 +4,8 @@ use nomd_core::{Item, Kind, NewItem, Store};
 
 use super::OnStore;
 use crate::kind_judge;
-use crate::similar::{self, Act, AgentReading, Checked, Created, Found, Via};
+use crate::similar::{self, Act, AgentReading, Checked, Created, Found};
+use crate::via::Via;
 
 /// An item just created, and what the judges read of it.
 pub struct CreatedItem<T> {

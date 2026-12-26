@@ -11,7 +11,8 @@ use nomd_core::{Kind, NewItem, Store};
 
 use super::{WARN_MAX, line};
 use crate::output::{out, outln};
-use crate::similar::{self, Act, Found, SimilarJudge, Via};
+use crate::similar::{self, Act, Found, SimilarJudge};
+use crate::via::Via;
 
 /// `nomd round promote`: see [`RoundCommand::Promote`](super::RoundCommand::Promote).
 pub(super) fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {

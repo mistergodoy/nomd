@@ -11,7 +11,7 @@ use super::related::with_line;
 use super::{Nomd, ToolResult, flex};
 use crate::changes::triggers_line;
 use crate::shell_hook;
-use crate::similar::Via;
+use crate::via::Via;
 
 impl Nomd {
     /// `text` with the note the CLI prints when a command trigger needs

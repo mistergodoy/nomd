@@ -80,7 +80,6 @@ mod objective;
 mod retype;
 #[cfg(test)]
 mod tests;
-mod via;
 
 pub use candidates::{Candidates, candidates};
 pub use contradictions::{Contradicted, Contradictions, edited, new_rule};
@@ -92,7 +91,6 @@ pub use objective::{
     objective_not_run, objective_unknown_judge,
 };
 pub use retype::{Retype, before_update, retype, retype_check};
-pub use via::Via;
 
 use candidates::{RULE_CANDIDATES, RULE_CANDIDATES_OF_RULE};
 use found::ranked;

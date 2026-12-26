@@ -1,6 +1,6 @@
 //! What the MCP server and the command line both do of a change to an item, and
 //! say of it: the same steps and the same answer, each naming its own calls
-//! ([`Via`](crate::similar::Via)).
+//! ([`Via`](crate::via::Via)).
 //!
 //! `create` makes an item, `update` changes its fields, and `status` moves it
 //! from one status to another, closing its work, returning it from review and

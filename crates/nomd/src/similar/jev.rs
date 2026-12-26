@@ -319,7 +319,7 @@ mod tests {
 
     use crate::similar::judge;
     use crate::similar::tests::{DECISION, Fake, NEW, item, rule};
-    use crate::similar::via::Via;
+    use crate::via::Via;
 
     #[test]
     fn one_request_asks_for_the_same_and_the_related() {

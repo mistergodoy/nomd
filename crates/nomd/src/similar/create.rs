@@ -6,7 +6,7 @@ use nomd_core::{Item, Kind, NewItem, Store};
 
 use super::found::Found;
 use super::objective::{Act, AgentReading, Asker, below_min, decide};
-use super::via::Via;
+use crate::via::Via;
 
 /// How many times Jev reads one new item, when others close to it in words
 /// keep being created while it reads (#617): after that the creation is

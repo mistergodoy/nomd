@@ -11,7 +11,8 @@ use super::text_file;
 use crate::changes::{self, file_refs, given, period};
 use crate::cli::{AddArgs, StatusArgs, UpdateArgs};
 use crate::output::{out, outln};
-use crate::similar::{AgentReading, Via};
+use crate::similar::AgentReading;
+use crate::via::Via;
 
 /// `nomd add`: the item the MCP tool create_item would make of the same
 /// fields, checked and answered as that tool does ([`changes::create_item`]).

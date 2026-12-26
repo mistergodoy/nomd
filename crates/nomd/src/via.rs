@@ -1,11 +1,11 @@
-//! Who reads the notes of a creation: the MCP tools and the commands name the
-//! same call each in its own words.
+//! Who reads an answer, and how they make the calls it names: the MCP tools and
+//! the commands name the same call each in its own words.
 
 use nomd_core::Kind;
 
-/// Who reads the notes of a creation (#378): an agent calling the MCP
+/// Who reads an answer that names a call to make (#378): an agent on the MCP
 /// tools, or one running the CLI, which may have no MCP tools at all. Each
-/// note names the call the way its reader makes it: `update_item {"id": 7,
+/// answer names the call the way its reader makes it: `update_item {"id": 7,
 /// "kind": "bug"}` or `nomd update 7 --kind bug`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
@@ -48,7 +48,7 @@ impl Via {
     }
 
     /// The call that discards item `id`.
-    pub(super) fn discard(self, id: i64) -> String {
+    pub fn discard(self, id: i64) -> String {
         match self {
             Via::Mcp => "set_status".to_owned(),
             Via::Cli => format!("nomd status {id} discarded"),
@@ -56,7 +56,7 @@ impl Via {
     }
 
     /// The call that deactivates rule `id`.
-    pub(super) fn deactivate(self, id: i64) -> String {
+    pub fn deactivate(self, id: i64) -> String {
         match self {
             Via::Mcp => "set_rule_active".to_owned(),
             Via::Cli => format!("nomd rule off {id}"),
@@ -64,7 +64,7 @@ impl Via {
     }
 
     /// The call that changes rule `id`.
-    pub(super) fn edit_rule(self, id: i64) -> String {
+    pub fn edit_rule(self, id: i64) -> String {
         match self {
             Via::Mcp => "update_rule".to_owned(),
             Via::Cli => format!("nomd rule edit {id}"),

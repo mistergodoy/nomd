@@ -8,7 +8,7 @@ use nomd_core::{AskOwner, Item, NewItem, Rule, Store};
 use super::Subject;
 use super::candidates::{BODY_CHARS, CANDIDATES};
 use super::objective::{Asker, OBJECTIVE_MIN, ask_owner};
-use super::via::Via;
+use crate::via::Via;
 
 /// Probability from which the new item is read as the same as one already
 /// recorded, and refused. Measured on 11/12/2026 with this project's 233

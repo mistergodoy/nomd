@@ -9,7 +9,8 @@ use nomd_core::{
 
 use super::OnStore;
 use crate::priority_judge;
-use crate::similar::{Via, citation_note};
+use crate::similar::citation_note;
+use crate::via::Via;
 
 /// What closing a piece of work leaves to remember (#236): notes or why
 /// there are none, never both.

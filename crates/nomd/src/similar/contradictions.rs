@@ -31,9 +31,9 @@ use nomd_core::{Kind, Store};
 
 use super::candidates::{Candidates, contradicted};
 use super::found::Found;
-use super::via::Via;
 use super::{New, SimilarJudge, Subject, judge, judge_with};
 use crate::kind_judge::picked_from_env;
+use crate::via::Via;
 
 /// A check of what a decision an update edits, or a new rule, contradicts
 /// (#515): read before the write, outside the lock, and only told of after

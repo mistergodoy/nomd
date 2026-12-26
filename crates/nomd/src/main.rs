@@ -45,6 +45,7 @@ mod summary;
 mod topic_judge;
 mod upkeep;
 mod usage;
+mod via;
 mod watch;
 mod web;
 mod zcode;

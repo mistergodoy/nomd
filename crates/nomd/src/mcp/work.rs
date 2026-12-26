@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{Nomd, ToolResult, flex};
 use crate::changes;
-use crate::similar::Via;
+use crate::via::Via;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

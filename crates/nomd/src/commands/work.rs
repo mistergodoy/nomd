@@ -6,7 +6,7 @@ use nomd_core::{Item, ItemFilter, Kind, OwnerAnswer, Status, Store, render};
 use crate::changes::{self, given};
 use crate::cli::ReviewCommand;
 use crate::output::{out, outln};
-use crate::similar::Via;
+use crate::via::Via;
 
 /// `nomd start` (#215): claims the item and moves it to in_progress, then
 /// shows it as `nomd show` does: in an agent's session, an item its

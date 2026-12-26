@@ -71,9 +71,9 @@ use nomd_core::{AskOwner, Choice, Kind, OwnerQuestion};
 
 use super::candidates::Candidates;
 use super::found::Found;
-use super::via::Via;
 use super::{New, SimilarJudge, judge};
 use crate::kind_judge::picked_from_env;
+use crate::via::Via;
 
 /// Probability from which a new decision is read as diverging from the
 /// project's objective (#668), and put to the owner. Measured on 19/12/2026

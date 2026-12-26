@@ -82,7 +82,7 @@ use nomd_core::topics::MAX_TAGS_PER_ITEM;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{self, CLAUDE_MISSING, ClaudeCli, Unavailable, Which, answer_json, jev};
-use crate::similar::Via;
+use crate::via::Via;
 
 /// Creating an item waits for this.
 const JEV_TIMEOUT: Duration = Duration::from_secs(10);

@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use super::{Nomd, ToolResult, flex, parse};
 use crate::changes::{self, file_refs, given, period};
-use crate::similar::{AgentReading, OwnReading, Via};
+use crate::similar::{AgentReading, OwnReading};
+use crate::via::Via;
 
 /// One alternative for the owner (#554), as the schema shows it.
 #[derive(Deserialize, schemars::JsonSchema)]

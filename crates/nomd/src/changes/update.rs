@@ -3,7 +3,8 @@
 use nomd_core::{ItemPatch, Store};
 
 use super::OnStore;
-use crate::similar::{self, AgentReading, Contradicted, Created, Retype, Via};
+use crate::similar::{self, AgentReading, Contradicted, Created, Retype};
+use crate::via::Via;
 
 /// Applies the patch `patch` makes to item `id`, and says what it did, as `via`
 /// names the calls. An item it makes a decision is checked against the project

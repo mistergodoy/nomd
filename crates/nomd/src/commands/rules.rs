@@ -9,7 +9,8 @@ use crate::changes::triggers_line;
 use crate::cli::RuleCommand;
 use crate::output::{out, outln};
 use crate::shell_hook;
-use crate::similar::{self, Via};
+use crate::similar;
+use crate::via::Via;
 
 /// `nomd rule`, on the database `db`; `root` is the root of the project, asked
 /// only when the hook on shell commands may be needed.

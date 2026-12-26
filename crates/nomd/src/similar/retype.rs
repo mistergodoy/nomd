@@ -10,7 +10,7 @@ use super::objective::{
     Act, AgentReading, Asker, HOLDS, OwnReading, Text, decide, objective_not_run,
     objective_reading, objective_unknown_judge,
 };
-use super::via::Via;
+use crate::via::Via;
 
 /// An update that makes an item a decision (#668, review of aff91a9): the
 /// item as the patch leaves it, which its check against the objective
