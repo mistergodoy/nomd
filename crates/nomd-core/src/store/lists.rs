@@ -128,24 +128,30 @@ impl Store {
         tags: &[String],
         all_tags: bool,
     ) -> Result<Vec<(Status, Vec<Item>)>> {
-        let mut out = Vec::new();
-        for status in [
+        let statuses = [
             Status::InProgress,
             Status::Review,
             Status::AwaitingOwner,
             Status::Blocked,
-        ] {
-            let items = self.list_items(&ItemFilter {
-                statuses: vec![status],
-                tags: tags.to_vec(),
-                all_tags,
-                ..ItemFilter::default()
-            })?;
-            if !items.is_empty() {
-                out.push((status, items));
+        ];
+        // Read at once: an item whose status changes meanwhile is in one
+        // section, not in two or in none.
+        let items = self.list_items(&ItemFilter {
+            statuses: statuses.to_vec(),
+            tags: tags.to_vec(),
+            all_tags,
+            ..ItemFilter::default()
+        })?;
+        let mut sections = statuses.map(|status| (status, Vec::new()));
+        for item in items {
+            if let Some((_, those)) = sections.iter_mut().find(|(s, _)| *s == item.status) {
+                those.push(item);
             }
         }
-        Ok(out)
+        Ok(sections
+            .into_iter()
+            .filter(|(_, items)| !items.is_empty())
+            .collect())
     }
 
     /// The open tasks, debts and bugs left out of [`Store::todo`] because

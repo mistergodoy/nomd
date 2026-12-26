@@ -269,18 +269,25 @@ impl Store {
     /// Everything injected into session `id`, in order: the context
     /// history the web page shows.
     pub fn injection_log(&self, id: i64) -> Result<Vec<Injection>> {
-        injections_of(self.connection(), id)
+        injections_of(self.connection(), id, "message, text")
     }
 }
 
+/// What the stats take as the message and the text of an entry, in
+/// [`injections_of`]: neither, but the text of one recorded without its
+/// tokens, which are counted from it. A session may keep megabytes of texts.
+const COUNTED: &str = "NULL, CASE WHEN tokens IS NULL THEN text END";
+
 /// The entries of `injections` of session `sid`, in the order they were
-/// recorded.
-fn injections_of(conn: &Connection, sid: i64) -> Result<Vec<Injection>> {
+/// recorded; `texts` selects the message and the text of each.
+fn injections_of(conn: &Connection, sid: i64, texts: &str) -> Result<Vec<Injection>> {
     let rows = db::rows(
         conn,
-        "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
-                via, message, text, title_only, piece, agent, seen_event
-           FROM injections WHERE session_id = ?1 ORDER BY id",
+        &format!(
+            "SELECT id, origin, target_type, target_id, score, tokens, at, epoch, signals,
+                    via, {texts}, title_only, piece, agent, seen_event
+               FROM injections WHERE session_id = ?1 ORDER BY id"
+        ),
         [sid],
         |r| {
             Ok(Injection {
@@ -533,7 +540,7 @@ fn stats_of(
         ..SessionStats::default()
     };
     let mut agents: BTreeSet<String> = BTreeSet::new();
-    let entries = s.count_subagents(injections_of(conn, sid)?, &mut agents);
+    let entries = s.count_subagents(injections_of(conn, sid, COUNTED)?, &mut agents);
     let calls = MessageCalls::read(conn, sid, &mut s.judge)?;
     s.count_messages(&entries, &calls);
     s.count_tokens(&entries);
