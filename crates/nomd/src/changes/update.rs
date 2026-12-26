@@ -3,7 +3,7 @@
 use nomd_core::{ItemPatch, Store};
 
 use super::OnStore;
-use crate::similar::{self, AgentReading, Contradicted, Created, Retype};
+use crate::similar::{self, AgentReading, CheckedRetype, ConflictsRead, Created};
 use crate::via::Via;
 
 /// Applies the patch `patch` makes to item `id`, and says what it did, as `via`
@@ -45,8 +45,8 @@ fn write(
     s: &mut Store,
     id: i64,
     patch: ItemPatch,
-    check: Option<&Retype>,
-    edit: Option<&Contradicted>,
+    check: Option<&CheckedRetype>,
+    edit: Option<&ConflictsRead>,
     own: Option<&AgentReading>,
     via: Via,
 ) -> nomd_core::Result<String> {
@@ -63,10 +63,10 @@ fn write(
         None => format!("updated #{id}"),
     };
     let asked = Created { id, asked }.objective_note(via);
-    let unchecked = check.map(Retype::unknown_judge).unwrap_or_default();
+    let unchecked = check.map(CheckedRetype::unknown_judge).unwrap_or_default();
     let note = if text_changed {
         let cited = s.unlinked_citations(id, &new.text(), &before)?;
-        let named = edit.map(Contradicted::named).unwrap_or_default();
+        let named = edit.map(ConflictsRead::named).unwrap_or_default();
         similar::citation_note(id, &cited, &named, via)
     } else {
         String::new()

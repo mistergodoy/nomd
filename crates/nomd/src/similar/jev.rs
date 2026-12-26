@@ -15,7 +15,9 @@ use crate::kind_judge::{jev_client, picked_from_env};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The judge the creation uses, if any.
+/// The judge of the checks of this module, if any: Jev, by `NOMD_KIND_JUDGE`,
+/// with the key. An unknown value is none too ([`unknown_judge`](super::unknown_judge)
+/// says so).
 pub fn from_env() -> Option<Box<dyn SimilarJudge>> {
     if picked_from_env() != Ok(Some(Which::Jev)) {
         return None;
@@ -516,7 +518,6 @@ mod tests {
         assert_eq!(read.unanswered.len(), 2, "{:?}", read.unanswered);
         let found = self::judge(&Fake(read), &DECISION, c()).unwrap();
         assert_eq!(found.diverges(), Some(0.93));
-        assert!(found.objective_question(DECISION.title).is_some());
         // Without the objective's, nothing is read, whatever else came.
         let answer =
             json!({"answers": {"conflict_5": {"noul": 0.1}, "conflict_r3": {"noul": 0.1}}});

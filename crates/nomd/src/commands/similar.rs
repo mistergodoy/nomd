@@ -7,7 +7,7 @@ use nomd_core::{ItemPatch, Kind, Store};
 
 use crate::output::{out, outln};
 use crate::similar::{
-    CONFLICT_MIN, Candidates, Contradictions, Found, New, OBJECTIVE_MIN, RELATED_MIN, SAME_MIN,
+    CONFLICT_MIN, Candidates, ConflictCheck, Found, New, OBJECTIVE_MIN, RELATED_MIN, SAME_MIN,
     SimilarJudge, candidates, check, edited, from_env, new_rule, rule_start, unknown_judge,
 };
 
@@ -30,7 +30,7 @@ pub(super) fn run(
     if let Some(text) = rule {
         store.check_new_rule("project", &text, false, &[])?;
         let judge = from_env();
-        return contradicted(new_rule(store, &text, true), judge.as_deref());
+        return run_check(new_rule(store, &text, true), judge.as_deref());
     }
     let (kind, title, body) = match id {
         Some(id) if title.is_some() || body.is_some() => {
@@ -79,13 +79,13 @@ fn of_edit(store: &mut Store, id: i64, title: Option<String>, body: Option<Strin
     if judge.is_some() {
         store.check_update(id, &patch)?;
     }
-    contradicted(check, judge.as_deref())
+    run_check(check, judge.as_deref())
 }
 
 /// Of a new rule or an edited decision: what it diverges from or contradicts, as
 /// `rule add` and `update` ask (#515); with no judge, what is close to it in
 /// words, as for an item (#809).
-fn contradicted(check: Contradictions, judge: Option<&dyn SimilarJudge>) -> Result<()> {
+fn run_check(check: ConflictCheck, judge: Option<&dyn SimilarJudge>) -> Result<()> {
     if judge.is_none() {
         let (c, note) = check
             .close()
@@ -122,14 +122,11 @@ fn mark(p: f64, min: f64, what: &'static str) -> &'static str {
 /// What the judge read, with how sure it is of each.
 fn say_found(found: &Found) {
     let diverging = !found.conflict.is_empty() || !found.rule_conflict.is_empty();
-    if found.judged.is_empty()
-        && found.related.is_empty()
-        && !diverging
-        && found.objective.is_none()
+    if found.same.is_empty() && found.related.is_empty() && !diverging && found.objective.is_none()
     {
         outln!("(nothing alike)");
     }
-    for (i, p) in &found.judged {
+    for (i, p) in &found.same {
         let same = mark(*p, SAME_MIN, "  same");
         outln!("#{} {p:.2} {}{same}", i.id, one_line(&i.title));
     }

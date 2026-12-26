@@ -719,7 +719,7 @@ pub(super) struct AddArgs {
     /// with the objective); diverges creates it with a question to the
     /// owner, with a judge too.
     #[arg(long, value_enum, value_name = "READING")]
-    pub(super) objective: Option<similar::OwnReading>,
+    pub(super) objective: Option<similar::Stance>,
     /// With --objective: the version of the objective you read it
     /// against, as `nomd objective`, the start of the session or the
     /// refusal shows it. A reading of another version (the objective
@@ -799,7 +799,7 @@ pub(super) struct UpdateArgs {
     /// objective and the item's text); diverges makes it a decision with a
     /// question to the owner, with a judge too.
     #[arg(long, value_enum, value_name = "READING")]
-    pub(super) objective: Option<similar::OwnReading>,
+    pub(super) objective: Option<similar::Stance>,
     /// With --objective: the version of the objective you read it against.
     #[arg(long, requires = "objective", value_name = "VERSION")]
     pub(super) objective_version: Option<String>,

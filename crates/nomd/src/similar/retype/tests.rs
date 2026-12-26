@@ -2,7 +2,7 @@ use super::*;
 use nomd_core::NewItem;
 
 use crate::similar::candidates::Candidates;
-use crate::similar::objective::objective_question;
+use crate::similar::objective::owner_question;
 use crate::similar::tests::Fake;
 use crate::similar::{New, Reading};
 
@@ -24,7 +24,7 @@ fn the_question_the_project_puts_is_the_one_the_refusal_cites() {
         Asker::Import,
         Asker::Round,
     ] {
-        let q = objective_question(7, "Uploads are kept a week", "Never lose one.", by);
+        let q = owner_question(7, "Uploads are kept a week", "Never lose one.", by);
         assert!(
             q.question.starts_with("Decision #7 ")
                 && q.question
@@ -105,7 +105,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let check = |s: &Store, id: i64, judge: Option<&dyn SimilarJudge>| {
         retype_check(
             judge,
-            retyped(s, id, &to_decision()).unwrap().expect("retyped"),
+            retype_of(s, id, &to_decision()).unwrap().expect("retyped"),
         )
     };
     let kind = |s: &Store, id: i64| s.get_item(id).unwrap().kind;
@@ -116,14 +116,14 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     assert!(changed && asked.is_none());
     assert_eq!(kind(&s, n), Kind::Decision);
     // A decision already, or not a kind change: nothing to check.
-    assert!(retyped(&s, n, &to_decision()).unwrap().is_none());
+    assert!(retype_of(&s, n, &to_decision()).unwrap().is_none());
     let objective = "Never lose an upload.";
     s.set_objective(objective).unwrap();
     let version = nomd_core::objective_version(objective);
     // The agent's reading of note `title` (no body), naming the
     // versions of the objective and of the text it read.
-    let of = |reading, title: &str| AgentReading {
-        reading,
+    let of = |stance, title: &str| AgentReading {
+        stance,
         version: Some(version.clone()),
         item: Some(nomd_core::item_version(title, None)),
     };
@@ -131,7 +131,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
         title: Some("Uploads go to S3, versioned".into()),
         ..Default::default()
     };
-    assert!(retyped(&s, n, &retitle).unwrap().is_none());
+    assert!(retype_of(&s, n, &retitle).unwrap().is_none());
     assert!(retype(&mut s, n, retitle, None, None, Via::Mcp).unwrap().0);
     // No judge: refused without the agent's reading, nothing changed;
     // the refusal brings the objective and the item's text, each with
@@ -179,7 +179,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     // A reading of another version of the objective: refused, with the
     // objective and the text to read again.
     let stale = AgentReading {
-        reading: OwnReading::Agrees,
+        stance: Stance::Agrees,
         version: Some(nomd_core::objective_version("Ship fast.")),
         item: Some(item.clone()),
     };
@@ -195,7 +195,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     assert_eq!(kind(&s, n), Kind::Note);
     // The agent reads a divergence: made a decision with the question
     // to the owner, linked, with the item's priority and topics.
-    let diverges = of(OwnReading::Diverges, skip);
+    let diverges = of(Stance::Diverges, skip);
     let (changed, asked) = retype(
         &mut s,
         n,
@@ -228,7 +228,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let retried = "Uploads are retried three times";
     let n = note(&mut s, retried);
     let c = check(&s, n, None).unwrap();
-    let agrees = of(OwnReading::Agrees, retried);
+    let agrees = of(Stance::Agrees, retried);
     let (changed, asked) =
         retype(&mut s, n, to_decision(), Some(&c), Some(&agrees), Via::Mcp).unwrap();
     assert!(changed && asked.is_none());
@@ -240,7 +240,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     // A reading of the text as it is is taken.
     let queue = "Uploads wait in a queue";
     let n = note(&mut s, queue);
-    let read_then = of(OwnReading::Agrees, queue);
+    let read_then = of(Stance::Agrees, queue);
     let rewritten = "And are dropped when the queue is full.";
     assert!(
         s.update_item(
@@ -293,7 +293,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     }
     assert_eq!(kind(&s, n), Kind::Note);
     let read_now = AgentReading {
-        reading: OwnReading::Diverges,
+        stance: Stance::Diverges,
         version: Some(version.clone()),
         item: Some(format!(" {} ", now.to_uppercase())),
     };
@@ -334,7 +334,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     });
     let c = check(&s, n, Some(&low)).unwrap();
     s.set_objective("Ship fast.").unwrap();
-    let agrees = of(OwnReading::Agrees, night);
+    let agrees = of(Stance::Agrees, night);
     let err = retype(&mut s, n, to_decision(), Some(&c), Some(&agrees), Via::Mcp)
         .err()
         .unwrap()
@@ -367,7 +367,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let version = nomd_core::objective_version(objective);
     let memory = "Uploads are kept in memory";
     let agrees = AgentReading {
-        reading: OwnReading::Agrees,
+        stance: Stance::Agrees,
         version: Some(version.clone()),
         item: Some(nomd_core::item_version(memory, None)),
     };
@@ -403,7 +403,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     };
     let c = retype_check(
         Some(&low),
-        retyped(&s, n, &retitled()).unwrap().expect("retyped"),
+        retype_of(&s, n, &retitled()).unwrap().expect("retyped"),
     )
     .unwrap();
     rewrite(
@@ -494,12 +494,12 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     };
     let c = retype_check(
         Some(&jev),
-        retyped(&s, n, &with_body()).unwrap().expect("retyped"),
+        retype_of(&s, n, &with_body()).unwrap().expect("retyped"),
     )
     .unwrap();
     let c_low = retype_check(
         Some(&low),
-        retyped(&s, n, &with_body()).unwrap().expect("retyped"),
+        retype_of(&s, n, &with_body()).unwrap().expect("retyped"),
     )
     .unwrap();
     let tasks = s.list_items(&Default::default()).unwrap().len();
@@ -513,15 +513,15 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
         )
         .unwrap()
     );
-    let of_body = |reading| AgentReading {
-        reading,
+    let of_body = |stance| AgentReading {
+        stance,
         version: Some(version.clone()),
         item: Some(nomd_core::item_version(
             week,
             Some("Then deleted, whatever was asked."),
         )),
     };
-    let (diverges, agrees) = (of_body(OwnReading::Diverges), of_body(OwnReading::Agrees));
+    let (diverges, agrees) = (of_body(Stance::Diverges), of_body(Stance::Agrees));
     for (c, own, who, via) in [
         (&c, None, Some("Jev (0.90)"), Via::Mcp),
         (&c, Some(&agrees), Some("Jev (0.90)"), Via::Cli),
@@ -566,17 +566,17 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let month = "Uploads are kept a month";
     let n = note(&mut s, month);
     assert!(s.update_item(n, to_decision()).unwrap());
-    assert!(retyped(&s, n, &with_body()).unwrap().is_none());
+    assert!(retype_of(&s, n, &with_body()).unwrap().is_none());
     let tasks = s.list_items(&Default::default()).unwrap().len();
-    let of_month = |reading| AgentReading {
-        reading,
+    let of_month = |stance| AgentReading {
+        stance,
         version: Some(version.clone()),
         item: Some(nomd_core::item_version(
             month,
             Some("Then deleted, whatever was asked."),
         )),
     };
-    let (diverges, agrees) = (of_month(OwnReading::Diverges), of_month(OwnReading::Agrees));
+    let (diverges, agrees) = (of_month(Stance::Diverges), of_month(Stance::Agrees));
     for (via, own, without) in [
         (Via::Mcp, Some(&diverges), None),
         (Via::Cli, Some(&diverges), None),
@@ -638,7 +638,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
         kind: None,
         ..with_body()
     };
-    assert!(retyped(&s, n, &edit).unwrap().is_none());
+    assert!(retype_of(&s, n, &edit).unwrap().is_none());
     let (changed, asked) = retype(&mut s, n, edit, None, None, Via::Mcp).unwrap();
     assert!(changed && asked.is_none());
     // Review of 39a57ad, finding 2: a discarded note made a decision
@@ -650,7 +650,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let n = note(&mut s, mirrored);
     s.set_status(n, nomd_core::Status::Discarded, None).unwrap();
     let c = check(&s, n, Some(&Failing)).unwrap();
-    assert!(c.item.discarded && c.read.is_none());
+    assert!(c.retype.discarded && c.given.is_none());
     let err = retype(&mut s, n, to_decision(), Some(&c), Some(&agrees), Via::Mcp)
         .err()
         .unwrap()
@@ -673,7 +673,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     assert_eq!(kind(&s, n), Kind::Note);
     let c = check(&s, n, None).unwrap();
     let diverges = AgentReading {
-        reading: OwnReading::Diverges,
+        stance: Stance::Diverges,
         version: Some(version.clone()),
         item: Some(nomd_core::item_version(mirrored, None)),
     };
@@ -699,7 +699,7 @@ fn an_item_made_a_decision_is_checked_against_the_objective() {
     let n = note(&mut s, compressed);
     s.set_status(n, nomd_core::Status::Discarded, None).unwrap();
     let read_before = AgentReading {
-        reading: OwnReading::Agrees,
+        stance: Stance::Agrees,
         version: Some(version.clone()),
         item: Some(nomd_core::item_version(compressed, None)),
     };

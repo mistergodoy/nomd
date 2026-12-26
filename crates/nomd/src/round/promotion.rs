@@ -238,12 +238,12 @@ fn judged(
 /// says so, with what to do.
 fn says_same(found: &Found, c: &Candidate, siblings: &[i64]) -> bool {
     let not_same = [&c.not_same_as[..], siblings].concat();
-    let Some((first, _)) = found.same(&not_same).next() else {
+    let Some((first, _)) = found.repeated(&not_same).next() else {
         return false;
     };
     let first = first.id;
     let same: Vec<String> = found
-        .same(&not_same)
+        .repeated(&not_same)
         .flat_map(|(i, p)| {
             similar::recorded(i, *p, Via::Cli)
                 .lines()

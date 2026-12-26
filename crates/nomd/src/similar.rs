@@ -25,9 +25,9 @@
 //! compare the two there: with the title alone, none of 21 items created
 //! again with `not_same_as` had the other opened first (#776).
 //!
-//! What it is asked a new item, an edited decision or a new rule contradicts is
-//! in `contradictions`, the project's objective and what goes to the owner in
-//! `objective`, and an update that makes an item a decision in `retype`.
+//! What a new item, an edited decision or a new rule contradicts is asked in
+//! `conflicts`; the project's objective, and what goes to the owner, are in
+//! `objective`; an update that makes an item a decision, in `retype`.
 //!
 //! Same switch as the kind judge (`NOMD_KIND_JUDGE`, `NOMD_KIND_JUDGE_MODEL`,
 //! `NOMD_KIND_JUDGE_URL`): Jev by default, with `TYPESAFE_API_KEY`; with
@@ -72,7 +72,7 @@ use nomd_core::{Kind, Rule, Store};
 use crate::kind_judge::picked_from_env;
 
 mod candidates;
-mod contradictions;
+mod conflicts;
 mod create;
 mod found;
 mod jev;
@@ -82,15 +82,15 @@ mod retype;
 mod tests;
 
 pub use candidates::{Candidates, candidates};
-pub use contradictions::{Contradicted, Contradictions, edited, new_rule};
+pub use conflicts::{ConflictCheck, ConflictsRead, edited, new_rule};
 pub use create::{Checked, Created, READINGS, create_checked, missed_each_time, promote};
 pub use found::{CONFLICT_MIN, Found, RELATED_MIN, SAME_MIN, citation_note, recorded, rule_start};
 pub use jev::from_env;
 pub use objective::{
-    Act, AgentReading, OBJECTIVE_MIN, OwnReading, import_question, objective_check,
-    objective_not_run, objective_unknown_judge,
+    Act, AgentReading, OBJECTIVE_MIN, Stance, import_question, objective_check, objective_not_run,
+    objective_unknown_judge,
 };
-pub use retype::{Retype, before_update, retype, retype_check};
+pub use retype::{CheckedRetype, before_update, retype, retype_check};
 
 use candidates::{RULE_CANDIDATES, RULE_CANDIDATES_OF_RULE};
 use found::ranked;
@@ -149,7 +149,8 @@ impl Subject {
     }
 }
 
-/// The item about to be created.
+/// What is read: an item about to be created, a decision as an update leaves
+/// it, or, for `nomd similar`, an item as it is.
 pub struct New<'a> {
     pub kind: Kind,
     pub title: &'a str,
@@ -269,7 +270,7 @@ fn judge_with(
         .collect();
     rule_conflict.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
     Ok(Found {
-        judged: ranked(c.same, &r.same),
+        same: ranked(c.same, &r.same),
         related: ranked(c.related, &r.related),
         subject: c.subject,
         conflict: ranked(c.conflict, &r.conflict),

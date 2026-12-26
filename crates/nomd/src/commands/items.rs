@@ -17,8 +17,8 @@ use crate::via::Via;
 /// `nomd add`: the item the MCP tool create_item would make of the same
 /// fields, checked and answered as that tool does ([`changes::create_item`]).
 pub(super) fn add(store: &mut Store, a: AddArgs, root: &Path, cwd: &Path) -> Result<()> {
-    let own = a.objective.map(|reading| AgentReading {
-        reading,
+    let own = a.objective.map(|stance| AgentReading {
+        stance,
         version: a.objective_version,
         item: None,
     });
@@ -109,8 +109,8 @@ pub(super) fn update(store: &mut Store, a: UpdateArgs, root: &Path, cwd: &Path) 
     if patch.is_empty() {
         bail!("give what changes: `nomd update --help` lists the options");
     }
-    let own = a.objective.map(|reading| AgentReading {
-        reading,
+    let own = a.objective.map(|stance| AgentReading {
+        stance,
         version: a.objective_version,
         item: a.item_version,
     });

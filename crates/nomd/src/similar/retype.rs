@@ -4,18 +4,18 @@
 use nomd_core::{Kind, Store};
 
 use super::SimilarJudge;
-use super::contradictions::{Contradictions, edited};
+use super::conflicts::{ConflictCheck, edited};
 use super::found::Found;
 use super::objective::{
-    Act, AgentReading, Asker, HOLDS, OwnReading, Text, decide, objective_not_run,
-    objective_reading, objective_unknown_judge,
+    Act, AgentReading, Asker, HOLDS, Stance, Text, decide, objective_not_run, objective_reading,
+    objective_unknown_judge,
 };
 use crate::via::Via;
 
 /// An update that makes an item a decision (#668, review of aff91a9): the
 /// item as the patch leaves it, which its check against the objective
 /// reads, and the objective as it was when the update began.
-pub struct Retyped {
+pub struct Retype {
     pub title: String,
     pub body: Option<String>,
     pub objective: Option<String>,
@@ -29,13 +29,13 @@ pub struct Retyped {
 
 /// What `patch` makes of item `id`, when it makes it a decision: its kind
 /// another, as [`Store::update_decision_with`] reads it in the write, a
-/// discarded item's included ([`Retyped::discarded`]). `None` for any
+/// discarded item's included ([`Retype::discarded`]). `None` for any
 /// other update. Read under the lock, before the judge.
-pub(super) fn retyped(
+pub(super) fn retype_of(
     store: &Store,
     id: i64,
     patch: &nomd_core::ItemPatch,
-) -> nomd_core::Result<Option<Retyped>> {
+) -> nomd_core::Result<Option<Retype>> {
     if patch.kind != Some(Kind::Decision) {
         return Ok(None);
     }
@@ -43,7 +43,7 @@ pub(super) fn retyped(
     if cur.kind == Kind::Decision {
         return Ok(None);
     }
-    Ok(Some(Retyped {
+    Ok(Some(Retype {
         title: patch.title.clone().unwrap_or(cur.title),
         body: patch.body.clone().unwrap_or(cur.body),
         objective: store.objective()?,
@@ -52,7 +52,7 @@ pub(super) fn retyped(
 }
 
 /// What an update has the judge read before it is written: the item it makes
-/// a decision ([`retyped`]) or the edit of one ([`edited`]). With a judge
+/// a decision ([`retype_of`]) or the edit of one ([`edited`]). With a judge
 /// (`judged`) and something to ask it, a patch the write would refuse is
 /// refused here, before its text goes out (#809).
 pub fn before_update(
@@ -60,8 +60,8 @@ pub fn before_update(
     id: i64,
     patch: &nomd_core::ItemPatch,
     judged: bool,
-) -> nomd_core::Result<(Option<Retyped>, Option<Contradictions>)> {
-    let retyped = retyped(store, id, patch)?;
+) -> nomd_core::Result<(Option<Retype>, Option<ConflictCheck>)> {
+    let retyped = retype_of(store, id, patch)?;
     let edited = edited(store, id, patch, judged)?;
     let asks = edited.is_some()
         || retyped
@@ -74,22 +74,22 @@ pub fn before_update(
 }
 
 /// What [`retype_check`] made of an item an update makes a decision.
-pub struct Retype {
+pub struct CheckedRetype {
     /// The item as the update leaves it.
-    pub item: Retyped,
-    /// The objective as the judge was given it (`Some(None)`: there was
-    /// none, and the judge was not asked); `None` with no judge, and for a
-    /// discarded item.
-    pub read: Option<Option<String>>,
+    pub retype: Retype,
+    /// The objective the judge was given
+    /// ([`Candidates::objective_given`](super::candidates::Candidates::objective_given)):
+    /// with none, the judge was not asked; `None` for a discarded item too.
+    pub given: Option<Option<String>>,
     /// What the judge read.
     pub found: Found,
 }
 
-impl Retype {
+impl CheckedRetype {
     /// [`objective_unknown_judge`], when there was an objective to read the
     /// item against and no judge was asked.
     pub fn unknown_judge(&self) -> String {
-        if self.read.is_none() && self.item.objective.is_some() {
+        if self.given.is_none() && self.retype.objective.is_some() {
             objective_unknown_judge()
         } else {
             String::new()
@@ -97,25 +97,32 @@ impl Retype {
     }
 }
 
-/// The judge's check of an item an update makes a decision ([`retyped`]),
+/// The judge's check of an item an update makes a decision ([`retype_of`]),
 /// outside the lock, for [`retype`]. A check that did not run while the
 /// project has an objective refuses the update ([`objective_not_run`]): a
 /// decision that diverges from it is the owner's to settle, and one not
 /// read against it is not made. Only the objective is asked about: the
 /// item is already recorded. A discarded item is not asked about
-/// ([`Retyped::discarded`]).
-pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<Retype, String> {
-    let (read, found) = match (judge, &item.objective) {
-        _ if item.discarded => (None, Found::default()),
+/// ([`Retype::discarded`]).
+pub fn retype_check(
+    judge: Option<&dyn SimilarJudge>,
+    retype: Retype,
+) -> Result<CheckedRetype, String> {
+    let (given, found) = match (judge, &retype.objective) {
+        _ if retype.discarded => (None, Found::default()),
         (None, _) => (None, Found::default()),
         (Some(_), None) => (Some(None), Found::default()),
         (Some(judge), Some(objective)) => (
             Some(Some(objective.clone())),
-            objective_reading(judge, objective, &item.title, item.body.as_deref())
+            objective_reading(judge, objective, &retype.title, retype.body.as_deref())
                 .map_err(|e| objective_not_run(&e, Act::Retype))?,
         ),
     };
-    Ok(Retype { item, read, found })
+    Ok(CheckedRetype {
+        retype,
+        given,
+        found,
+    })
 }
 
 /// Why an update that says it makes item `id` a decision (kind decision)
@@ -131,13 +138,13 @@ pub fn retype_check(judge: Option<&dyn SimilarJudge>, item: Retyped) -> Result<R
 /// agent that read what the update makes of the item as diverging from the
 /// objective ([`owner_first`], review of 4455366: the edit would write it
 /// with no question to the owner).
-fn already_a_decision(id: i64, own: Option<OwnReading>, via: Via) -> String {
+fn already_a_decision(id: i64, own: Option<Stance>, via: Via) -> String {
     let head = format!(
         "not changed: item {id} is a decision already, and the update says it makes it one \
          (#668): another write may have made it one since you read it, and what the update gives \
          would be written over that decision with no check against the project objective."
     );
-    if own == Some(OwnReading::Diverges) {
+    if own == Some(Stance::Diverges) {
         return format!("{head} {}", owner_first(id, "You", via));
     }
     let with_reading = own.is_some();
@@ -200,15 +207,15 @@ const EDIT_UNCHECKED: &str = "An edit is not checked against the project objecti
 /// whether a linked task asks about this same change is read in its
 /// question, each one opened whole before deciding, not in its title.
 ///
-/// Review of a8bebc8: the question the project itself puts when a
-/// decision is recorded or made one ([`objective_question`](super::objective::objective_question)) asks only whether
-/// decision N holds, with alternatives about the decision as it was then,
-/// and names neither its body nor any change after; read as if it asked
-/// about a change of the body, it spared the question, and the diverging
+/// Review of a8bebc8: the question the project itself puts when a decision is
+/// recorded or made one ([`owner_question`](super::objective::owner_question))
+/// asks only whether decision N holds, with alternatives about the decision as
+/// it was then, and names neither its body nor any change after; read as if it
+/// asked about a change of the body, it spared the question, and the diverging
 /// edit went in with none about it. So the task's body is read too, the
-/// project's own question is said to ask about the decision as it was,
-/// and a task that cannot be confirmed to ask about this change does not
-/// spare it: the change is put to the owner.
+/// project's own question is said to ask about the decision as it was, and a
+/// task that cannot be confirmed to ask about this change does not spare it:
+/// the change is put to the owner.
 fn owner_first(id: i64, who: &str, via: Via) -> String {
     let (edit, wait) = match via {
         Via::Mcp => (
@@ -276,7 +283,7 @@ pub fn retype(
     store: &mut Store,
     id: i64,
     patch: nomd_core::ItemPatch,
-    check: Option<&Retype>,
+    check: Option<&CheckedRetype>,
     own: Option<&AgentReading>,
     via: Via,
 ) -> nomd_core::Result<(bool, Option<(i64, Asker)>)> {
@@ -289,7 +296,7 @@ pub fn retype(
             (None, true) => {
                 return Err(nomd_core::Error::Invalid(already_a_decision(
                     id,
-                    own.map(|o| o.reading),
+                    own.map(|o| o.stance),
                     via,
                 )));
             }
@@ -303,10 +310,10 @@ pub fn retype(
             (Some(check), true) => {
                 // Read as diverging, by Jev or the agent: not to an edit,
                 // which would write it unasked (review of 4455366).
-                let who = match (check.found.diverges(), own.map(|o| o.reading)) {
-                    (Some(p), Some(OwnReading::Diverges)) => Some(format!("You and Jev ({p:.2})")),
+                let who = match (check.found.diverges(), own.map(|o| o.stance)) {
+                    (Some(p), Some(Stance::Diverges)) => Some(format!("You and Jev ({p:.2})")),
                     (Some(p), _) => Some(format!("Jev ({p:.2})")),
-                    (None, Some(OwnReading::Diverges)) => Some("You".to_owned()),
+                    (None, Some(Stance::Diverges)) => Some("You".to_owned()),
                     (None, _) => None,
                 };
                 let then = match (who, own) {
@@ -328,7 +335,7 @@ pub fn retype(
             }
             (Some(check), false) => check,
         };
-        if check.item.discarded && cur.status != nomd_core::Status::Discarded {
+        if check.retype.discarded && cur.status != nomd_core::Status::Discarded {
             return Err(nomd_core::Error::Invalid(format!(
                 "not changed: item {id} was reopened while it was being updated, and the update \
                  makes it a decision, which is checked against the project objective (#668). Try \
@@ -341,7 +348,7 @@ pub fn retype(
             title.as_ref().unwrap_or(&cur.title),
             body.as_ref().unwrap_or(&cur.body),
         );
-        if leaves != (&check.item.title, &check.item.body) {
+        if leaves != (&check.retype.title, &check.retype.body) {
             return Err(nomd_core::Error::Invalid(format!(
                 "not changed: another write changed the title or body of item {id} while it was \
                  being checked against the project objective as a decision (#668): the check \
@@ -349,15 +356,15 @@ pub fn retype(
                  is now."
             )));
         }
-        let read = check.read.as_ref().map(|r| r.as_deref());
+        let given = check.given.as_ref().map(|o| o.as_deref());
         let text = Text {
-            title: &check.item.title,
-            body: check.item.body.as_deref(),
+            title: &check.retype.title,
+            body: check.retype.body.as_deref(),
         };
         let ask = decide(
-            &check.item.title,
+            &check.retype.title,
             &check.found,
-            read,
+            given,
             own,
             now,
             Some(text),

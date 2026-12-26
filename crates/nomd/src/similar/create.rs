@@ -59,26 +59,26 @@ impl Created {
     }
 }
 
-/// Creates `new` once its check is over (#668). `read` is, for a decision
-/// the judge was asked about, the project objective as the judge was
-/// given it (`Some(None)`: there was none); `None` for any other item, and
-/// for a decision no judge was asked about. `own` is the agent's reading
-/// of a decision against the objective ([`AgentReading`]; anything else
-/// leaves it aside, and so does a project with no objective). A decision
-/// is written by [`Store::create_decision_with`], against the objective
-/// read in the transaction that writes it (review of 64f7f76), as
-/// [`decide`] makes of it: checked by the judge, refused if the objective
-/// changed meanwhile, the refusal with the objective as it is when the
-/// agent's reading is not of it (review of aff91a9); not checked, refused
-/// without the agent's reading (`undeclared`); either, refused with a
-/// reading of another version of the objective than the one it is
-/// written against (review of fab0c21), and with its question to the
-/// owner when the judge read it as diverging, or the agent did.
+/// Creates `new` once its check is over (#668). `given` is the project
+/// objective the judge was given
+/// ([`Candidates::objective_given`](super::candidates::Candidates::objective_given)).
+/// `own` is the agent's reading of a decision against the objective
+/// ([`AgentReading`]; anything else leaves it aside, and so does a project
+/// with no objective). A decision is written by
+/// [`Store::create_decision_with`], against the objective read in the
+/// transaction that writes it (review of 64f7f76), as [`decide`] makes of it:
+/// checked by the judge, refused if the objective changed meanwhile, the
+/// refusal with the objective as it is when the agent's reading is not of it
+/// (review of aff91a9); not checked, refused without the agent's reading
+/// (`undeclared`); either, refused with a reading of another version of the
+/// objective than the one it is written against (review of fab0c21), and with
+/// its question to the owner when the judge read it as diverging, or the agent
+/// did.
 pub(super) fn create(
     store: &mut Store,
     new: NewItem,
     found: &Found,
-    read: Option<Option<&str>>,
+    given: Option<Option<&str>>,
     own: Option<&AgentReading>,
     via: Via,
 ) -> nomd_core::Result<Created> {
@@ -91,7 +91,7 @@ pub(super) fn create(
     let title = new.title.clone();
     let mut by = None;
     let (id, task) = store.create_decision_with(new, |now| {
-        let ask = decide(&title, found, read, own, now, None, Act::Create, via)?;
+        let ask = decide(&title, found, given, own, now, None, Act::Create, via)?;
         by = ask.as_ref().map(|(_, by)| *by);
         Ok(ask.map(|(ask, _)| ask))
     })?;
@@ -117,7 +117,7 @@ pub fn create_checked(
     store: &mut Store,
     new: NewItem,
     found: &Found,
-    read: Option<Option<&str>>,
+    given: Option<Option<&str>>,
     own: Option<&AgentReading>,
     via: Via,
 ) -> nomd_core::Result<Checked> {
@@ -126,7 +126,7 @@ pub fn create_checked(
         if !missed.is_empty() {
             return Ok(Checked::Missed(missed));
         }
-        create(s, new, found, read, own, via).map(Checked::Created)
+        create(s, new, found, given, own, via).map(Checked::Created)
     })
 }
 
@@ -144,28 +144,29 @@ pub fn missed_each_time(missed: &[Item]) -> String {
     )
 }
 
-/// Promotes review round candidate `read` as `item` once its check is over
-/// (#668: a decision that diverges from the objective is the owner's to
-/// settle, a promoted one too), as [`create`] writes a new decision:
-/// `found` is what the judge read of it, and `read_by_judge` the objective
-/// the judge was given (`Some(None)`: there was none; `None`: no judge was
-/// asked), written by [`Store::promote_candidate_with`] with [`decide`]
-/// against the objective read in the transaction. Refused if the objective
-/// changed while the judge read it; with no judge, every decision goes to
-/// the owner ([`Asker::Round`]), as an import's does. A judge that did not
-/// answer while it was given an objective is the caller's to refuse
-/// ([`objective_not_run`](super::objective::objective_not_run)), by that objective, not one read again after
-/// (review of 39a57ad). Another kind is promoted as it always was. Refused
-/// when an item the check would have asked about was created while the
-/// judge read it ([`Found::missed`], #617). Returns
-/// what was made and, when the decision went to the owner, the task and
-/// who asked.
+/// Promotes review round candidate `c`, as it was read, as `item` once its
+/// check is over (#668: a decision that diverges from the objective is the
+/// owner's to settle, a promoted one too), as [`create`] writes a new
+/// decision: `found` is what the judge read of it, and `given` the objective
+/// the judge was given
+/// ([`Candidates::objective_given`](super::candidates::Candidates::objective_given)),
+/// written by [`Store::promote_candidate_with`] with [`decide`] against the
+/// objective read in the transaction. Refused if the objective changed while
+/// the judge read it; with no judge, every decision goes to the owner
+/// ([`Asker::Round`]), as an import's does. A judge that did not answer while
+/// it was given an objective is the caller's to refuse
+/// ([`objective_not_run`](super::objective::objective_not_run)), by that
+/// objective, not one read again after (review of 39a57ad). Another kind is
+/// promoted as it always was. Refused when an item the check would have asked
+/// about was created while the judge read it ([`Found::missed`], #617).
+/// Returns what was made and, when the decision went to the owner, the task
+/// and who asked.
 pub fn promote(
     store: &mut Store,
-    read: &nomd_core::rounds::Candidate,
+    c: &nomd_core::rounds::Candidate,
     item: NewItem,
     found: &Found,
-    read_by_judge: Option<Option<&str>>,
+    given: Option<Option<&str>>,
 ) -> nomd_core::Result<(nomd_core::rounds::Promoted, Option<(i64, Asker)>)> {
     let title = item.title.clone();
     let mut by = None;
@@ -179,11 +180,11 @@ pub fn promote(
                 one_line(&i.title)
             )));
         }
-        s.promote_candidate_with(read, item, |now| {
+        s.promote_candidate_with(c, item, |now| {
             let ask = decide(
                 &title,
                 found,
-                read_by_judge,
+                given,
                 None,
                 now,
                 None,

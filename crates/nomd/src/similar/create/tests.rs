@@ -3,7 +3,9 @@ use serde_json::json;
 
 use crate::similar::candidates::Candidates;
 use crate::similar::jev::{jev_parse, jev_request};
-use crate::similar::objective::{OBJECTIVE_MIN, OwnReading, import_question, objective_not_run};
+use crate::similar::objective::{
+    OBJECTIVE_MIN, Stance, ask_owner, import_question, objective_not_run,
+};
 use crate::similar::tests::{DECISION, Fake, item};
 use crate::similar::{Reading, judge};
 
@@ -49,12 +51,12 @@ fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
     // not that no judge checked it); its agreement changes nothing.
     let low = read(0.1, "Never lose an upload.");
     let version = Some(nomd_core::objective_version("Never lose an upload."));
-    let own = |reading| AgentReading {
-        reading,
+    let own = |stance| AgentReading {
+        stance,
         version: version.clone(),
         item: None,
     };
-    let diverges = own(OwnReading::Diverges);
+    let diverges = own(Stance::Diverges);
     let made = create(
         &mut s,
         decision(),
@@ -91,7 +93,7 @@ fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
     );
     let note = made.objective_note(Via::Mcp);
     assert!(note.contains("though Jev did not (0.10)"), "{note}");
-    let agrees = own(OwnReading::Agrees);
+    let agrees = own(Stance::Agrees);
     let made = create(&mut s, decision(), &low, objective, Some(&agrees), Via::Mcp).unwrap();
     assert!(made.asked.is_none() && made.objective_note(Via::Mcp).is_empty());
     // A reading of another version of the objective than the one Jev
@@ -99,7 +101,7 @@ fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
     let before = s.list_items(&Default::default()).unwrap().len();
     for version in [None, Some(nomd_core::objective_version("Ship fast."))] {
         let stale = AgentReading {
-            reading: OwnReading::Diverges,
+            stance: Stance::Diverges,
             version,
             item: None,
         };
@@ -150,7 +152,7 @@ fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
     let of_a = read(0.1, a);
     for version in [None, Some(va.clone())] {
         let unnamed = AgentReading {
-            reading: OwnReading::Agrees,
+            stance: Stance::Agrees,
             version,
             item: None,
         };
@@ -174,7 +176,7 @@ fn a_checked_decision_is_written_against_the_objective_it_was_read_with() {
             "{err}"
         );
     }
-    let of_b = own(OwnReading::Agrees);
+    let of_b = own(Stance::Agrees);
     let err = create(
         &mut s,
         decision(),
@@ -249,16 +251,16 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
     let none = Found::default();
     let objective = "Never lose an upload.";
     let version = nomd_core::objective_version(objective);
-    let of = |reading, version: Option<&str>| AgentReading {
-        reading,
+    let of = |stance, version: Option<&str>| AgentReading {
+        stance,
         version: version.map(str::to_owned),
         item: None,
     };
-    let agrees = of(OwnReading::Agrees, Some(&version));
-    let diverges = of(OwnReading::Diverges, Some(&version));
+    let agrees = of(Stance::Agrees, Some(&version));
+    let diverges = of(Stance::Diverges, Some(&version));
     // No objective: written alone with no reading; a reading is of an
     // objective there is not (review of 39a57ad), refused.
-    let unnamed = of(OwnReading::Diverges, None);
+    let unnamed = of(Stance::Diverges, None);
     let made = create(&mut s, decision(), &none, None, None, Via::Mcp).unwrap();
     assert!(made.asked.is_none());
     for own in [&diverges, &unnamed] {
@@ -312,7 +314,7 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
             "{err}"
         );
         let old = nomd_core::objective_version("Ship fast.");
-        let stale = of(OwnReading::Agrees, Some(&old));
+        let stale = of(Stance::Agrees, Some(&old));
         let err = create(&mut s, decision(), &none, None, Some(&stale), via)
             .err()
             .unwrap()
@@ -330,7 +332,7 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
     assert_eq!(s.list_items(&Default::default()).unwrap().len(), before);
     // The version as the agent may write it: spaces and capitals pass.
     let loose = of(
-        OwnReading::Agrees,
+        Stance::Agrees,
         Some(&format!(" {} ", version.to_uppercase())),
     );
     let made = create(&mut s, decision(), &none, None, Some(&loose), Via::Mcp).unwrap();
@@ -361,7 +363,7 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
         .to_string();
     assert!(err.contains("it changed since you read it"), "{err}");
     let now = of(
-        OwnReading::Agrees,
+        Stance::Agrees,
         Some(&nomd_core::objective_version(
             "Ship fast, whatever is lost.",
         )),
@@ -419,9 +421,9 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
             .asked
             .is_none()
     );
-    assert_eq!(" Diverges ".parse::<OwnReading>(), Ok(OwnReading::Diverges));
-    assert_eq!("agree".parse::<OwnReading>(), Ok(OwnReading::Agrees));
-    let wrong = "maybe".parse::<OwnReading>().unwrap_err();
+    assert_eq!(" Diverges ".parse::<Stance>(), Ok(Stance::Diverges));
+    assert_eq!("agree".parse::<Stance>(), Ok(Stance::Agrees));
+    let wrong = "maybe".parse::<Stance>().unwrap_err();
     assert!(wrong.contains("agrees or diverges"), "{wrong}");
     // What an import with no judge asks of each decision.
     let q = import_question("Never lose an upload.", DECISION.title)(7);
@@ -494,7 +496,7 @@ fn a_decision_is_checked_against_the_objective() {
     };
     let found = read(0.93);
     assert_eq!(found.diverges(), Some(0.93));
-    let q = found.objective_question(DECISION.title).unwrap()(9);
+    let q = ask_owner(DECISION.title, objective, Asker::Jev(0.93))(9);
     assert_eq!(
         q.title,
         "Decision #9 diverges from the project objective: Uploads are never retried"
@@ -540,7 +542,6 @@ fn a_decision_is_checked_against_the_objective() {
     // Under OBJECTIVE_MIN: no question, no note.
     let low = read(OBJECTIVE_MIN - 0.01);
     assert_eq!(low.diverges(), None);
-    assert!(low.objective_question(DECISION.title).is_none());
     let alone = Created { id: 9, asked: None };
     assert_eq!(alone.objective_note(Via::Mcp), "");
     assert!(read(OBJECTIVE_MIN).diverges().is_some());

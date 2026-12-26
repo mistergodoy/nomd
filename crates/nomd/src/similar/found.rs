@@ -3,11 +3,11 @@
 
 use nomd_core::render::{is_line_break, one_line};
 use nomd_core::text::{cut, cut_chars};
-use nomd_core::{AskOwner, Item, NewItem, Rule, Store};
+use nomd_core::{Item, NewItem, Rule, Store};
 
 use super::Subject;
 use super::candidates::{BODY_CHARS, CANDIDATES};
-use super::objective::{Asker, OBJECTIVE_MIN, ask_owner};
+use super::objective::OBJECTIVE_MIN;
 use crate::via::Via;
 
 /// Probability from which the new item is read as the same as one already
@@ -107,7 +107,7 @@ pub const CONFLICT_MIN: f64 = 0.7;
 pub struct Found {
     /// Items of the new one's kind, with how sure the judge is that the new
     /// one is the same thing.
-    pub judged: Vec<(Item, f64)>,
+    pub same: Vec<(Item, f64)>,
     /// Items of any kind, with how sure it is that they bear on it.
     pub related: Vec<(Item, f64)>,
     /// What was asked what it contradicts.
@@ -160,21 +160,10 @@ impl Found {
             .filter(|p| *p >= OBJECTIVE_MIN)
     }
 
-    /// The question the decision titled `title` puts to the owner when it
-    /// diverges from the objective (#668, [`Found::diverges`]), given its
-    /// id once created (`Store::create_checked_decision`): a task waiting
-    /// on them, with what to do after each answer. `None` when it does not
-    /// diverge.
-    pub fn objective_question(&self, title: &str) -> Option<AskOwner<'static>> {
-        let p = self.diverges()?;
-        let (objective, _) = self.objective.clone()?;
-        Some(ask_owner(title, &objective, Asker::Jev(p)))
-    }
-
-    /// The ones read as the same thing, from [`SAME_MIN`], those the agent
-    /// already said are not left out.
-    pub fn same<'a>(&'a self, not_same_as: &'a [i64]) -> impl Iterator<Item = &'a (Item, f64)> {
-        self.judged
+    /// The ones read as the same thing, from [`SAME_MIN`], less those the
+    /// agent said are something else (`not_same_as`).
+    pub fn repeated<'a>(&'a self, not_same_as: &'a [i64]) -> impl Iterator<Item = &'a (Item, f64)> {
+        self.same
             .iter()
             .filter(move |(i, p)| *p >= SAME_MIN && !not_same_as.contains(&i.id))
     }
@@ -183,7 +172,7 @@ impl Found {
     /// same thing, with how to complement that one and how to create it
     /// anyway, as `via` makes the calls.
     pub fn refusal(&self, not_same_as: &[i64], via: Via) -> Option<String> {
-        let same: Vec<&(Item, f64)> = self.same(not_same_as).collect();
+        let same: Vec<&(Item, f64)> = self.repeated(not_same_as).collect();
         let (first, _) = same.first()?;
         let lines: String = same.iter().map(|(i, p)| recorded(i, *p, via)).collect();
         let ids: Vec<String> = same.iter().map(|(i, _)| i.id.to_string()).collect();

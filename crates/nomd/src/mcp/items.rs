@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{Nomd, ToolResult, flex, parse};
 use crate::changes::{self, file_refs, given, period};
-use crate::similar::{AgentReading, OwnReading};
+use crate::similar::AgentReading;
 use crate::via::Via;
 
 /// One alternative for the owner (#554), as the schema shows it.
@@ -42,11 +42,11 @@ fn agent_reading(
     version: Option<String>,
     item: Option<String>,
 ) -> Result<Option<AgentReading>, String> {
-    let Some(reading) = given(objective) else {
+    let Some(stance) = given(objective) else {
         return Ok(None);
     };
     Ok(Some(AgentReading {
-        reading: reading.parse::<OwnReading>()?,
+        stance: stance.parse()?,
         version: given(version),
         item: given(item),
     }))
