@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use nomd_core::secrets::mask_cut_with;
 use serde_json::Value;
 
+use crate::http_client;
+
 const URL: &str = "https://api.typesafe.ai/v1/systemone";
 pub(crate) const DEFAULT_MODEL: &str = "jev-latest";
 /// Why the environment gives no [`Client`].
@@ -104,9 +106,10 @@ const RETRY_WAIT: Duration = Duration::from_secs(1);
 ///
 /// The key goes as it is, whatever its length: an endpoint of one's own
 /// (`NOMD_JUDGE_URL` and the like) may take one TypeSafe would not; one on
-/// this machine is called without the environment's proxy ([`local`]) (#691,
-/// the review of 2a26637). An error keeps what the API answered with the
-/// key masked, as it is and as JSON writes it ([`shown`]).
+/// this machine is called without the environment's proxy
+/// ([`http_client::agent`]) (#691, the review of 2a26637). An error keeps what
+/// the API answered with the key masked, as it is and as JSON writes it
+/// ([`shown`]).
 fn post(url: &str, key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     post_waiting(url, key, body, timeout, RETRY_WAIT)
 }
@@ -120,11 +123,7 @@ fn post_waiting(
     retry_wait: Duration,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
-    let mut config = ureq::Agent::config_builder().http_status_as_error(false);
-    if local(url) {
-        config = config.proxy(None);
-    }
-    let agent: ureq::Agent = config.build().into();
+    let agent = http_client::agent(url);
     let body = body.to_string();
     let auth = format!("Bearer {key}");
     let mut attempt = 0;
@@ -169,21 +168,6 @@ fn post_waiting(
             }
         }
     }
-}
-
-/// Whether `url` is on this machine. The proxy ureq takes from the
-/// environment (`HTTP_PROXY`, `ALL_PROXY`) does not reach it: the call would
-/// go to the proxy's own loopback (#393).
-pub(crate) fn local(url: &str) -> bool {
-    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
-        return false;
-    };
-    let host = uri.host().unwrap_or_default();
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// How many characters of an error's body go into the error.
@@ -360,25 +344,6 @@ pub(crate) mod tests {
         let e = post(&url, "test-key", &json!({}), Duration::from_secs(10)).unwrap_err();
         server.join().unwrap();
         assert!(e.starts_with("unreadable answer from Jev"), "{e}");
-    }
-
-    #[test]
-    fn only_an_endpoint_on_this_machine_is_local() {
-        for url in [
-            "http://127.0.0.1:8080/v1",
-            "http://localhost/v1",
-            "http://[::1]:80/v1",
-        ] {
-            assert!(local(url), "{url}");
-        }
-        for url in [
-            URL,
-            "http://127.0.0.1.example.com/",
-            "http://10.0.0.1/",
-            "no url",
-        ] {
-            assert!(!local(url), "{url}");
-        }
     }
 
     /// #388: the retry gets what the first try left, not the whole limit

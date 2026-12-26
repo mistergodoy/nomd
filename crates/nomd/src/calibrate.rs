@@ -49,7 +49,7 @@ use nomd_core::metrics::InjectedText;
 use nomd_core::secrets::{mask, mask_cut_with};
 use serde_json::{Value, json};
 
-use crate::judge::jev::local;
+use crate::http_client;
 use crate::output::outln;
 
 const URL: &str = "https://api.anthropic.com/v1/messages/count_tokens";
@@ -189,66 +189,56 @@ fn suggested(measures: &[(Group, Measure)]) -> Option<f64> {
         .map(|r| (r * 10.0).floor() / 10.0)
 }
 
-/// `nomd calibrate`.
-pub fn run(
-    store: &Store,
-    model: &str,
-    per_group: usize,
-    files: &[PathBuf],
-    send: bool,
-) -> Result<()> {
-    let mut samples = samples(&store.injected_texts()?, per_group);
+/// The samples to count: of what nomd injected, up to `per_group` of a kind, and
+/// `files`.
+fn gathered(store: &Store, per_group: usize, files: &[PathBuf]) -> Result<Samples> {
+    let mut out = samples(&store.injected_texts()?, per_group);
     for f in files {
         let text =
             std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
         if text.trim().is_empty() {
             bail!("{} is empty", f.display());
         }
-        samples.insert(
+        out.insert(
             Group::File(f.display().to_string()),
             vec![mask(&text).into_owned()],
         );
     }
-    if samples.is_empty() {
+    if out.is_empty() {
         bail!("nothing to count: no text was injected yet, and no --file given");
     }
-    if !send {
+    Ok(out)
+}
+
+/// What `--send` would count, with `model`.
+fn say_unsent(samples: &Samples, model: &str) {
+    outln!(
+        "{:<24} {:>7} {:>8} {:>9}",
+        "text",
+        "samples",
+        "chars",
+        "estimate"
+    );
+    for (group, texts) in samples {
         outln!(
             "{:<24} {:>7} {:>8} {:>9}",
-            "text",
-            "samples",
-            "chars",
-            "estimate"
+            group.name(),
+            texts.len(),
+            texts.iter().map(|t| t.chars().count()).sum::<usize>(),
+            texts
+                .iter()
+                .map(|t| DEFAULT_COUNTER.tokens(t))
+                .sum::<usize>(),
         );
-        for (group, texts) in &samples {
-            outln!(
-                "{:<24} {:>7} {:>8} {:>9}",
-                group.name(),
-                texts.len(),
-                texts.iter().map(|t| t.chars().count()).sum::<usize>(),
-                texts
-                    .iter()
-                    .map(|t| DEFAULT_COUNTER.tokens(t))
-                    .sum::<usize>(),
-            );
-        }
-        outln!(
-            "\nnothing sent: --send sends these texts, secrets masked, to Anthropic's API \
-             (count_tokens, {model}), with the key in ANTHROPIC_API_KEY"
-        );
-        return Ok(());
     }
+    outln!(
+        "\nnothing sent: --send sends these texts, secrets masked, to Anthropic's API \
+         (count_tokens, {model}), with the key in ANTHROPIC_API_KEY"
+    );
+}
 
-    let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
-    let key = key.trim();
-    if key.is_empty() {
-        bail!("ANTHROPIC_API_KEY is not set: --send needs a key of the Claude Console");
-    }
-    let url = std::env::var("NOMD_COUNT_TOKENS_URL").unwrap_or_else(|_| URL.to_owned());
-    let measures = measure(&samples, &|text| {
-        count_tokens(&url, key, model, text, RETRY_WAIT)
-    })?;
-
+/// What was counted with `model`, and the ratio it suggests.
+fn say_measured(measures: &[(Group, Measure)], model: &str) {
     outln!(
         "{:<24} {:>7} {:>8} {:>7} {:>9} {:>6} {:>11} {:>7}",
         "text",
@@ -260,7 +250,7 @@ pub fn run(
         "chars/token",
         "lowest"
     );
-    for (group, m) in &measures {
+    for (group, m) in measures {
         outln!(
             "{:<24} {:>7} {:>8} {:>7} {:>9} {:>+5.0}% {:>11.2} {:>7}",
             group.name(),
@@ -278,15 +268,40 @@ pub fn run(
          Now: {} characters per token.",
         DEFAULT_COUNTER.0
     );
-    match suggested(&measures) {
+    match suggested(measures) {
         Some(r) => outln!(
             "suggested, from what nomd injects: CharRatio({r:.1}), measured with {model} on {}\n\
-             (DEFAULT_COUNTER, crates/nomd-core/src/context.rs: write the date and the model \
-             there)",
+             (DEFAULT_COUNTER, crates/nomd-core/src/context/budget.rs: write the date and the \
+             model there)",
             chrono::Local::now().format("%d/%m/%Y")
         ),
         None => outln!("no ratio suggested: no injected sample of {MIN_CHARS} characters or more"),
     }
+}
+
+/// `nomd calibrate`.
+pub fn run(
+    store: &Store,
+    model: &str,
+    per_group: usize,
+    files: &[PathBuf],
+    send: bool,
+) -> Result<()> {
+    let samples = gathered(store, per_group, files)?;
+    if !send {
+        say_unsent(&samples, model);
+        return Ok(());
+    }
+    let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("ANTHROPIC_API_KEY is not set: --send needs a key of the Claude Console");
+    }
+    let url = std::env::var("NOMD_COUNT_TOKENS_URL").unwrap_or_else(|_| URL.to_owned());
+    let measures = measure(&samples, &|text| {
+        count_tokens(&url, key, model, text, RETRY_WAIT)
+    })?;
+    say_measured(&measures, model);
     Ok(())
 }
 
@@ -300,13 +315,7 @@ fn count_tokens(
     text: &str,
     retry_wait: Duration,
 ) -> Result<usize> {
-    let mut config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(TIMEOUT));
-    if local(url) {
-        config = config.proxy(None);
-    }
-    let agent: ureq::Agent = config.build().into();
+    let agent = http_client::agent(url);
     let body = json!({"model": model, "messages": [{"role": "user", "content": text}]}).to_string();
     let auth = format!("Bearer {key}");
     let mut attempt = 0;
@@ -314,6 +323,9 @@ fn count_tokens(
         attempt += 1;
         let mut resp = agent
             .post(url)
+            .config()
+            .timeout_global(Some(TIMEOUT))
+            .build()
             .header("Authorization", auth.as_str())
             .header("anthropic-version", API_VERSION)
             .header("Content-Type", "application/json")

@@ -26,6 +26,7 @@ mod eval;
 mod exclude;
 mod harness;
 mod hook;
+mod http_client;
 mod init;
 mod judge;
 mod kimi;

@@ -127,7 +127,8 @@ fn picked_by(by: Option<Instant>) -> Option<Box<dyn RelevanceJudge>> {
     }
 }
 
-/// The judge `nomd context` uses, if any.
+/// The judge of `nomd context` and of the MCP tools that bring decisions and
+/// notes (`claim`, `start`, `show`), if any.
 pub fn from_env() -> Option<Box<dyn RelevanceJudge>> {
     picked_by(None)
 }
@@ -152,7 +153,7 @@ pub(crate) fn from_env_by(by: Instant) -> Option<Box<dyn RelevanceJudge>> {
     picked_by(Some(by))
 }
 
-/// That judge, with the model the hook would give it (#377); `Err` says
+/// The judge `which`, with the model the hook would give it (#377); `Err` says
 /// why it is not available (no key, no CLI).
 pub fn named(which: Which) -> Result<Box<dyn RelevanceJudge>, String> {
     named_by(which, None)

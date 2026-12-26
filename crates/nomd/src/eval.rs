@@ -77,7 +77,7 @@ use crate::relevance;
 const CORPUS: &str = include_str!("../eval/corpus.json");
 const CASES: &str = include_str!("../eval/cases.json");
 /// Jev's recorded answers (see the module).
-const JEV: &str = include_str!("../eval/jev.json");
+const ANSWERS: &str = include_str!("../eval/jev.json");
 
 /// What a done task of the corpus leaves to remember.
 const NOTHING_KEPT: &str = "synthetic item of the evaluation corpus";
@@ -618,6 +618,15 @@ struct Tally {
 }
 
 impl Tally {
+    fn add(&mut self, other: &Self) {
+        self.cases += other.cases;
+        self.want += other.want;
+        self.hits += other.hits;
+        self.ok += other.ok;
+        self.noise += other.noise;
+        self.tokens += other.tokens;
+    }
+
     fn recall(&self) -> f64 {
         if self.want == 0 {
             1.0
@@ -726,15 +735,138 @@ fn score<'a>(
 
 /// One run's measures, as the command prints them, and its verdict.
 struct Report {
-    pub text: String,
+    text: String,
     /// What did not pass; empty: healthy.
-    pub failures: Vec<String>,
+    failures: Vec<String>,
     /// The cases the judge failed on.
-    pub judge_failed: usize,
+    judge_failed: usize,
 }
 
 fn percent(x: f64) -> String {
     format!("{:.0}%", x * 100.0)
+}
+
+/// The cases with a miss, noise or a judge that failed, or `all` of them: one
+/// line each, under a heading and before a blank line. Empty with none to show.
+fn cases_table(scored: &[Scored<'_>], all: bool) -> String {
+    let shown: Vec<&Scored> = scored
+        .iter()
+        .filter(|s| all || !s.misses.is_empty() || !s.noise.is_empty() || s.judge_error.is_some())
+        .collect();
+    if shown.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "{:<6} {:<7} {:>5} {:>6}  missed / noise\n",
+        "case", "tool", "hits", "tokens"
+    );
+    for s in shown {
+        let mut line = format!(
+            "{:<6} {:<7} {:>5} {:>6}",
+            s.case.id,
+            s.case.tool.name(),
+            format!("{}/{}", s.tally.hits, s.tally.want),
+            s.tally.tokens
+        );
+        if !s.misses.is_empty() {
+            let _ = write!(line, "  missed {}", s.misses.join(" "));
+        }
+        if !s.noise.is_empty() {
+            let _ = write!(line, "  noise {}", s.noise.join(" "));
+        }
+        if let Some(e) = &s.judge_error {
+            let _ = write!(line, "  judge failed: {e}");
+        }
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+    out.push('\n');
+    out
+}
+
+/// What the cases of each tool add up to.
+fn by_tool(scored: &[Scored<'_>]) -> BTreeMap<Tool, Tally> {
+    let mut out: BTreeMap<Tool, Tally> = BTreeMap::new();
+    for s in scored {
+        out.entry(s.case.tool).or_default().add(&s.tally);
+    }
+    out
+}
+
+/// One line per tool, under a heading.
+fn tools_table(tools: &BTreeMap<Tool, Tally>) -> String {
+    let mut out = format!(
+        "{:<7} {:>5} {:>13} {:>13} {:>4} {:>11}\n",
+        "tool", "cases", "recall", "precision", "ok", "tokens/case"
+    );
+    for (tool, t) in tools {
+        let precision = match t.precision() {
+            Some(p) => format!("{}/{} {}", t.hits, t.hits + t.noise, percent(p)),
+            None => "-".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "{:<7} {:>5} {:>13} {:>13} {:>4} {:>11.0}",
+            tool.name(),
+            t.cases,
+            format!("{}/{} {}", t.hits, t.want, percent(t.recall())),
+            precision,
+            t.ok,
+            t.mean_tokens()
+        );
+    }
+    out
+}
+
+/// One line per signal, after a blank line and a heading; empty with none.
+fn signals_table(signals: &BTreeMap<String, SignalTally>) -> String {
+    if signals.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "\n{:<14} {:>7} {:>5} {:>4} {:>6} {:>7}\n",
+        "signal (msgs)", "entries", "hits", "ok", "noise", "tokens"
+    );
+    for (signal, t) in signals {
+        let _ = writeln!(
+            out,
+            "{:<14} {:>7} {:>5} {:>4} {:>6} {:>7}",
+            signal, t.entries, t.hits, t.ok, t.noise, t.tokens
+        );
+    }
+    out
+}
+
+/// What of `tools` does not pass its thresholds.
+fn regressions(
+    tools: &BTreeMap<Tool, Tally>,
+    thresholds: &BTreeMap<Tool, Threshold>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (tool, t) in tools {
+        let Some(asked) = thresholds.get(tool) else {
+            continue;
+        };
+        let name = tool.name();
+        let less = |what: &str, got: f64, least: f64| {
+            format!("{name} {what} {} < {}", percent(got), percent(least))
+        };
+        if t.recall() < asked.recall {
+            out.push(less("recall", t.recall(), asked.recall));
+        }
+        if let (Some(p), Some(least)) = (t.precision(), asked.precision)
+            && p < least
+        {
+            out.push(less("precision", p, least));
+        }
+        if t.mean_tokens() > asked.tokens {
+            out.push(format!(
+                "{name} tokens/case {:.0} > {:.0}",
+                t.mean_tokens(),
+                asked.tokens
+            ));
+        }
+    }
+    out
 }
 
 /// Runs every case with `judge` over a new database of the project.
@@ -755,149 +887,40 @@ fn measure(
             run_case(&mut store, case, judge).with_context(|| format!("case {}", case.id))?;
         scored.push(score(case, &outcome, &mut signals));
     }
-
-    let mut text = String::new();
-    let _ = writeln!(text, "== {}", mode.label());
-    let shown: Vec<&Scored> = scored
-        .iter()
-        .filter(|s| all || !s.misses.is_empty() || !s.noise.is_empty() || s.judge_error.is_some())
-        .collect();
-    if !shown.is_empty() {
-        let _ = writeln!(
-            text,
-            "{:<6} {:<7} {:>5} {:>6}  missed / noise",
-            "case", "tool", "hits", "tokens"
-        );
-        for s in shown {
-            let mut line = format!(
-                "{:<6} {:<7} {:>5} {:>6}",
-                s.case.id,
-                s.case.tool.name(),
-                format!("{}/{}", s.tally.hits, s.tally.want),
-                s.tally.tokens
-            );
-            if !s.misses.is_empty() {
-                let _ = write!(line, "  missed {}", s.misses.join(" "));
-            }
-            if !s.noise.is_empty() {
-                let _ = write!(line, "  noise {}", s.noise.join(" "));
-            }
-            if let Some(e) = &s.judge_error {
-                let _ = write!(line, "  judge failed: {e}");
-            }
-            let _ = writeln!(text, "{}", line.trim_end());
-        }
-        text.push('\n');
-    }
-
-    let mut tools: BTreeMap<Tool, Tally> = BTreeMap::new();
-    for s in &scored {
-        let t = tools.entry(s.case.tool).or_default();
-        t.cases += 1;
-        t.want += s.tally.want;
-        t.hits += s.tally.hits;
-        t.ok += s.tally.ok;
-        t.noise += s.tally.noise;
-        t.tokens += s.tally.tokens;
-    }
-    let _ = writeln!(
-        text,
-        "{:<7} {:>5} {:>13} {:>13} {:>4} {:>11}",
-        "tool", "cases", "recall", "precision", "ok", "tokens/case"
-    );
-    for (tool, t) in &tools {
-        let precision = match t.precision() {
-            Some(p) => format!("{}/{} {}", t.hits, t.hits + t.noise, percent(p)),
-            None => "-".to_owned(),
-        };
-        let _ = writeln!(
-            text,
-            "{:<7} {:>5} {:>13} {:>13} {:>4} {:>11.0}",
-            tool.name(),
-            t.cases,
-            format!("{}/{} {}", t.hits, t.want, percent(t.recall())),
-            precision,
-            t.ok,
-            t.mean_tokens()
-        );
-    }
-    if !signals.is_empty() {
-        let _ = writeln!(
-            text,
-            "\n{:<14} {:>7} {:>5} {:>4} {:>6} {:>7}",
-            "signal (msgs)", "entries", "hits", "ok", "noise", "tokens"
-        );
-        for (signal, t) in &signals {
-            let _ = writeln!(
-                text,
-                "{:<14} {:>7} {:>5} {:>4} {:>6} {:>7}",
-                signal, t.entries, t.hits, t.ok, t.noise, t.tokens
-            );
-        }
-    }
-
-    let thresholds = &cases.thresholds[mode.thresholds()];
-    let mut failures = Vec::new();
-    for (tool, t) in &tools {
-        let Some(min) = thresholds.get(tool) else {
-            continue;
-        };
-        if t.recall() < min.recall {
-            failures.push(format!(
-                "{} recall {} < {}",
-                tool.name(),
-                percent(t.recall()),
-                percent(min.recall)
-            ));
-        }
-        if let (Some(p), Some(least)) = (t.precision(), min.precision)
-            && p < least
-        {
-            failures.push(format!(
-                "{} precision {} < {}",
-                tool.name(),
-                percent(p),
-                percent(least)
-            ));
-        }
-        if t.mean_tokens() > min.tokens {
-            failures.push(format!(
-                "{} tokens/case {:.0} > {:.0}",
-                tool.name(),
-                t.mean_tokens(),
-                min.tokens
-            ));
-        }
-    }
-    let failed = scored.iter().filter(|s| s.judge_error.is_some()).count();
-    if failed > 0 {
+    let tools = by_tool(&scored);
+    let thresholds = mode.thresholds();
+    let mut failures = regressions(&tools, &cases.thresholds[thresholds]);
+    let judge_failed = scored.iter().filter(|s| s.judge_error.is_some()).count();
+    if judge_failed > 0 {
         failures.push(format!(
-            "the judge failed on {failed} case(s): not a measure of the judge"
+            "the judge failed on {judge_failed} case(s): not a measure of the judge"
         ));
     }
-    if failures.is_empty() {
-        let _ = writeln!(
-            text,
-            "\nverdict: healthy (thresholds: {})",
-            mode.thresholds()
-        );
+    let verdict = if failures.is_empty() {
+        format!("healthy (thresholds: {thresholds})")
     } else {
-        let _ = writeln!(
-            text,
-            "\nverdict: regressed (thresholds: {}): {}",
-            mode.thresholds(),
+        format!(
+            "regressed (thresholds: {thresholds}): {}",
             failures.join("; ")
-        );
-    }
+        )
+    };
+    let text = format!(
+        "== {}\n{}{}{}\nverdict: {verdict}\n",
+        mode.label(),
+        cases_table(&scored, all),
+        tools_table(&tools),
+        signals_table(&signals)
+    );
     Ok(Report {
         text,
         failures,
-        judge_failed: failed,
+        judge_failed,
     })
 }
 
-/// `nomd eval`: the runs `judges` asks for, one report each, after a line
-/// on the project. `record` writes the live judge's answers there.
+/// One report for each of `judges`, in order, each over a new database of the
+/// project. `record`: where the live judge's answers are written, once it
+/// answered every case.
 fn evaluate(judges: &[Judge], record: Option<&Path>, all: bool) -> Result<Vec<Report>> {
     let corpus = corpus()?;
     let cases = cases()?;
@@ -908,7 +931,7 @@ fn evaluate(judges: &[Judge], record: Option<&Path>, all: bool) -> Result<Vec<Re
             Judge::Off => measure(None, mode, &corpus, &cases, all)?,
             Judge::Recorded => {
                 let recorded: Recorded =
-                    serde_json::from_str(JEV).context("reading eval/jev.json")?;
+                    serde_json::from_str(ANSWERS).context("reading eval/jev.json")?;
                 measure(Some(&Replay(recorded)), mode, &corpus, &cases, all)?
             }
             Judge::Live(which) => {
