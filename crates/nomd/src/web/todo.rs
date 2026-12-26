@@ -1,154 +1,154 @@
 //! `/todo`: the to-do list, and what is in progress, in review and waiting.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
-use nomd_core::{Item, ItemFilter, Kind, Status, Store};
+use nomd_core::{Item, Status, Store, Waiting};
 
-use super::Res;
 use super::i18n::{t, tf};
 use super::items::{item_table, item_table_noted};
 use super::layout::layout;
 use super::owner::release_links;
-use super::pieces::item_links;
+use super::pieces::{item_links, note};
+use super::{Res, Tags};
 
+/// The page: what can be started, then a section for each reason work is not
+/// in that list.
 pub(super) fn todo(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
     let todo = store.todo()?;
-    let mut c = format!(
-        "<p class=\"count-line\">{}</p>",
-        tf("{} item(s)", &[&todo.len()])
-    );
-    c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
-
-    // Work already started is not in the list (#233): it has its section.
-    let in_progress = store.list_items(&ItemFilter {
-        statuses: vec![Status::InProgress],
-        ..ItemFilter::default()
-    })?;
-    if !in_progress.is_empty() {
-        let _ = write!(
-            c,
-            "<h2 id=\"in-progress\">{}</h2><p class=\"note\">{}</p>",
+    let work = store.work_sections(&[], false)?;
+    let of = |status: Status| -> Vec<&Item> {
+        work.iter()
+            .filter(|(s, _)| *s == status)
+            .flat_map(|(_, items)| items)
+            .collect()
+    };
+    let plain = BTreeMap::new();
+    let started = of(Status::InProgress);
+    let waiting = store.waiting_on_items()?;
+    let outside = of(Status::Blocked);
+    let c = [
+        format!(
+            "<p class=\"count-line\">{}</p>",
+            tf("{} item(s)", &[&todo.len()])
+        ),
+        item_table(&todo.iter().collect::<Vec<_>>(), &tags, false),
+        // Work already started is not in the list (#233).
+        section(
+            "in-progress",
             t("In progress"),
-            tf(
+            &tf(
                 "{} item(s) already started: not in the list of what can be started.",
-                &[&in_progress.len()]
-            )
-        );
-        c.push_str(&item_table(
-            &in_progress.iter().collect::<Vec<_>>(),
+                &[&started.len()],
+            ),
+            &started,
             &tags,
-            false,
-        ));
-    }
-
-    // Done and waiting for another conversation's review (#553), and
-    // waiting on the owner's answer (#554).
-    for (status, anchor, title, note) in [
-        (
-            Status::Review,
+            &plain,
+        ),
+        // Done and waiting for another conversation's review (#553), and
+        // waiting on the owner's answer (#554).
+        section(
             "review",
             t("Awaiting review"),
             t(
                 "Done and submitted: another conversation approves or returns each \
-               (start with review).",
+                 (start with review).",
             ),
+            &of(Status::Review),
+            &tags,
+            &plain,
         ),
-        (
-            Status::AwaitingOwner,
+        section(
             "owner",
             t("Waiting on you"),
             t("Each waits on a question only the owner answers: answer it on Waiting on you."),
+            &of(Status::AwaitingOwner),
+            &tags,
+            &plain,
         ),
-    ] {
-        let these = store.list_items(&ItemFilter {
-            statuses: vec![status],
-            ..ItemFilter::default()
-        })?;
-        if these.is_empty() {
-            continue;
-        }
-        let _ = write!(
-            c,
-            "<h2 id=\"{anchor}\">{title}</h2><p class=\"note\">{note}</p>"
-        );
-        c.push_str(&item_table(&these.iter().collect::<Vec<_>>(), &tags, false));
-    }
-
-    // What would be here but waits on another item (#120): listed with
-    // what holds it, so it is not invisible everywhere.
-    let waiting = store.waiting_on_items()?;
-    if !waiting.is_empty() {
-        let notes: BTreeMap<i64, String> = waiting
-            .iter()
-            .map(|w| {
-                let mut parts = Vec::new();
-                if !w.blockers.is_empty() {
-                    parts.push(tf("waits on {}", &[&item_links(&w.blockers)]));
-                }
-                if !w.children.is_empty() {
-                    parts.push(tf("open children: {}", &[&item_links(&w.children)]));
-                }
-                (w.item.id, parts.join(" · "))
-            })
-            .collect();
-        let items: Vec<&Item> = waiting.iter().map(|w| &w.item).collect();
-        let _ = write!(
-            c,
-            "<h2 id=\"waiting\">{}</h2><p class=\"note\">{}</p>",
+        // What would be here but waits on another item (#120): listed with
+        // what holds it, so it is not invisible everywhere.
+        section(
+            "waiting",
             t("Waiting on another item"),
-            tf(
+            &tf(
                 "{} item(s) that will come into the list when what holds them is done: \
                  an open blocker (a blocks link) or an open child.",
-                &[&waiting.len()]
-            )
-        );
-        c.push_str(&item_table_noted(&items, &tags, false, &notes));
-    }
-
-    // What would be here but waits on something outside the project
-    // (#199, status blocked, #15): each row says what, from its reason.
-    let blocked = store.list_items(&ItemFilter {
-        statuses: vec![Status::Blocked],
-        kinds: vec![Kind::Task, Kind::Debt, Kind::Bug],
-        ..ItemFilter::default()
-    })?;
-    if !blocked.is_empty() {
-        let _ = write!(
-            c,
-            "<h2 id=\"blocked\">{}</h2><p class=\"note\">{}</p>",
-            t("Waiting on something outside"),
-            tf(
-                "{} item(s) waiting on something outside the project; each says what.",
-                &[&blocked.len()]
-            )
-        );
-        let blocked: Vec<&Item> = blocked.iter().collect();
-        c.push_str(&item_table_noted(
-            &blocked,
+                &[&waiting.len()],
+            ),
+            &waiting.iter().map(|w| &w.item).collect::<Vec<_>>(),
             &tags,
-            false,
-            &release_links(&blocked),
-        ));
-    }
-
+            &waiting_notes(&waiting),
+        ),
+        // What would be here but waits on something outside the project
+        // (#199, status blocked, #15): each row says what, from its reason.
+        section(
+            "blocked",
+            t("Waiting on something outside"),
+            &tf(
+                "{} item(s) waiting on something outside the project; each says what.",
+                &[&outside.len()],
+            ),
+            &outside,
+            &tags,
+            &release_links(&outside),
+        ),
+    ]
+    .concat();
     Ok(layout(
         store,
         t("TODO"),
         "todo",
         t(
             "What can be done now: open tasks, debts and bugs with no open blocker and \
-           no open child. The to-do list.",
+             no open child. The to-do list.",
         ),
         &c,
     ))
 }
 
+/// A section below the list: its title and what it says of its items, then
+/// the items, with `notes` under some titles; nothing when it has none.
+fn section(
+    anchor: &str,
+    title: &str,
+    said: &str,
+    items: &[&Item],
+    tags: &Tags,
+    notes: &BTreeMap<i64, String>,
+) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<h2 id=\"{anchor}\">{title}</h2>{}{}",
+        note(said),
+        item_table_noted(items, tags, false, notes)
+    )
+}
+
+/// What holds each item that waits on another, by its id: its open blockers
+/// and its open children.
+fn waiting_notes(waiting: &[Waiting]) -> BTreeMap<i64, String> {
+    waiting
+        .iter()
+        .map(|w| {
+            let mut parts = Vec::new();
+            if !w.blockers.is_empty() {
+                parts.push(tf("waits on {}", &[&item_links(&w.blockers)]));
+            }
+            if !w.children.is_empty() {
+                parts.push(tf("open children: {}", &[&item_links(&w.children)]));
+            }
+            (w.item.id, parts.join(" · "))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nomd_core::NewItem;
+    use nomd_core::{Kind, NewItem};
 
     use crate::web::tests::{get, store};
 

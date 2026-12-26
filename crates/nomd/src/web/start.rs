@@ -3,186 +3,30 @@
 use std::fmt::Write as _;
 
 use nomd_core::context::GUIDE;
-use nomd_core::{Item, ItemFilter, Rule, Status, Store};
+use nomd_core::{Item, Rule, Status, Store};
 
-use super::Res;
 use super::handoff::{open_sessions_section, session_card};
 use super::i18n::{t, tf};
 use super::items::{item_table, item_table_noted};
 use super::layout::layout;
 use super::markdown::{inline_code, text};
 use super::owner::release_links;
-use super::pieces::{empty, section_head};
+use super::pieces::{empty, note, section_head};
 use super::rules::rule_card;
+use super::{Res, Tags};
 
+/// The page: what the start of a session gives, in the order it gives it.
 pub(super) fn start(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
-    let mut c = String::new();
-
-    // The same text opens every session, before the brief, and is the MCP
-    // server's instructions. It lives in the binary, not in the database.
-    let _ = write!(
-        c,
-        "<section><h2>{}</h2>\
-         <article class=\"card guide\"><div class=\"body\">{}</div></article>\
-         <p class=\"note\">{}</p></section>",
-        t("Usage guide"),
-        inline_code(&text(GUIDE)),
-        t("Built into this nomd version, the same in every project: \
-           it opens every session and is the MCP server's instructions.")
-    );
-
-    let _ = write!(c, "<section><h2>{}</h2>", t("Project"));
-    match store.brief()? {
-        Some(b) => {
-            let _ = write!(
-                c,
-                "<article class=\"card brief\"><div class=\"body\">{}</div></article>",
-                text(&b)
-            );
-        }
-        None => {
-            c.push_str(&empty(t(
-                "No project brief yet: <code>nomd brief --set \"…\"</code> \
-                 or the MCP tool <code>set_brief</code>.",
-            )));
-        }
-    }
-    // Below the brief, as the start of a session shows it (#668).
-    let _ = write!(c, "<h3>{}</h3>", t("Objective"));
-    match store.objective()? {
-        Some(o) => {
-            let _ = write!(
-                c,
-                "<article class=\"card objective\"><div class=\"body\">{}</div></article>\
-                 <p class=\"note\">{}</p>",
-                text(&o),
-                t(
-                    "Where the project wants to go. A new decision that diverges from it goes \
-                   to you as a question (Waiting on you)."
-                )
-            );
-        }
-        None => {
-            c.push_str(&empty(t(
-                "No objective yet: <code>nomd objective --set \"…\"</code> \
-                 or the MCP tool <code>set_objective</code>. Where the project wants to go: \
-                 a new decision that diverges from it goes to you as a question.",
-            )));
-        }
-    }
-    c.push_str("</section>");
-
-    let _ = write!(c, "<section><h2>{}</h2>", t("Always-on rules"));
-    let always: Vec<Rule> = store
-        .list_rules(false)?
-        .into_iter()
-        .filter(|r| r.always)
-        .collect();
-    if always.is_empty() {
-        c.push_str(&empty(t("No always-on rule.")));
-    }
-    for r in &always {
-        c.push_str(&rule_card(r, ""));
-    }
-    let _ = write!(
-        c,
-        "<p class=\"more\"><a href=\"/rules\">{}</a></p></section>",
-        t("All rules →")
-    );
-
-    let pending = store.pending_handoffs()?;
-    c.push_str(&section_head(t("Pending handoffs"), pending.len()));
-    if pending.is_empty() {
-        c.push_str(&empty(t("No pending handoff.")));
-    }
-    for s in &pending {
-        c.push_str(&session_card(s, false));
-    }
-    let _ = write!(
-        c,
-        "<p class=\"more\"><a href=\"/handoff\">{}</a></p></section>",
-        t("Earlier sessions →")
-    );
-    if !store.open_sessions()?.is_empty() {
-        c.push_str(&open_sessions_section(store, None)?);
-    }
-
-    let open = store.list_items(&ItemFilter::default())?;
-    let in_progress: Vec<&Item> = open
-        .iter()
-        .filter(|i| i.status == Status::InProgress)
-        .collect();
-    // The agent gets one title line per item in the lists from here on (#92):
-    // what is started, what waits on someone, and the to-do list.
-    let _ = write!(c, "<section><h2>{}</h2>", t("In progress"));
-    if in_progress.is_empty() {
-        c.push_str(&empty(t("Nothing in progress.")));
-    } else {
-        c.push_str(&item_table(&in_progress, &tags, false));
-    }
-    c.push_str("</section>");
-
-    // Then what waits on someone, in the order the session starts with
-    // (#591): another conversation's review, the owner, something outside.
-    for (status, title) in [
-        (Status::Review, t("Awaiting review")),
-        (Status::AwaitingOwner, t("Waiting on you")),
-        (Status::Blocked, t("Waiting on something outside")),
-    ] {
-        let these: Vec<&Item> = open.iter().filter(|i| i.status == status).collect();
-        if these.is_empty() {
-            continue;
-        }
-        let _ = write!(c, "<section><h2>{title}</h2>");
-        c.push_str(&item_table_noted(
-            &these,
-            &tags,
-            false,
-            &release_links(&these),
-        ));
-        if status == Status::AwaitingOwner {
-            let _ = write!(
-                c,
-                "<p class=\"more\"><a href=\"/owner\">{}</a></p>",
-                t("Answer them →")
-            );
-        }
-        c.push_str("</section>");
-    }
-
-    // The same selection the start of a session injects (#98).
-    let (todo, total) = store.start_todo()?;
-    let todo = todo.items;
-    let count = if todo.len() == total {
-        total.to_string()
-    } else {
-        format!("{}/{total}", todo.len())
-    };
-    c.push_str(&section_head(t("TODO"), &count));
-    if todo.is_empty() {
-        c.push_str(&empty(t("Nothing to do.")));
-    } else {
-        c.push_str(&item_table(&todo.iter().collect::<Vec<_>>(), &tags, false));
-    }
-    if todo.len() < total {
-        let _ = write!(
-            c,
-            "<p class=\"more\"><a href=\"/todo\">{}</a></p>",
-            tf("All {} to-do items →", &[&total])
-        );
-    }
-    // The line the start of a session ends its to-do list with (#120).
-    let waiting = store.waiting_on_items()?;
-    if !waiting.is_empty() {
-        let _ = write!(
-            c,
-            "<p class=\"more\"><a href=\"/todo#waiting\">{}</a></p>",
-            tf("{} waiting on another item →", &[&waiting.len()])
-        );
-    }
-    c.push_str("</section>");
-
+    let c = [
+        guide_section(),
+        project_section(store)?,
+        always_rules(store)?,
+        handoffs(store)?,
+        started_work(store, &tags)?,
+        to_do_section(store, &tags)?,
+    ]
+    .concat();
     Ok(layout(
         store,
         t("Start"),
@@ -198,6 +42,178 @@ pub(super) fn start(store: &Store) -> Res {
         ),
         &c,
     ))
+}
+
+/// The link to the page that has the rest of a section.
+fn more(href: &str, label: &str) -> String {
+    format!("<p class=\"more\"><a href=\"{href}\">{label}</a></p>")
+}
+
+/// The same text opens every session, before the brief, and is the MCP
+/// server's instructions. It lives in the binary, not in the database.
+fn guide_section() -> String {
+    format!(
+        "<section><h2>{}</h2>\
+         <article class=\"card guide\"><div class=\"body\">{}</div></article>{}</section>",
+        t("Usage guide"),
+        inline_code(&text(GUIDE)),
+        note(t(
+            "Built into this nomd version, the same in every project: \
+                it opens every session and is the MCP server's instructions."
+        ))
+    )
+}
+
+/// The brief, and the objective below it, as the start of a session shows
+/// them (#668).
+fn project_section(store: &Store) -> Res {
+    let mut c = format!("<section><h2>{}</h2>", t("Project"));
+    match store.brief()? {
+        Some(b) => {
+            let _ = write!(
+                c,
+                "<article class=\"card brief\"><div class=\"body\">{}</div></article>",
+                text(&b)
+            );
+        }
+        None => {
+            c.push_str(&empty(t(
+                "No project brief yet: <code>nomd brief --set \"…\"</code> \
+                 or the MCP tool <code>set_brief</code>.",
+            )));
+        }
+    }
+    let _ = write!(c, "<h3>{}</h3>", t("Objective"));
+    match store.objective()? {
+        Some(o) => {
+            let _ = write!(
+                c,
+                "<article class=\"card objective\"><div class=\"body\">{}</div></article>{}",
+                text(&o),
+                note(t(
+                    "Where the project wants to go. A new decision that diverges from it goes \
+                     to you as a question (Waiting on you)."
+                ))
+            );
+        }
+        None => {
+            c.push_str(&empty(t(
+                "No objective yet: <code>nomd objective --set \"…\"</code> \
+                 or the MCP tool <code>set_objective</code>. Where the project wants to go: \
+                 a new decision that diverges from it goes to you as a question.",
+            )));
+        }
+    }
+    c.push_str("</section>");
+    Ok(c)
+}
+
+fn always_rules(store: &Store) -> Res {
+    let always: Vec<Rule> = store
+        .list_rules(false)?
+        .into_iter()
+        .filter(|r| r.always)
+        .collect();
+    let mut c = format!("<section><h2>{}</h2>", t("Always-on rules"));
+    if always.is_empty() {
+        c.push_str(&empty(t("No always-on rule.")));
+    }
+    for r in &always {
+        c.push_str(&rule_card(r, ""));
+    }
+    c.push_str(&more("/rules", t("All rules →")));
+    c.push_str("</section>");
+    Ok(c)
+}
+
+/// The pending handoffs, then the other open sessions, if there are any.
+fn handoffs(store: &Store) -> Res {
+    let pending = store.pending_handoffs()?;
+    let mut c = section_head(t("Pending handoffs"), pending.len());
+    if pending.is_empty() {
+        c.push_str(&empty(t("No pending handoff.")));
+    }
+    for s in &pending {
+        c.push_str(&session_card(s, false));
+    }
+    c.push_str(&more("/handoff", t("Earlier sessions →")));
+    c.push_str("</section>");
+    let open = store.open_sessions()?;
+    if !open.is_empty() {
+        c.push_str(&open_sessions_section(
+            store,
+            &open.iter().collect::<Vec<_>>(),
+        )?);
+    }
+    Ok(c)
+}
+
+/// What is started, and what waits on someone, in the order the session
+/// starts with (#591): another conversation's review, the owner, something
+/// outside. The agent gets one title line per item in these lists and in the
+/// to-do one (#92).
+fn started_work(store: &Store, tags: &Tags) -> Res {
+    let work = store.work_sections(&[], false)?;
+    let mut c = String::new();
+    // Work in progress is said to be none; the others are not there then.
+    if !work.iter().any(|(status, _)| *status == Status::InProgress) {
+        let _ = write!(
+            c,
+            "<section><h2>{}</h2>{}</section>",
+            t("In progress"),
+            empty(t("Nothing in progress."))
+        );
+    }
+    for (status, items) in &work {
+        let title = match status {
+            Status::Review => t("Awaiting review"),
+            Status::AwaitingOwner => t("Waiting on you"),
+            Status::Blocked => t("Waiting on something outside"),
+            _ => t("In progress"),
+        };
+        let items: Vec<&Item> = items.iter().collect();
+        let _ = write!(
+            c,
+            "<section><h2>{title}</h2>{}",
+            item_table_noted(&items, tags, false, &release_links(&items))
+        );
+        if *status == Status::AwaitingOwner {
+            c.push_str(&more("/owner", t("Answer them →")));
+        }
+        c.push_str("</section>");
+    }
+    Ok(c)
+}
+
+/// The same selection the start of a session injects (#98), with the line it
+/// ends its to-do list with (#120).
+fn to_do_section(store: &Store, tags: &Tags) -> Res {
+    let (todo, total) = store.start_todo()?;
+    let todo: Vec<&Item> = todo.items.iter().collect();
+    let cut = todo.len() < total;
+    let count = if cut {
+        format!("{}/{total}", todo.len())
+    } else {
+        total.to_string()
+    };
+    let mut c = section_head(t("TODO"), count);
+    c.push_str(&if todo.is_empty() {
+        empty(t("Nothing to do."))
+    } else {
+        item_table(&todo, tags, false)
+    });
+    if cut {
+        c.push_str(&more("/todo", &tf("All {} to-do items →", &[&total])));
+    }
+    let waiting = store.waiting_on_items()?.len();
+    if waiting > 0 {
+        c.push_str(&more(
+            "/todo#waiting",
+            &tf("{} waiting on another item →", &[&waiting]),
+        ));
+    }
+    c.push_str("</section>");
+    Ok(c)
 }
 
 #[cfg(test)]

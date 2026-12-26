@@ -76,6 +76,7 @@
 //! `query` reads and writes addresses.
 
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -267,6 +268,9 @@ impl Page {
 
 /// The HTML of a page, or of a part of one.
 type Res = nomd_core::Result<String>;
+
+/// The topics of each item that has any ([`Store::tags_by_item`]).
+type Tags = BTreeMap<i64, Vec<String>>;
 
 /// What a page gives for an address with nothing behind it: an error that
 /// says nothing, which [`route_with`] answers with 404.

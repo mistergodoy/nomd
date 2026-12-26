@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use nomd_core::Store;
 use nomd_core::metrics::SessionStats;
 
-use super::handoff::{open_session_card, session_card};
+use super::handoff::{is_open, open_session_card, session_card};
 use super::i18n::{t, tf};
 use super::layout::layout;
 use super::pieces::{fact, item_links};
@@ -19,7 +19,7 @@ pub(super) fn session(store: &Store, id: i64, q: &Params) -> Res {
     let (Some(s), Some(st)) = (store.get_session(id)?, store.session_stat(id)?) else {
         return Err(no_page());
     };
-    let card = if s.ended_at.is_none() && s.summary.is_none() {
+    let card = if is_open(&s) {
         open_session_card(store, &s)?
     } else {
         session_card(&s, store.handoffs_without_room()?.contains(&id))

@@ -67,7 +67,8 @@ pub(super) fn handoff(store: &Store, q: &Params) -> Res {
         c.push_str(&session_card(s, false));
     }
     c.push_str("</section>");
-    c.push_str(&open_sessions_section(store, branch)?);
+    let open: Vec<&Session> = open.iter().filter(on_branch).collect();
+    c.push_str(&open_sessions_section(store, &open)?);
     let taken: Vec<&Session> = sessions
         .iter()
         .filter(on_branch)
@@ -94,105 +95,14 @@ pub(super) fn handoff(store: &Store, q: &Params) -> Res {
 /// Session `s` and its handoff. `no_room`: nomd recorded it closed, with
 /// no room at the start (#489), and it says so instead of "closed".
 pub(super) fn session_card(s: &Session, no_room: bool) -> String {
-    let pending = s.taken_over_at.is_none();
-    let mut head = format!(
-        "<strong><a href=\"/session/{}\">{}</a></strong>",
-        s.id,
-        tf("Session {}", &[&s.id])
-    );
-    match (&s.taken_over_at, s.taken_over_by) {
-        (None, _) if s.ended_at.is_none() && s.summary.is_none() => {
-            let _ = write!(head, " <span class=\"badge st-open\">{}</span>", t("open"));
-        }
-        (None, _) => {
-            let _ = write!(
-                head,
-                " <span class=\"badge st-in_progress\">{}</span>",
-                t("pending")
-            );
-        }
-        (Some(at), Some(by)) => {
-            // To that session's own page, as the card's title does: an
-            // anchor (#s-N) only works where its card is drawn on the same
-            // page, never on /session/N (#404).
-            let _ = write!(
-                head,
-                " <span class=\"badge st-done\">{}</span>",
-                tf(
-                    "taken over by {} {}",
-                    &[&session_link(by), &esc(&render::time(at))]
-                )
-            );
-        }
-        (Some(at), None) => {
-            let at = esc(&render::time(at));
-            let _ = write!(
-                head,
-                " <span class=\"badge st-done\">{}</span>",
-                if no_room {
-                    tf("left out {}: no room at the start", &[&at])
-                } else {
-                    tf("closed {}", &[&at])
-                }
-            );
-        }
-    }
-    let _ = write!(
-        head,
-        " <span class=\"muted\">{}",
-        esc(&render::time(&s.started_at))
-    );
-    if let Some(e) = &s.ended_at {
-        let _ = write!(head, " → {}", esc(&render::time(e)));
-    }
-    head.push_str("</span>");
-    if let Some(automatic) = automatic_badge(s) {
-        let _ = write!(head, " {automatic}");
-    }
-    if let Some(b) = &s.branch {
-        let _ = write!(head, " <span class=\"badge\">{}</span>", esc(b));
-    }
-    if let Some(c) = &s.commit_hash {
-        let _ = write!(head, " <code>{}</code>", esc(&c[..c.len().min(10)]));
-    }
-    let class = if pending {
-        "card session pending"
-    } else {
-        "card session"
-    };
-    let mut out = format!(
-        "<article class=\"{class}\" id=\"s-{}\"><header>{head}</header>",
-        s.id
-    );
-    if let Some(sum) = &s.summary {
-        let _ = write!(
-            out,
-            "<h3>{}</h3><div class=\"body\">{}</div>",
-            t("Done"),
-            text(sum)
-        );
-    }
-    if let Some(n) = &s.next_step {
-        let _ = write!(
-            out,
-            "<h3>{}</h3><div class=\"body\">{}</div>",
-            t("Next"),
-            text(n)
-        );
-    }
-    out.push_str("</article>");
-    out
+    card(s, no_room, "")
 }
 
-/// A session still open: what its draft says so far.
+/// A session still open ([`is_open`]): what its draft says so far.
 pub(super) fn open_session_card(store: &Store, s: &Session) -> Res {
     let d = store.draft(s.id)?;
-    let mut out = session_card(s, false);
-    out.truncate(out.len() - "</article>".len());
-    let _ = write!(
-        out,
-        "<h3>{} <span class=\"muted\">{}</span></h3>\
-         <div class=\"body\">{}</div></article>",
+    let so_far = format!(
+        "<h3>{} <span class=\"muted\">{}</span></h3><div class=\"body\">{}</div>",
         t("So far"),
         tf(
             "(nomd's draft, last seen {})",
@@ -200,19 +110,92 @@ pub(super) fn open_session_card(store: &Store, s: &Session) -> Res {
         ),
         text(&d.summary())
     );
-    Ok(out)
+    Ok(card(s, false, &so_far))
+}
+
+/// Whether session `s` runs still and recorded no handoff, as
+/// [`Store::open_sessions`] has it.
+pub(super) fn is_open(s: &Session) -> bool {
+    s.ended_at.is_none() && s.summary.is_none()
+}
+
+/// A session: its [`card_head`], what its handoff says, and `more` (HTML).
+fn card(s: &Session, no_room: bool, more: &str) -> String {
+    let class = if s.taken_over_at.is_none() {
+        "card session pending"
+    } else {
+        "card session"
+    };
+    let mut c = format!(
+        "<article class=\"{class}\" id=\"s-{}\"><header>{}</header>",
+        s.id,
+        card_head(s, no_room)
+    );
+    for (title, said) in [(t("Done"), &s.summary), (t("Next"), &s.next_step)] {
+        if let Some(said) = said {
+            let _ = write!(
+                c,
+                "<h3>{title}</h3><div class=\"body\">{}</div>",
+                text(said)
+            );
+        }
+    }
+    c.push_str(more);
+    c.push_str("</article>");
+    c
+}
+
+/// Its number, where its handoff stands, when it ran and on what.
+fn card_head(s: &Session, no_room: bool) -> String {
+    let mut c = format!(
+        "<strong><a href=\"/session/{}\">{}</a></strong> {} <span class=\"muted\">{}",
+        s.id,
+        tf("Session {}", &[&s.id]),
+        state_badge(s, no_room),
+        esc(&render::time(&s.started_at))
+    );
+    if let Some(e) = &s.ended_at {
+        let _ = write!(c, " → {}", esc(&render::time(e)));
+    }
+    c.push_str("</span>");
+    if let Some(automatic) = automatic_badge(s) {
+        let _ = write!(c, " {automatic}");
+    }
+    if let Some(b) = &s.branch {
+        let _ = write!(c, " <span class=\"badge\">{}</span>", esc(b));
+    }
+    if let Some(hash) = &s.commit_hash {
+        let _ = write!(c, " <code>{}</code>", esc(&hash[..hash.len().min(10)]));
+    }
+    c
+}
+
+/// Where the handoff of session `s` stands; `no_room` as in [`session_card`].
+fn state_badge(s: &Session, no_room: bool) -> String {
+    let time = |at: &str| esc(&render::time(at));
+    let (class, said) = match (&s.taken_over_at, s.taken_over_by) {
+        (None, _) if is_open(s) => ("open", t("open").to_owned()),
+        (None, _) => ("in_progress", t("pending").to_owned()),
+        // To that session's own page, as the card's title does: an anchor
+        // (#s-N) only works where its card is drawn on the same page, never
+        // on /session/N (#404).
+        (Some(at), Some(by)) => (
+            "done",
+            tf("taken over by {} {}", &[&session_link(by), &time(at)]),
+        ),
+        (Some(at), None) if no_room => (
+            "done",
+            tf("left out {}: no room at the start", &[&time(at)]),
+        ),
+        (Some(at), None) => ("done", tf("closed {}", &[&time(at)])),
+    };
+    format!("<span class=\"badge st-{class}\">{said}</span>")
 }
 
 /// The "Open sessions" section: sessions running in parallel, or dead
-/// before SessionEnd (closed by `verify` after a quiet day). `branch`:
-/// only those on it, as `/handoff?branch=` filters the page (#427); the
-/// Start page gives none.
-pub(super) fn open_sessions_section(store: &Store, branch: Option<&str>) -> Res {
-    let open: Vec<Session> = store
-        .open_sessions()?
-        .into_iter()
-        .filter(|s| branch.is_none_or(|b| s.branch.as_deref() == Some(b)))
-        .collect();
+/// before SessionEnd (closed by `verify` after a quiet day). `open`: those
+/// to show, as `/handoff?branch=` filters them (#427).
+pub(super) fn open_sessions_section(store: &Store, open: &[&Session]) -> Res {
     let mut c = section_head(t("Open sessions"), open.len());
     c.push_str(&note(t(
         "No handoff yet. One that ends without recording it gets an automatic \
@@ -221,7 +204,7 @@ pub(super) fn open_sessions_section(store: &Store, branch: Option<&str>) -> Res 
     if open.is_empty() {
         c.push_str(&empty(t("No open session.")));
     }
-    for s in &open {
+    for s in open {
         c.push_str(&open_session_card(store, s)?);
     }
     c.push_str("</section>");

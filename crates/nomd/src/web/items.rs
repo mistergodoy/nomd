@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 
 use nomd_core::{Error, Item, ItemFilter, Kind, Status, Store, render};
 
-use super::Res;
 use super::i18n::{t, tf};
 use super::layout::layout;
 use super::pieces::{
@@ -13,6 +12,7 @@ use super::pieces::{
     status_label, tag_link,
 };
 use super::query::Params;
+use super::{Res, Tags};
 
 /// The item filters, as read from the query string.
 #[derive(Debug, Default)]
@@ -47,7 +47,7 @@ impl ItemQuery {
         }
     }
 
-    fn keeps(&self, i: &Item, tags: &BTreeMap<i64, Vec<String>>, tag: Option<&str>) -> bool {
+    fn keeps(&self, i: &Item, tags: &Tags, tag: Option<&str>) -> bool {
         let status_ok = if self.statuses.is_empty() {
             self.closed || !i.status.is_closed()
         } else {
@@ -241,18 +241,14 @@ pub(super) fn items(store: &Store, q: &Params) -> Res {
     Ok(layout(store, t(title), nav, t(intro), &c))
 }
 
-pub(super) fn item_table(
-    items: &[&Item],
-    tags: &BTreeMap<i64, Vec<String>>,
-    with_branch: bool,
-) -> String {
+pub(super) fn item_table(items: &[&Item], tags: &Tags, with_branch: bool) -> String {
     item_table_noted(items, tags, with_branch, &BTreeMap::new())
 }
 
 /// [`item_table`] with a note (HTML) under some titles, by item id.
 pub(super) fn item_table_noted(
     items: &[&Item],
-    tags: &BTreeMap<i64, Vec<String>>,
+    tags: &Tags,
     with_branch: bool,
     notes: &BTreeMap<i64, String>,
 ) -> String {
