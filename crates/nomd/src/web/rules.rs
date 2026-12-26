@@ -330,8 +330,7 @@ mod tests {
     use super::*;
     use nomd_core::Actor;
 
-    use crate::web::post::post;
-    use crate::web::tests::{browser_form, form_db, form_headers, get, store};
+    use crate::web::tests::{browser_form, form_db, get, send, store};
 
     #[test]
     fn rules_group_by_scope() {
@@ -429,16 +428,7 @@ mod tests {
         )
         .unwrap();
         let read = Store::open_read_only(&path).unwrap();
-        let send = |target: &str, body: &str| {
-            post(
-                &format!("POST {target} HTTP/1.1"),
-                &form_headers(),
-                body,
-                7700,
-                || Ok(&read),
-                || Store::open(&path, Actor::default()),
-            )
-        };
+        let send = |target: &str, body: &str| send(&read, target, body);
         let rule = || {
             let rules = read.list_rules(true).unwrap();
             rules.into_iter().find(|r| r.id == 2).unwrap()
@@ -569,16 +559,7 @@ mod tests {
         w.create_rule("project", "Shown as [secret: x]", false)
             .unwrap();
         let read = Store::open_read_only(&path).unwrap();
-        let send = |body: &str| {
-            post(
-                "POST /rules HTTP/1.1",
-                &form_headers(),
-                body,
-                7700,
-                || Ok(&read),
-                || Store::open(&path, Actor::default()),
-            )
-        };
+        let send = |body: &str| send(&read, "/rules", body);
         let rule = || read.list_rules(true).unwrap().remove(0);
         let before = rule();
         let page = get(&read, "/rules").body;

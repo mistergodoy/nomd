@@ -5,6 +5,7 @@ use nomd_core::{
 };
 
 use super::http::Headers;
+use super::post::post;
 use super::query::encode;
 
 pub(super) fn store() -> Store {
@@ -292,6 +293,26 @@ pub(super) fn form_headers() -> Headers {
         content_type: Some("application/x-www-form-urlencoded".into()),
         content_length: None,
     }
+}
+
+/// What the page answers to `body`, a form sent to `target` as a browser sends
+/// it from the page: `read` is the store of the pages, and the write goes
+/// through one of its own on the same file.
+pub(super) fn send(read: &Store, target: &str, body: &str) -> Page {
+    send_with(&form_headers(), read, target, body)
+}
+
+/// [`send`], with the headers `h`.
+pub(super) fn send_with(h: &Headers, read: &Store, target: &str, body: &str) -> Page {
+    let path = Path::new(read.connection().path().unwrap());
+    post(
+        &format!("POST {target} HTTP/1.1"),
+        h,
+        body,
+        7700,
+        || Ok(read),
+        || Store::open(path, Actor::default()),
+    )
 }
 
 /// The value of attribute `name` in `tag`, unescaped.

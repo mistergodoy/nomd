@@ -207,9 +207,7 @@ fn masked_why(why: &str, form: &Params) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nomd_core::Actor;
-
-    use crate::web::tests::{browser_form, form_db, form_headers, get};
+    use crate::web::tests::{browser_form, form_db, form_headers, get, send_with};
 
     /// A form's body is a urlencoded form by its media type alone (#667):
     /// any case, with parameters or none, but nothing glued to the name.
@@ -242,14 +240,7 @@ mod tests {
         );
         let mut glued = form_headers();
         glued.content_type = Some("application/x-www-form-urlencodedx".into());
-        let p = post(
-            "POST /item/1 HTTP/1.1",
-            &glued,
-            &body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        );
+        let p = send_with(&glued, &read, "/item/1", &body);
         assert_eq!(p.status, 400);
         assert_eq!(read.get_item(1).unwrap().title, "Write the parser");
     }

@@ -1,8 +1,7 @@
 use super::*;
 use nomd_core::{Actor, Choice, ItemPatch, Kept, NewItem, OwnerAnswer};
 
-use crate::web::post::post;
-use crate::web::tests::{browser_form, form_db, form_headers, get, store};
+use crate::web::tests::{browser_form, form_db, get, send, store};
 
 #[test]
 fn item_page_shows_body_tags_and_history() {
@@ -156,16 +155,7 @@ fn linked_items_say_their_kind() {
 fn an_items_page_links_and_unlinks() {
     let (_dir, path) = form_db(&["Build on it", "Pick a storage"]);
     let read = Store::open_read_only(&path).unwrap();
-    let send = |target: &str, body: &str| {
-        post(
-            &format!("POST {target} HTTP/1.1"),
-            &form_headers(),
-            body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        )
-    };
+    let send = |target: &str, body: &str| send(&read, target, body);
     let p = get(&read, "/pt/item/1").body;
     assert!(p.contains("<summary>Adicionar um link</summary>"), "{p}");
     assert!(p.contains("action=\"/pt/item/1\""), "{p}");
@@ -239,16 +229,7 @@ fn an_items_page_writes_only_over_what_it_saw() {
     )
     .unwrap();
     let read = Store::open_read_only(&path).unwrap();
-    let send = |id: i64, body: &str| {
-        post(
-            &format!("POST /item/{id} HTTP/1.1"),
-            &form_headers(),
-            body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        )
-    };
+    let send = |id: i64, body: &str| send(&read, &format!("/item/{id}"), body);
     let page = |id: i64| get(&read, &format!("/item/{id}")).body;
 
     // Told to wait by the owner: released on `/owner` only, its own

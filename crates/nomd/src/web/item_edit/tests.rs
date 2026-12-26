@@ -2,8 +2,13 @@ use super::*;
 use nomd_core::Actor;
 
 use crate::web::form::form_token;
-use crate::web::post::post;
-use crate::web::tests::{browser_form, form_db, form_headers, get, legacy_ref};
+use crate::web::tests::{browser_form, form_db, form_headers, get, legacy_ref, send, send_with};
+
+/// The references of item 1: files, in these tests.
+fn files(s: &Store) -> Vec<String> {
+    let refs = s.show(1).unwrap().refs;
+    refs.into_iter().map(|(_, value)| value).collect()
+}
 
 /// An item's edit form (#667): what the owner changed is written in
 /// one write, as they typed it; what they did not touch is left as
@@ -25,16 +30,7 @@ fn an_items_page_edits_it() {
     )
     .unwrap();
     let read = Store::open_read_only(&path).unwrap();
-    let send = |target: &str, body: &str| {
-        post(
-            &format!("POST {target} HTTP/1.1"),
-            &form_headers(),
-            body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        )
-    };
+    let send = |target: &str, body: &str| send(&read, target, body);
     let page = get(&read, "/item/1").body;
     assert!(page.contains("<summary>Edit</summary>"), "{page}");
     assert!(
@@ -163,14 +159,7 @@ fn an_items_page_edits_it() {
     let body = browser_form(&page, "edit", 0, &[("title", "Not mine")]);
     let mut cross = form_headers();
     cross.fetch_site = Some("cross-site".into());
-    let p = post(
-        "POST /item/1 HTTP/1.1",
-        &cross,
-        &body,
-        7700,
-        || Ok(&read),
-        || Store::open(&path, Actor::default()),
-    );
+    let p = send_with(&cross, &read, "/item/1", &body);
     assert_eq!(p.status, 403);
     let old = body.replacen(&format!("token={}", form_token()), "token=old", 1);
     assert_eq!(send("/item/1", &old).status, 403);
@@ -201,24 +190,7 @@ fn the_edit_form_masks_a_file_with_a_secret() {
     legacy_ref(&w, RefKind::File, PIN);
     w.add_ref(1, RefKind::File, "src/a.rs").unwrap();
     let read = Store::open_read_only(&path).unwrap();
-    let send = |body: &str| {
-        post(
-            "POST /item/1 HTTP/1.1",
-            &form_headers(),
-            body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        )
-    };
-    let files = |s: &Store| -> Vec<String> {
-        s.show(1)
-            .unwrap()
-            .refs
-            .into_iter()
-            .map(|(_, v)| v)
-            .collect()
-    };
+    let send = |body: &str| send(&read, "/item/1", body);
     let page = get(&read, "/item/1").body;
     assert!(!page.contains(PIN), "{page}");
     let masked = "password=[secret: a password or token assigned to a name]";
@@ -283,24 +255,7 @@ fn the_edit_form_sees_a_secret_changed_under_its_mask() {
     legacy_ref(&w, RefKind::File, PIN);
     w.update_item(1, files_patch(&["src/a.rs"], &[])).unwrap();
     let read = Store::open_read_only(&path).unwrap();
-    let send = |body: &str| {
-        post(
-            "POST /item/1 HTTP/1.1",
-            &form_headers(),
-            body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        )
-    };
-    let files = |s: &Store| -> Vec<String> {
-        s.show(1)
-            .unwrap()
-            .refs
-            .into_iter()
-            .map(|(_, v)| v)
-            .collect()
-    };
+    let send = |body: &str| send(&read, "/item/1", body);
     let leaks = |page: &str| {
         [PIN, NEW_PIN, TOKEN, "hunter22"]
             .iter()

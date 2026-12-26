@@ -252,8 +252,7 @@ mod tests {
     use super::*;
     use nomd_core::{Actor, Kept, Kind, NewItem};
 
-    use crate::web::post::post;
-    use crate::web::tests::{browser_form, form_db, form_headers, get};
+    use crate::web::tests::{browser_form, form_db, get, send};
 
     /// An item's page moves its status (#667) the ways that fit the one it
     /// is in, as `nomd status` does, and refuses a form made before
@@ -273,16 +272,7 @@ mod tests {
             .unwrap();
         drop(w);
         let read = Store::open_read_only(&path).unwrap();
-        let send = |id: i64, body: &str| {
-            post(
-                &format!("POST /item/{id} HTTP/1.1"),
-                &form_headers(),
-                body,
-                7700,
-                || Ok(&read),
-                || Store::open(&path, Actor::default()),
-            )
-        };
+        let send = |id: i64, body: &str| send(&read, &format!("/item/{id}"), body);
         let page = |id: i64| get(&read, &format!("/item/{id}")).body;
         let status = |id: i64| read.get_item(id).unwrap().status;
 
