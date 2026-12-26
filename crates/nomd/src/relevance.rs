@@ -10,26 +10,25 @@
 //! - unset or `jev`: TypeSafe AI's Jev (`TYPESAFE_API_KEY`, as the topic
 //!   judge): one `noul` (yes/no) question per entry, kept from 0.6. Without
 //!   the key, no judge;
-//! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
-//!   (`judge.rs`), model `haiku`;
-//!   Without the command, the judge fails with that reason;
+//! - `claude` or `haiku`: the Claude Code CLI, isolated
+//!   (`judge/claude_cli.rs`), model `haiku`. Without the command, the judge
+//!   fails with that reason;
 //! - `off`: no judge, the mechanical selection only;
 //! - anything else: the judge fails saying the value is unknown (#390), and
 //!   the message hook tells the conversation, as of any failure.
 //!
 //! `NOMD_RELEVANCE_MODEL` changes the model of the judge `NOMD_RELEVANCE`
-//! picks; `nomd context --judge` gives it to that judge too, and leaves
-//! the other with its default (#377). `NOMD_RELEVANCE_URL` changes the Jev
-//! endpoint (tests, a recording proxy): what goes out, below, and the key
-//! then go to it. A failure or a timeout keeps the mechanical selection:
-//! the message is never left without context
-//! because the judge did not answer. For that the judge's time limit (15 s
-//! for Jev, its retry included; 20 s for the CLI) stays well under the
-//! hook's (30 s): Claude Code kills a hook that passes its own, and the
-//! message then gets nothing at all (#265). The message hook gives it at
-//! most what is left of its own when it is asked ([`deadline`], #700): its
-//! wait for the session's start, its database, git and the selection come
-//! off the judge's time.
+//! picks; `nomd context --judge` gives it to that judge too, and leaves the
+//! other with its default (#377). `NOMD_RELEVANCE_URL` changes the Jev
+//! endpoint (tests, a recording proxy): what goes out, below, and the key then
+//! go to it. A failure or a timeout keeps the mechanical selection: the
+//! message is never left without context because the judge did not answer. For
+//! that the judge's time limit (15 s for Jev, its retry included; 20 s for the
+//! CLI) stays well under the hook's (30 s): Claude Code kills a hook that
+//! passes its own, and the message then gets nothing at all (#265). The
+//! message hook gives it at most what is left of its own when it is asked
+//! ([`deadline`], #700): its wait for the session's start, its database, git
+//! and the selection come off the judge's time.
 //!
 //! What goes out: the message, masked by `Store::context_prompt_with`
 //! before anything reads it (a key goes as `[secret: <kind>]`, #389, for the

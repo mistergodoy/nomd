@@ -42,6 +42,7 @@ mod shell_hook;
 mod similar;
 mod skill;
 mod summary;
+mod topic_judge;
 mod upkeep;
 mod usage;
 mod watch;

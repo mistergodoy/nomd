@@ -6,8 +6,8 @@ use nomd_core::topics::{NewTopic, TopicPatch};
 use nomd_core::{Store, render};
 
 use crate::cli::TopicCommand;
-use crate::judge;
 use crate::output::{out, outln};
+use crate::topic_judge;
 
 /// `nomd topic`.
 pub(super) fn run(store: &mut Store, command: TopicCommand) -> Result<()> {
@@ -30,7 +30,7 @@ pub(super) fn run(store: &mut Store, command: TopicCommand) -> Result<()> {
                 distinct_from,
                 seen_version,
             };
-            let created = store.create_topic(topic, judge::from_env().as_ref())?;
+            let created = store.create_topic(topic, topic_judge::from_env().as_ref())?;
             outln!("created topic {}", created.value);
             say_note(created.note);
         }
@@ -49,7 +49,7 @@ pub(super) fn run(store: &mut Store, command: TopicCommand) -> Result<()> {
                 distinct_from,
                 seen_version,
             };
-            let updated = store.update_topic(&name, patch, judge::from_env().as_ref())?;
+            let updated = store.update_topic(&name, patch, topic_judge::from_env().as_ref())?;
             if updated.value {
                 outln!("updated topic {name}");
             } else {

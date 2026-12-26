@@ -35,13 +35,13 @@
 //!   default (#596), it does not fall back to the Claude Code CLI, which
 //!   would add seconds to every creation and a note for every reading other
 //!   than the agent's;
-//! - `claude` or `haiku`: the Claude Code CLI, isolated as the topic judge
-//!   (`judge.rs`), model `haiku`. It answers yes or no, with no
+//! - `claude` or `haiku`: the Claude Code CLI, isolated
+//!   (`judge/claude_cli.rs`), model `haiku`. It answers yes or no, with no
 //!   probability: its notes name the model that read (Haiku) and show no
 //!   number, and every reading other than the agent's is a note, since the
-//!   thresholds, measured on Jev's probabilities, have nothing to filter
-//!   there (#387). Without the command, the answer says the check did not
-//!   run, and why;
+//!   thresholds, measured on Jev's probabilities, have nothing to filter there
+//!   (#387). Without the command, the answer says the check did not run, and
+//!   why;
 //! - `off`: no second opinion;
 //! - anything else: none either, and the answer says so ([`picked`], #390):
 //!   a value meant to turn the judge on (`on`, `true`) turned it off unseen.

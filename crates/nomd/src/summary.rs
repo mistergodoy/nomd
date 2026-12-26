@@ -2,11 +2,11 @@
 //! ended without a handoff got one from nomd's draft; a model then reads
 //! its transcript and writes a real one in its place.
 //!
-//! The hooks never wait for it: they start `nomd summarize-session <id>` as
-//! a detached process, once per session, and go on. It runs the Claude
-//! Code CLI isolated, like the topic judge (`judge.rs`): no tools, no MCP,
-//! no settings (so no hooks), no saved session. A key in the conversation
-//! goes to it masked, as `[secret: <kind>]` (#389).
+//! The hooks never wait for it: they start `nomd summarize-session <id>` as a
+//! detached process, once per session, and go on. It runs the Claude Code CLI
+//! isolated, as the judges do (`judge/claude_cli.rs`): no tools, no MCP, no
+//! settings (so no hooks), no saved session. A key in the conversation goes to
+//! it masked, as `[secret: <kind>]` (#389).
 //!
 //! - `NOMD_SUMMARY=off`: no model; the draft handoff stays.
 //! - `NOMD_SUMMARY_CMD`: the program instead of `claude` from the PATH.
