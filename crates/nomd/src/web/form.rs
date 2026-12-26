@@ -1,178 +1,24 @@
-//! The forms of the pages (#591, #667): which take a POST, what one is refused
-//! for, and the fields it carries to tell what changed since.
+//! What a form of the pages carries (#591, #667): this process's token, and
+//! beside each field what it was made from, to tell what the owner changed in
+//! it and what someone else changed since.
 //!
-//! A form is refused unless the
-//! `Host` is this machine's, an `Origin` (if sent) is this page's, a
-//! `Sec-Fetch-Site` (if sent) is same-origin, the body is a urlencoded
-//! form, and the form's token is the one this process put in the page
-//! (random per process: another site cannot read it). A good one
-//! redirects to the page again (303), which says what it did; a refused
-//! one shows the page with why, an item's or a rule's edit form with what was
-//! typed; a secret in it comes back masked, and the mask, sent again, is
-//! refused, not written (#725).
+//! A form refused is shown again with what was typed ([`Refused`]); a secret
+//! in it comes back masked, and the mask, sent again, is refused, not written
+//! (#725).
 
-use std::borrow::{Borrow, Cow};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use nomd_core::{Error, OwnerAnswer, Store, secrets};
+use nomd_core::{Error, secrets};
 
-use super::http::{Headers, host_ok};
-use super::item::item_change;
-use super::owner::owner_answer;
-use super::query::{Params, decode};
-use super::rules::rule_change;
-use super::{Page, route_with};
-
-/// What a POST is refused with on any other path, and a method other
-/// than GET, HEAD and POST anywhere.
-pub(super) const ONLY_FORMS: &str =
-    "nomd web reads (GET), and writes only through the forms of /owner, /rules and /item/N (POST)";
-
-/// The pages that take a POST, their forms' (#591, #667).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormPage {
-    /// `/owner`: the owner's answers.
-    Owner,
-    /// `/rules`: a change to a rule (#717).
-    Rules,
-    /// `/item/N`: a change to the item.
-    Item(i64),
-}
-
-impl FormPage {
-    /// The page `path` names, in either language, if it takes a POST.
-    fn of(path: &str) -> Option<FormPage> {
-        let path = match path.strip_prefix("/pt") {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-            _ => path,
-        };
-        match path.trim_end_matches('/') {
-            "/owner" => Some(FormPage::Owner),
-            "/rules" => Some(FormPage::Rules),
-            p => p
-                .strip_prefix("/item/")
-                .and_then(|n| n.parse().ok())
-                .map(FormPage::Item),
-        }
-    }
-}
+use super::query::Params;
 
 /// A form sent and refused (#667): why, and what it carried, for the page
 /// to show again with it.
 pub(super) struct Refused<'a> {
     pub(super) why: String,
     pub(super) form: &'a Params,
-}
-
-/// A POST (#591, #667): a form of `/owner`, `/rules` or an item's page, written
-/// through a store `writes` opens for it. Anything else is refused:
-/// another path (405), another host, origin or site (403), a body that
-/// is not the form, or a token that is not this process's (the page is
-/// reloaded and the form sent again). So is a database `store` does not
-/// open for reading: opened for writing, one a newer nomd reindexed would
-/// be reindexed back (#429).
-pub(super) fn post<S: Borrow<Store>>(
-    request_line: &str,
-    h: &Headers,
-    body: &str,
-    port: u16,
-    store: impl FnOnce() -> std::result::Result<S, Page>,
-    writes: impl FnOnce() -> nomd_core::Result<Store>,
-) -> Page {
-    let target = request_line.split_whitespace().nth(1).unwrap_or("");
-    let (path, _) = target.split_once('?').unwrap_or((target, ""));
-    let path = decode(path);
-    let Some(to) = FormPage::of(&path) else {
-        return Page::plain(405, ONLY_FORMS);
-    };
-    if !host_ok(h.host.as_deref(), port) {
-        return Page::plain(403, "unexpected Host header");
-    }
-    let host = h.host.as_deref().unwrap_or_default().to_ascii_lowercase();
-    // What the browser says of where the form was: this page's site, or
-    // typed in (`none`); unsaid by an older browser.
-    let same_site = h
-        .fetch_site
-        .as_deref()
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "same-origin" | "none"));
-    // Pages go out with `no-referrer`, so a browser sends `Origin: null`
-    // for the page's own form: taken only when the browser says it is
-    // from this site.
-    let origin_ok = match h.origin.as_deref() {
-        None => true,
-        Some("null") => same_site == Some(true),
-        Some(o) => o.eq_ignore_ascii_case(&format!("http://{host}")),
-    };
-    if same_site == Some(false) || !origin_ok {
-        return Page::plain(403, "the form comes from another site");
-    }
-    if !h.content_type.as_deref().is_some_and(is_form) {
-        return Page::plain(400, "expected the page's form");
-    }
-    let form = Params::parse(body);
-    if form.get("token") != Some(form_token()) {
-        return Page::plain(
-            403,
-            "the form is from an earlier nomd web: reload the page and send it again",
-        );
-    }
-    let store = match store() {
-        Ok(store) => store,
-        Err(refused) => return refused,
-    };
-    let lang = if path.starts_with("/pt/") { "/pt" } else { "" };
-    let written = match to {
-        FormPage::Owner => owner_answer(&form).and_then(|(id, given)| {
-            let mut w = writes()?;
-            w.answer_owner(id, &given, "web", false)?;
-            Ok(if matches!(given, OwnerAnswer::Release(_)) {
-                format!("{lang}/owner?released={id}")
-            } else {
-                format!("{lang}/owner?answered={id}#i{id}")
-            })
-        }),
-        FormPage::Rules => writes()
-            .and_then(|mut w| w.atomically(|w| rule_change(w, &form)))
-            .map(|to| format!("{lang}{to}")),
-        // Read, checked against what the form was made from and written
-        // in one transaction: no other writer lands in between.
-        FormPage::Item(id) => writes()
-            .and_then(|mut w| {
-                w.set_on_web();
-                w.atomically(|w| item_change(w, id, &form))
-            })
-            .map(|done| format!("{lang}/item/{id}?{done}")),
-    };
-    match written {
-        Ok(to) => Page::redirect(&to),
-        Err(e) => {
-            // Why, masked: an error may quote what the form carried (a
-            // value it could not read), and the page shows no secret (#498).
-            let refused = Refused {
-                why: masked_why(&e.to_string(), &form),
-                form: &form,
-            };
-            let mut page = route_with(store.borrow(), &path, &Params::default(), Some(&refused));
-            if page.status == 200 {
-                page.status = 400;
-            }
-            page
-        }
-    }
-}
-
-/// Whether a `Content-Type` is a urlencoded form: that media type, any
-/// case, with parameters after a `;` or none, and nothing else glued to
-/// it.
-fn is_form(content_type: &str) -> bool {
-    content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
 }
 
 /// The token the forms of this process carry (#591): random, so a page of
@@ -263,29 +109,6 @@ pub(super) fn refuse_left_mask(field: &str, value: &str, form: &Params) -> nomd_
     Ok(())
 }
 
-/// Why a form was refused, masked (#498): an error may quote what the form
-/// carried. What it quotes with `{:?}` has its quotes escaped, where the
-/// detector no longer reads the value whole, so each text of the form with
-/// a secret, and each line of it, is masked first as it was typed.
-fn masked_why(why: &str, form: &Params) -> String {
-    let quoted = |s: &str| {
-        let s = format!("{s:?}");
-        s[1..s.len() - 1].to_owned()
-    };
-    let mut why = why.to_owned();
-    for (_, value) in &form.0 {
-        for text in std::iter::once(value.as_str()).chain(value.lines()) {
-            let text = text.trim();
-            if let Cow::Owned(masked) = secrets::mask(text) {
-                why = why
-                    .replace(&quoted(text), &quoted(&masked))
-                    .replace(text, &masked);
-            }
-        }
-    }
-    secrets::mask(&why).into_owned()
-}
-
 /// A text as the form carries it beside a field ([`was`]), 16 hex digits,
 /// keyed at random once per process: a form is this process's (another's
 /// is refused by its token), and what a field holds, a file with a secret
@@ -314,56 +137,5 @@ pub(super) fn was_parts(was: &str) -> (&str, &str) {
     match (was.get(..16), was.get(16..)) {
         (Some(shown), Some(held)) if held.len() == 16 => (shown, held),
         _ => ("", ""),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nomd_core::Actor;
-
-    use crate::web::tests::{browser_form, form_db, form_headers, get};
-
-    /// A form's body is a urlencoded form by its media type alone (#667):
-    /// any case, with parameters or none, but nothing glued to the name.
-    #[test]
-    fn a_form_is_its_media_type_alone() {
-        for ok in [
-            "application/x-www-form-urlencoded",
-            "Application/X-WWW-Form-Urlencoded; charset=UTF-8",
-            " application/x-www-form-urlencoded ;charset=utf-8",
-        ] {
-            assert!(is_form(ok), "{ok}");
-        }
-        for no in [
-            "application/x-www-form-urlencodedx",
-            "application/x-www-form-urlencoded-evil; charset=UTF-8",
-            "application/x-www-form-urlencoded,text/plain",
-            "multipart/form-data",
-            "text/plain",
-            "",
-        ] {
-            assert!(!is_form(no), "{no}");
-        }
-        let (_dir, path) = form_db(&["Write the parser"]);
-        let read = Store::open_read_only(&path).unwrap();
-        let body = browser_form(
-            &get(&read, "/item/1").body,
-            "edit",
-            0,
-            &[("title", "Not mine")],
-        );
-        let mut glued = form_headers();
-        glued.content_type = Some("application/x-www-form-urlencodedx".into());
-        let p = post(
-            "POST /item/1 HTTP/1.1",
-            &glued,
-            &body,
-            7700,
-            || Ok(&read),
-            || Store::open(&path, Actor::default()),
-        );
-        assert_eq!(p.status, 400);
-        assert_eq!(read.get_item(1).unwrap().title, "Write the parser");
     }
 }

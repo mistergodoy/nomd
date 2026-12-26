@@ -63,10 +63,10 @@
 //! - `/rules` (#717): a rule's text, scope, always, triggers and whether it is
 //!   active (`rules`).
 //!
-//! What a form is refused for is in `form`, and the HTTP side in `http`: the
-//! standard library only, bound to 127.0.0.1. Pages are HTML built here, with
-//! no JavaScript (`layout`, `markdown`); filters are GET forms, so every view
-//! is a URL.
+//! What a form carries is in `form`, what is done with one sent in `post`, and
+//! the HTTP side in `http`: the standard library only, bound to 127.0.0.1.
+//! Pages are HTML built here, with no JavaScript (`layout`, `markdown`);
+//! filters are GET forms, so every view is a URL.
 //!
 //! Each page of the table is in the file of its name: `/` in `start`,
 //! `/item/N` in `item` (its forms in `item_edit` and `item_status`),
@@ -81,7 +81,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use i18n::{Lang, t, tf};
+use i18n::{t, tf};
 use nomd_core::{Actor, Error, Store, images};
 
 use crate::output::outln;
@@ -99,6 +99,7 @@ mod items;
 mod layout;
 mod markdown;
 mod owner;
+mod post;
 mod query;
 mod rounds;
 mod rules;
@@ -110,13 +111,14 @@ mod tests;
 mod todo;
 mod topics;
 
-use form::{ONLY_FORMS, Refused};
+use form::Refused;
 use handoff::handoff;
 use http::{handle, host_ok};
 use item::item;
 use items::items;
 use layout::{esc, layout};
 use owner::owner;
+use post::ONLY_FORMS;
 use query::{Params, decode, link_path};
 use rounds::{round, rounds};
 use rules::rules;
@@ -311,10 +313,7 @@ fn route(store: &Store, path: &str, q: &Params) -> Page {
 /// form carried.
 fn route_with(store: &Store, path: &str, q: &Params, refused: Option<&Refused>) -> Page {
     // `/pt/…`: the same page in Portuguese (#94).
-    let (lang, path) = match path.strip_prefix("/pt") {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => (Lang::Pt, rest),
-        _ => (Lang::En, path),
-    };
+    let (lang, path) = i18n::of_path(path);
     let path = path.trim_end_matches('/');
     // The language link goes to this page (#400: as a link, never to
     // another site).

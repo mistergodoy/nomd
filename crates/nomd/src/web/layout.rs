@@ -48,10 +48,7 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>\
          <a class=\"brand\" href=\"/\">nomd</a>",
-        match i18n::lang() {
-            Lang::En => "en",
-            Lang::Pt => "pt-BR",
-        },
+        i18n::lang().code(),
         esc(title)
     );
     // How many wait on the owner (#554), by the menu entry.

@@ -20,7 +20,7 @@ use std::io::{BufRead, BufReader, Read, Take, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
-use super::form::post;
+use super::post::post;
 use super::{Page, Writes, answer, read};
 
 /// Request line and headers; anything longer is refused (431).

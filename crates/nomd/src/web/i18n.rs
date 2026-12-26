@@ -26,6 +26,32 @@ pub(super) enum Lang {
     Pt,
 }
 
+impl Lang {
+    /// What the paths of its pages start with.
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Lang::En => "",
+            Lang::Pt => "/pt",
+        }
+    }
+
+    /// Its code, for `lang` and `hreflang`.
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Pt => "pt-BR",
+        }
+    }
+}
+
+/// The language of the page at `path`, and the path without its prefix.
+pub(super) fn of_path(path: &str) -> (Lang, &str) {
+    match path.strip_prefix(Lang::Pt.prefix()) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => (Lang::Pt, rest),
+        _ => (Lang::En, path),
+    }
+}
+
 thread_local! {
     static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
     /// The page being answered, without the language prefix, with its
@@ -47,13 +73,15 @@ pub(super) fn lang() -> Lang {
     LANG.with(Cell::get)
 }
 
-/// The same page in the other language, and that language's name in it.
+/// The same page in the other language, that language's code and its name in
+/// it.
 pub(super) fn other() -> (String, &'static str, &'static str) {
     let here = HERE.with(|h| h.borrow().clone());
-    match lang() {
-        Lang::En => (format!("/pt{here}"), "pt-BR", "Português"),
-        Lang::Pt => (here, "en", "English"),
-    }
+    let (lang, name) = match lang() {
+        Lang::En => (Lang::Pt, "Português"),
+        Lang::Pt => (Lang::En, "English"),
+    };
+    (format!("{}{here}", lang.prefix()), lang.code(), name)
 }
 
 /// The text in the current language.

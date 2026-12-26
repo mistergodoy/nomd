@@ -1,7 +1,8 @@
 use super::*;
 use nomd_core::Actor;
 
-use crate::web::form::{form_token, post};
+use crate::web::form::form_token;
+use crate::web::post::post;
 use crate::web::tests::{browser_form, form_db, form_headers, get, legacy_ref};
 
 /// An item's edit form (#667): what the owner changed is written in

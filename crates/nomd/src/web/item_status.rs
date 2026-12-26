@@ -256,7 +256,7 @@ mod tests {
     use super::*;
     use nomd_core::{Actor, Kept, Kind, NewItem};
 
-    use crate::web::form::post;
+    use crate::web::post::post;
     use crate::web::tests::{browser_form, form_db, form_headers, get};
 
     /// An item's page moves its status (#667) the ways that fit the one it

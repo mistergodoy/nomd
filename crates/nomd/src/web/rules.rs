@@ -359,7 +359,7 @@ mod tests {
     use super::*;
     use nomd_core::Actor;
 
-    use crate::web::form::post;
+    use crate::web::post::post;
     use crate::web::tests::{browser_form, form_db, form_headers, get, store};
 
     #[test]

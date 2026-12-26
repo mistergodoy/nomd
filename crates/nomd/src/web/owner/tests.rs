@@ -1,8 +1,8 @@
 use super::*;
 use nomd_core::{Actor, Kind, LinkKind, NewItem};
 
-use crate::web::form::post;
 use crate::web::http::Headers;
+use crate::web::post::post;
 use crate::web::route;
 
 /// The owner's answer from the form of `/owner` (#591), written through the
