@@ -695,7 +695,7 @@ fn legitimate_ids_are_not_secrets() {
         "crates/nomd-core/migrations/0017_agents.sql",
         "SessionStartHookAdditionalContextBudget",
         "https://github.com/owner/repo/pull/12",
-        "ssh user@sd-server",
+        "ssh user@db-server",
         "sk-learn and sk-ant- are names",
         "JWT eyJ... and the sk- prefix",
     ] {
