@@ -89,11 +89,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusqlite::{Connection, OptionalExtension};
+
 use crate::context::{Piece, Signal};
 use crate::model::EventTarget;
 use crate::session_log::{JUDGE_COLUMNS, JudgeOutcome, JudgeRun, judge_run};
-use rusqlite::{Connection, OptionalExtension};
-
 use crate::{Result, Store, db};
 
 /// How many items one signal brought, and what became of them.

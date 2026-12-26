@@ -110,7 +110,7 @@ impl Writer<'_> {
     /// Marks a pending handoff as taken over by session `by` (`None`:
     /// closed outside a session). One already taken over stays as it is,
     /// with no event: nothing changed (#321).
-    pub(crate) fn take_over(&self, id: i64, by: Option<i64>) -> Result<()> {
+    fn take_over(&self, id: i64, by: Option<i64>) -> Result<()> {
         let at: String = self
             .conn
             .query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;

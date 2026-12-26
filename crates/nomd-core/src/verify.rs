@@ -81,8 +81,6 @@ mod open_sessions;
 mod records;
 mod repository;
 mod stored_secrets;
-#[cfg(test)]
-mod tests;
 mod upkeep;
 
 pub use finding::{Finding, Severity};

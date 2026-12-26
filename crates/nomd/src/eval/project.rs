@@ -88,7 +88,7 @@ fn open() -> String {
     "open".to_owned()
 }
 
-pub(super) fn two() -> u8 {
+fn two() -> u8 {
     2
 }
 

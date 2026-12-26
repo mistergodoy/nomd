@@ -210,11 +210,7 @@ fn stale_reading(own: &AgentReading, objective: &str) -> Option<String> {
 /// Why the agent's reading `own` does not count against `objective` and,
 /// on an update that makes an item a decision, for its `text`: each
 /// reason, or `None` when it counts, or there is none.
-pub(super) fn stale(
-    own: Option<&AgentReading>,
-    objective: &str,
-    text: Option<Text<'_>>,
-) -> Option<String> {
+fn stale(own: Option<&AgentReading>, objective: &str, text: Option<Text<'_>>) -> Option<String> {
     let own = own?;
     let whys: Vec<String> = [
         stale_reading(own, objective),

@@ -346,3 +346,12 @@ impl Store {
 fn claimed_items(claims: &[(i64, String)]) -> Vec<i64> {
     claims.iter().map(|(id, _)| *id).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    /// The orphan-claims query builds holder names as `'session-' || id`.
+    #[test]
+    fn holder_format_matches_the_query() {
+        assert_eq!(crate::session_holder(7), "session-7");
+    }
+}
