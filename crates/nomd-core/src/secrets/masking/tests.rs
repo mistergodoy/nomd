@@ -3,9 +3,8 @@ use crate::secrets::tests::{GH, SCANNED, assert_linear, timed};
 
 /// #691, the review of 7c6645a: [`mask_cut`] masks a key across the
 /// cut whole, and reads only the start of a text of any size, ended
-/// before a delimiter: with many assignments the detector's cost grows
-/// faster than the text, and masking a whole error page to keep 200
-/// characters of it held a return past its time limit.
+/// before a delimiter: masking a whole error page to keep 200 characters
+/// of it held a return past its time limit.
 #[test]
 fn mask_cut_reads_only_the_start() {
     // A key across the cut: masked whole, then cut.

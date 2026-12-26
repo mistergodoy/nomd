@@ -1,23 +1,19 @@
 //! Keys known by their prefix and shape, PEM private keys, passwords in URLs,
 //! and strings that look random.
 //!
-//! Known formats, by prefix and shape: Anthropic and OpenAI-style `sk-`
-//! keys (20 characters or more of base64url, with a digit but after
-//! `sk-ant-`),
-//! Helicone's (`sk-` or `pk-helicone-` and four groups of 7) and
-//! Langfuse's, which its operator may choose (`sk-lf-` and 8 characters
-//! with a digit, or that do not read as words), but no `sk-` key after a
-//! name that is none, in any of these shapes (scikit-learn's in the slug
-//! of an article, `sk-learn-…`, #483), GitHub
-//! (`ghp_`, `github_pat_`...), GitLab (the routable format,
-//! with a dot before its version and CRC, too), Slack, AWS access key
-//! ids, Google API keys, Stripe, npm, PyPI, SendGrid, JWTs, PEM private
-//! keys (also indented, or on one line with its breaks written as `\n`,
-//! as in a service account's JSON) and passwords in URLs
-//! (`scheme://user:password@host`). A key is
-//! found also inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or
-//! `*` (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL,
-//! `**ghp_…**`).
+//! The formats: Anthropic and OpenAI-style `sk-` keys (20 characters or more
+//! of base64url, with a digit but after `sk-ant-`), Helicone's (`sk-` or
+//! `pk-helicone-` and four groups of 7) and Langfuse's, which its operator may
+//! choose (`sk-lf-` and 8 characters with a digit, or that do not read as
+//! words), but no `sk-` key after a name that is none, in any of these shapes
+//! (scikit-learn's in the slug of an article, `sk-learn-…`, #483), GitHub
+//! (`ghp_`, `github_pat_`...), GitLab (the routable format, with a dot before
+//! its version and CRC, too), Slack, AWS access key ids, Google API keys,
+//! Stripe, npm, PyPI, SendGrid, JWTs, PEM private keys (also indented, or on
+//! one line with its breaks written as `\n`, as in a service account's JSON)
+//! and passwords in URLs (`scheme://user:password@host`). A key is found also
+//! inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or `*`
+//! (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL, `**ghp_…**`).
 //!
 //! Long random-looking strings: 40+ characters of base64 or base62 with
 //! upper case, lower case and digits, and a high Shannon entropy; inside a
@@ -340,6 +336,10 @@ pub(super) fn url_password(t: &str) -> Option<(usize, usize)> {
     (!pass.is_empty() && !placeholder(pass)).then_some((scheme_end + colon + 1, scheme_end + at))
 }
 
+/// Whether `t` looks like a key of no known format: 40 characters or more of
+/// base64, of either alphabet, with upper case, lower case and digits and a
+/// high [`entropy`], but no hash, no UUID and no id known to be no secret
+/// ([`NOT_SECRET_PREFIXES`]).
 pub(super) fn random_looking(t: &str) -> bool {
     if t.len() < 40
         || NOT_SECRET_PREFIXES.iter().any(|p| t.starts_with(p))

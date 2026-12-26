@@ -52,10 +52,8 @@ const UNREAD: &str = "a word too long to check";
 /// The first `max` characters of `text` in one line, with its secrets
 /// masked whole: [`crate::text::cut`] of [`mask`], reading only 2000
 /// characters past the cut (`CUT_MARGIN`; #691, the review of 7c6645a).
-/// For a text of any size from outside, as a server's error page: the
-/// detector's cost grows faster than the text (with many assignments, each
-/// looks back at what was found), and masking all of it to keep 200
-/// characters held a return past its time limit.
+/// For a text of any size from outside, as a server's error page: masking
+/// all of it to keep 200 characters held a return past its time limit.
 ///
 /// What is read ends after a space or a quote, where neither a word nor a
 /// value out of quotes goes on (`extent`), so none is cut into a piece

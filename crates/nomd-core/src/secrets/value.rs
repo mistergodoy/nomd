@@ -1,5 +1,30 @@
 //! A value given to a secret-sounding name: where it ends, and whether it is a
 //! real secret or a placeholder, code or prose.
+//!
+//! The value is whole (#360). In quotes, it goes up to the closing quote,
+//! spaces included, also when it starts on the next line
+//! (`"password":\n  "…"`; past a blank line only after a name in quotes or a
+//! `=`, not after a label of prose). Out of quotes, it goes up to the next
+//! space or quote, parentheses and commas included, but not into the next word
+//! that assigns to a secret name (`password=…,token=…` holds two); that of a
+//! word's first pair ends at its `&` when only pairs of a form follow it
+//! (`password=…&page=2`, #498). Backticks are its own too, but those that
+//! close the code span of markdown it is in and, out of quotes, those that
+//! open one.
+//!
+//! With `=` any real value counts. With `:`, which prose uses too
+//! ("token: 3500", "senha: pede"), it needs letters and digits and 8
+//! characters or more; but in quotes it counts as with `=` when its name is in
+//! quotes too (`{"password":"…"}`, JSON, a dict) or it is a literal by its
+//! line (`literal`).
+//!
+//! Out of quotes, code and prose are not a value (#283): a path, or a call, an
+//! index or a generic type that takes the whole value (`req.header(…)`,
+//! `os.environ[…]`, `input.password`, `std::env::var`, `Option<u64>`), a
+//! keyword (`await`), a word only of letters with spaces around the `=`
+//! (`token = chars / 2.2`) and, after `:`, a type name
+//! (`password: Utf8String`). Nor is the result of a test, after `pass` alone
+//! (`PASS: TestLogin2`, `pass=12`).
 
 use std::cell::OnceCell;
 
@@ -531,6 +556,7 @@ fn identifier(s: &str) -> bool {
         && digit_runs(s) <= 1
 }
 
+/// How many runs of digits `s` has.
 fn digit_runs(s: &str) -> usize {
     let b = s.as_bytes();
     (0..b.len())

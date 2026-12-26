@@ -1,48 +1,19 @@
-//! Assignments to a secret-sounding name, where their value starts, and
-//! whether a value in quotes after a `:` is a literal.
+//! Assignments to a secret-sounding name: which they are, and where their
+//! value starts.
 //!
-//! Assignments to a secret-sounding name (`password=`, `senha:`,
-//! `api_key=`, `GITHUB_TOKEN=`..., in camelCase too, `clientSecret:`, and
-//! `PGPASSWORD=`, #359; `pass` alone only where it is not the result of a
-//! test, `PASS: TestLogin2`, `pass=12`), also in a pair after `?`, `&` or `#`
-//! (a query string, a form body: `?api_key=…`, `user=bob&password=…`),
-//! whose value ends at the next `&`, as that of a word's first pair does
-//! when only pairs of a form follow it (`password=…&page=2`, #498), and
-//! after a prefix with `:` in the word (`config:senha=…`,
-//! `app.yml:12:password=…`, #690), but not after a path's `::` nor a
-//! URL's `://`, nor the kind of resource an AWS ARN names
-//! (`arn:aws:secretsmanager:…:secret:…`); after any of these prefixes also
-//! with spaces around the separator (`config.py:12:password = …`, what
-//! grep prints, #739). The value is whole (#360): in quotes,
-//! up to the closing quote, spaces included, also when it starts on the
-//! next line (`"password":\n  "…"`; past a blank line only after a name in
-//! quotes or a `=`, not after a label of prose); out of quotes, up to the
-//! next space or quote, parentheses and commas included, but not into the
-//! next word that assigns to a secret name (`password=…,token=…` holds
-//! two); backticks too, but those that close the code span of markdown it
-//! is in, and out of quotes those that open one (a span ends with its
-//! block, as CommonMark lays them out: a blank line, a heading, a list
-//! item, a nested quote...; none is in code, in a fence or indented 4
-//! columns). With `=` any
-//! real value counts; with `:`, which prose uses too ("token: 3500",
-//! "senha: pede"), the value needs letters and digits and 8 characters or
-//! more, but a value in quotes counts as with `=` when its name is in
-//! quotes too (`{"password":"…"}`, JSON, a dict) or it ends the entry of
-//! a key: the line of a name that starts it (`password: "…"`, YAML, a
-//! comment after it included, `#1 …` too; on the next line, indented
-//! deeper; also after the place grep prints, `app.yml:12:`, #772), or an entry in braces left open, after the `{` or a `,` or
-//! starting a line in them, opened on its line or one before, counted out
-//! of strings, of comments in them and of markdown's code (`{user: bob,
-//! password: "…"}`, `{user: bob,\n password: "…", port: 5432}`). That is a
-//! literal, not prose (#691), unlike a word in quotes after a label in a
-//! sentence, or a label of a form after a name written as a sentence
-//! starts (`Password: "Required"`).
-//! Out of quotes, code and prose are not a value (#283): a path, or a
-//! call, an index or a generic type that takes the whole value
-//! (`req.header(…)`, `os.environ[…]`, `input.password`, `std::env::var`,
-//! `Option<u64>`), a keyword (`await`), a word only of letters with spaces
-//! around the `=` (`token = chars / 2.2`) and, after `:`, a type name
-//! (`password: Utf8String`); nor is a path a name (`token::decode`).
+//! The names (`names`) are `password=`, `senha:`, `api_key=`,
+//! `GITHUB_TOKEN=`..., in camelCase too, `clientSecret:`, and `PGPASSWORD=`
+//! (#359). One counts at the start of a word, and also:
+//! - in a pair after `?`, `&` or `#` (a query string, a form body:
+//!   `?api_key=…`, `user=bob&password=…`), whose value ends at the next `&`;
+//! - after a prefix with `:` in the word (`config:senha=…`,
+//!   `app.yml:12:password=…`, #690), but not after a path's `::` nor a URL's
+//!   `://`, nor as the kind of resource an AWS ARN names
+//!   (`arn:aws:secretsmanager:…:secret:…`).
+//!
+//! After any of these also with spaces around the separator
+//! (`config.py:12:password = …`, what grep prints, #739). A path is no name
+//! (`token::decode`, #283).
 
 use super::escapes::ends_escape;
 use super::names::{last_name, secret_name};

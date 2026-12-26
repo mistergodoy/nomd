@@ -1,5 +1,6 @@
-//! The code spans of a markdown text, which end with their block, and the
-//! blocks as CommonMark lays them out.
+//! The code spans of a markdown text, and its blocks as CommonMark lays them
+//! out. A span ends with its block (a blank line, a heading, a list item, a
+//! nested quote...), and none is in code, in a fence or indented 4 columns.
 
 use std::collections::HashMap;
 

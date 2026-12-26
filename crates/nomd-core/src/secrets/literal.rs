@@ -1,5 +1,15 @@
 //! Whether a value in quotes after a `:` is a literal, by where its name
 //! stands on the line and what comes after it (#691).
+//!
+//! It is one when it ends the entry of a key: the line of a name that starts
+//! it (`password: "…"`, YAML, a comment after it included, `#1 …` too; on the
+//! next line, indented deeper; also after the place grep prints,
+//! `app.yml:12:`, #772), or an entry in braces left open, after the `{` or a
+//! `,` or starting a line in them, opened on its line or one before
+//! (`nesting`: `{user: bob, password: "…"}`,
+//! `{user: bob,\n password: "…", port: 5432}`). A word in quotes after a label
+//! in a sentence is prose, and so is a label of a form after a name written as
+//! a sentence starts (`Password: "Required"`).
 
 use super::nesting::Nesting;
 use super::value::Assignment;

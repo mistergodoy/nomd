@@ -1,16 +1,17 @@
-//! Where braces stand open in a text, out of its strings, comments and code
-//! (#691).
+//! What a byte of a text is inside of: braces left open, counted out of its
+//! strings, comments and code (#691), and the code spans of markdown.
 
 use std::cell::OnceCell;
 
 use super::markdown::closed_runs;
 
 /// Where braces stand open in a text (#691, the review of e8c3a09), and its
-/// code spans of markdown: read once, in one pass ([`read_nesting`]), the first
-/// time a name that may be an entry of them asks (right after a `{` or a
-/// `,`, or starting its line: `place_at`) or a value meets a backtick
-/// (`extent`), so a text of many names costs what reading it once does.
-/// A value after `=` never asks for the braces (the review of df63ddd).
+/// code spans of markdown: read once, in one pass ([`read_nesting`]), the
+/// first time a name that may be an entry of them asks (right after a `{` or a
+/// `,`, or starting its line: `literal`) or a value meets a backtick
+/// (`value`), so a text of many names costs what reading it once does. Where
+/// the name of a value after `=` stands is not asked (the review of df63ddd):
+/// only a backtick in the value has the text read.
 pub(super) struct Nesting<'a> {
     text: &'a str,
     read: OnceCell<Read>,

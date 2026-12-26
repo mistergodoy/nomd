@@ -5,19 +5,23 @@
 //! relevance judge (an external service). So the write path checks what
 //! comes in, with one detector ([`scan`]) and two policies:
 //!
-//! - **refuse** ([`refuse`]): text an agent or a person writes on purpose
-//!   (item title, body and blocked reason, rules, the brief, the objective,
-//!   topics and the reasons that tell them apart, references,
-//!   handoffs, notes on archived markdown files). The error names the field,
-//!   the kind of secret and where it starts, never the value, so the agent
-//!   can write it again without it;
-//! - **mask** ([`mask`]): text nomd captures and cannot send back (the
-//!   user's message, the injected context, the automatic handoff, the
-//!   values of the history, an imported markdown file). The secret is
-//!   replaced by `[secret: <kind>]`. Of a text of any size from outside
+//! - **refuse** ([`refuse`]): text an agent or a person writes on purpose: an
+//!   item (its title and body, why it is blocked or returned, what was done,
+//!   why no note came of it, its references), a question to the owner, its
+//!   alternatives and the answer, the rules with their scope and triggers,
+//!   the brief, the objective, the topics and the reasons that tell them
+//!   apart, the handoffs, the candidates of a review round and their
+//!   verdicts, the name of an image, the notes on archived markdown files.
+//!   The error names the field, the kind of secret and where it starts, never
+//!   the value, so the agent can write it again without it;
+//! - **mask** ([`mask`]): text nomd captures and cannot send back (the user's
+//!   message, also for the judge that reads it, the injected context, the
+//!   automatic handoff, the values of the history, an imported markdown file,
+//!   the log of calls), and what the judge of a priority is sent. The secret
+//!   is replaced by `[secret: <kind>]`. Of a text of any size from outside
 //!   kept only in part (a server's error page), [`mask_cut`] reads only the
-//!   start, and masks the word it read only in part; [`mask_cut_with`]
-//!   masks a value given too (the key nomd called the service with).
+//!   start, and masks the word it read only in part; [`mask_cut_with`] masks
+//!   a value given too (the key nomd called the service with).
 //!
 //! `nomd verify` looks for secrets in what an older nomd already stored.
 //!
@@ -25,8 +29,9 @@
 //! - known formats, by prefix and shape (`formats`);
 //! - assignments to a secret-sounding name (`assign`, with the names in
 //!   `names`), whose value is a real one (`value`): with `:`, which prose uses
-//!   too, what is open around the value tells a literal from a word
-//!   (`nesting`, and `markdown` for the code spans);
+//!   too, where its name stands tells a literal in quotes from a word
+//!   (`literal`), and so does what is open around it (`nesting`, and
+//!   `markdown` for the code spans);
 //! - long random-looking strings (`formats`).
 //!
 //! Not secrets: commit hashes, UUIDs and other hex strings (session ids,
@@ -211,6 +216,8 @@ pub fn refuse_opt(field: &str, text: Option<&str>) -> Result<()> {
     text.map_or(Ok(()), |t| refuse(field, t))
 }
 
+/// Whether `c` ends a word: a space, a quote, a backtick, a bracket, or `,`,
+/// `;` or `|`.
 fn is_delim(c: char) -> bool {
     c.is_whitespace()
         || matches!(
