@@ -811,9 +811,6 @@ mod tests {
             "Other tokens",
             "Messages",
             "Miss",
-            "Work to do.",
-            "Defects found.",
-            "Every item, filtered.",
         ] {
             all.push(k.to_owned());
         }

@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use nomd_core::rounds::{Candidate, Verdict};
 use nomd_core::{Error, Store};
 
 use super::i18n::{t, tf};
@@ -50,10 +51,7 @@ pub(super) fn rounds(store: &Store) -> Res {
             esc(&r.title),
             st.candidates,
             st.pending,
-            st.verdicts
-                .get(&nomd_core::rounds::Verdict::Confirmed)
-                .copied()
-                .unwrap_or(0),
+            st.verdicts.get(&Verdict::Confirmed).copied().unwrap_or(0),
             st.promoted,
             id = r.id
         );
@@ -132,39 +130,40 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
         t("Item")
     );
     for k in store.candidates(id, None)? {
-        let verdict = match (k.verdict, k.duplicate_of, k.duplicate_item) {
-            (Some(v), Some(of), _) => format!("{} C{of}", esc(v.as_str())),
-            (Some(v), _, Some(item)) => {
-                format!("{} {}", esc(v.as_str()), item_link(item))
-            }
-            (Some(v), _, _) => esc(v.as_str()),
-            (None, _, _) => format!("<span class=\"muted\">{}</span>", t("to check")),
-        };
-        let note = k
-            .verdict_note
-            .as_deref()
-            .map(|n| format!("<br><span class=\"muted\">{}</span>", text(n)))
-            .unwrap_or_default();
-        let lead = if k.lead {
-            format!(" <span class=\"muted\">({})</span>", t("lead"))
-        } else {
-            String::new()
-        };
-        let _ = write!(
-            c,
-            "<tr><td>C{}</td><td>{}</td><td>{}</td><td>{}{lead}</td><td>{}</td><td>{verdict}{note}</td>\
-             <td>{}</td></tr>",
-            k.id,
-            esc(k.severity.as_str()),
-            kind_label(k.kind),
-            esc(&k.title),
-            esc(k.unit_key()),
-            k.item_id.map(item_link).unwrap_or_default()
-        );
+        c.push_str(&candidate_row(&k));
     }
     c.push_str("</tbody></table>");
     let title = tf("Review round {}: {}", &[&r.id, &r.title]);
     Ok(layout(store, &title, "rounds", "", &c))
+}
+
+fn candidate_row(k: &Candidate) -> String {
+    let verdict = match (k.verdict, k.duplicate_of, k.duplicate_item) {
+        (Some(v), Some(of), _) => format!("{} C{of}", esc(v.as_str())),
+        (Some(v), _, Some(item)) => format!("{} {}", esc(v.as_str()), item_link(item)),
+        (Some(v), _, _) => esc(v.as_str()),
+        (None, _, _) => format!("<span class=\"muted\">{}</span>", t("to check")),
+    };
+    let note = k
+        .verdict_note
+        .as_deref()
+        .map(|n| format!("<br><span class=\"muted\">{}</span>", text(n)))
+        .unwrap_or_default();
+    let lead = if k.lead {
+        format!(" <span class=\"muted\">({})</span>", t("lead"))
+    } else {
+        String::new()
+    };
+    format!(
+        "<tr><td>C{}</td><td>{}</td><td>{}</td><td>{}{lead}</td><td>{}</td><td>{verdict}{note}</td>\
+         <td>{}</td></tr>",
+        k.id,
+        esc(k.severity.as_str()),
+        kind_label(k.kind),
+        esc(&k.title),
+        esc(k.unit_key()),
+        k.item_id.map(item_link).unwrap_or_default()
+    )
 }
 
 #[cfg(test)]

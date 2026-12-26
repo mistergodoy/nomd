@@ -44,97 +44,19 @@ pub(super) fn owner_answer(form: &Params) -> nomd_core::Result<(i64, OwnerAnswer
     Ok((id, given))
 }
 
-/// `/owner` (#554): what waits on the owner, each item with its question
-/// and a form with its alternatives, "something else" and a text; sent, it
-/// is written through the store (`post`). Then what the owner told to wait
-/// (#664), each with a form to release it. `answered`: the item just
-/// answered; `released`: the one just released; `refused`: why the last
-/// answer was not taken.
+/// `/owner` (#554): what waits on the owner, then what the owner told to wait
+/// (#664). `answered`: the item just answered; `released`: the one just
+/// released; `refused`: why the last answer was not taken.
 pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
     let waiting = store.awaiting_owner()?;
     let told = store.owner_waits()?;
-    let mut c = String::new();
-    if let Some(why) = refused {
-        c.push_str(&refusal(t("The answer was not recorded:"), why));
-    }
-    if let Some(id) = q.number::<i64>("answered") {
-        let link = item_link(id);
-        // An alternative that keeps it waiting left it blocked (#595).
-        let waits = store
-            .get_item(id)
-            .is_ok_and(|i| i.status == Status::Blocked);
-        let said = if waits {
-            tf(
-                "Answer recorded: {} waits, out of the to-do list until you release it below, \
-                 with your answer in its body.",
-                &[&link],
-            )
-        } else {
-            tf(
-                "Answer recorded: {} goes back to the to-do list, with your answer in its body.",
-                &[&link],
-            )
-        };
-        c.push_str(&done(&said));
-    }
-    if let Some(id) = q.number::<i64>("released") {
-        c.push_str(&done(&tf(
-            "Released: {} goes back to the to-do list, with your release in its body.",
-            &[&item_link(id)],
-        )));
-    }
+    let mut c = said(store, q, refused);
     if waiting.is_empty() && told.is_empty() {
         c.push_str(&empty(t("Nothing waits on you.")));
     }
     for i in &waiting {
-        let _ = write!(
-            c,
-            "<article class=\"card owner\" id=\"i{}\"><h3>{} {}</h3><p class=\"question\">{}</p>",
-            i.id,
-            item_link(i.id),
-            esc(&i.title),
-            esc(i.blocked_reason.as_deref().unwrap_or(""))
-        );
-        if let Some(by) = &i.claimed_by {
-            c.push_str(&note(&tf("asked by {}", &[&esc(by)])));
-        }
-        c.push_str(&post_form("/owner", "answer"));
-        c.push_str(&hidden("id", i.id));
-        c.push_str("<fieldset>");
-        for (n, ch) in i.choices.iter().enumerate() {
-            let letter = Choice::letter(n);
-            let _ = write!(
-                c,
-                "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{letter}\" \
-                 required> <b>{letter}) {}</b>",
-                esc(&ch.label)
-            );
-            if let Some(text) = &ch.text {
-                let _ = write!(c, " {}", esc(text));
-            }
-            if ch.wait {
-                let _ = write!(
-                    c,
-                    " <span class=\"badge\">{}</span>",
-                    t("keeps it waiting, out of the to-do list")
-                );
-            }
-            c.push_str("</label>");
-        }
-        let _ = write!(
-            c,
-            "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"other\"> \
-             <b>{}</b></label></fieldset>\
-             <textarea name=\"text\" rows=\"2\" placeholder=\"{}\" aria-label=\"{}\"></textarea>\
-             <button type=\"submit\">{}</button></form></article>",
-            t("Something else"),
-            t("What you add to it, or what you want instead"),
-            t("Your answer"),
-            t("Answer")
-        );
+        c.push_str(&question_card(i));
     }
-    // What the owner told to wait (#664): out of the to-do list, held by
-    // no one, until released here.
     if !told.is_empty() {
         let _ = write!(
             c,
@@ -147,22 +69,7 @@ pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
         );
     }
     for i in &told {
-        let _ = write!(
-            c,
-            "<article class=\"card owner\" id=\"i{}\"><h3>{} {}</h3><p class=\"question\">{}</p>{}{}{}\
-             <textarea name=\"text\" rows=\"2\" placeholder=\"{}\" aria-label=\"{}\"></textarea>\
-             <button type=\"submit\">{}</button></form></article>",
-            i.id,
-            item_link(i.id),
-            esc(&i.title),
-            esc(i.blocked_reason.as_deref().unwrap_or("")),
-            post_form("/owner", "answer"),
-            hidden("id", i.id),
-            hidden("release", 1),
-            t("What you add, for whoever takes it (optional)"),
-            t("Your answer"),
-            t("Release")
-        );
+        c.push_str(&told_card(i));
     }
     Ok(layout(
         store,
@@ -170,12 +77,135 @@ pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
         "owner",
         t(
             "Questions the agents left for you, each with its alternatives. Your answer is \
-           written to the item, which goes back to the to-do list, or waits out of it with an \
-           alternative that keeps it waiting, until you release it; something else sends the \
-           proposal back to be made again.",
+             written to the item, which goes back to the to-do list, or waits out of it with an \
+             alternative that keeps it waiting, until you release it; something else sends the \
+             proposal back to be made again.",
         ),
         &c,
     ))
+}
+
+/// What the form just sent did, or why it was refused.
+fn said(store: &Store, q: &Params, refused: Option<&str>) -> String {
+    let mut c = String::new();
+    if let Some(why) = refused {
+        c.push_str(&refusal(t("The answer was not recorded:"), why));
+    }
+    if let Some(id) = q.number::<i64>("answered") {
+        let link = item_link(id);
+        // An alternative that keeps it waiting left it blocked (#595).
+        let waits = store
+            .get_item(id)
+            .is_ok_and(|i| i.status == Status::Blocked);
+        c.push_str(&done(&if waits {
+            tf(
+                "Answer recorded: {} waits, out of the to-do list until you release it below, \
+                 with your answer in its body.",
+                &[&link],
+            )
+        } else {
+            tf(
+                "Answer recorded: {} goes back to the to-do list, with your answer in its body.",
+                &[&link],
+            )
+        }));
+    }
+    if let Some(id) = q.number::<i64>("released") {
+        c.push_str(&done(&tf(
+            "Released: {} goes back to the to-do list, with your release in its body.",
+            &[&item_link(id)],
+        )));
+    }
+    c
+}
+
+/// An item that waits on the owner: its question, and a form with its
+/// alternatives, "something else" and a text; sent, it is written through the
+/// store (`post`).
+fn question_card(i: &Item) -> String {
+    let mut c = card_head(i);
+    if let Some(by) = &i.claimed_by {
+        c.push_str(&note(&tf("asked by {}", &[&esc(by)])));
+    }
+    c.push_str(&card_form(i.id));
+    c.push_str("<fieldset>");
+    for (n, ch) in i.choices.iter().enumerate() {
+        c.push_str(&alternative(n, ch));
+    }
+    let _ = write!(
+        c,
+        "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"other\"> \
+         <b>{}</b></label></fieldset>",
+        t("Something else")
+    );
+    c.push_str(&card_end(
+        t("What you add to it, or what you want instead"),
+        t("Answer"),
+    ));
+    c
+}
+
+/// Alternative `n` of a question.
+fn alternative(n: usize, ch: &Choice) -> String {
+    let letter = Choice::letter(n);
+    let mut c = format!(
+        "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{letter}\" \
+         required> <b>{letter}) {}</b>",
+        esc(&ch.label)
+    );
+    if let Some(text) = &ch.text {
+        let _ = write!(c, " {}", esc(text));
+    }
+    if ch.wait {
+        let _ = write!(
+            c,
+            " <span class=\"badge\">{}</span>",
+            t("keeps it waiting, out of the to-do list")
+        );
+    }
+    c.push_str("</label>");
+    c
+}
+
+/// An item the owner told to wait (#664): out of the to-do list, held by no
+/// one, until released here.
+fn told_card(i: &Item) -> String {
+    [
+        card_head(i),
+        card_form(i.id),
+        hidden("release", 1),
+        card_end(
+            t("What you add, for whoever takes it (optional)"),
+            t("Release"),
+        ),
+    ]
+    .concat()
+}
+
+/// The start of an item's card: its title, and what it waits on.
+fn card_head(i: &Item) -> String {
+    format!(
+        "<article class=\"card owner\" id=\"i{}\"><h3>{} {}</h3><p class=\"question\">{}</p>",
+        i.id,
+        item_link(i.id),
+        esc(&i.title),
+        esc(i.blocked_reason.as_deref().unwrap_or(""))
+    )
+}
+
+/// The start of the form of item `id`'s card.
+fn card_form(id: i64) -> String {
+    post_form("/owner", "answer") + &hidden("id", id)
+}
+
+/// The end of a card and of its form: the owner's words, and the button that
+/// sends them.
+fn card_end(hint: &str, send: &str) -> String {
+    format!(
+        "<textarea name=\"text\" rows=\"2\" placeholder=\"{hint}\" aria-label=\"{}\"></textarea>\
+         <button type=\"submit\">{send}</button></form></article>",
+        t("Your answer")
+    )
 }
 
 /// A link to the card of item `id` on `/owner`.

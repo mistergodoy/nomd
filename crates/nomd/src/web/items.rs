@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use nomd_core::topics::Topic;
 use nomd_core::{Error, Item, ItemFilter, Kind, Status, Store, render};
 
 use super::i18n::{t, tf};
@@ -63,182 +64,208 @@ impl ItemQuery {
                 .is_none_or(|b| i.origin_branch.as_deref() == Some(b))
             && tag.is_none_or(|t| tags.get(&i.id).is_some_and(|ts| ts.iter().any(|x| x == t)))
     }
+
+    /// The order asked for; with none, or one it does not know, they stay as
+    /// they come: a search by relevance, the list by priority.
+    fn order(&self, items: &mut [Item]) {
+        match self.sort.as_deref() {
+            Some("updated") => {
+                items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)))
+            }
+            Some("created") => {
+                items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)))
+            }
+            Some("id") => items.sort_by_key(|i| i.id),
+            Some("priority") => items.sort_by(|a, b| {
+                (a.priority, a.kind.rank(), &a.created_at, a.id).cmp(&(
+                    b.priority,
+                    b.kind.rank(),
+                    &b.created_at,
+                    b.id,
+                ))
+            }),
+            _ => {}
+        }
+    }
+
+    /// The form of the filter; `tag`: the topic it found ([`topic_filter`]).
+    fn form(
+        &self,
+        topics: &[Topic],
+        tags: &Tags,
+        tag: Option<&str>,
+        branches: &BTreeSet<String>,
+    ) -> String {
+        let mut c = format!(
+            "<form class=\"filters\" method=\"get\" action=\"/items\">\
+             <label class=\"wide\">{} <input type=\"search\" name=\"q\" value=\"{}\" \
+             placeholder=\"{}\"></label>",
+            t("Text"),
+            esc(self.text.as_deref().unwrap_or("")),
+            t("words, prefix*, &quot;a phrase&quot;")
+        );
+        let _ = write!(c, "<fieldset><legend>{}</legend>", t("Kind"));
+        for k in Kind::ALL {
+            c.push_str(&checkbox("kind", k, self.kinds.contains(k), kind_label(*k)));
+        }
+        let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Status"));
+        for s in Status::ALL {
+            let on = self.statuses.contains(s);
+            c.push_str(&checkbox("status", s, on, status_label(*s)));
+        }
+        let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Priority"));
+        for p in 0..=4u8 {
+            let on = self.priorities.contains(&p);
+            c.push_str(&checkbox("p", p, on, &format!("P{p}")));
+        }
+        c.push_str("</fieldset>");
+        let tag_options = tag_options(topics, tags);
+        c.push_str(&select(
+            "tag",
+            t("Topic"),
+            t("any"),
+            tag,
+            tag_options.iter().map(|(v, l)| (*v, l.as_str())),
+        ));
+        c.push_str(&select(
+            "branch",
+            t("Branch"),
+            t("any"),
+            self.branch.as_deref(),
+            branches.iter().map(|b| (b.as_str(), b.as_str())),
+        ));
+        // By priority is an order of its own only for a search: the list
+        // comes so.
+        let default_sort = if self.text.is_some() {
+            t("relevance")
+        } else {
+            t("priority")
+        };
+        let sorts = [
+            ("priority", t("priority")),
+            ("updated", t("last updated")),
+            ("created", t("newest")),
+            ("id", "id"),
+        ];
+        c.push_str(&select(
+            "sort",
+            t("Order"),
+            default_sort,
+            self.sort.as_deref(),
+            sorts
+                .into_iter()
+                .filter(|(v, _)| self.text.is_some() || *v != "priority"),
+        ));
+        let _ = write!(
+            c,
+            "{}{}<button>{}</button> <a href=\"/items\">{}</a></form>",
+            checkbox("closed", 1, self.closed, t("Include closed")),
+            checkbox("archived", 1, self.archived, t("Include archived")),
+            t("Filter"),
+            t("Clear")
+        );
+        c
+    }
+
+    /// The view of the items the filter is: its title, its tab and what it
+    /// says of them.
+    fn view(&self) -> (&'static str, &'static str, &'static str) {
+        match (self.kinds.as_slice(), self.statuses.as_slice()) {
+            // Its tab, right of TODO (#666): the work in review, of any kind.
+            ([], [Status::Review]) => (
+                t("In review"),
+                "review",
+                t(
+                    "Done and submitted: another conversation approves or returns each \
+                     (start with review).",
+                ),
+            ),
+            ([Kind::Task], _) => (t("Tasks"), "task", t("Work to do.")),
+            ([Kind::Bug], _) => (t("Bugs"), "bug", t("Defects found.")),
+            ([Kind::Debt], _) => (
+                t("Debts"),
+                "debt",
+                t("Technical debt: what a TECH_DEBT.md used to hold."),
+            ),
+            ([Kind::Decision], _) => (
+                t("Decisions"),
+                "decision",
+                t("Decisions and their reasons: the decision log (ADRs)."),
+            ),
+            ([Kind::Note], _) => (
+                t("Notes"),
+                "note",
+                t("Notes and lessons: what NOTES.md used to hold."),
+            ),
+            _ => (t("Items"), "items", t("Every item, filtered.")),
+        }
+    }
 }
 
 pub(super) fn items(store: &Store, q: &Params) -> Res {
     let f = ItemQuery::from(q);
     let tags = store.tags_by_item()?;
     let (_, topics) = store.list_topics()?;
-    // The filter of ls and search (#259): a topic's alias, or another
-    // spelling of its name, finds the topic. A word that is neither a topic
-    // nor a stored tag (typed in the address) stays as written and finds
-    // nothing: the page's menu shows the topics there are.
-    let tag = match f.tag.as_deref().map(|t| (t, store.filter_tag(t))) {
-        None => None,
-        Some((_, Ok(name))) => Some(name),
-        Some((t, Err(Error::Invalid(_)))) => Some(t.to_owned()),
-        Some((_, Err(e))) => return Err(e),
-    };
-
-    let mut found: Vec<Item> = match &f.text {
-        Some(text) => store.search(text, 10_000)?,
-        None => store.list_items(&ItemFilter {
-            statuses: Status::ALL.to_vec(),
-            include_archived: true,
-            ..ItemFilter::default()
-        })?,
-    };
+    let tag = topic_filter(store, &f)?;
+    let every = store.list_items(&ItemFilter {
+        statuses: Status::ALL.to_vec(),
+        include_archived: true,
+        ..ItemFilter::default()
+    })?;
     // Branch choices come from every item, before filtering.
-    let all_branches: BTreeSet<String> = store
-        .list_items(&ItemFilter {
-            statuses: Status::ALL.to_vec(),
-            include_archived: true,
-            ..ItemFilter::default()
-        })?
-        .into_iter()
-        .filter_map(|i| i.origin_branch)
-        .collect();
-    found.retain(|i| f.keeps(i, &tags, tag.as_deref()));
-    match f.sort.as_deref() {
-        Some("updated") => {
-            found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)))
-        }
-        Some("created") => {
-            found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)))
-        }
-        Some("id") => found.sort_by_key(|i| i.id),
-        Some("priority") => found.sort_by(|a, b| {
-            (a.priority, a.kind.rank(), &a.created_at, a.id).cmp(&(
-                b.priority,
-                b.kind.rank(),
-                &b.created_at,
-                b.id,
-            ))
-        }),
-        _ => {} // search: relevance; otherwise already by priority
-    }
-
-    let mut c = String::new();
-    c.push_str("<form class=\"filters\" method=\"get\" action=\"/items\">");
-    let _ = write!(
-        c,
-        "<label class=\"wide\">{} <input type=\"search\" name=\"q\" value=\"{}\" \
-         placeholder=\"{}\"></label>",
-        t("Text"),
-        esc(f.text.as_deref().unwrap_or("")),
-        t("words, prefix*, &quot;a phrase&quot;")
-    );
-    let _ = write!(c, "<fieldset><legend>{}</legend>", t("Kind"));
-    for k in Kind::ALL {
-        c.push_str(&checkbox("kind", k, f.kinds.contains(k), kind_label(*k)));
-    }
-    let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Status"));
-    for s in Status::ALL {
-        c.push_str(&checkbox(
-            "status",
-            s,
-            f.statuses.contains(s),
-            status_label(*s),
-        ));
-    }
-    let _ = write!(c, "</fieldset><fieldset><legend>{}</legend>", t("Priority"));
-    for p in 0..=4u8 {
-        c.push_str(&checkbox(
-            "p",
-            p,
-            f.priorities.contains(&p),
-            &format!("P{p}"),
-        ));
-    }
-    c.push_str("</fieldset>");
-    // Topics, then tags in use that are not topics (from before them).
-    let mut tag_options: Vec<(String, String)> = topics
+    let branches: BTreeSet<String> = every
         .iter()
-        .map(|t| (t.name.clone(), t.name.clone()))
+        .filter_map(|i| i.origin_branch.clone())
         .collect();
-    let in_use: BTreeSet<&String> = tags.values().flatten().collect();
-    for t in in_use {
-        if !topics.iter().any(|tp| &tp.name == t) {
-            tag_options.push((t.clone(), tf("{} (not a topic)", &[t])));
-        }
-    }
-    c.push_str(&select(
-        "tag",
-        t("Topic"),
-        t("any"),
-        tag.as_deref(),
-        tag_options.iter().map(|(v, l)| (v.as_str(), l.as_str())),
-    ));
-    c.push_str(&select(
-        "branch",
-        t("Branch"),
-        t("any"),
-        f.branch.as_deref(),
-        all_branches.iter().map(|b| (b.as_str(), b.as_str())),
-    ));
-    let sorts = [
-        ("priority", t("priority")),
-        ("updated", t("last updated")),
-        ("created", t("newest")),
-        ("id", "id"),
-    ];
-    let default_sort = if f.text.is_some() {
-        t("relevance")
-    } else {
-        t("priority")
+    let mut found = match &f.text {
+        Some(text) => store.search(text, 10_000)?,
+        None => every,
     };
-    c.push_str(&select(
-        "sort",
-        t("Order"),
-        default_sort,
-        f.sort.as_deref(),
-        sorts
-            .into_iter()
-            .filter(|(v, _)| f.text.is_some() || *v != "priority"),
-    ));
-    let _ = write!(
-        c,
-        "{}{}<button>{}</button> <a href=\"/items\">{}</a></form>",
-        checkbox("closed", 1, f.closed, t("Include closed")),
-        checkbox("archived", 1, f.archived, t("Include archived")),
-        t("Filter"),
-        t("Clear")
-    );
+    found.retain(|i| f.keeps(i, &tags, tag.as_deref()));
+    f.order(&mut found);
+
+    let mut c = f.form(&topics, &tags, tag.as_deref(), &branches);
     let _ = write!(
         c,
         "<p class=\"count-line\">{}</p>",
         tf("{} item(s)", &[&found.len()])
     );
     c.push_str(&item_table(&found.iter().collect::<Vec<_>>(), &tags, true));
+    let (title, nav, intro) = f.view();
+    Ok(layout(store, title, nav, intro, &c))
+}
 
-    let (title, nav, intro) = match (f.kinds.as_slice(), f.statuses.as_slice()) {
-        // Its tab, right of TODO (#666): the work in review, of any kind.
-        ([], [Status::Review]) => (
-            "In review",
-            "review",
-            "Done and submitted: another conversation approves or returns each \
-             (start with review).",
-        ),
-        ([Kind::Task], _) => ("Tasks", "task", "Work to do."),
-        ([Kind::Bug], _) => ("Bugs", "bug", "Defects found."),
-        ([Kind::Debt], _) => (
-            "Debts",
-            "debt",
-            "Technical debt: what a TECH_DEBT.md used to hold.",
-        ),
-        ([Kind::Decision], _) => (
-            "Decisions",
-            "decision",
-            "Decisions and their reasons: the decision log (ADRs).",
-        ),
-        ([Kind::Note], _) => (
-            "Notes",
-            "note",
-            "Notes and lessons: what NOTES.md used to hold.",
-        ),
-        _ => ("Items", "items", "Every item, filtered."),
+/// The topic asked for, as the filter of `ls` and `search` finds it (#259): by
+/// an alias, or another spelling of its name. A word that is neither a topic
+/// nor a stored tag (typed in the address) stays as written and finds nothing:
+/// the page's menu shows the topics there are.
+fn topic_filter(store: &Store, f: &ItemQuery) -> nomd_core::Result<Option<String>> {
+    let Some(word) = &f.tag else {
+        return Ok(None);
     };
-    Ok(layout(store, t(title), nav, t(intro), &c))
+    match store.filter_tag(word) {
+        Ok(name) => Ok(Some(name)),
+        Err(Error::Invalid(_)) => Ok(Some(word.clone())),
+        Err(e) => Err(e),
+    }
+}
+
+/// The topics to choose from, each with how it reads: the project's, then the
+/// tags in use that are not topics (from before them).
+fn tag_options<'a>(topics: &'a [Topic], tags: &'a Tags) -> Vec<(&'a str, String)> {
+    let named = |tag: &str| topics.iter().any(|topic| topic.name == tag);
+    let in_use: BTreeSet<&String> = tags.values().flatten().collect();
+    let mut options: Vec<(&str, String)> = topics
+        .iter()
+        .map(|topic| (topic.name.as_str(), topic.name.clone()))
+        .collect();
+    options.extend(
+        in_use
+            .into_iter()
+            .filter(|tag| !named(tag))
+            .map(|tag| (tag.as_str(), tf("{} (not a topic)", &[tag]))),
+    );
+    options
 }
 
 pub(super) fn item_table(items: &[&Item], tags: &Tags, with_branch: bool) -> String {
@@ -268,80 +295,80 @@ pub(super) fn item_table_noted(
     }
     let _ = write!(out, "<th>{}</th></tr></thead><tbody>", t("Updated"));
     for i in items {
-        let closed = if i.status.is_closed() {
-            " class=\"closed\""
-        } else {
-            ""
-        };
-        let _ = write!(
-            out,
-            "<tr{closed}><td class=\"num\">{}</td><td>P{}</td><td>{}</td><td>{}</td>\
-             <td><a href=\"/item/{}\">{}</a>",
-            item_link(i.id),
-            i.priority,
-            kind_badge(i.kind),
-            status_badge(i.status),
-            i.id,
-            esc(&i.title)
-        );
-        if let Some(r) = &i.blocked_reason {
-            let line = if i.status == Status::AwaitingOwner {
-                tf("asks the owner: {}", &[&esc(r)])
-            } else {
-                tf("waiting on: {}", &[&esc(r)])
-            };
-            let _ = write!(out, "<div class=\"note\">{line}</div>");
-        }
-        if let Some(n) = &i.review_note {
-            let _ = write!(
-                out,
-                "<div class=\"note\">{}</div>",
-                if i.status == Status::Discarded {
-                    tf("why discarded: {}", &[&esc(n)])
-                } else {
-                    tf("returned from review: {}", &[&esc(n)])
-                }
-            );
-        }
-        if let Some(n) = notes.get(&i.id) {
-            let _ = write!(out, "<div class=\"note\">{n}</div>");
-        }
-        if let Some(due) = due_text(i)
-            && !i.status.is_closed()
-        {
-            let _ = write!(out, "<div class=\"note\">{}</div>", tf("due: {}", &[&due]));
-        }
-        if let Some(c) = &i.claimed_by {
-            let _ = write!(
-                out,
-                "<div class=\"note\">{}</div>",
-                tf("claimed by {}", &[&esc(c)])
-            );
-        }
-        if i.archived {
-            let _ = write!(out, " <span class=\"badge\">{}</span>", t("archived"));
-        }
-        out.push_str("</td><td>");
-        for tag in tags.get(&i.id).into_iter().flatten() {
-            out.push_str(&tag_link(tag));
-            out.push(' ');
-        }
-        out.push_str("</td>");
-        if with_branch {
-            let _ = write!(
-                out,
-                "<td>{}</td>",
-                esc(i.origin_branch.as_deref().unwrap_or(""))
-            );
-        }
-        let _ = write!(
-            out,
-            "<td class=\"when\">{}</td></tr>",
-            esc(&render::time(&i.updated_at))
-        );
+        let topics = tags.get(&i.id).map_or(&[][..], Vec::as_slice);
+        out.push_str(&item_row(i, topics, with_branch, notes.get(&i.id)));
     }
     out.push_str("</tbody></table>");
     out
+}
+
+/// Item `i` in a table of items: under its title, what it waits on, what came
+/// back from its review, `note`, its due date and who holds it.
+fn item_row(i: &Item, topics: &[String], with_branch: bool, note: Option<&String>) -> String {
+    let closed = if i.status.is_closed() {
+        " class=\"closed\""
+    } else {
+        ""
+    };
+    let mut c = format!(
+        "<tr{closed}><td class=\"num\">{}</td><td>P{}</td><td>{}</td><td>{}</td>\
+         <td><a href=\"/item/{}\">{}</a>",
+        item_link(i.id),
+        i.priority,
+        kind_badge(i.kind),
+        status_badge(i.status),
+        i.id,
+        esc(&i.title)
+    );
+    let waits = i.blocked_reason.as_deref().map(|r| {
+        if i.status == Status::AwaitingOwner {
+            tf("asks the owner: {}", &[&esc(r)])
+        } else {
+            tf("waiting on: {}", &[&esc(r)])
+        }
+    });
+    let reviewed = i.review_note.as_deref().map(|n| {
+        if i.status == Status::Discarded {
+            tf("why discarded: {}", &[&esc(n)])
+        } else {
+            tf("returned from review: {}", &[&esc(n)])
+        }
+    });
+    let due = due_text(i)
+        .filter(|_| !i.status.is_closed())
+        .map(|due| tf("due: {}", &[&due]));
+    let holder = i
+        .claimed_by
+        .as_deref()
+        .map(|by| tf("claimed by {}", &[&esc(by)]));
+    for under in [waits, reviewed, note.cloned(), due, holder]
+        .into_iter()
+        .flatten()
+    {
+        let _ = write!(c, "<div class=\"note\">{under}</div>");
+    }
+    if i.archived {
+        let _ = write!(c, " <span class=\"badge\">{}</span>", t("archived"));
+    }
+    c.push_str("</td><td>");
+    for topic in topics {
+        c.push_str(&tag_link(topic));
+        c.push(' ');
+    }
+    c.push_str("</td>");
+    if with_branch {
+        let _ = write!(
+            c,
+            "<td>{}</td>",
+            esc(i.origin_branch.as_deref().unwrap_or(""))
+        );
+    }
+    let _ = write!(
+        c,
+        "<td class=\"when\">{}</td></tr>",
+        esc(&render::time(&i.updated_at))
+    );
+    c
 }
 
 #[cfg(test)]
