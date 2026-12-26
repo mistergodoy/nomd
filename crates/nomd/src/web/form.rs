@@ -2,9 +2,9 @@
 //! and beside each field what it was made from, to tell what the owner changed
 //! in it and what someone else changed since.
 //!
-//! A form refused is shown again with what was typed ([`Refused`]); a secret
-//! in it comes back masked, and the mask, sent again, is refused, not written
-//! (#725).
+//! The edit form of an item or of a rule, refused, is shown again with what
+//! was typed ([`Refused`]); a secret in it comes back masked, and the mask,
+//! sent again, is refused, not written (#725).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Write as _};
@@ -18,8 +18,8 @@ use super::query::Params;
 /// The fields of an edit form by their names, each the text it carries.
 pub(super) type Fields = BTreeMap<&'static str, String>;
 
-/// A form sent and refused (#667): why, and what it carried, for the page
-/// to show again with it.
+/// A form sent and refused (#667): why, for its page to say, and what it
+/// carried, for an edit form to show again.
 pub(super) struct Refused<'a> {
     pub(super) why: String,
     pub(super) form: &'a Params,

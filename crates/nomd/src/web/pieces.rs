@@ -1,7 +1,8 @@
 //! The small pieces the pages are made of: links to items, sessions and
 //! topics, how a link and a reference of an item read, badges, selects,
 //! boxes and notes. Each escapes the text it takes ([`esc`]), but where its
-//! doc says it takes HTML.
+//! doc says it takes HTML; a number, and a name of the page's own (of a class
+//! or a field), it takes as it is.
 
 use std::borrow::Cow;
 use std::fmt::{Display, Write as _};
@@ -27,7 +28,7 @@ pub(super) fn esc(s: &str) -> String {
     out
 }
 
-/// `#N`, linking to the item.
+/// `#N`, linking to the item of number `id`.
 pub(super) fn item_link(id: impl Display) -> String {
     format!("<a href=\"/item/{id}\">#{id}</a>")
 }
@@ -37,7 +38,7 @@ pub(super) fn item_links(ids: &[i64]) -> String {
     ids.iter().map(item_link).collect::<Vec<_>>().join(", ")
 }
 
-/// `session N`, linking to its page.
+/// `session N`, linking to the page of the session of number `id`.
 pub(super) fn session_link(id: impl Display) -> String {
     format!("<a href=\"/session/{id}\">{}</a>", tf("session {}", &[&id]))
 }
@@ -146,7 +147,7 @@ pub(super) fn due_text(i: &Item) -> Option<String> {
     })
 }
 
-/// A fact of a `<dl>`: its name, and what it is (HTML).
+/// A fact of a `<dl>`: its name and what it is, both HTML.
 pub(super) fn fact(label: &str, said: &str) -> String {
     format!("<dt>{label}</dt><dd>{said}</dd>")
 }
@@ -180,23 +181,24 @@ pub(super) fn table(class: &str, heads: &[String], rows: &str) -> String {
     )
 }
 
-/// The head of a column.
+/// The head of a column (HTML).
 pub(super) fn th(label: &str) -> String {
     format!("<th>{label}</th>")
 }
 
-/// The head of a column of numbers.
+/// The head of a column of numbers (HTML).
 pub(super) fn th_num(label: &str) -> String {
     format!("<th class=\"num\">{label}</th>")
 }
 
-/// The start of a section: its title, and how many it has. The caller closes
-/// it.
+/// The start of a section: its title (HTML), and how many it has. The caller
+/// closes it.
 pub(super) fn section_head(title: &str, count: impl Display) -> String {
     format!("<section><h2>{title} <span class=\"count\">{count}</span></h2>")
 }
 
-/// A select of a filter; `any` is its first option, which filters nothing.
+/// A select of a filter, its label (HTML) before it; `any` is its first
+/// option, which filters nothing.
 pub(super) fn select<'a>(
     name: &str,
     label: &str,
