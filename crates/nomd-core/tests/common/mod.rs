@@ -26,7 +26,9 @@ pub use callers_env::{
 pub use git_env::{NO_GIT_CONFIG, without_callers_git_env};
 use nomd_core::process;
 pub use repo::{IndexWatch, add_worktree, git, git_cmd, new_repo, stat_changed};
-pub use store::{add_tag, compact, done, pull, remove_file, remove_tag, resume, topic};
+pub use store::{
+    add_tag, compact, done, new_db, open, pull, remove_file, remove_tag, resume, topic,
+};
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
 /// slow checks itself (`NOMD_UPKEEP`, #706): no process outlives the test.

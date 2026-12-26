@@ -1,8 +1,24 @@
 //! What several tests ask of the store in the same words.
 
+use std::path::{Path, PathBuf};
+
 use nomd_core::context::{DEFAULT_COUNTER, HookLimit, START_BUDGET, START_CHARS};
 use nomd_core::topics::{NewTopic, NoJudge};
-use nomd_core::{Compaction, ItemPatch, Kept, RefKind, Result, Status, Store};
+use nomd_core::{Actor, Compaction, ItemPatch, Kept, RefKind, Result, Status, Store};
+use tempfile::TempDir;
+
+/// The database at `path`, with no agent nor session.
+pub fn open(path: &Path) -> Store {
+    Store::open(path, Actor::default()).unwrap()
+}
+
+/// A folder with a new database in it, and the database's path.
+pub fn new_db() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    drop(open(&db));
+    (dir, db)
+}
 
 /// Closes work as the rules ask (#229): through in_progress, with a
 /// summary.

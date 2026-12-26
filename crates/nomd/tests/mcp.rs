@@ -7,14 +7,16 @@ mod fake_api;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fake_api::{serve, serve_always, serve_once};
 use nomd_core::context::GUIDE;
 use nomd_core::mdarchive::MdStatus;
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 struct Client {
     child: Child,
@@ -26,17 +28,35 @@ struct Client {
 }
 
 impl Client {
+    /// A server on the database at `db`, ready for its first call.
     fn spawn(db: &Path) -> Self {
-        Self::spawn_as(db, None)
+        Self::spawn_with(db, None, &[])
     }
 
     /// Started by Claude Code: its session id in the environment.
-    fn spawn_as(db: &Path, session: Option<&str>) -> Self {
-        Self::spawn_with(db, session, &[])
+    fn spawn_as(db: &Path, session: &str) -> Self {
+        Self::spawn_with(db, Some(session), &[])
     }
 
     /// With `env` on top of the test's own (a judge turned on).
     fn spawn_with(db: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
+        let mut client = Self::start(db, session, env);
+        client.initialize();
+        client
+    }
+
+    /// With Jev, played by the server at `url`, as the judge of the items.
+    fn spawn_judged(db: &Path, session: Option<&str>, url: &str) -> Self {
+        let jev = [
+            ("NOMD_KIND_JUDGE", "jev"),
+            ("NOMD_KIND_JUDGE_URL", url),
+            ("TYPESAFE_API_KEY", "test-key"),
+        ];
+        Self::spawn_with(db, session, &jev)
+    }
+
+    /// A server nothing was said to yet.
+    fn start(db: &Path, session: Option<&str>, env: &[(&str, &str)]) -> Self {
         let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
         // The user's own ~/.claude settings stay out of the test.
         let home = db.parent().unwrap();
@@ -81,22 +101,10 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.stdout.read_line(&mut line).unwrap() > 0,
-                "server closed stdout"
-            );
-            let msg: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|e| panic!("stdout is not JSON-RPC ({e}): {line}"));
-            if msg["id"] == json!(id) {
-                return msg;
-            }
-            self.skipped.push(msg);
-        }
+        self.response(id)
     }
 
-    /// The response to request `id`, sent before with [`Client::send`].
+    /// The response to request `id`, sent before.
     fn response(&mut self, id: i64) -> Value {
         loop {
             let mut line = String::new();
@@ -115,14 +123,32 @@ impl Client {
 
     /// Calls a tool; returns (is_error, text).
     fn call(&mut self, tool: &str, args: Value) -> (bool, String) {
-        let resp = self.request("tools/call", json!({"name": tool, "arguments": args}));
-        let result = &resp["result"];
-        assert!(result.is_object(), "protocol error calling {tool}: {resp}");
-        let text = result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        (result["isError"].as_bool().unwrap_or(false), text)
+        answered(&self.request("tools/call", json!({"name": tool, "arguments": args})))
+    }
+
+    /// Calls a tool as request `id` and does not wait: what it says is read
+    /// with [`Client::answer`].
+    fn send_call(&mut self, id: i64, tool: &str, args: Value) {
+        self.send(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": args}
+        }));
+    }
+
+    /// Cancels request `id`, still to be answered.
+    fn cancel(&mut self, id: i64, reason: Option<&str>) {
+        let mut params = json!({"requestId": id});
+        if let Some(reason) = reason {
+            params["reason"] = json!(reason);
+        }
+        self.send(json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": params
+        }));
+    }
+
+    /// What the call sent as request `id` answered: (is_error, text).
+    fn answer(&mut self, id: i64) -> (bool, String) {
+        answered(&self.response(id))
     }
 
     /// Calls a tool as Claude Code does, with the call's id in `_meta`;
@@ -136,15 +162,9 @@ impl Client {
                 "_meta": {"claudecode/toolUseId": tool_use_id, "progressToken": 1}
             }),
         );
-        let result = &resp["result"];
-        assert!(
-            result.is_object() && !result["isError"].as_bool().unwrap_or(false),
-            "{tool}: {resp}"
-        );
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
+        let (err, text) = answered(&resp);
+        assert!(!err, "{tool}: {resp}");
+        text
     }
 
     fn ok(&mut self, tool: &str, args: Value) -> String {
@@ -159,9 +179,10 @@ impl Client {
         text
     }
 
-    /// The `initialize` handshake, as every client starts.
-    fn initialize(&mut self) {
-        self.request(
+    /// The `initialize` handshake, as every client starts. Returns the
+    /// server's answer.
+    fn initialize(&mut self) -> Value {
+        let answer = self.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -170,6 +191,7 @@ impl Client {
             }),
         );
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        answer
     }
 
     fn close(mut self) {
@@ -186,16 +208,25 @@ impl Client {
     }
 }
 
+/// What a tool answered in `resp`: (is_error, text).
+fn answered(resp: &Value) -> (bool, String) {
+    let result = &resp["result"];
+    assert!(result.is_object(), "protocol error: {resp}");
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    (result["isError"].as_bool().unwrap_or(false), text)
+}
+
 /// #521: the handoff skill over MCP (SEP-2640), as a client of the
 /// 2026-07-28 revision asks for it: no `initialize`, the version and the
 /// client in each request's `_meta`. The client refuses a skill whose file
 /// does not match the entry, so what they say is compared here.
 #[test]
 fn the_handoff_skill_is_served_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
-    let mut c = Client::spawn(&db);
+    let (_dir, db) = common::new_db();
+    let mut c = Client::start(&db, None, &[]);
     let mut ask = |method: &str, mut params: Value| {
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -267,19 +298,10 @@ fn the_handoff_skill_is_served_over_mcp() {
 
 #[test]
 fn full_agent_flow_over_stdio() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
 
-    let mut c = Client::spawn(&db);
-    let init = c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
+    let mut c = Client::start(&db, None, &[]);
+    let init = c.initialize();
     let info = &init["result"];
     assert_eq!(info["serverInfo"]["name"], "nomd", "{init}");
     assert!(
@@ -290,7 +312,6 @@ fn full_agent_flow_over_stdio() {
         "{init}"
     );
     assert!(info["capabilities"]["tools"].is_object(), "{init}");
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
     let tools = c.request("tools/list", json!({}));
     let mut names: Vec<&str> = tools["result"]["tools"]
@@ -607,15 +628,6 @@ fn full_agent_flow_over_stdio() {
 
     // A new session (new process) starts from the handoff.
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     assert_eq!(
         c.ok(
             "set_brief",
@@ -662,7 +674,7 @@ fn full_agent_flow_over_stdio() {
     c.close();
 
     // What the server wrote is in the database.
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let h = s.handoffs(5).unwrap();
     assert_eq!(h[1].summary.as_deref(), Some("Parser started"));
     assert_eq!(h[1].taken_over_by, Some(2));
@@ -725,19 +737,8 @@ fn missing_database_fails_loudly_before_serving() {
 
 #[test]
 fn ids_sent_as_text_are_accepted() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
     // The schema still says integer.
     let tools = c.request("tools/list", json!({}));
@@ -767,19 +768,8 @@ fn ids_sent_as_text_are_accepted() {
 /// with is refused by name.
 #[test]
 fn set_status_reads_an_empty_option_as_not_given() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     c.ok(
         "create_item",
         json!({"title": "Fix the parser", "kind": "bug"}),
@@ -832,19 +822,8 @@ fn set_status_reads_an_empty_option_as_not_given() {
 /// instead of answering as if it had while dropping them.
 #[test]
 fn update_item_reviewed_writes_the_other_fields_with_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     c.ok(
         "create_item",
         json!({"title": "Review the dependencies", "due": "2026-01-01", "every": 7}),
@@ -890,11 +869,8 @@ fn update_item_reviewed_writes_the_other_fields_with_it() {
 /// already so. An item that does not exist is still not found.
 #[test]
 fn update_item_with_nothing_to_change_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     c.ok("create_item", json!({"title": "Renew the certificate"}));
 
     for args in [
@@ -923,11 +899,8 @@ fn update_item_with_nothing_to_change_is_refused() {
 /// misnamed ones with a single reading are taken.
 #[test]
 fn an_unknown_parameter_is_refused_not_dropped() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
 
     // Every tool with parameters says so in its schema.
     let tools = c.request("tools/list", json!({}));
@@ -1004,11 +977,8 @@ fn an_unknown_parameter_is_refused_not_dropped() {
 /// said.
 #[test]
 fn search_refuses_a_limit_out_of_range() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     c.ok("create_item", json!({"title": "Upload retries"}));
     c.ok("create_item", json!({"title": "Upload queue"}));
 
@@ -1037,22 +1007,11 @@ fn search_refuses_a_limit_out_of_range() {
 /// runs), and keeps what it holds.
 #[test]
 fn a_session_without_hooks_is_alive_while_it_calls() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     c.ok("create_item", json!({"title": "held"}));
     c.ok("start", json!({"id": 1}));
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     s.connection()
         .execute(
             "UPDATE sessions
@@ -1106,16 +1065,13 @@ fn a_session_without_hooks_is_alive_while_it_calls() {
 /// open.
 #[test]
 fn a_server_without_hooks_ends_its_session_when_the_client_goes() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     c.ok("create_item", json!({"title": "Retry the upload"}));
     c.ok("start", json!({"id": 1}));
     c.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     type Row = (Option<String>, bool, Option<String>);
     let session = |id: i64| -> Row {
         s.connection()
@@ -1140,7 +1096,6 @@ fn a_server_without_hooks_ends_its_session_when_the_client_goes() {
     assert_eq!(item(), ("in_progress".into(), None));
 
     let mut c = Client::spawn(&db);
-    c.initialize();
     let todo = c.ok("todo", json!({}));
     assert!(
         todo.contains("pending handoffs:\nsession 1 ") && !todo.contains("other open sessions"),
@@ -1181,28 +1136,18 @@ fn install_start_hook_as(dir: &Path, hook: Value) {
 fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
     let shell = json!({"type": "command", "command": "nomd hook session-start"});
     for shell_form in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state.db");
-        drop(Store::open(&db, Actor::default()).unwrap());
+        let (dir, db) = common::new_db();
         if shell_form {
             install_start_hook_as(dir.path(), shell.clone());
         } else {
             install_start_hook(dir.path());
         }
 
-        let mut c = Client::spawn(&db);
-        let init = c.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "nomd-test", "version": "0"}
-            }),
-        );
+        let mut c = Client::start(&db, None, &[]);
+        let init = c.initialize();
         let text = init["result"]["instructions"].as_str().unwrap();
         assert!(text.contains("opens every session"), "{shell_form}: {init}");
         assert!(!text.contains("record_session"), "the guide itself: {init}");
-        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         c.close();
     }
 }
@@ -1212,10 +1157,9 @@ fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
 /// as read.
 #[test]
 fn todo_does_not_repeat_the_start_context() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = common::new_db();
     install_start_hook(dir.path());
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     s.set_brief("A parser for config files. Rust.").unwrap();
     s.start_session(Some("cc-old")).unwrap();
     s.record_session("did the parser", "write the hooks")
@@ -1237,16 +1181,7 @@ fn todo_does_not_repeat_the_start_context() {
     );
     drop(s);
 
-    let mut c = Client::spawn_as(&db, Some("cc-new"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "cc-new");
     let todo = c.ok("todo", json!({}));
     assert!(!todo.contains(GUIDE), "{todo}");
     assert!(!todo.contains("A parser for config files"), "{todo}");
@@ -1261,7 +1196,7 @@ fn todo_does_not_repeat_the_start_context() {
     );
     c.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let pulled: i64 = s
         .connection()
         .query_row(
@@ -1278,23 +1213,13 @@ fn todo_does_not_repeat_the_start_context() {
 /// start context recorded. The brief comes whole.
 #[test]
 fn todo_brings_the_brief_the_start_did_not_give() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     s.set_brief("A parser for config files. Rust.").unwrap();
     s.start_session(Some("cc-new")).unwrap();
     drop(s);
 
-    let mut c = Client::spawn_as(&db, Some("cc-new"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "cc-new");
     let todo = c.ok("todo", json!({}));
     assert!(todo.contains("A parser for config files"), "{todo}");
     assert!(!todo.contains("already in this conversation"), "{todo}");
@@ -1316,11 +1241,10 @@ fn todo_brings_the_brief_the_start_did_not_give() {
 /// SubagentStart failed gets the subagent's.
 #[test]
 fn todo_brings_the_guide_the_start_did_not_give() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = common::new_db();
     install_start_hook(dir.path());
     std::fs::write(dir.path().join("NOTES.md"), "# Notes\n\nTo convert.\n").unwrap();
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     let found = nomd_core::mdarchive::scan(&s, dir.path(), &[]).unwrap();
     let archive_root = s.md_archive_dir().unwrap();
     nomd_core::mdarchive::archive(&mut s, dir.path(), &archive_root, &found).unwrap();
@@ -1328,16 +1252,7 @@ fn todo_brings_the_guide_the_start_did_not_give() {
     let sid = s.start_session(Some("cc-new")).unwrap();
     drop(s);
 
-    let mut c = Client::spawn_as(&db, Some("cc-new"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "cc-new");
     let todo = c.ok("todo", json!({}));
     assert!(todo.starts_with(GUIDE), "{todo}");
     assert!(todo.contains(&md), "{todo}");
@@ -1353,7 +1268,7 @@ fn todo_brings_the_guide_the_start_did_not_give() {
     assert!(!sub.contains(GUIDE), "{sub}");
     c.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let pulled: Vec<(Option<String>, String)> = s
         .connection()
         .prepare(
@@ -1382,10 +1297,9 @@ fn todo_brings_the_guide_the_start_did_not_give() {
 #[test]
 fn todo_after_the_notice_brings_the_start_unless_a_later_one_gave_it() {
     use nomd_core::context::{DEFAULT_COUNTER, START_BUDGET};
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = common::new_db();
     install_start_hook(dir.path());
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     s.set_brief("A parser for config files. Rust.").unwrap();
     s.start_session(Some("cc-old")).unwrap();
     s.record_session("did the parser", "write the hooks")
@@ -1421,8 +1335,7 @@ fn todo_after_the_notice_brings_the_start_unless_a_later_one_gave_it() {
             "{todo}"
         );
     };
-    let mut c = Client::spawn_as(&db, Some("cc-missed"));
-    c.initialize();
+    let mut c = Client::spawn_as(&db, "cc-missed");
     let todo = c.ok("todo", json!({}));
     assert!(todo.starts_with(GUIDE), "{todo}");
     assert!(todo.contains("A parser for config files"), "{todo}");
@@ -1430,13 +1343,12 @@ fn todo_after_the_notice_brings_the_start_unless_a_later_one_gave_it() {
     assert!(!todo.contains("already in this conversation"), "{todo}");
     has_all(&c.ok("todo", json!({})));
     c.close();
-    let mut c = Client::spawn_as(&db, Some("cc-resumed"));
-    c.initialize();
+    let mut c = Client::spawn_as(&db, "cc-resumed");
     has_all(&c.ok("todo", json!({})));
     c.close();
 
     // What `todo` recorded as given, of the start's: (texts, handoffs).
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let pulled = |session: i64| -> (Vec<String>, Vec<i64>) {
         let conn = s.connection();
         let mut texts = conn
@@ -1514,9 +1426,8 @@ fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
 /// or not.
 #[test]
 fn a_call_takes_the_compaction_no_hook_took() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (dir, db) = common::new_db();
+    let mut s = common::open(&db);
     s.set_brief("A parser for config files. Rust.").unwrap();
     s.start_session(Some("cc-a")).unwrap();
     drop(s);
@@ -1529,8 +1440,7 @@ fn a_call_takes_the_compaction_no_hook_took() {
     let brief = "A parser for config files";
     let has = "project: the brief, already in this conversation";
 
-    let mut c = Client::spawn_as(&db, Some("cc-a"));
-    c.initialize();
+    let mut c = Client::spawn_as(&db, "cc-a");
     assert!(c.ok("todo", json!({})).contains(brief));
     assert!(c.ok("todo", json!({})).contains(has));
     compacted("0123abcd");
@@ -1550,29 +1460,19 @@ fn a_call_takes_the_compaction_no_hook_took() {
 
 #[test]
 fn server_started_by_claude_code_joins_that_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     // Two Claude Code sessions open in the same worktree, as the hooks
     // leave them; without the environment the server would take the newest.
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     let older = s.start_session(Some("cc-older")).unwrap();
     s.start_session(Some("cc-newer")).unwrap();
     drop(s);
 
-    let mut c = Client::spawn_as(&db, Some("cc-older"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "cc-older");
     c.ok("create_item", json!({"title": "from the older session"}));
     c.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let by: Option<i64> = s
         .connection()
         .query_row(
@@ -1605,9 +1505,8 @@ fn server_started_by_claude_code_joins_that_session() {
 #[test]
 fn after_a_clear_each_call_works_in_the_session_the_hook_recorded() {
     for old_ended in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state.db");
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let (_dir, db) = common::new_db();
+        let mut s = common::open(&db);
         let id = s
             .create_item(nomd_core::NewItem::new(
                 nomd_core::Kind::Task,
@@ -1623,16 +1522,7 @@ fn after_a_clear_each_call_works_in_the_session_the_hook_recorded() {
         s.start_session(Some("cc-b")).unwrap();
         drop(s);
 
-        let mut c = Client::spawn_as(&db, Some("cc-a"));
-        c.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "nomd-test", "version": "0"}
-            }),
-        );
-        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let mut c = Client::spawn_as(&db, "cc-a");
         pre_tool_use(&db, "cc-a2", "tu-1", None);
         let started = c.ok_call("start", json!({"id": id}), "tu-1");
         assert!(
@@ -1649,7 +1539,7 @@ fn after_a_clear_each_call_works_in_the_session_the_hook_recorded() {
         );
         c.close();
 
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = common::open(&db);
         let query = |sql: &str| -> Vec<String> {
             s.connection()
                 .prepare(sql)
@@ -1675,9 +1565,8 @@ fn after_a_clear_each_call_works_in_the_session_the_hook_recorded() {
 /// and `show` gives each conversation the whole item the first time.
 #[test]
 fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     let id = s
         .create_item(nomd_core::NewItem {
             body: Some("the body only a full show has".into()),
@@ -1688,16 +1577,7 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
     drop(s);
     let pre_tool_use = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
 
-    let mut c = Client::spawn_as(&db, Some("cc-main"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "cc-main");
     let show = json!({"id": id});
 
     // The main conversation gets it, then only that nothing changed.
@@ -1739,7 +1619,7 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
     assert!(main.contains("status: open -> in_progress"), "{main}");
     c.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let agents: Vec<Option<String>> = s
         .connection()
         // The hints (#221) aside.
@@ -1776,9 +1656,8 @@ fn a_subagent_gets_the_whole_item_the_main_conversation_already_has() {
 /// conversation's, or any once the round is closed, comes as before.
 #[test]
 fn a_subagent_creating_an_item_during_a_round_is_told_where_findings_go() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     let review = s
         .create_item(nomd_core::NewItem::new(
             nomd_core::Kind::Task,
@@ -1789,8 +1668,7 @@ fn a_subagent_creating_an_item_during_a_round_is_told_where_findings_go() {
     s.start_session(Some("cc-main")).unwrap();
     drop(s);
     let pre_tool_use = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
-    let mut c = Client::spawn_as(&db, Some("cc-main"));
-    c.initialize();
+    let mut c = Client::spawn_as(&db, "cc-main");
     let note = format!("Review round {round} (for #{review}) is open");
 
     pre_tool_use("tu-1", Some("agent-a"));
@@ -1811,11 +1689,10 @@ fn a_subagent_creating_an_item_during_a_round_is_told_where_findings_go() {
     assert!(!main.contains("round"), "{main}");
     c.close();
 
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     s.close_round(round, false).unwrap();
     drop(s);
-    let mut c = Client::spawn_as(&db, Some("cc-main"));
-    c.initialize();
+    let mut c = Client::spawn_as(&db, "cc-main");
     pre_tool_use("tu-3", Some("agent-a"));
     let sub = c.ok_call(
         "create_item",
@@ -1828,22 +1705,11 @@ fn a_subagent_creating_an_item_during_a_round_is_told_where_findings_go() {
 
 #[test]
 fn a_database_migrated_under_the_server_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     c.ok("create_item", json!({"title": "Before"}));
     {
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = common::open(&db);
         s.connection()
             .pragma_update(None, "user_version", nomd_core::db::schema_version() + 1)
             .unwrap();
@@ -1857,19 +1723,8 @@ fn a_database_migrated_under_the_server_is_refused() {
 /// #169: a secret in what the agent writes is refused, without the value.
 #[test]
 fn secrets_are_refused_without_echoing_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
     let err = c.refused(
         "create_item",
@@ -1894,30 +1749,54 @@ fn secrets_are_refused_without_echoing_them() {
 /// a loaded one failed two tests whose judge was still to be asked (#804).
 const LOADED: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// A Jev that answers every request with `body` and tells, with its body,
-/// when one arrives. The first is answered only when the test lets it go
-/// (the sender), or after [`LOADED`]. nomd's own limit on a judge (10 s for
-/// the kind and the priority, 15 s for the relevance, 30 s for a topic)
-/// ends before it: a server that read nothing while it waits fails the
-/// test instead of hanging it.
-fn serve_held(
-    body: &'static str,
-) -> (
-    String,
-    std::sync::mpsc::Receiver<String>,
-    std::sync::mpsc::Sender<()>,
-) {
-    let (arrived, arrivals) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let mut first = true;
-    let url = serve(move |request| {
-        let _ = arrived.send(request.body.clone());
-        if std::mem::take(&mut first) {
-            let _ = released.recv_timeout(LOADED);
+/// A Jev that holds its answer to the first request until the test lets it
+/// go, or for [`LOADED`]. nomd's own limit on a judge (10 s for the kind
+/// and the priority, 15 s for the relevance, 30 s for a topic) ends before
+/// it: a server that read nothing while it waits fails the test instead of
+/// hanging it.
+struct HeldJev {
+    url: String,
+    arrivals: Receiver<String>,
+    release: Sender<()>,
+}
+
+impl HeldJev {
+    /// One that answers every request with `body`.
+    fn answering(body: &'static str) -> Self {
+        let (arrived, arrivals) = channel();
+        let (release, released) = channel::<()>();
+        let mut first = true;
+        let url = serve(move |request| {
+            let _ = arrived.send(request.body.clone());
+            if std::mem::take(&mut first) {
+                let _ = released.recv_timeout(LOADED);
+            }
+            ("200 OK", body.to_owned())
+        });
+        Self {
+            url,
+            arrivals,
+            release,
         }
-        ("200 OK", body.to_owned())
-    });
-    (url, arrivals, release)
+    }
+
+    /// The body of the next request, once it arrives.
+    #[track_caller]
+    fn asked(&self) -> String {
+        self.arrivals
+            .recv_timeout(LOADED)
+            .expect("the judge was not asked")
+    }
+
+    /// The bodies of the requests that arrived since.
+    fn asked_since(&self) -> Vec<String> {
+        self.arrivals.try_iter().collect()
+    }
+
+    /// Answers the first request.
+    fn let_go(&self) {
+        self.release.send(()).unwrap();
+    }
 }
 
 /// The calls of session `sid` in its log once one named `tool` is there
@@ -1925,10 +1804,7 @@ fn serve_held(
 fn calls_once_logged(db: &Path, sid: i64, tool: &str) -> Vec<nomd_core::session_log::Call> {
     let until = std::time::Instant::now() + LOADED;
     loop {
-        let calls = Store::open(db, Actor::default())
-            .unwrap()
-            .session_calls(sid)
-            .unwrap();
+        let calls = common::open(db).session_calls(sid).unwrap();
         if calls.iter().any(|c| c.name == tool) || std::time::Instant::now() > until {
             return calls;
         }
@@ -1941,11 +1817,10 @@ fn calls_once_logged(db: &Path, sid: i64, tool: &str) -> Vec<nomd_core::session_
 /// invalid input before a call.
 #[test]
 fn create_item_checks_the_item_before_asking_the_judge() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     let title = "Deploy the release with the GitHub token";
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         let mut n = nomd_core::NewItem::new(nomd_core::Kind::Task, title);
         n.body = Some("Push the release tag to GitHub with the deploy token.".into());
         s.create_item(n).unwrap();
@@ -1954,24 +1829,7 @@ fn create_item_checks_the_item_before_asking_the_judge() {
         r#"{"answers": {"same": {"type": "choice", "choice": "none",
             "probabilities": {"none": 0.99}}}}"#,
     );
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_judged(&db, None, &url);
     let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
     for (args, msg) in [
         (
@@ -2018,10 +1876,9 @@ fn create_item_checks_the_item_before_asking_the_judge() {
 /// asked nothing of the kind.
 #[test]
 fn create_item_points_out_what_a_decision_contradicts() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         let mut n = nomd_core::NewItem::new(
             nomd_core::Kind::Decision,
             "Uploads retry 503 errors three times",
@@ -2042,24 +1899,7 @@ fn create_item_points_out_what_a_decision_contradicts() {
             "conflict_1": {"noul": 0.97},
             "conflict_r1": {"noul": 0.93}}}"##,
     );
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_judged(&db, None, &url);
     let out = c.ok(
         "create_item",
         json!({
@@ -2121,10 +1961,9 @@ fn create_item_points_out_what_a_decision_contradicts() {
 /// rule with a secret does not leave the machine.
 #[test]
 fn an_edited_decision_a_note_and_a_rule_are_asked_what_they_contradict() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         for (kind, title) in [
             (
                 nomd_core::Kind::Decision,
@@ -2147,24 +1986,7 @@ fn an_edited_decision_a_note_and_a_rule_are_asked_what_they_contradict() {
             "conflict_1": {"noul": 0.97}, "conflict_2": {"noul": 0.2},
             "conflict_r1": {"noul": 0.93}}}"##,
     );
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_judged(&db, None, &url);
     let asked = || std::mem::take(&mut *got.lock().unwrap());
 
     // The decision edited, itself left out, and nothing else asked.
@@ -2275,28 +2097,9 @@ fn an_edited_decision_a_note_and_a_rule_are_asked_what_they_contradict() {
 /// a task is not asked about it.
 #[test]
 fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let (url, got) = serve_always(r#"{"answers": {"objective": {"noul": 0.91}}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_judged(&db, None, &url);
     let objective = "A local memory for coding agents, for any harness.";
     assert_eq!(
         c.ok("set_objective", json!({"text": objective})),
@@ -2346,7 +2149,7 @@ fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
     assert!(!out.contains("objective"), "{out}");
     c.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let task = s.show(2).unwrap();
     assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
     assert!(
@@ -2373,24 +2176,10 @@ fn a_decision_that_diverges_from_the_objective_goes_to_the_owner() {
 /// not run is not created; a task still is.
 #[test]
 fn a_decision_unchecked_against_the_objective_is_not_created() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective("Never lose an upload.")
-        .unwrap();
+    let (_dir, db) = project();
     // An answer without the objective's reading.
     let (url, _) = serve_always(r#"{"answers": {}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
+    let mut c = Client::spawn_judged(&db, None, &url);
     let refused = c.refused(
         "create_item",
         json!({"kind": "decision", "title": "Uploads are never retried"}),
@@ -2417,16 +2206,9 @@ fn a_decision_unchecked_against_the_objective_is_not_created() {
 /// rewrote since is refused (review of fab0c21).
 #[test]
 fn a_decision_no_judge_checked_takes_the_agents_reading() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective(objective)
-        .unwrap();
-    let version = nomd_core::objective_version(objective);
+    let (_dir, db) = project();
+    let version = nomd_core::objective_version(OBJECTIVE);
     let mut c = Client::spawn(&db);
-    c.initialize();
     let todo = c.ok("todo", json!({}));
     assert!(
         todo.contains(&format!("Objective, version {version} (")),
@@ -2496,10 +2278,7 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
     // agreement, of the version before, is not taken (the decision could
     // diverge from the new one), and the refusal brings the new one.
     let rewritten = "Ship fast, whatever is lost.";
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective(rewritten)
-        .unwrap();
+    common::open(&db).set_objective(rewritten).unwrap();
     let now = nomd_core::objective_version(rewritten);
     let stale = c.refused(
         "create_item",
@@ -2531,7 +2310,7 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
         "{out}"
     );
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let task = s.show(2).unwrap();
     assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
     assert!(task.links.iter().any(|l| l.outgoing && l.other_id == 1));
@@ -2549,48 +2328,28 @@ fn a_decision_no_judge_checked_takes_the_agents_reading() {
 /// write is not created: the reading is of another objective.
 #[test]
 fn a_decision_read_against_an_objective_changed_since_is_not_created() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective("Never lose an upload.")
-        .unwrap();
-    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
+    let (_dir, db) = project();
+    let held = HeldJev::answering(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    let mut c = Client::spawn_judged(&db, None, &held.url);
     // The agent read the objective as it was, and so did Jev.
-    let was = nomd_core::objective_version("Never lose an upload.");
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-        "params": {"name": "create_item", "arguments": {
+    let was = nomd_core::objective_version(OBJECTIVE);
+    c.send_call(
+        900,
+        "create_item",
+        json!({
             "kind": "decision",
             "title": "Uploads are dropped after one failure",
             "objective": "agrees",
             "objective_version": was
-        }}
-    }));
-    arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
+        }),
+    );
+    held.asked();
     // The owner rewrites the objective while Jev reads the decision.
     let rewritten = "Ship fast, whatever is lost.";
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective(rewritten)
-        .unwrap();
-    release.send(()).unwrap();
-    let resp = c.response(900);
-    let result = &resp["result"];
-    assert_eq!(result["isError"], json!(true), "{resp}");
-    let text = result["content"][0]["text"].as_str().unwrap();
+    common::open(&db).set_objective(rewritten).unwrap();
+    held.let_go();
+    let (err, text) = c.answer(900);
+    assert!(err, "{text}");
     // Review of aff91a9: the refusal brings the objective as it is now,
     // read in the write, not the one Jev and the agent read.
     let now = nomd_core::objective_version(rewritten);
@@ -2623,50 +2382,33 @@ fn an_item_recorded_while_another_is_judged_is_checked_too() {
             true,
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state.db");
-        Store::open(&db, Actor::default()).unwrap();
-        let (url, arrivals, release) = serve_held(answer);
-        let mut c = Client::spawn_with(
-            &db,
-            None,
-            &[
-                ("NOMD_KIND_JUDGE", "jev"),
-                ("NOMD_KIND_JUDGE_URL", &url),
-                ("TYPESAFE_API_KEY", "test-key"),
-            ],
-        );
-        c.initialize();
+        let (_dir, db) = common::new_db();
+        let held = HeldJev::answering(answer);
+        let mut c = Client::spawn_judged(&db, None, &held.url);
         let title = "Retry the upload when the server answers 503";
-        c.send(json!({
-            "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-            "params": {"name": "create_item", "arguments": {"kind": "bug", "title": title}}
-        }));
+        c.send_call(900, "create_item", json!({"kind": "bug", "title": title}));
         // Nothing recorded yet: only the kind judge is asked.
-        let first = arrivals.recv_timeout(LOADED).expect("no judge was asked");
+        let first = held.asked();
         assert!(!first.contains("#1"), "{first}");
-        Store::open(&db, Actor::default())
-            .unwrap()
+        common::open(&db)
             .create_item(nomd_core::NewItem::new(nomd_core::Kind::Bug, title))
             .unwrap();
-        release.send(()).unwrap();
-        let resp = c.response(900);
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        held.let_go();
+        let (err, text) = c.answer(900);
         if created {
             assert!(text.starts_with("created #2"), "{text}");
         } else {
-            assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
             assert!(
-                text.starts_with("not created: Jev reads it as the same thing")
+                err && text.starts_with("not created: Jev reads it as the same thing")
                     && text.contains("#1 (0.95) bug"),
                 "{text}"
             );
         }
-        let again: Vec<String> = arrivals.try_iter().collect();
+        let again: Vec<String> = held.asked_since();
         assert_eq!(again.len(), 1, "{again:?}");
         assert!(again[0].contains("#1"), "{again:?}");
         c.close();
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = common::open(&db);
         assert_eq!(
             s.list_items(&Default::default()).unwrap().len(),
             if created { 2 } else { 1 }
@@ -2680,16 +2422,9 @@ fn an_item_recorded_while_another_is_judged_is_checked_too() {
 /// a question to the owner when it reads a divergence.
 #[test]
 fn an_item_made_a_decision_takes_the_agents_reading() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective(objective)
-        .unwrap();
-    let version = nomd_core::objective_version(objective);
+    let (_dir, db) = project();
+    let version = nomd_core::objective_version(OBJECTIVE);
     let mut c = Client::spawn(&db);
-    c.initialize();
     let out = c.ok(
         "create_item",
         json!({"kind": "note", "title": "Uploads are dropped when the disk is full"}),
@@ -2706,21 +2441,12 @@ fn an_item_made_a_decision_takes_the_agents_reading() {
                  objective_version: \"{version}\" and item_version: \"{item}\""
             ))
             && refused.ends_with(&format!(
-                "The objective, version {version}:\n{objective}\n\nThe item as the update \
+                "The objective, version {version}:\n{OBJECTIVE}\n\nThe item as the update \
                  leaves it, version {item}:\nUploads are dropped when the disk is full"
             )),
         "{refused}"
     );
-    let out = c.ok(
-        "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "objective": "diverges",
-            "objective_version": version,
-            "item_version": item
-        }),
-    );
+    let out = c.ok("update_item", made_a_decision("diverges", &item));
     assert!(
         out.starts_with(
             "updated #1\nnote: you read decision #1 as diverging from the project objective: the \
@@ -2736,7 +2462,7 @@ fn an_item_made_a_decision_takes_the_agents_reading() {
     );
     assert_eq!(out, "updated #1");
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Decision);
     let task = s.show(2).unwrap();
     assert_eq!(task.item.status, nomd_core::Status::AwaitingOwner);
@@ -2747,54 +2473,27 @@ fn an_item_made_a_decision_takes_the_agents_reading() {
 /// as Jev reads it is not changed: the reading is of another objective.
 #[test]
 fn an_item_made_a_decision_against_an_objective_changed_since_is_not_changed() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective("Never lose an upload.").unwrap();
-        s.create_item(nomd_core::NewItem::new(
-            nomd_core::Kind::Note,
-            "Uploads are dropped after one failure",
-        ))
-        .unwrap();
-    }
-    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 901, "method": "tools/call",
-        "params": {"name": "update_item", "arguments": {"id": 1, "kind": "decision"}}
-    }));
-    let asked = arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
+    let (_dir, db) = project_with_note("Uploads are dropped after one failure");
+    let held = HeldJev::answering(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    let mut c = Client::spawn_judged(&db, None, &held.url);
+    c.send_call(901, "update_item", json!({"id": 1, "kind": "decision"}));
+    let asked = held.asked();
     assert!(
         asked.contains("Uploads are dropped after one failure"),
         "{asked}"
     );
-    Store::open(&db, Actor::default())
-        .unwrap()
+    common::open(&db)
         .set_objective("Ship fast, whatever is lost.")
         .unwrap();
-    release.send(()).unwrap();
-    let resp = c.response(901);
-    let result = &resp["result"];
-    assert_eq!(result["isError"], json!(true), "{resp}");
-    let text = result["content"][0]["text"].as_str().unwrap();
+    held.let_go();
+    let (err, text) = c.answer(901);
+    assert!(err, "{text}");
     assert!(
         text.starts_with("not changed: the project objective changed"),
         "{text}"
     );
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
 }
 
@@ -2804,41 +2503,16 @@ fn an_item_made_a_decision_against_an_objective_changed_since_is_not_changed() {
 /// call checks the text as it is.
 #[test]
 fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective("Never lose an upload.").unwrap();
-        s.create_item(nomd_core::NewItem::new(
-            nomd_core::Kind::Note,
-            "Uploads are kept in memory",
-        ))
-        .unwrap();
-    }
-    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 902, "method": "tools/call",
-        "params": {"name": "update_item", "arguments": {"id": 1, "kind": "decision"}}
-    }));
-    let asked = arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
+    let (_dir, db) = project_with_note("Uploads are kept in memory");
+    let held = HeldJev::answering(r#"{"answers": {"objective": {"noul": 0.1}}}"#);
+    let mut c = Client::spawn_judged(&db, None, &held.url);
+    c.send_call(902, "update_item", json!({"id": 1, "kind": "decision"}));
+    let asked = held.asked();
     assert!(!asked.contains("dropped when the process stops"), "{asked}");
     // Another process adds to the body while Jev reads the item.
     let rewritten = "And dropped when the process stops.";
     assert!(
-        Store::open(&db, Actor::default())
-            .unwrap()
+        common::open(&db)
             .update_item(
                 1,
                 nomd_core::ItemPatch {
@@ -2848,11 +2522,9 @@ fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
             )
             .unwrap()
     );
-    release.send(()).unwrap();
-    let resp = c.response(902);
-    let result = &resp["result"];
-    assert_eq!(result["isError"], json!(true), "{resp}");
-    let text = result["content"][0]["text"].as_str().unwrap();
+    held.let_go();
+    let (err, text) = c.answer(902);
+    assert!(err, "{text}");
     assert!(
         text.starts_with(
             "not changed: another write changed the title or body of item 1 while it was being \
@@ -2863,13 +2535,49 @@ fn an_item_whose_text_changes_while_it_is_checked_is_not_made_a_decision() {
     // Again: Jev reads the body as it is now, and it is made a decision.
     let out = c.ok("update_item", json!({"id": 1, "kind": "decision"}));
     assert_eq!(out, "updated #1");
-    let again = arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked again");
+    let again = held.asked();
     assert!(again.contains(rewritten), "{again}");
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Decision);
+}
+
+/// The objective of [`project`].
+const OBJECTIVE: &str = "Never lose an upload.";
+
+/// A project with an objective, [`OBJECTIVE`], and nothing recorded.
+fn project() -> (TempDir, PathBuf) {
+    let (dir, db) = common::new_db();
+    common::open(&db).set_objective(OBJECTIVE).unwrap();
+    (dir, db)
+}
+
+/// [`project`] with item 1, a note titled `title`.
+fn project_with_note(title: &str) -> (TempDir, PathBuf) {
+    let (dir, db) = project();
+    common::open(&db)
+        .create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
+        .unwrap();
+    (dir, db)
+}
+
+/// Item 1 made a decision, with the agent's `reading` of it against
+/// [`OBJECTIVE`] ("agrees" or "diverges") and of its text of version
+/// `item`.
+fn made_a_decision(reading: &str, item: &str) -> Value {
+    json!({
+        "id": 1,
+        "kind": "decision",
+        "objective": reading,
+        "objective_version": nomd_core::objective_version(OBJECTIVE),
+        "item_version": item
+    })
+}
+
+/// `args` with a new body for the item.
+fn with_body(mut args: Value, body: &str) -> Value {
+    args["body"] = json!(body);
+    args
 }
 
 /// What an update_item refusal of item `id` says after its first sentence
@@ -2925,6 +2633,15 @@ fn asks_block(question: &str, choices: &[&str]) -> String {
     out
 }
 
+/// The question the agent puts to the owner on its own change of decision
+/// 1, and its alternatives.
+const MINE: &str = "Uploads deleted after a week: does decision 1 change so?";
+const MY_CHOICES: [&str; 3] = [
+    "keep: the decision as it is",
+    "change it so: deleted after a week",
+    "objective: change the objective",
+];
+
 /// Review of abed461 (#668), finding 1: another process makes a note a
 /// decision while Jev reads it as the decision an update_item makes it,
 /// with a body Jev reads as diverging. The update is refused: its body is
@@ -2941,43 +2658,20 @@ fn asks_block(question: &str, choices: &[&str]) -> String {
 /// refusal that added another wording offering the edit: compared whole.
 #[test]
 fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective("Never lose an upload.").unwrap();
-        s.create_item(nomd_core::NewItem::new(
-            nomd_core::Kind::Note,
-            "Uploads are kept a week",
-        ))
-        .unwrap();
-    }
-    let (url, arrivals, release) = serve_held(r#"{"answers": {"objective": {"noul": 0.9}}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
+    let (_dir, db) = project_with_note("Uploads are kept a week");
+    let held = HeldJev::answering(r#"{"answers": {"objective": {"noul": 0.9}}}"#);
+    let mut c = Client::spawn_judged(&db, None, &held.url);
     let diverging = "Then deleted, whatever was asked.";
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 903, "method": "tools/call",
-        "params": {"name": "update_item", "arguments": {
-            "id": 1, "kind": "decision", "body": diverging
-        }}
-    }));
-    let asked = arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
+    c.send_call(
+        903,
+        "update_item",
+        json!({"id": 1, "kind": "decision", "body": diverging}),
+    );
+    let asked = held.asked();
     assert!(asked.contains(diverging), "{asked}");
     // Another process makes it a decision while Jev reads it.
     assert!(
-        Store::open(&db, Actor::default())
-            .unwrap()
+        common::open(&db)
             .update_item(
                 1,
                 nomd_core::ItemPatch {
@@ -2987,11 +2681,9 @@ fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten
             )
             .unwrap()
     );
-    release.send(()).unwrap();
-    let resp = c.response(903);
-    let result = &resp["result"];
-    assert_eq!(result["isError"], json!(true), "{resp}");
-    let text = result["content"][0]["text"].as_str().unwrap();
+    held.let_go();
+    let (err, text) = c.answer(903);
+    assert!(err, "{text}");
     assert_eq!(
         text,
         format!(
@@ -3002,7 +2694,7 @@ fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten
         )
     );
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let item = s.get_item(1).unwrap();
     assert_eq!((item.kind, item.body), (nomd_core::Kind::Decision, None));
     assert_eq!(s.list_items(&Default::default()).unwrap().len(), 1);
@@ -3016,19 +2708,9 @@ fn an_item_another_write_makes_a_decision_while_it_is_checked_is_not_overwritten
 /// now. A reading of that one makes it a decision.
 #[test]
 fn a_reading_of_a_note_rewritten_since_does_not_make_it_a_decision() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
     let title = "Uploads wait in a queue";
-    {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective(objective).unwrap();
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
-            .unwrap();
-    }
-    let version = nomd_core::objective_version(objective);
+    let (_dir, db) = project_with_note(title);
     let mut c = Client::spawn(&db);
-    c.initialize();
     // The agent reads it: the refusal brings the text and its version.
     let read = nomd_core::item_version(title, None);
     let refused = c.refused("update_item", json!({"id": 1, "kind": "decision"}));
@@ -3041,8 +2723,7 @@ fn a_reading_of_a_note_rewritten_since_does_not_make_it_a_decision() {
     // Another process rewrites it before the agent's update.
     let rewritten = "And are dropped when the queue is full.";
     assert!(
-        Store::open(&db, Actor::default())
-            .unwrap()
+        common::open(&db)
             .update_item(
                 1,
                 nomd_core::ItemPatch {
@@ -3053,16 +2734,7 @@ fn a_reading_of_a_note_rewritten_since_does_not_make_it_a_decision() {
             .unwrap()
     );
     let now = nomd_core::item_version(title, Some(rewritten));
-    let refused = c.refused(
-        "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "objective": "agrees",
-            "objective_version": version,
-            "item_version": read
-        }),
-    );
+    let refused = c.refused("update_item", made_a_decision("agrees", &read));
     assert!(
         refused.starts_with(&format!(
             "not changed: your reading is of version {read} of the item's title and body, and \
@@ -3075,24 +2747,11 @@ fn a_reading_of_a_note_rewritten_since_does_not_make_it_a_decision() {
         "{refused}"
     );
     assert_eq!(
-        Store::open(&db, Actor::default())
-            .unwrap()
-            .get_item(1)
-            .unwrap()
-            .kind,
+        common::open(&db).get_item(1).unwrap().kind,
         nomd_core::Kind::Note
     );
     // Read again, as it is: it diverges, and goes to the owner.
-    let out = c.ok(
-        "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "objective": "diverges",
-            "objective_version": version,
-            "item_version": now
-        }),
-    );
+    let out = c.ok("update_item", made_a_decision("diverges", &now));
     assert!(
         out.starts_with(
             "updated #1\nnote: you read decision #1 as diverging from the project objective"
@@ -3111,31 +2770,16 @@ fn a_reading_of_a_note_rewritten_since_does_not_make_it_a_decision() {
 /// conversion checks.
 #[test]
 fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
     let title = "Uploads are compressed";
+    let (_dir, db) = project_with_note(title);
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective(objective).unwrap();
-        let id = s
-            .create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
-            .unwrap();
-        s.set_status(id, nomd_core::Status::Discarded, None)
-            .unwrap();
+        let mut s = common::open(&db);
+        s.set_status(1, nomd_core::Status::Discarded, None).unwrap();
         // The owner clears the objective after the agent read it.
         s.set_objective("").unwrap();
     }
-    let version = nomd_core::objective_version(objective);
     let mut c = Client::spawn(&db);
-    c.initialize();
-    let read = json!({
-        "id": 1,
-        "kind": "decision",
-        "objective": "agrees",
-        "objective_version": version,
-        "item_version": nomd_core::item_version(title, None)
-    });
+    let read = made_a_decision("agrees", &nomd_core::item_version(title, None));
     for args in [read, json!({"id": 1, "kind": "decision"})] {
         let refused = c.refused("update_item", args);
         assert!(
@@ -3148,8 +2792,8 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
     // The objective set again and the note reopened: a note still, and
     // made a decision it is checked (with no judge, the agent's reading).
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective(objective).unwrap();
+        let mut s = common::open(&db);
+        s.set_objective(OBJECTIVE).unwrap();
         s.set_status(1, nomd_core::Status::Open, None).unwrap();
         assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
     }
@@ -3159,7 +2803,7 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
         "{refused}"
     );
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     assert_eq!(s.get_item(1).unwrap().kind, nomd_core::Kind::Note);
     assert_eq!(s.list_items(&Default::default()).unwrap().len(), 1);
 }
@@ -3204,20 +2848,10 @@ fn a_discarded_note_is_not_made_a_decision_with_no_objective_either() {
 /// (question and each alternative) is compared.
 #[test]
 fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
     let title = "Uploads are kept a week";
-    {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective(objective).unwrap();
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
-            .unwrap();
-    }
-    let version = nomd_core::objective_version(objective);
+    let (_dir, db) = project_with_note(title);
     // A conversation: what it already got comes as what changed since.
-    let mut c = Client::spawn_as(&db, Some("conv-668"));
-    c.initialize();
+    let mut c = Client::spawn_as(&db, "conv-668");
     assert!(c.ok("show", json!({"id": 1})).contains("kind: note"));
     // The agent reads it with the body it gives: the refusal brings the
     // text and its version.
@@ -3239,7 +2873,7 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     let same_title = "Decision 1 diverges from the objective";
     let other = "Uploads kept forever: does decision 1 change so?";
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         assert!(
             s.update_item(
                 1,
@@ -3270,14 +2904,7 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     }
     let refused = c.refused(
         "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "body": diverging,
-            "objective": "diverges",
-            "objective_version": version,
-            "item_version": item
-        }),
+        with_body(made_a_decision("diverges", &item), diverging),
     );
     assert_eq!(
         refused,
@@ -3290,7 +2917,7 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
         )
     );
     {
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = common::open(&db);
         let kept = s.get_item(1).unwrap();
         assert_eq!((kept.kind, kept.body), (nomd_core::Kind::Decision, None));
         assert_eq!(s.list_items(&Default::default()).unwrap().len(), 2);
@@ -3340,22 +2967,17 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     );
     assert!(out.starts_with("created #3"), "{out}");
     c.ok("link", json!({"src": 1, "kind": "related", "dst": 3}));
-    let mine = "Uploads deleted after a week: does decision 1 change so?";
     c.ok(
         "set_status",
         json!({
             "id": 3,
             "status": "awaiting_owner",
-            "reason": mine,
-            "choices": [
-                "keep: the decision as it is",
-                "change it so: deleted after a week",
-                "objective: change the objective"
-            ]
+            "reason": MINE,
+            "choices": MY_CHOICES
         }),
     );
     {
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = common::open(&db);
         for task in [2, 3] {
             assert_eq!(
                 s.get_item(task).unwrap().status,
@@ -3374,7 +2996,7 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
             whole.contains(&format!(
                 "this related #{task} task: {same_title} (awaiting_owner)"
             )) && !whole.contains(other)
-                && !whole.contains(mine),
+                && !whole.contains(MINE),
             "{whole}"
         );
     }
@@ -3387,21 +3009,17 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
     };
     assert_eq!(
         (asks(2), asks(3)),
-        (Some(other.to_owned()), Some(mine.to_owned()))
+        (Some(other.to_owned()), Some(MINE.to_owned()))
     );
     // Read as agreeing, the refusal says to edit it, and the edit goes
     // through, as any other (an edit is not checked, #673).
     let cold = "Then moved to cold storage.";
     let refused = c.refused(
         "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "body": cold,
-            "objective": "agrees",
-            "objective_version": version,
-            "item_version": nomd_core::item_version(title, Some(cold))
-        }),
+        with_body(
+            made_a_decision("agrees", &nomd_core::item_version(title, Some(cold))),
+            cold,
+        ),
     );
     assert!(
         refused.contains("here it would count for nothing")
@@ -3433,30 +3051,14 @@ fn a_note_another_write_made_a_decision_before_the_update_is_not_overwritten() {
 /// own to the owner, and the body is not written.
 #[test]
 fn the_question_the_project_put_does_not_spare_one_about_a_later_change() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
     let title = "Uploads are kept a week";
-    {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        s.set_objective(objective).unwrap();
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Note, title))
-            .unwrap();
-    }
-    let version = nomd_core::objective_version(objective);
-    let mut c = Client::spawn_as(&db, Some("conv-668-a8bebc8"));
-    c.initialize();
+    let (_dir, db) = project_with_note(title);
+    let mut c = Client::spawn_as(&db, "conv-668-a8bebc8");
     // The agent makes the note a decision, read as diverging: the project
     // puts it to the owner, task #2.
     let out = c.ok(
         "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "objective": "diverges",
-            "objective_version": version,
-            "item_version": nomd_core::item_version(title, None)
-        }),
+        made_a_decision("diverges", &nomd_core::item_version(title, None)),
     );
     assert!(
         out.starts_with(
@@ -3470,14 +3072,10 @@ fn the_question_the_project_put_does_not_spare_one_about_a_later_change() {
     let diverging = "Then deleted, whatever was asked.";
     let refused = c.refused(
         "update_item",
-        json!({
-            "id": 1,
-            "kind": "decision",
-            "body": diverging,
-            "objective": "diverges",
-            "objective_version": version,
-            "item_version": nomd_core::item_version(title, Some(diverging))
-        }),
+        with_body(
+            made_a_decision("diverges", &nomd_core::item_version(title, Some(diverging))),
+            diverging,
+        ),
     );
     assert_eq!(
         refused,
@@ -3515,7 +3113,7 @@ fn the_question_the_project_put_does_not_spare_one_about_a_later_change() {
                  objective is rewritten to take it in."
             ]
         )) && task.contains(&format!("Decision #1: {title}\n"))
-            && task.contains(&format!("Objective:\n{objective}\n"))
+            && task.contains(&format!("Objective:\n{OBJECTIVE}\n"))
             && !task.contains(diverging)
             && !task.contains("deleted"),
         "{task}"
@@ -3532,34 +3130,22 @@ fn the_question_the_project_put_does_not_spare_one_about_a_later_change() {
     );
     assert!(out.starts_with("created #3"), "{out}");
     c.ok("link", json!({"src": 1, "kind": "related", "dst": 3}));
-    let mine = "Uploads deleted after a week: does decision 1 change so?";
     c.ok(
         "set_status",
         json!({
             "id": 3,
             "status": "awaiting_owner",
-            "reason": mine,
-            "choices": [
-                "keep: the decision as it is",
-                "change it so: deleted after a week",
-                "objective: change the objective"
-            ]
+            "reason": MINE,
+            "choices": MY_CHOICES
         }),
     );
     let task = c.ok("show", json!({"id": 3, "full": true}));
     assert!(
-        task.contains(&asks_block(
-            mine,
-            &[
-                "keep: the decision as it is",
-                "change it so: deleted after a week",
-                "objective: change the objective"
-            ]
-        )) && task.contains(diverging),
+        task.contains(&asks_block(MINE, &MY_CHOICES)) && task.contains(diverging),
         "{task}"
     );
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     for task in [2, 3] {
         assert_eq!(
             s.get_item(task).unwrap().status,
@@ -3580,20 +3166,10 @@ fn the_question_the_project_put_does_not_spare_one_about_a_later_change() {
 /// is created alone.
 #[test]
 fn a_reading_of_an_objective_cleared_since_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let objective = "Never lose an upload.";
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective(objective)
-        .unwrap();
-    let version = nomd_core::objective_version(objective);
+    let (_dir, db) = project();
+    let version = nomd_core::objective_version(OBJECTIVE);
     let mut c = Client::spawn(&db);
-    c.initialize();
-    Store::open(&db, Actor::default())
-        .unwrap()
-        .set_objective("")
-        .unwrap();
+    common::open(&db).set_objective("").unwrap();
     let refused = c.refused(
         "create_item",
         json!({
@@ -3624,19 +3200,8 @@ fn a_reading_of_an_objective_cleared_since_is_refused() {
 /// bring what a claim brings, once.
 #[test]
 fn show_and_starting_work_bring_the_related_decisions() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
-    let mut c = Client::spawn_as(&db, Some("conv-175"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (_dir, db) = common::new_db();
+    let mut c = Client::spawn_as(&db, "conv-175");
     c.ok(
         "create_item",
         json!({"title": "Fix the parser", "kind": "bug"}),
@@ -3656,16 +3221,7 @@ fn show_and_starting_work_bring_the_related_decisions() {
     c.close();
 
     // Another conversation works on them: what one created is in its own.
-    let mut c = Client::spawn_as(&db, Some("conv-175b"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "conv-175b");
 
     // A first show of an open bug lists its decisions, once.
     let shown = c.ok("show", json!({"id": 1}));
@@ -3701,9 +3257,8 @@ fn show_and_starting_work_bring_the_related_decisions() {
 #[test]
 fn start_after_a_show_brings_only_what_changed() {
     use nomd_core::{Kind, LinkKind, NewItem};
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     let bug = s
         .create_item(NewItem {
             body: Some("the body only a whole item has".into()),
@@ -3721,16 +3276,7 @@ fn start_after_a_show_brings_only_what_changed() {
         })
         .unwrap();
     drop(s);
-    let mut c = Client::spawn_as(&db, Some("conv-493"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "conv-493");
 
     let shown = c.ok("show", json!({"id": bug}));
     assert!(
@@ -3766,19 +3312,8 @@ fn start_after_a_show_brings_only_what_changed() {
 /// close, when work starts.
 #[test]
 fn hints_come_once_per_conversation() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
-    let mut c = Client::spawn_as(&db, Some("conv-221"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (_dir, db) = common::new_db();
+    let mut c = Client::spawn_as(&db, "conv-221");
     c.ok(
         "create_item",
         json!({"title": "Fix the parser", "kind": "bug"}),
@@ -3810,9 +3345,7 @@ fn hints_come_once_per_conversation() {
 /// is, and the answer says why; the rule stands.
 #[test]
 fn a_command_trigger_adds_the_hook_on_shell_commands() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (dir, db) = common::new_db();
     let claude = dir.path().join(".claude");
     let local = claude.join("settings.local.json");
     std::fs::create_dir_all(&claude).unwrap();
@@ -3823,15 +3356,6 @@ fn a_command_trigger_adds_the_hook_on_shell_commands() {
     std::fs::write(&local, format!("\u{feff}{before}")).unwrap();
 
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let rule = json!({"text": "Tag by hand", "when_command": ["git tag*"]});
     c.ok("create_rule", json!({"text": "Words", "when": ["tag"]}));
     assert_eq!(
@@ -3886,9 +3410,7 @@ fn a_command_trigger_adds_the_hook_on_shell_commands() {
 /// CLI's words; with it, or with words only, nothing is added.
 #[test]
 fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (dir, db) = common::new_db();
     let settings = dir.path().join(".claude").join("settings.local.json");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     // What `init --hooks` wrote before #688 with no rule on commands.
@@ -3916,15 +3438,6 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
                 `nomd init --hooks` to add it";
 
     let mut c = Client::spawn(&db);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
     let created = c.ok(
         "create_rule",
@@ -4056,9 +3569,8 @@ fn a_command_trigger_without_the_hook_on_shell_commands_says_so() {
 #[test]
 fn every_call_goes_into_the_sessions_log() {
     use nomd_core::session_log::Entry;
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     let id = s
         .create_item(nomd_core::NewItem::new(
             nomd_core::Kind::Task,
@@ -4068,16 +3580,7 @@ fn every_call_goes_into_the_sessions_log() {
     let sid = s.start_session(Some("cc-log")).unwrap();
     drop(s);
 
-    let mut c = Client::spawn_as(&db, Some("cc-log"));
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut c = Client::spawn_as(&db, "cc-log");
     // Whether the call failed.
     let mut call = |tool: &str, args: Value, tu: &str, agent: Option<&str>| -> bool {
         pre_tool_use(&db, "cc-log", tu, agent);
@@ -4097,7 +3600,7 @@ fn every_call_goes_into_the_sessions_log() {
     assert!(call("show", json!({"id": "not a number"}), "tu-5", None));
     c.close();
 
-    let store = Store::open(&db, Actor::default()).unwrap();
+    let store = common::open(&db);
     let calls = store.session_calls(sid).unwrap();
     let seen: Vec<(&str, Option<&str>, bool, Option<&str>)> = calls
         .iter()
@@ -4142,26 +3645,6 @@ fn every_call_goes_into_the_sessions_log() {
     assert!(show_call < given, "{log:#?}");
 }
 
-/// Opens `db` with session `cc` started and a client for it, initialized,
-/// with `env` on top (the judges).
-fn client_in_session(db: &Path, cc: &str, env: &[(&str, &str)]) -> (Client, i64) {
-    let sid = Store::open(db, Actor::default())
-        .unwrap()
-        .start_session(Some(cc))
-        .unwrap();
-    let mut c = Client::spawn_with(db, Some(cc), env);
-    c.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "nomd-test", "version": "0"}
-        }),
-    );
-    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    (c, sid)
-}
-
 /// #314: while `create_item` waits on its judges, the server answers
 /// another call; cancelled meanwhile, it creates nothing and sends no
 /// answer, and the session's log has it as cancelled. Both judges were
@@ -4169,10 +3652,9 @@ fn client_in_session(db: &Path, cc: &str, env: &[(&str, &str)]) -> (Client, i64)
 /// and the second opinion on the kind.
 #[test]
 fn a_create_item_cancelled_while_judged_creates_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         let mut n = nomd_core::NewItem::new(
             nomd_core::Kind::Task,
             "Deploy the release with the GitHub token",
@@ -4180,35 +3662,24 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
         n.body = Some("Push the release tag to GitHub with the deploy token.".into());
         s.create_item(n).unwrap();
     }
-    let (url, arrivals, release) = serve_held(
+    let held = HeldJev::answering(
         r#"{"answers": {"same": {"type": "choice", "choice": "none",
             "probabilities": {"none": 0.99}}}}"#,
     );
-    let (mut c, sid) = client_in_session(
-        &db,
-        "cc-314",
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
+    let sid = common::open(&db).start_session(Some("cc-314")).unwrap();
+    let mut c = Client::spawn_judged(&db, Some("cc-314"), &held.url);
     let title = "Deploy the release with the GitHub token from CI";
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-        "params": {"name": "create_item", "arguments": {
+    c.send_call(
+        900,
+        "create_item",
+        json!({
             "title": title,
             "body": "Push the release tag to GitHub with the deploy token, from CI."
-        }}
-    }));
-    let asked = arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
+        }),
+    );
+    let asked = held.asked();
     assert!(asked.contains("from CI"), "{asked}");
-    c.send(json!({
-        "jsonrpc": "2.0", "method": "notifications/cancelled",
-        "params": {"requestId": 900, "reason": "the owner pressed Esc"}
-    }));
+    c.cancel(900, Some("the owner pressed Esc"));
     // Answered while the judge still holds the other call.
     let waited = std::time::Instant::now();
     let listed = c.ok("list_items", json!({}));
@@ -4218,7 +3689,7 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
         waited.elapsed()
     );
     assert!(!listed.contains("from CI"), "{listed}");
-    release.send(()).unwrap();
+    held.let_go();
 
     let calls = calls_once_logged(&db, sid, "create_item");
     let created = calls.iter().find(|c| c.name == "create_item").unwrap();
@@ -4240,7 +3711,7 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
     // The fake Jev reads one request at a time: the other judge's came
     // once the held one was let go, before the call stopped.
     let asked: Vec<Value> = std::iter::once(asked)
-        .chain(arrivals.try_iter())
+        .chain(held.asked_since())
         .map(|r| serde_json::from_str(&r).unwrap())
         .collect();
     assert_eq!(asked.len(), 2, "{asked:?}");
@@ -4250,7 +3721,7 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
             "{question}: {asked:?}"
         );
     }
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     assert!(s.search("from CI", 10).unwrap().is_empty());
 }
 
@@ -4260,44 +3731,33 @@ fn a_create_item_cancelled_while_judged_creates_nothing() {
 /// stayed with no `created #N` for the agent).
 #[test]
 fn a_create_item_cancelled_during_the_second_opinion_creates_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     // Nothing recorded: no candidate, so the judge of what is already
     // recorded is not asked; the request held is the second opinion.
-    drop(Store::open(&db, Actor::default()).unwrap());
-    let (url, arrivals, release) = serve_held(
+    let held = HeldJev::answering(
         r#"{"answers": {"kind": {"type": "choice", "choice": "bug",
             "probabilities": {"bug": 0.9}}}}"#,
     );
-    let (mut c, sid) = client_in_session(
-        &db,
-        "cc-314-kind",
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-        "params": {"name": "create_item", "arguments": {
+    let sid = common::open(&db)
+        .start_session(Some("cc-314-kind"))
+        .unwrap();
+    let mut c = Client::spawn_judged(&db, Some("cc-314-kind"), &held.url);
+    c.send_call(
+        900,
+        "create_item",
+        json!({
             "kind": "note",
             "title": "The upload fails on 503 from the storage"
-        }}
-    }));
-    let asked = arrivals
-        .recv_timeout(LOADED)
-        .expect("the second opinion was not asked");
+        }),
+    );
+    let asked = held.asked();
     let asked: Value = serde_json::from_str(&asked).unwrap();
     assert!(asked["questions"].get("kind").is_some(), "{asked}");
-    c.send(json!({
-        "jsonrpc": "2.0", "method": "notifications/cancelled",
-        "params": {"requestId": 900, "reason": "the owner pressed Esc"}
-    }));
+    c.cancel(900, Some("the owner pressed Esc"));
     // Read after the cancellation, while the judge holds the creation.
     let pong = c.request("ping", json!({}));
     assert!(pong.get("result").is_some(), "{pong}");
-    release.send(()).unwrap();
+    held.let_go();
     let calls = calls_once_logged(&db, sid, "create_item");
     let created = calls.iter().find(|c| c.name == "create_item").unwrap();
     assert!(
@@ -4324,7 +3784,7 @@ fn a_create_item_cancelled_during_the_second_opinion_creates_nothing() {
         "{out}"
     );
     c.close();
-    assert_eq!(arrivals.try_iter().count(), 1);
+    assert_eq!(held.asked_since().len(), 1);
 }
 
 /// #314: a `show` cancelled while its related decisions are judged leaves
@@ -4332,10 +3792,9 @@ fn a_create_item_cancelled_during_the_second_opinion_creates_nothing() {
 #[test]
 fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
     use nomd_core::{Kind, NewItem, RefKind};
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     {
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         let mut bug = NewItem::new(Kind::Bug, "The parser drops the last token");
         bug.refs = vec![(RefKind::File, "src/parser.rs".into())];
         s.create_item(bug).unwrap();
@@ -4343,27 +3802,22 @@ fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
         d.refs = vec![(RefKind::File, "src/parser.rs".into())];
         s.create_item(d).unwrap();
     }
-    let (url, arrivals, release) = serve_held(r#"{"answers": {}}"#);
-    let (mut c, sid) = client_in_session(
+    let held = HeldJev::answering(r#"{"answers": {}}"#);
+    let sid = common::open(&db)
+        .start_session(Some("cc-314-show"))
+        .unwrap();
+    let mut c = Client::spawn_with(
         &db,
-        "cc-314-show",
+        Some("cc-314-show"),
         &[
             ("NOMD_RELEVANCE", "jev"),
-            ("NOMD_RELEVANCE_URL", &url),
+            ("NOMD_RELEVANCE_URL", &held.url),
             ("TYPESAFE_API_KEY", "test-key"),
         ],
     );
-    c.send(json!({
-        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-        "params": {"name": "show", "arguments": {"id": 1}}
-    }));
-    arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
-    c.send(json!({
-        "jsonrpc": "2.0", "method": "notifications/cancelled",
-        "params": {"requestId": 900}
-    }));
+    c.send_call(900, "show", json!({"id": 1}));
+    held.asked();
+    c.cancel(900, None);
     // Read after the cancellation, while the judge holds the show.
     let waited = std::time::Instant::now();
     let pong = c.request("ping", json!({}));
@@ -4373,7 +3827,7 @@ fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
         "{:?}",
         waited.elapsed()
     );
-    release.send(()).unwrap();
+    held.let_go();
     let calls = calls_once_logged(&db, sid, "show");
     assert!(
         calls.iter().any(
@@ -4405,21 +3859,20 @@ fn a_show_cancelled_while_judged_leaves_the_item_not_given() {
 /// conversation sends the work back to it, naming what waits.
 #[test]
 fn review_and_the_owners_answer_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the parser", "Pick a storage", "Build on it"] {
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
-            .unwrap();
-    }
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(
+        &mut s,
+        2,
+        &["Write the parser", "Pick a storage", "Build on it"],
+    );
     s.link(2, nomd_core::LinkKind::Blocks, 3).unwrap();
     s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
     let first = s.start_session(Some("cc-a")).unwrap();
     s.start_session(Some("cc-b")).unwrap();
     drop(s);
 
-    let mut a = Client::spawn_as(&db, Some("cc-a"));
-    a.initialize();
+    let mut a = Client::spawn_as(&db, "cc-a");
     a.ok("start", json!({"id": 1}));
     let err = a.refused(
         "set_status",
@@ -4464,8 +3917,7 @@ fn review_and_the_owners_answer_over_mcp() {
     assert!(shown.contains("  b) Postgres: a server"), "{shown}");
     a.close();
 
-    let mut b = Client::spawn_as(&db, Some("cc-b"));
-    b.initialize();
+    let mut b = Client::spawn_as(&db, "cc-b");
     let r = b.ok("start", json!({"review": true}));
     assert!(
         r.contains(&format!("#1 in review (submitted by session-{first})")),
@@ -4545,6 +3997,102 @@ fn review_and_the_owners_answer_over_mcp() {
     b.close();
 }
 
+/// Creates a task of priority `priority` for each of `titles`, in order.
+fn create_tasks(s: &mut Store, priority: u8, titles: &[&str]) {
+    for title in titles {
+        s.create_item(nomd_core::NewItem {
+            priority,
+            ..nomd_core::NewItem::new(nomd_core::Kind::Task, *title)
+        })
+        .unwrap();
+    }
+}
+
+/// Tasks are reviewed before they are done, and two conversations are
+/// open: cc-main, which does the work and whose session this returns, and
+/// cc-r, which reviews it.
+fn with_a_reviewer(mut s: Store) -> i64 {
+    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
+    let main = s.start_session(Some("cc-main")).unwrap();
+    s.start_session(Some("cc-r")).unwrap();
+    main
+}
+
+/// What set_status is called with to submit item `id` for review.
+fn submission(id: i64) -> Value {
+    json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"})
+}
+
+/// cc-main starts and submits each of `ids`.
+fn submit(db: &Path, ids: &[i64]) {
+    let mut a = Client::spawn_as(db, "cc-main");
+    for &id in ids {
+        a.ok("start", json!({"id": id}));
+        a.ok("set_status", submission(id));
+    }
+    a.close();
+}
+
+/// As [`submit`], with the hook that says before each call which subagent
+/// makes it, or that the main conversation does (none).
+fn submit_by(db: &Path, work: &[(i64, Option<&str>)]) {
+    let mut a = Client::spawn_as(db, "cc-main");
+    for &(id, agent) in work {
+        for (tool, args) in [("start", json!({"id": id})), ("set_status", submission(id))] {
+            let call = format!("tu-{tool}-{id}");
+            pre_tool_use(db, "cc-main", &call, agent);
+            a.ok_call(tool, args, &call);
+        }
+    }
+    a.close();
+}
+
+/// Item `id`, taken to review, returned as `status` for `reason`: what the
+/// answer says.
+fn give_back(c: &mut Client, id: i64, status: &str, reason: &str) -> String {
+    c.ok("start", json!({"id": id, "review": true}));
+    c.ok(
+        "set_status",
+        json!({"id": id, "status": status, "reason": reason}),
+    )
+}
+
+/// The next subagent of cc-main, whose session is `main`, is given item
+/// `id` by a start without one: what the answer says.
+#[track_caller]
+fn next_subagent_takes(db: &Path, main: i64, id: i64) -> String {
+    let mut a = Client::spawn_as(db, "cc-main");
+    pre_tool_use(db, "cc-main", "tu-next", Some("agent-b"));
+    let r = a.ok_call("start", json!({}), "tu-next");
+    assert!(
+        r.starts_with(&format!(
+            "#{id} -> in_progress, claimed by session-{main}/agent-b"
+        )),
+        "{r}"
+    );
+    a.close();
+    r
+}
+
+/// The worktree at `dir` works on the cli, as `nomd focus` run there sets
+/// it.
+fn focus_on_the_cli(dir: &Path, db: &Path) {
+    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
+        .args(["focus", "cli"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_DB", db)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The answer of a return from review with no priority given, while no
 /// judge runs (the tests turn it off), without the line that says the
 /// priority stayed and why (#691), which it must end with: these tests
@@ -4565,24 +4113,15 @@ fn went(r: &str) -> String {
 /// back to it.
 #[test]
 fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the parser", "Write the lexer"] {
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
-            .unwrap();
-    }
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(&mut s, 2, &["Write the parser", "Write the lexer"]);
+    let main = with_a_reviewer(s);
     let pre = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
-    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
 
     // A subagent takes #1 with start and submits it; the main
     // conversation, #2.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
+    let mut a = Client::spawn_as(&db, "cc-main");
     pre("tu-1", Some("agent-a"));
     let r = a.ok_call("start", json!({}), "tu-1");
     assert!(
@@ -4592,15 +4131,14 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
         "{r}"
     );
     pre("tu-2", Some("agent-a"));
-    a.ok_call("set_status", submit(1), "tu-2");
+    a.ok_call("set_status", submission(1), "tu-2");
     pre("tu-3", None);
     a.ok_call("start", json!({"id": 2}), "tu-3");
     pre("tu-4", None);
-    a.ok_call("set_status", submit(2), "tu-4");
+    a.ok_call("set_status", submission(2), "tu-4");
     a.close();
 
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
+    let mut b = Client::spawn_as(&db, "cc-r");
     let r = b.ok("start", json!({"id": 1, "review": true}));
     assert!(
         r.contains(
@@ -4624,11 +4162,7 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
              session-{main}/agent-a)"
         )
     );
-    b.ok("start", json!({"id": 2, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 2, "status": "in_progress", "reason": "no docs"}),
-    );
+    let r = give_back(&mut b, 2, "in_progress", "no docs");
     assert_eq!(
         went(&r),
         format!("#2 returned from review -> in_progress, claimed by session-{main}")
@@ -4636,18 +4170,8 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
     b.close();
 
     // The loop's next subagent takes #1 again, with what was missing.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    pre("tu-5", Some("agent-b"));
-    let r = a.ok_call("start", json!({}), "tu-5");
-    assert!(
-        r.starts_with(&format!(
-            "#1 -> in_progress, claimed by session-{main}/agent-b"
-        )),
-        "{r}"
-    );
+    let r = next_subagent_takes(&db, main, 1);
     assert!(r.contains("no test for empty input"), "{r}");
-    a.close();
 }
 
 /// #659 over MCP: the reviewer is asked, when the review starts, for the
@@ -4661,9 +4185,8 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 /// by the reviewer itself included; of other work, nothing.
 #[test]
 fn a_return_from_review_takes_the_priority_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     for (title, priority) in [
         ("Write the parser", 1),
         ("Write the lexer", 2),
@@ -4677,22 +4200,11 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
         })
         .unwrap();
     }
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+    let main = with_a_reviewer(s);
 
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for id in [1, 2, 4, 5] {
-        a.ok("start", json!({"id": id}));
-        a.ok("set_status", submit(id));
-    }
-    a.close();
+    submit(&db, &[1, 2, 4, 5]);
 
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
+    let mut b = Client::spawn_as(&db, "cc-r");
     let e = b.refused(
         "set_status",
         json!({"id": 1, "status": "done", "summary": "read it", "priority": 3}),
@@ -4789,8 +4301,7 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
     b.ok("update_item", json!({"id": 5, "priority": 2}));
     b.close();
 
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
+    let mut a = Client::spawn_as(&db, "cc-main");
     let r = a.ok("start", json!({"id": 1}));
     assert!(
         r.starts_with(&format!(
@@ -4845,54 +4356,19 @@ fn a_return_from_review_takes_the_priority_over_mcp() {
 /// priority stays, and the answer says why.
 #[test]
 fn jev_picks_the_priority_of_work_returned_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the parser", "Write the lexer"] {
-        s.create_item(nomd_core::NewItem {
-            priority: 1,
-            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
-        })
-        .unwrap();
-    }
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for id in [1, 2] {
-        a.ok("start", json!({"id": id}));
-        a.ok(
-            "set_status",
-            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
-        );
-    }
-    a.close();
-    let jev = |url: &str| {
-        let mut c = Client::spawn_with(
-            &db,
-            Some("cc-r"),
-            &[
-                ("NOMD_KIND_JUDGE", "jev"),
-                ("NOMD_KIND_JUDGE_URL", url),
-                ("TYPESAFE_API_KEY", "test-key"),
-            ],
-        );
-        c.initialize();
-        c
-    };
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(&mut s, 1, &["Write the parser", "Write the lexer"]);
+    let main = with_a_reviewer(s);
+    submit(&db, &[1, 2]);
+    let jev = |url: &str| Client::spawn_judged(&db, Some("cc-r"), url);
 
     let (url, got) = serve_always(
         r#"{"answers": {"priority": {"type": "choice", "choice": "P3",
             "probabilities": {"P0": 0.01, "P1": 0.05, "P2": 0.2, "P3": 0.72, "P4": 0.02}}}}"#,
     );
     let mut b = jev(&url);
-    b.ok("start", json!({"id": 1, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
-    );
+    let r = give_back(&mut b, 1, "in_progress", "no test for empty input");
     assert_eq!(
         r,
         format!(
@@ -4928,22 +4404,18 @@ fn jev_picks_the_priority_of_work_returned_over_mcp() {
     b.close();
 
     // Changed while Jev read it: the priority stays.
-    let (url, arrivals, release) = serve_held(
+    let held = HeldJev::answering(
         r#"{"answers": {"priority": {"type": "choice", "choice": "P4",
             "probabilities": {"P4": 0.9}}}}"#,
     );
-    let mut b = jev(&url);
-    b.send(json!({
-        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-        "params": {"name": "set_status", "arguments": {
-            "id": 2, "status": "in_progress", "reason": "no error messages"
-        }}
-    }));
-    arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
-    Store::open(&db, Actor::default())
-        .unwrap()
+    let mut b = jev(&held.url);
+    b.send_call(
+        900,
+        "set_status",
+        json!({"id": 2, "status": "in_progress", "reason": "no error messages"}),
+    );
+    held.asked();
+    common::open(&db)
         .update_item(
             2,
             nomd_core::ItemPatch {
@@ -4952,21 +4424,19 @@ fn jev_picks_the_priority_of_work_returned_over_mcp() {
             },
         )
         .unwrap();
-    release.send(()).unwrap();
-    let resp = b.response(900);
-    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    held.let_go();
+    let (_, text) = b.answer(900);
     assert!(
         text.ends_with(
             "\npriority P1 kept for what is left: Jev's pick was of the item as it was before \
              another write changed it; if what is left calls for another, update_item with \
              priority"
         ),
-        "{resp}"
+        "{text}"
     );
     b.close();
 
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
+    let mut a = Client::spawn_as(&db, "cc-main");
     let r = a.ok("start", json!({"id": 1}));
     assert!(
         r.starts_with(&format!(
@@ -4988,21 +4458,18 @@ fn jev_picks_the_priority_of_work_returned_over_mcp() {
 #[test]
 fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     const KEY: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in [
-        "Rotate the deploy key",
-        "Write the parser",
-        "Write the lexer",
-        "Write the docs",
-    ] {
-        s.create_item(nomd_core::NewItem {
-            priority: 1,
-            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
-        })
-        .unwrap();
-    }
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(
+        &mut s,
+        1,
+        &[
+            "Rotate the deploy key",
+            "Write the parser",
+            "Write the lexer",
+            "Write the docs",
+        ],
+    );
     // Recorded before nomd refused secrets.
     s.connection()
         .execute(
@@ -5010,33 +4477,9 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
             [format!("The old one was {KEY}")],
         )
         .unwrap();
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for id in 1..=4 {
-        a.ok("start", json!({"id": id}));
-        a.ok(
-            "set_status",
-            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
-        );
-    }
-    a.close();
-    let jev = |url: &str| {
-        let mut c = Client::spawn_with(
-            &db,
-            Some("cc-r"),
-            &[
-                ("NOMD_KIND_JUDGE", "jev"),
-                ("NOMD_KIND_JUDGE_URL", url),
-                ("TYPESAFE_API_KEY", "test-key"),
-            ],
-        );
-        c.initialize();
-        c
-    };
+    let main = with_a_reviewer(s);
+    submit(&db, &[1, 2, 3, 4]);
+    let jev = |url: &str| Client::spawn_judged(&db, Some("cc-r"), url);
 
     // The key in the body goes masked.
     let (url, got) = serve_always(
@@ -5044,11 +4487,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
             "probabilities": {"P3": 0.7}}}}"#,
     );
     let mut b = jev(&url);
-    b.ok("start", json!({"id": 1, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 1, "status": "open", "reason": "no test for the rotation"}),
-    );
+    let r = give_back(&mut b, 1, "open", "no test for the rotation");
     assert!(
         r.ends_with("\npriority P1 -> P3, that of what is left: Jev's pick (0.70)"),
         "{r}"
@@ -5069,11 +4508,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
         format!("{{\"detail\": \"bad input:\n{KEY}\"}}"),
     );
     let mut b = jev(&url);
-    b.ok("start", json!({"id": 2, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 2, "status": "open", "reason": "no error messages"}),
-    );
+    let r = give_back(&mut b, 2, "open", "no error messages");
     let why = "Jev did not pick it (Jev answered 500: {\"detail\": \"bad input: [secret: a GitHub \
                token]\"})";
     assert!(
@@ -5096,11 +4531,7 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     // A bare choice: kept, no probability made up.
     let (url, _) = serve_always(r#"{"answers": {"priority": {"type": "choice", "choice": "P4"}}}"#);
     let mut b = jev(&url);
-    b.ok("start", json!({"id": 3, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 3, "status": "open", "reason": "no recovery"}),
-    );
+    let r = give_back(&mut b, 3, "open", "no recovery");
     assert!(
         r.ends_with(
             "\npriority P1 kept for what is left: Jev did not pick it (Jev's answer has no \
@@ -5115,22 +4546,19 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
     b.close();
 
     // Returned by someone else and submitted again while Jev read it.
-    let (url, arrivals, release) = serve_held(
+    let held = HeldJev::answering(
         r#"{"answers": {"priority": {"type": "choice", "choice": "P4",
             "probabilities": {"P4": 0.9}}}}"#,
     );
-    let mut b = jev(&url);
+    let mut b = jev(&held.url);
     b.ok("start", json!({"id": 4, "review": true}));
-    b.send(json!({
-        "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-        "params": {"name": "set_status", "arguments": {
-            "id": 4, "status": "open", "reason": "no index"
-        }}
-    }));
-    arrivals
-        .recv_timeout(LOADED)
-        .expect("the judge was not asked");
-    let mut other = Store::open(&db, Actor::default()).unwrap();
+    b.send_call(
+        900,
+        "set_status",
+        json!({"id": 4, "status": "open", "reason": "no index"}),
+    );
+    held.asked();
+    let mut other = common::open(&db);
     let read = other.get_item(4).unwrap();
     other
         .set_status(4, nomd_core::Status::Open, Some("no tests"))
@@ -5152,14 +4580,13 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
         (&read.body, &read.resolution, read.priority, read.status)
     );
     drop(other);
-    release.send(()).unwrap();
-    let resp = b.response(900);
-    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
-    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    held.let_go();
+    let (err, text) = b.answer(900);
     assert!(
-        text.contains("#4 left review and was submitted again after this return was checked")
+        err && text
+            .contains("#4 left review and was submitted again after this return was checked")
             && text.contains("nothing changed"),
-        "{resp}"
+        "{text}"
     );
     let shown = b.ok("show", json!({"id": 4, "full": true}));
     assert!(shown.contains("status: review   priority: P1"), "{shown}");
@@ -5176,16 +4603,13 @@ fn a_return_over_mcp_sends_no_secret_and_is_of_the_submission_jev_read() {
 #[test]
 fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
     const KEY: &str = "tsk-riverstone-meadowlark-quartz-91";
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Wire the config", "Write the parser", "Write the docs"] {
-        s.create_item(nomd_core::NewItem {
-            priority: 1,
-            ..nomd_core::NewItem::new(nomd_core::Kind::Task, title)
-        })
-        .unwrap();
-    }
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(
+        &mut s,
+        1,
+        &["Wire the config", "Write the parser", "Write the docs"],
+    );
     // Recorded before nomd read it as a secret.
     s.connection()
         .execute(
@@ -5193,22 +4617,10 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
             [r#"The config: {"password":"riverstone"}"#],
         )
         .unwrap();
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for id in 1..=3 {
-        a.ok("start", json!({"id": id}));
-        a.ok(
-            "set_status",
-            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
-        );
-    }
-    a.close();
+    with_a_reviewer(s);
+    submit(&db, &[1, 2, 3]);
     let jev = |url: &str| {
-        let mut c = Client::spawn_with(
+        Client::spawn_with(
             &db,
             Some("cc-r"),
             &[
@@ -5216,9 +4628,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
                 ("NOMD_KIND_JUDGE_URL", url),
                 ("TYPESAFE_API_KEY", KEY),
             ],
-        );
-        c.initialize();
-        c
+        )
     };
 
     // The password in JSON goes masked.
@@ -5227,11 +4637,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
             "probabilities": {"P2": 0.6}}}}"#,
     );
     let mut b = jev(&url);
-    b.ok("start", json!({"id": 1, "review": true}));
-    b.ok(
-        "set_status",
-        json!({"id": 1, "status": "open", "reason": "no test for the config"}),
-    );
+    give_back(&mut b, 1, "open", "no test for the config");
     let asked = got.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(!asked[0].contains("riverstone"), "{}", asked[0]);
@@ -5253,11 +4659,7 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
         ("500 Internal Server Error", body)
     });
     let mut b = jev(&url);
-    b.ok("start", json!({"id": 2, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 2, "status": "open", "reason": "no error messages"}),
-    );
+    let r = give_back(&mut b, 2, "open", "no error messages");
     assert!(!r.contains("riverstone"), "{r}");
     let why = "Jev did not pick it (Jev answered 500: {\"error\": \"upstream failed\", \"echo\": \
                \"authorization: Bearer [secret: the TypeSafe API key]\"})";
@@ -5313,39 +4715,24 @@ fn a_return_over_mcp_keeps_no_quoted_password_nor_the_typesafe_key() {
 /// takes it again.
 #[test]
 fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the lexer", "Write the parser", "Write the docs"] {
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
-            .unwrap();
-    }
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let pre = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
-    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(
+        &mut s,
+        2,
+        &["Write the lexer", "Write the parser", "Write the docs"],
+    );
+    let main = with_a_reviewer(s);
 
     // A subagent submits #1 and #3; the main conversation, #2.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for (n, id, agent) in [
-        (1, 1, Some("agent-a")),
-        (3, 2, None),
-        (5, 3, Some("agent-a")),
-    ] {
-        let (start, done) = (format!("tu-{n}"), format!("tu-{}", n + 1));
-        pre(&start, agent);
-        a.ok_call("start", json!({"id": id}), &start);
-        pre(&done, agent);
-        a.ok_call("set_status", submit(id), &done);
-    }
-    a.close();
+    submit_by(
+        &db,
+        &[(1, Some("agent-a")), (2, None), (3, Some("agent-a"))],
+    );
 
     // While in review, #1 gets two open blockers (#4, #6); #2, one of
     // them (#6) and two pieces of open work under it (#5, #7).
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     let blocker = s
         .create_item(nomd_core::NewItem::new(
             nomd_core::Kind::Task,
@@ -5370,15 +4757,9 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     let messages = under_2(&mut s, "Error messages");
     drop(s);
 
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
-    let returned = |b: &mut Client, id: i64| {
-        b.ok("start", json!({"id": id, "review": true}));
-        went(&b.ok(
-            "set_status",
-            json!({"id": id, "status": "in_progress", "reason": "no test for empty input"}),
-        ))
-    };
+    let mut b = Client::spawn_as(&db, "cc-r");
+    let returned =
+        |b: &mut Client, id: i64| went(&give_back(b, id, "in_progress", "no test for empty input"));
     assert_eq!(
         returned(&mut b, 1),
         format!(
@@ -5402,18 +4783,8 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
     b.close();
 
     // The loop's next subagent takes the blocker, not #1, #2 or #3.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    pre("tu-7", Some("agent-b"));
-    let r = a.ok_call("start", json!({}), "tu-7");
-    assert!(
-        r.starts_with(&format!(
-            "#{blocker} -> in_progress, claimed by session-{main}/agent-b"
-        )),
-        "{r}"
-    );
-    a.close();
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    next_subagent_takes(&db, main, blocker);
+    let mut s = common::open(&db);
     for id in [1, 2] {
         let i = s.get_item(id).unwrap();
         assert_eq!(
@@ -5477,36 +4848,15 @@ fn returned_work_that_waits_and_discarded_work_say_where_they_went() {
 /// the loop's next subagent takes it again.
 #[test]
 fn returned_work_waits_while_the_list_sees_it_waiting() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    s.create_item(nomd_core::NewItem::new(
-        nomd_core::Kind::Task,
-        "Write the lexer",
-    ))
-    .unwrap();
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let pre = |call: &str, agent: &str| pre_tool_use(&db, "cc-main", call, Some(agent));
-
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(&mut s, 2, &["Write the lexer"]);
+    let main = with_a_reviewer(s);
     // A subagent submits #1.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    pre("tu-1", "agent-a");
-    a.ok_call("start", json!({}), "tu-1");
-    pre("tu-2", "agent-a");
-    a.ok_call(
-        "set_status",
-        json!({"id": 1, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
-        "tu-2",
-    );
-    a.close();
+    submit_by(&db, &[(1, Some("agent-a"))]);
 
     // While in review: #2 under #1 and blocking it, #3 under it.
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
+    let mut b = Client::spawn_as(&db, "cc-r");
     for title in ["Pick a grammar", "Error messages"] {
         b.ok(
             "create_item",
@@ -5514,11 +4864,7 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
         );
     }
     b.ok("link", json!({"src": 2, "kind": "blocks", "dst": 1}));
-    b.ok("start", json!({"id": 1, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
-    );
+    let r = give_back(&mut b, 1, "in_progress", "no test for empty input");
     assert_eq!(
         went(&r),
         "#1 returned from review -> open: it waits on #2; open work under it: #2, #3, so it \
@@ -5526,7 +4872,7 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
          blocks it or is under it"
     );
     let waits = |why: Option<&str>| {
-        let s = Store::open(&db, Actor::default()).unwrap();
+        let s = common::open(&db);
         assert_eq!(s.waiting_reason(1).unwrap().as_deref(), why);
         let i = s.get_item(1).unwrap();
         assert_eq!((i.status, i.claimed_by), (nomd_core::Status::Open, None));
@@ -5548,18 +4894,8 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
     b.close();
 
     // The loop's next subagent takes #1 again, with what was missing.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    pre("tu-3", "agent-b");
-    let r = a.ok_call("start", json!({}), "tu-3");
-    assert!(
-        r.starts_with(&format!(
-            "#1 -> in_progress, claimed by session-{main}/agent-b"
-        )),
-        "{r}"
-    );
+    let r = next_subagent_takes(&db, main, 1);
     assert!(r.contains("no test for empty input"), "{r}");
-    a.close();
 }
 
 /// #625 over MCP, from review: the main conversation's work returned with
@@ -5569,57 +4905,34 @@ fn returned_work_waits_while_the_list_sees_it_waiting() {
 /// with why. Neither says that start takes it.
 #[test]
 fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_list() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the lexer", "Write the parser", "Write the docs"] {
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
-            .unwrap();
-    }
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
-    let pre = |call: &str| pre_tool_use(&db, "cc-main", call, None);
-    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(
+        &mut s,
+        2,
+        &["Write the lexer", "Write the parser", "Write the docs"],
+    );
+    let main = with_a_reviewer(s);
 
     // The main conversation submits #1, #2 and #3.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for (n, id) in [(1, 1), (3, 2), (5, 3)] {
-        let (start, done) = (format!("tu-{n}"), format!("tu-{}", n + 1));
-        pre(&start);
-        a.ok_call("start", json!({"id": id}), &start);
-        pre(&done);
-        a.ok_call("set_status", submit(id), &done);
-    }
-    a.close();
+    submit_by(&db, &[(1, None), (2, None), (3, None)]);
 
     // Its session open, nothing to wait on: #2 returned with open goes to
     // the list, #3 returned with in_progress back to it.
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
-    b.ok("start", json!({"id": 2, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 2, "status": "open", "reason": "no docs"}),
-    );
+    let mut b = Client::spawn_as(&db, "cc-r");
+    let r = give_back(&mut b, 2, "open", "no docs");
     assert_eq!(
         went(&r),
         "#2 returned from review -> open: in the to-do list",
         "not back to session-{main}, though it is open"
     );
-    b.ok("start", json!({"id": 3, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 3, "status": "in_progress", "reason": "no examples"}),
-    );
+    let r = give_back(&mut b, 3, "in_progress", "no examples");
     assert_eq!(
         went(&r),
         format!("#3 returned from review -> in_progress, claimed by session-{main}")
     );
     b.close();
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     assert_eq!(s.waiting_reason(2).unwrap(), None);
     let i = s.get_item(2).unwrap();
     assert_eq!((i.status, i.claimed_by), (nomd_core::Status::Open, None));
@@ -5630,13 +4943,8 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
     s.set_session(Some(main));
     s.end_session(None).unwrap();
     drop(s);
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
-    b.ok("start", json!({"id": 1, "review": true}));
-    let r = b.ok(
-        "set_status",
-        json!({"id": 1, "status": "in_progress", "reason": "no test for empty input"}),
-    );
+    let mut b = Client::spawn_as(&db, "cc-r");
+    let r = give_back(&mut b, 1, "in_progress", "no test for empty input");
     assert_eq!(
         went(&r),
         "#1 returned from review -> open: in the to-do list (the conversation that submitted \
@@ -5645,7 +4953,7 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
     );
     b.close();
 
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let todo: Vec<i64> = s.todo().unwrap().iter().map(|t| t.id).collect();
     assert_eq!(todo, [1, 2]);
     for id in [1, 2] {
@@ -5666,9 +4974,8 @@ fn work_returned_to_a_conversation_that_is_over_or_with_open_is_in_the_to_do_lis
 /// the oldest of it.
 #[test]
 fn work_returned_out_of_a_worktrees_focus_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (dir, db) = common::new_db();
+    let mut s = common::open(&db);
     for (name, description) in [
         ("parser", "Lexer, parser and syntax errors of the input"),
         ("cli", "Command line flags, exit codes and terminal output"),
@@ -5687,26 +4994,10 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
         new.tags = tags.into_iter().map(str::to_owned).collect();
         s.create_item(new).unwrap();
     }
-    s.set_review_kinds(&[nomd_core::Kind::Task]).unwrap();
-    let main = s.start_session(Some("cc-main")).unwrap();
-    s.start_session(Some("cc-r")).unwrap();
-    drop(s);
+    let main = with_a_reviewer(s);
     // This worktree works on the cli, as `nomd focus` run here sets it;
     // another one, on the parser.
-    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
-        .args(["focus", "cli"])
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
-        .env("NOMD_RELEVANCE", "off")
-        .env("NOMD_DB", &db)
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    focus_on_the_cli(dir.path(), &db);
     let other = Actor {
         worktree: Some("/repo/feature".into()),
         ..Actor::default()
@@ -5717,33 +5008,20 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
         .unwrap();
 
     // A subagent submits #1, #2, #4 and #5; the main conversation, #3.
-    let pre = |call: &str, agent: Option<&str>| pre_tool_use(&db, "cc-main", call, agent);
-    let submit = |id: i64| json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"});
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    for (n, id, agent) in [
-        (1, 1, Some("agent-a")),
-        (3, 2, Some("agent-a")),
-        (5, 3, None),
-        (7, 4, Some("agent-a")),
-        (9, 5, Some("agent-a")),
-    ] {
-        let (start, done) = (format!("tu-{n}"), format!("tu-{}", n + 1));
-        pre(&start, agent);
-        a.ok_call("start", json!({"id": id}), &start);
-        pre(&done, agent);
-        a.ok_call("set_status", submit(id), &done);
-    }
-    a.close();
+    submit_by(
+        &db,
+        &[
+            (1, Some("agent-a")),
+            (2, Some("agent-a")),
+            (3, None),
+            (4, Some("agent-a")),
+            (5, Some("agent-a")),
+        ],
+    );
 
-    let mut b = Client::spawn_as(&db, Some("cc-r"));
-    b.initialize();
+    let mut b = Client::spawn_as(&db, "cc-r");
     let returned = |b: &mut Client, id: i64, status: &str| {
-        b.ok("start", json!({"id": id, "review": true}));
-        went(&b.ok(
-            "set_status",
-            json!({"id": id, "status": status, "reason": "no test for empty input"}),
-        ))
+        went(&give_back(b, id, status, "no test for empty input"))
     };
     let subagent = format!("a subagent submitted it, session-{main}/agent-a");
     let leave = "where todo and start without an id leave it out (todo with all topics lists it)";
@@ -5829,17 +5107,7 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
 
     // The loop's next subagent takes #2, the first within the focus, not
     // #1, the oldest.
-    let mut a = Client::spawn_as(&db, Some("cc-main"));
-    a.initialize();
-    pre("tu-11", Some("agent-b"));
-    let r = a.ok_call("start", json!({}), "tu-11");
-    assert!(
-        r.starts_with(&format!(
-            "#2 -> in_progress, claimed by session-{main}/agent-b"
-        )),
-        "{r}"
-    );
-    a.close();
+    next_subagent_takes(&db, main, 2);
 }
 
 /// #635 over MCP: start without an id takes from the list todo shows with
@@ -5851,9 +5119,8 @@ fn work_returned_out_of_a_worktrees_focus_says_so() {
 #[test]
 fn start_by_topic_over_mcp() {
     use nomd_core::topics::{NewTopic, NoJudge};
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (dir, db) = common::new_db();
+    let mut s = common::open(&db);
     for (name, description, aliases) in [
         (
             "parser",
@@ -5891,23 +5158,9 @@ fn start_by_topic_over_mcp() {
     s.start_session(Some("cc-b")).unwrap();
     drop(s);
     // This worktree works on the cli, as `nomd focus` run here sets it.
-    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
-        .args(["focus", "cli"])
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
-        .env("NOMD_RELEVANCE", "off")
-        .env("NOMD_DB", &db)
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    focus_on_the_cli(dir.path(), &db);
 
-    let mut a = Client::spawn_as(&db, Some("cc-a"));
-    a.initialize();
+    let mut a = Client::spawn_as(&db, "cc-a");
     // Tags pass over the focus, by name or alias (`tag`, one string).
     let r = a.ok("start", json!({"tags": ["parser"]}));
     assert!(r.starts_with("#3 -> in_progress"), "{r}");
@@ -5939,17 +5192,13 @@ fn start_by_topic_over_mcp() {
     let r = a.ok("start", json!({"all_topics": true}));
     assert!(r.starts_with("#1 -> in_progress"), "{r}");
     for id in [2, 3] {
-        a.ok(
-            "set_status",
-            json!({"id": id, "status": "review", "summary": "Written (abc1234)", "no_notes": "x"}),
-        );
+        a.ok("set_status", submission(id));
     }
     a.close();
 
     // Another conversation reviews: tags keep the work in review of a
     // topic, #2, the first in review, left for later.
-    let mut b = Client::spawn_as(&db, Some("cc-b"));
-    b.initialize();
+    let mut b = Client::spawn_as(&db, "cc-b");
     let r = b.ok("start", json!({"review": true, "tags": ["grammar"]}));
     assert!(r.starts_with("#3 in review"), "{r}");
     let err = b.refused("start", json!({"review": true, "tags": ["parser"]}));
@@ -5970,30 +5219,25 @@ fn start_by_topic_over_mcp() {
 /// a skim panicked on (#272).
 #[test]
 fn archived_markdown_is_converted_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (dir, db) = common::new_db();
     let long: String = (0..4000).map(|n| format!("word{n}\u{a0}")).collect();
     let guide = "# Guide\n\nHow to install it.\n";
     std::fs::write(dir.path().join("RULES.md"), &long).unwrap();
     std::fs::write(dir.path().join("GUIDE.md"), guide).unwrap();
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let mut s = common::open(&db);
     let found = nomd_core::mdarchive::scan(&s, dir.path(), &[]).unwrap();
     let archive = s.md_archive_dir().unwrap();
     let rows = nomd_core::mdarchive::archive(&mut s, dir.path(), &archive, &found).unwrap();
     let id = |path: &str| rows.iter().find(|a| a.row.path == path).unwrap().row.id;
     let (rules, people) = (id("RULES.md"), id("GUIDE.md"));
     let file = |id: i64| {
-        let f = Store::open(&db, Actor::default())
-            .unwrap()
-            .md_file(id)
-            .unwrap();
+        let f = common::open(&db).md_file(id).unwrap();
         (f.status, f.note, f.parts_read.len())
     };
     drop(s);
     assert!(!dir.path().join("RULES.md").exists() && !dir.path().join("GUIDE.md").exists());
 
     let mut c = Client::spawn(&db);
-    c.initialize();
     let r = c.ok("md_read", json!({}));
     assert!(r.contains("RULES.md") && r.contains("GUIDE.md"), "{r}");
     let err = c.refused("md_read", json!({"id": 99}));
@@ -6030,7 +5274,7 @@ fn archived_markdown_is_converted_over_mcp() {
     );
     // Another session converts it now (#422): refused, unless taken over.
     {
-        let mut other = Store::open(&db, Actor::default()).unwrap();
+        let mut other = common::open(&db);
         let session = other.start_session(Some("another")).unwrap();
         other.set_session(Some(session));
         other.md_take_over(&archive, rules, 1).unwrap();
@@ -6098,11 +5342,8 @@ fn archived_markdown_is_converted_over_mcp() {
 /// is so already or there is none.
 #[test]
 fn a_rule_is_turned_off_and_on_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     c.ok("create_rule", json!({"text": "Write tests first"}));
 
     let err = c.refused("set_rule_active", json!({"id": 1, "active": true}));
@@ -6134,9 +5375,8 @@ fn a_rule_is_turned_off_and_on_over_mcp() {
 /// topic that stays.
 #[test]
 fn a_topic_is_changed_and_merged_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     for (name, description) in [
         ("parser", "Lexer, parser and syntax errors of the input"),
         ("cli", "Command line flags, exit codes and terminal output"),
@@ -6149,8 +5389,7 @@ fn a_topic_is_changed_and_merged_over_mcp() {
     let seen = s.list_topics().unwrap().0;
     drop(s);
     let topic = |name: &str| {
-        Store::open(&db, Actor::default())
-            .unwrap()
+        common::open(&db)
             .list_topics()
             .unwrap()
             .1
@@ -6159,7 +5398,6 @@ fn a_topic_is_changed_and_merged_over_mcp() {
     };
 
     let mut c = Client::spawn(&db);
-    c.initialize();
     let description = "Tokens, grammar and syntax errors of the source files";
     let err = c.refused(
         "update_topic",
@@ -6209,18 +5447,15 @@ fn a_topic_is_changed_and_merged_over_mcp() {
 /// one's, and the item is free for the next.
 #[test]
 fn a_claim_is_released_by_its_session_alone_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, "Ship"))
         .unwrap();
     s.start_session(Some("cc-a")).unwrap();
     s.start_session(Some("cc-b")).unwrap();
     drop(s);
-    let mut a = Client::spawn_as(&db, Some("cc-a"));
-    a.initialize();
-    let mut b = Client::spawn_as(&db, Some("cc-b"));
-    b.initialize();
+    let mut a = Client::spawn_as(&db, "cc-a");
+    let mut b = Client::spawn_as(&db, "cc-b");
 
     let err = a.refused("claim", json!({"id": 1, "release": true}));
     assert!(err.contains("item 1 is not claimed"), "{err}");
@@ -6244,19 +5479,13 @@ fn a_claim_is_released_by_its_session_alone_over_mcp() {
 /// parent; one refused leaves the item as it was.
 #[test]
 fn update_item_changes_the_due_date_and_the_parent_over_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     for title in ["Release", "Renew the certificate"] {
         c.ok("create_item", json!({"title": title}));
     }
     let item = || {
-        let i = Store::open(&db, Actor::default())
-            .unwrap()
-            .get_item(2)
-            .unwrap();
+        let i = common::open(&db).get_item(2).unwrap();
         (i.due, i.every, i.parent_id)
     };
     c.ok(
@@ -6294,9 +5523,8 @@ fn update_item_changes_the_due_date_and_the_parent_over_mcp() {
 /// creates it anyway. The second opinion comes with the item created.
 #[test]
 fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     let mut n = nomd_core::NewItem::new(nomd_core::Kind::Task, "Retry the upload on 503 errors");
     n.body = Some("The upload fails with 503 from the server: retry it three times.".into());
     s.create_item(n).unwrap();
@@ -6306,16 +5534,7 @@ fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
             "probabilities": {"#1": 0.93, "none": 0.07}},
             "kind": {"choice": "bug", "probabilities": {"bug": 0.9}}}}"##,
     );
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
+    let mut c = Client::spawn_judged(&db, None, &url);
     let mut args = json!({
         "title": "Retry uploads when the server answers 503",
         "body": "Uploads fail with a 503 error; retry them."
@@ -6334,12 +5553,7 @@ fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
     args["not_same_as"] = json!([7]);
     let err = c.refused("create_item", args.clone());
     assert!(err.starts_with("not created"), "{err}");
-    assert!(
-        Store::open(&db, Actor::default())
-            .unwrap()
-            .get_item(2)
-            .is_err()
-    );
+    assert!(common::open(&db).get_item(2).is_err());
     args["not_same_as"] = json!([1]);
     let r = c.ok("create_item", args);
     assert!(r.starts_with("created #2\n"), "{r}");
@@ -6354,9 +5568,8 @@ fn create_item_refuses_what_the_judge_reads_as_already_recorded() {
 /// and the answer says that neither check ran.
 #[test]
 fn create_item_says_when_the_judge_failed() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     s.create_item(nomd_core::NewItem::new(
         nomd_core::Kind::Task,
         "Retry the upload on 503 errors",
@@ -6364,16 +5577,7 @@ fn create_item_says_when_the_judge_failed() {
     .unwrap();
     drop(s);
     let (url, got) = serve_always(r#"{"answers": {}}"#);
-    let mut c = Client::spawn_with(
-        &db,
-        None,
-        &[
-            ("NOMD_KIND_JUDGE", "jev"),
-            ("NOMD_KIND_JUDGE_URL", &url),
-            ("TYPESAFE_API_KEY", "test-key"),
-        ],
-    );
-    c.initialize();
+    let mut c = Client::spawn_judged(&db, None, &url);
     let r = c.ok(
         "create_item",
         json!({"title": "Retry the upload on 503 errors, again"}),
@@ -6386,19 +5590,14 @@ fn create_item_says_when_the_judge_failed() {
     );
     c.close();
     assert_eq!(got.lock().unwrap().len(), 2);
-    assert!(
-        Store::open(&db, Actor::default())
-            .unwrap()
-            .get_item(2)
-            .is_ok()
-    );
+    assert!(common::open(&db).get_item(2).is_ok());
 }
 
 /// A task and a decision about the same file, which `show`, `start` and
 /// `claim` of the task bring as related, through the relevance judge.
 fn a_task_with_a_related_decision(db: &Path) {
     use nomd_core::{Kind, NewItem, RefKind};
-    let mut s = Store::open(db, Actor::default()).unwrap();
+    let mut s = common::open(db);
     for (kind, title) in [
         (Kind::Task, "The parser drops the last token"),
         (Kind::Decision, "Errors carry the line and column"),
@@ -6419,8 +5618,7 @@ fn the_related_decisions_say_when_the_judge_failed() {
         ("claim", json!({"id": 1})),
         ("set_status", json!({"id": 1, "status": "in_progress"})),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state.db");
+        let (_dir, db) = common::new_db();
         a_task_with_a_related_decision(&db);
         let (url, _) = serve_always(r#"{"answers": {}}"#);
         let mut c = Client::spawn_with(
@@ -6432,7 +5630,6 @@ fn the_related_decisions_say_when_the_judge_failed() {
                 ("TYPESAFE_API_KEY", "test-key"),
             ],
         );
-        c.initialize();
         let r = c.ok(tool, args);
         let list = r.find("Errors carry the line and column");
         let note = r.find(
@@ -6448,11 +5645,9 @@ fn the_related_decisions_say_when_the_judge_failed() {
 /// none: the claim stands, says so, and does not record that there is none.
 #[test]
 fn a_claim_whose_lookup_failed_does_not_say_there_is_none() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
+    let (_dir, db) = common::new_db();
     a_task_with_a_related_decision(&db);
-    Store::open(&db, Actor::default())
-        .unwrap()
+    common::open(&db)
         .connection()
         .execute_batch(
             "CREATE TRIGGER no_titles BEFORE INSERT ON injections WHEN NEW.title_only = 1
@@ -6460,7 +5655,6 @@ fn a_claim_whose_lookup_failed_does_not_say_there_is_none() {
         )
         .unwrap();
     let mut c = Client::spawn(&db);
-    c.initialize();
     let r = c.ok("claim", json!({"id": 1}));
     assert!(r.starts_with("#1 claimed by "), "{r}");
     assert!(
@@ -6470,7 +5664,7 @@ fn a_claim_whose_lookup_failed_does_not_say_there_is_none() {
     );
     assert!(!r.contains("no related decision"), "{r}");
     c.close();
-    let s = Store::open(&db, Actor::default()).unwrap();
+    let s = common::open(&db);
     let said: i64 = s
         .connection()
         .query_row(
@@ -6510,31 +5704,26 @@ fn another_call_is_answered_while_a_judge_reads() {
             "updated topic storage",
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state.db");
+        let (_dir, db) = common::new_db();
         a_task_with_a_related_decision(&db);
-        let mut s = Store::open(&db, Actor::default()).unwrap();
+        let mut s = common::open(&db);
         common::topic(&mut s, "storage", "SQLite database, migrations, backups");
         assert_eq!(s.list_topics().unwrap().0, 2, "create_topic's seen_version");
         drop(s);
-        let (url, arrivals, release) = serve_held(NO);
+        let held = HeldJev::answering(NO);
         let mut c = Client::spawn_with(
             &db,
             None,
             &[
                 ("NOMD_RELEVANCE", "jev"),
-                ("NOMD_RELEVANCE_URL", &url),
+                ("NOMD_RELEVANCE_URL", &held.url),
                 ("NOMD_JUDGE", "jev"),
-                ("NOMD_JUDGE_URL", &url),
+                ("NOMD_JUDGE_URL", &held.url),
                 ("TYPESAFE_API_KEY", "test-key"),
             ],
         );
-        c.initialize();
-        c.send(json!({
-            "jsonrpc": "2.0", "id": 900, "method": "tools/call",
-            "params": {"name": tool, "arguments": args}
-        }));
-        arrivals
+        c.send_call(900, tool, args);
+        held.arrivals
             .recv_timeout(LOADED)
             .unwrap_or_else(|e| panic!("{tool}: the judge was not asked: {e}"));
         c.ok("list_items", json!({}));
@@ -6543,13 +5732,9 @@ fn another_call_is_answered_while_a_judge_reads() {
             "{tool} answered before its judge: {:?}",
             c.skipped
         );
-        release.send(()).unwrap();
-        let resp = c.response(900);
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(
-            resp["result"]["isError"] != json!(true) && text.contains(says),
-            "{tool}: {resp}"
-        );
+        held.let_go();
+        let (err, text) = c.answer(900);
+        assert!(!err && text.contains(says), "{tool}: {text}");
         c.close();
     }
 }
@@ -6560,13 +5745,9 @@ fn another_call_is_answered_while_a_judge_reads() {
 /// cannot repair comes once, in `todo`.
 #[test]
 fn a_server_without_hooks_does_the_maintenance_of_a_start() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    for title in ["Write the lexer", "Write the parser"] {
-        s.create_item(nomd_core::NewItem::new(nomd_core::Kind::Task, title))
-            .unwrap();
-    }
+    let (dir, db) = common::new_db();
+    let mut s = common::open(&db);
+    create_tasks(&mut s, 2, &["Write the lexer", "Write the parser"]);
     let backups = || {
         std::fs::read_dir(dir.path().join("backups")).map_or(0, |d| {
             d.filter(|f| {
@@ -6577,7 +5758,6 @@ fn a_server_without_hooks_does_the_maintenance_of_a_start() {
         })
     };
     let mut dead = Client::spawn(&db);
-    dead.initialize();
     // A health check opens no session, and does nothing.
     assert_eq!(backups(), 0);
     dead.ok("start", json!({"id": 1}));
@@ -6601,7 +5781,6 @@ fn a_server_without_hooks_does_the_maintenance_of_a_start() {
     );
 
     let mut c = Client::spawn(&db);
-    c.initialize();
     c.ok("claim", json!({"id": 1}));
     assert!(s.get_session(1).unwrap().unwrap().ended_at.is_some());
     assert_eq!(
@@ -6622,9 +5801,8 @@ fn a_server_without_hooks_does_the_maintenance_of_a_start() {
 /// how many more there are and how to see them.
 #[test]
 fn list_items_is_cut_and_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let mut s = Store::open(&db, Actor::default()).unwrap();
+    let (_dir, db) = common::new_db();
+    let mut s = common::open(&db);
     for n in 1..=103 {
         s.create_item(nomd_core::NewItem::new(
             nomd_core::Kind::Task,
@@ -6634,7 +5812,6 @@ fn list_items_is_cut_and_says_so() {
     }
     drop(s);
     let mut c = Client::spawn(&db);
-    c.initialize();
     let how = " (filter by status, kind or tags; limit: 0 lists all)\n";
     let list = c.ok("list_items", json!({}));
     assert_eq!(list.lines().count(), 101, "{list}");
@@ -6656,11 +5833,8 @@ fn list_items_is_cut_and_says_so() {
 /// the hint is about the project, by the owner's decision (#805).
 #[test]
 fn every_tool_is_annotated() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     let tools = c.request("tools/list", json!({}));
     let (mut reads, mut destroys) = (Vec::new(), Vec::new());
     for t in tools["result"]["tools"].as_array().unwrap() {
@@ -6692,11 +5866,8 @@ fn every_tool_is_annotated() {
 /// refused for its version says that creations go one at a time.
 #[test]
 fn a_discard_takes_a_reason_and_a_topic_refusal_says_one_at_a_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    drop(Store::open(&db, Actor::default()).unwrap());
+    let (_dir, db) = common::new_db();
     let mut c = Client::spawn(&db);
-    c.initialize();
     c.ok("create_item", json!({"title": "Fix the parser"}));
     c.ok(
         "set_status",
