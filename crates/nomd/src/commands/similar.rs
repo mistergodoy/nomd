@@ -3,7 +3,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use nomd_core::render::one_line;
-use nomd_core::{ItemPatch, Kind, Store};
+use nomd_core::{Item, ItemPatch, Kind, Store};
 
 use crate::output::{out, outln};
 use crate::similar::{
@@ -119,6 +119,16 @@ fn mark(p: f64, min: f64, what: &'static str) -> &'static str {
     if p >= min { what } else { "" }
 }
 
+/// The line of item `i`, which the judge is `p` sure of, with its [`mark`].
+fn say_read(i: &Item, p: f64, mark: &str) {
+    outln!("#{} {p:.2} {}: {}{mark}", i.id, i.kind, one_line(&i.title));
+}
+
+/// The line of item `i`, close in words.
+fn say_item(i: &Item) {
+    outln!("#{} {}: {}", i.id, i.kind, one_line(&i.title));
+}
+
 /// What the judge read, with how sure it is of each.
 fn say_found(found: &Found) {
     let diverging = !found.conflict.is_empty() || !found.rule_conflict.is_empty();
@@ -134,13 +144,7 @@ fn say_found(found: &Found) {
         outln!("{BEARING}");
     }
     for (i, p) in &found.related {
-        let related = mark(*p, RELATED_MIN, "  related");
-        outln!(
-            "#{} {p:.2} {}: {}{related}",
-            i.id,
-            i.kind,
-            one_line(&i.title)
-        );
+        say_read(i, *p, mark(*p, RELATED_MIN, "  related"));
     }
     if diverging {
         outln!("{DIVERGING}");
@@ -156,13 +160,7 @@ fn say_found(found: &Found) {
 /// The lines of what was read as contradicted.
 fn say_conflicts(found: &Found) {
     for (i, p) in &found.conflict {
-        let contradicts = mark(*p, CONFLICT_MIN, "  contradicts");
-        outln!(
-            "#{} {p:.2} {}: {}{contradicts}",
-            i.id,
-            i.kind,
-            one_line(&i.title)
-        );
+        say_read(i, *p, mark(*p, CONFLICT_MIN, "  contradicts"));
     }
     for (r, p) in &found.rule_conflict {
         let contradicts = mark(*p, CONFLICT_MIN, "  contradicts");
@@ -193,7 +191,7 @@ fn say_close(c: &Candidates) {
         outln!("{BEARING}");
     }
     for i in &c.related {
-        outln!("#{} {}: {}", i.id, i.kind, one_line(&i.title));
+        say_item(i);
     }
     if !c.conflict.is_empty() || !c.rules.is_empty() {
         outln!("{DIVERGING}");
@@ -207,7 +205,7 @@ fn say_close(c: &Candidates) {
 /// The lines of what may be contradicted.
 fn say_close_conflicts(c: &Candidates) {
     for i in &c.conflict {
-        outln!("#{} {}: {}", i.id, i.kind, one_line(&i.title));
+        say_item(i);
     }
     for r in &c.rules {
         outln!("R{} rule: {}", r.id, rule_start(&r.text));

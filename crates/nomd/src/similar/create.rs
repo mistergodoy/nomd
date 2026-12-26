@@ -4,7 +4,7 @@
 use nomd_core::render::one_line;
 use nomd_core::{Item, Kind, NewItem, Store};
 
-use super::found::Found;
+use super::found::{Found, named};
 use super::objective::{Act, AgentReading, Asker, Attempt, below_min, decide};
 use crate::via::Via;
 
@@ -183,11 +183,9 @@ pub fn promote(
     let (made, task) = store.atomically(|s| {
         if let Some(i) = found.missed(s, &item)?.first() {
             return Err(nomd_core::Error::Invalid(format!(
-                "not promoted: #{} ({}: {}), close to it in words, was recorded while Jev read \
-                 it. Promote again: it is checked against that one too",
-                i.id,
-                i.kind,
-                one_line(&i.title)
+                "not promoted: {}, close to it in words, was recorded while Jev read it. Promote \
+                 again: it is checked against that one too",
+                named(i)
             )));
         }
         s.promote_candidate_with(c, item, |now| {

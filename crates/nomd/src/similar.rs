@@ -54,20 +54,26 @@
 //! of one request (0.010 against 0.008 for the same, 0.027 against 0.017
 //! for the related).
 //!
-//! What goes out: the new item's title and whole body, and the kind, title
-//! and start of the body ([`BODY_CHARS`](candidates::BODY_CHARS)) of up to [`CANDIDATES`](candidates::CANDIDATES) items of
-//! its kind and [`RELATED_CANDIDATES`](candidates::RELATED_CANDIDATES) of any kind; for a decision or a
-//! note, also up to [`CONFLICT_CANDIDATES`](candidates::CONFLICT_CANDIDATES) decisions and notes, as the
-//! others, and the start of the text ([`RULE_CHARS`](candidates::RULE_CHARS)) of up to
-//! [`RULE_CANDIDATES`] rules; for a decision, the whole objective. For an
-//! edited decision, its title and whole body with those decisions, notes
-//! and rules only; for a new rule, its text with up to
-//! [`CONFLICT_CANDIDATES`](candidates::CONFLICT_CANDIDATES) decisions and [`RULE_CANDIDATES_OF_RULE`] rules.
-//! The new item is checked before (#245): one the creation would refuse, a
-//! secret in it above all, is refused without asking; and so are an update
-//! ([`before_update`]) and a rule the write would refuse (#809).
+//! What goes out: the new item's title and whole body, and the kind, title and
+//! start of the body ([`BODY_CHARS`]) of up to [`CANDIDATES`] items of its
+//! kind and [`RELATED_CANDIDATES`] of any kind; for a decision or a note, also
+//! up to [`CONFLICT_CANDIDATES`] decisions and notes, as the others, and the
+//! start of the text ([`RULE_CHARS`]) of up to [`RULE_CANDIDATES`] rules; for
+//! a decision, the whole objective. For an edited decision, its title and
+//! whole body with those decisions, notes and rules only; for a new rule, its
+//! text with up to [`CONFLICT_CANDIDATES`] decisions and
+//! [`RULE_CANDIDATES_OF_RULE`] rules. The new item is checked before (#245):
+//! one the creation would refuse, a secret in it above all, is refused without
+//! asking; and so are an update ([`before_update`]) and a rule the write would
+//! refuse (#809).
+//!
+//! [`BODY_CHARS`]: candidates::BODY_CHARS
+//! [`CANDIDATES`]: candidates::CANDIDATES
+//! [`CONFLICT_CANDIDATES`]: candidates::CONFLICT_CANDIDATES
+//! [`RELATED_CANDIDATES`]: candidates::RELATED_CANDIDATES
+//! [`RULE_CHARS`]: candidates::RULE_CHARS
 
-use nomd_core::{Kind, Rule, Store};
+use nomd_core::{Kind, Store};
 
 use crate::kind_judge::picked_from_env;
 
@@ -203,8 +209,8 @@ pub trait SimilarJudge {
     fn read_rule(&self, text: &str, c: &Candidates) -> Result<Reading, String>;
 }
 
-/// The note that the check did not run, with why: for a decision or a
-/// note, the check of what it contradicts did not run either (#494, #515). Not for a
+/// The note that the check did not run, with why: for a decision or a note,
+/// the check of what it contradicts did not run either (#494, #515). Not for a
 /// decision while the project has an objective: that one is not created
 /// ([`objective_not_run`], #668).
 pub fn not_run(kind: Kind, why: &str) -> String {
@@ -256,25 +262,12 @@ fn judge_with(
         });
     }
     let r = read(&c)?;
-    let mut rule_conflict: Vec<(Rule, f64)> = c
-        .rules
-        .into_iter()
-        .map(|rule| {
-            let p = r
-                .rule_conflict
-                .iter()
-                .find(|(id, _)| *id == rule.id)
-                .map_or(0.0, |(_, p)| *p);
-            (rule, p)
-        })
-        .collect();
-    rule_conflict.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
     Ok(Found {
-        same: ranked(c.same, &r.same),
-        related: ranked(c.related, &r.related),
+        same: ranked(c.same, |i| i.id, &r.same),
+        related: ranked(c.related, |i| i.id, &r.related),
         subject: c.subject,
-        conflict: ranked(c.conflict, &r.conflict),
-        rule_conflict,
+        conflict: ranked(c.conflict, |i| i.id, &r.conflict),
+        rule_conflict: ranked(c.rules, |r| r.id, &r.rule_conflict),
         objective: c.objective.map(|o| (o, r.objective.unwrap_or(0.0))),
         unanswered: r.unanswered,
         related_unanswered: r.related_unanswered,

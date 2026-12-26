@@ -127,7 +127,8 @@ pub struct Found {
     /// ([`Reading::related_unanswered`](super::Reading::related_unanswered)).
     pub related_unanswered: Vec<String>,
     /// The newest item when the candidates were read
-    /// ([`Candidates::last`](super::candidates::Candidates::last)); `None` when nothing was checked.
+    /// ([`Candidates::last`](super::candidates::Candidates::last)); `None`
+    /// when nothing was checked.
     pub last: Option<i64>,
 }
 
@@ -237,15 +238,13 @@ impl Found {
         let mut out: String = self
             .related
             .iter()
-            .filter(|(i, p)| *p >= RELATED_MIN && i.id != id && !conflicting.contains(&i.id))
+            .filter(|(i, p)| *p >= RELATED_MIN && !conflicting.contains(&i.id))
             .map(|(i, p)| {
                 format!(
-                    "note: Jev suggests #{id} may bear on #{} ({p:.2}) {}: {}. A suggestion: \
-                     you decide. Link them only if work on one needs the other: {} (blocks, \
-                     if one waits on the other).\n",
-                    i.id,
-                    i.kind,
-                    one_line(&i.title),
+                    "note: Jev suggests #{id} may bear on {}. A suggestion: you decide. Link them \
+                     only if work on one needs the other: {} (blocks, if one waits on the \
+                     other).\n",
+                    scored(i, *p),
                     via.link(id, "related", i.id)
                 )
             })
@@ -267,104 +266,101 @@ impl Found {
     /// #515): one note per decision, note or rule. Empty when there is none.
     pub fn conflicts(&self, id: i64, via: Via) -> String {
         let subject = self.subject;
-        let me = subject.named(id);
-        // What to do when the new one is the wrong one.
-        let correct = match subject {
-            Subject::Rule => via.edit_rule(id),
-            _ => via.update().to_owned(),
-        };
-        let item = |i: &Item| {
-            let n = i.id;
-            let (discard, update) = (via.discard(n), via.update());
-            match subject {
-                Subject::Decision => format!(
-                    "if #{id} replaces it, discard #{n} ({discard}) and then {}; if one of them \
-                     is wrong, correct it ({update}); if both hold, leave them",
-                    via.link(id, "supersedes", n)
-                ),
-                Subject::Note => format!(
-                    "if #{n} no longer holds, correct it ({update}) or discard it ({discard}); \
-                     if the note is wrong, correct it ({update}); if both hold, leave them, \
-                     linked if work on one needs the other ({})",
-                    via.link(id, "related", n)
-                ),
-                Subject::Rule => format!(
-                    "if the rule replaces it, correct #{n} ({update}) or discard it ({discard}); \
-                     if the rule is wrong, change it ({correct}); if both hold, leave them"
-                ),
-            }
-        };
-        let rule = |r: &Rule| {
-            let deactivate = via.deactivate(r.id);
-            match subject {
-                Subject::Decision => format!(
-                    "if the decision replaces the rule, change it or deactivate it \
-                     ({deactivate}); if the decision is wrong, correct it ({correct}); if both \
-                     hold, leave them"
-                ),
-                Subject::Note => format!(
-                    "if the rule no longer holds, change it or deactivate it ({deactivate}); if \
-                     the note is wrong, correct it ({correct}); if both hold, leave them"
-                ),
-                Subject::Rule => format!(
-                    "if R{id} replaces R{n}, deactivate R{n} ({deactivate}); if one of them is \
-                     wrong, change it ({edit}); if both hold, leave them",
-                    n = r.id,
-                    edit = match via {
-                        Via::Mcp => "update_rule",
-                        Via::Cli => "nomd rule edit",
-                    }
-                ),
-            }
-        };
-        let own = |i: &Item| subject != Subject::Rule && i.id == id;
-        let mut lines: Vec<(f64, String)> = self
+        let items = self
             .conflict
             .iter()
-            .filter(|(i, p)| *p >= CONFLICT_MIN && !own(i))
-            .map(|(i, p)| {
-                let name = format!("#{} ({p:.2}) {}: {}", i.id, i.kind, one_line(&i.title));
-                (*p, name, item(i))
-            })
-            .chain(
-                self.rule_conflict
-                    .iter()
-                    .filter(|(_, p)| *p >= CONFLICT_MIN)
-                    .map(|(r, p)| {
-                        let name = format!("rule R{} ({p:.2}): {}", r.id, rule_start(&r.text));
-                        (*p, name, rule(r))
-                    }),
-            )
-            .map(|(p, name, what)| {
-                (
-                    p,
-                    format!(
-                        "note: Jev reads {me} as diverging from or contradicting {name}. Look at \
-                         both and decide: {what}.\n"
-                    ),
+            .map(|(i, p)| (*p, scored(i, *p), settle_item(subject, id, i.id, via)));
+        let rules = self.rule_conflict.iter().map(|(r, p)| {
+            let name = format!("rule R{} ({p:.2}): {}", r.id, rule_start(&r.text));
+            (*p, name, settle_rule(subject, id, r.id, via))
+        });
+        let mut read: Vec<(f64, String, String)> = items
+            .chain(rules)
+            .filter(|(p, ..)| *p >= CONFLICT_MIN)
+            .collect();
+        read.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let me = subject.named(id);
+        let mut out: String = read
+            .iter()
+            .map(|(_, name, settle)| {
+                format!(
+                    "note: Jev reads {me} as diverging from or contradicting {name}. Look at both \
+                     and decide: {settle}.\n"
                 )
             })
             .collect();
-        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut out: String = lines.into_iter().map(|(_, l)| l).collect();
         if !self.unanswered.is_empty() {
-            let replaced = match subject {
+            let one = match subject {
                 Subject::Decision => format!(
-                    " One it replaces is discarded and linked ({});",
+                    "One it replaces is discarded and linked ({}); if one",
                     via.link(id, "supersedes", "<it>")
                 ),
-                Subject::Note | Subject::Rule => String::new(),
+                Subject::Note | Subject::Rule => "If one".to_owned(),
             };
-            let wrong = if replaced.is_empty() { " If" } else { " if" };
             out.push_str(&format!(
                 "note: Jev did not say whether {me} diverges from or contradicts {}: look at \
-                 them yourself.{replaced}{wrong} one of them is wrong, correct it; if both hold, \
-                 leave them.\n",
+                 them yourself. {one} of them is wrong, correct it; if both hold, leave them.\n",
                 self.unanswered.join(", ")
             ));
         }
         out
     }
+}
+
+/// What to do when `subject`, recorded as `id`, contradicts item `n`.
+fn settle_item(subject: Subject, id: i64, n: i64, via: Via) -> String {
+    let (discard, update) = (via.discard(n), via.update());
+    match subject {
+        Subject::Decision => format!(
+            "if #{id} replaces it, discard #{n} ({discard}) and then {}; if one of them is wrong, \
+             correct it ({update}); if both hold, leave them",
+            via.link(id, "supersedes", n)
+        ),
+        Subject::Note => format!(
+            "if #{n} no longer holds, correct it ({update}) or discard it ({discard}); if the \
+             note is wrong, correct it ({update}); if both hold, leave them, linked if work on \
+             one needs the other ({})",
+            via.link(id, "related", n)
+        ),
+        Subject::Rule => format!(
+            "if the rule replaces it, correct #{n} ({update}) or discard it ({discard}); if the \
+             rule is wrong, change it ({}); if both hold, leave them",
+            via.edit_rule(id)
+        ),
+    }
+}
+
+/// The same for rule `n`.
+fn settle_rule(subject: Subject, id: i64, n: i64, via: Via) -> String {
+    let (deactivate, update) = (via.deactivate(n), via.update());
+    match subject {
+        Subject::Decision => format!(
+            "if the decision replaces the rule, change it or deactivate it ({deactivate}); if the \
+             decision is wrong, correct it ({update}); if both hold, leave them"
+        ),
+        Subject::Note => format!(
+            "if the rule no longer holds, change it or deactivate it ({deactivate}); if the note \
+             is wrong, correct it ({update}); if both hold, leave them"
+        ),
+        Subject::Rule => format!(
+            "if R{id} replaces R{n}, deactivate R{n} ({deactivate}); if one of them is wrong, \
+             change it ({}); if both hold, leave them",
+            match via {
+                Via::Mcp => "update_rule",
+                Via::Cli => "nomd rule edit",
+            }
+        ),
+    }
+}
+
+/// Item `i` as a note names it: `#5 (bug: title)`.
+pub(super) fn named(i: &Item) -> String {
+    format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title))
+}
+
+/// Item `i`, which the judge is `p` sure of: `#5 (0.93) bug: title`.
+fn scored(i: &Item, p: f64) -> String {
+    format!("#{} ({p:.2}) {}: {}", i.id, i.kind, one_line(&i.title))
 }
 
 /// The start of a rule's text on one line, for a note.
@@ -381,10 +377,7 @@ pub fn citation_note(id: i64, cited: &[Item], skip: &[i64], via: Via) -> String 
     let Some(first) = cited.first() else {
         return String::new();
     };
-    let names: Vec<String> = cited
-        .iter()
-        .map(|i| format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title)))
-        .collect();
+    let names: Vec<String> = cited.iter().map(|i| named(i)).collect();
     format!(
         "note: #{id} cites {} with no link between them. A suggestion: you decide. Link the \
          ones it bears on: {}.\n",
@@ -393,20 +386,22 @@ pub fn citation_note(id: i64, cited: &[Item], skip: &[i64], via: Via) -> String 
     )
 }
 
-/// Pairs each item with its probability in `ps` (0 when missing), most
-/// likely first.
-pub(super) fn ranked(items: Vec<Item>, ps: &[(i64, f64)]) -> Vec<(Item, f64)> {
-    let mut out: Vec<(Item, f64)> = items
+/// Pairs each of `entries`, items or rules, with its probability in `ps`, by
+/// the id `id` gives it (0 when missing), most likely first.
+pub(super) fn ranked<T>(
+    entries: Vec<T>,
+    id: impl Fn(&T) -> i64,
+    ps: &[(i64, f64)],
+) -> Vec<(T, f64)> {
+    let mut out: Vec<(T, f64)> = entries
         .into_iter()
-        .map(|i| {
-            let p = ps
-                .iter()
-                .find(|(id, _)| *id == i.id)
-                .map_or(0.0, |(_, p)| *p);
-            (i, p)
+        .map(|e| {
+            let of = id(&e);
+            let p = ps.iter().find(|(i, _)| *i == of).map_or(0.0, |(_, p)| *p);
+            (e, p)
         })
         .collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(id(&a.0).cmp(&id(&b.0))));
     out
 }
 
@@ -416,7 +411,7 @@ pub(super) fn ranked(items: Vec<Item>, ps: &[(i64, f64)]) -> Vec<(Item, f64)> {
 /// compare the two without another call. Each line of the body is marked,
 /// so that none reads as the refusal's own. Ends in a line break.
 pub fn recorded(i: &Item, p: f64, via: Via) -> String {
-    let mut out = format!("#{} ({p:.2}) {}: {}\n", i.id, i.kind, one_line(&i.title));
+    let mut out = format!("{}\n", scored(i, p));
     let body = i.body.as_deref().unwrap_or("").trim();
     if body.is_empty() {
         out.push_str("  (no body)\n");
@@ -436,6 +431,7 @@ pub fn recorded(i: &Item, p: f64, via: Via) -> String {
     out
 }
 
+/// The start of a body, as much as goes to the judge.
 pub(super) fn start(text: &str) -> String {
     cut_chars(text, BODY_CHARS)
 }

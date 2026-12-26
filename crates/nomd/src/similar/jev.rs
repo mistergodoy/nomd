@@ -2,13 +2,11 @@
 
 use std::time::Duration;
 
-use nomd_core::Item;
-use nomd_core::render::one_line;
 use nomd_core::text::cut_chars;
 use serde_json::{Map, Value, json};
 
 use super::candidates::{Candidates, RULE_CHARS};
-use super::found::{SAME_MIN, rule_start, start};
+use super::found::{SAME_MIN, named, rule_start, start};
 use super::{New, Reading, SimilarJudge, Subject};
 use crate::judge::{Which, jev};
 use crate::kind_judge::{jev_client, picked_from_env};
@@ -228,11 +226,6 @@ fn request(model: &str, key: &str, new: Value, c: &Candidates) -> Value {
         "state": state,
         "questions": questions,
     })
-}
-
-/// An item the answer left out, as a note names it.
-pub(super) fn named(i: &Item) -> String {
-    format!("#{} ({}: {})", i.id, i.kind, one_line(&i.title))
 }
 
 pub(super) fn jev_parse(reply: &Value, c: &Candidates) -> Result<Reading, String> {

@@ -1,5 +1,5 @@
 use super::*;
-use nomd_core::Item;
+use nomd_core::{Item, Rule};
 
 pub(super) fn item(id: i64, kind: Kind, title: &str) -> Item {
     Item {
@@ -78,4 +78,40 @@ fn a_check_that_did_not_run_says_what_was_not_checked() {
         decision.contains("and for what the decision diverges from or contradicts, did not run"),
         "{decision}"
     );
+}
+
+/// #245: a secret in the new item never goes to the judge, whoever
+/// calls it.
+#[test]
+fn a_new_item_with_a_secret_is_not_sent() {
+    struct Never;
+    impl SimilarJudge for Never {
+        fn read_rule(&self, _: &str, _: &Candidates) -> Result<Reading, String> {
+            unreachable!()
+        }
+        fn read(&self, _: &New<'_>, _: &Candidates) -> Result<Reading, String> {
+            panic!("a secret was sent to the judge")
+        }
+    }
+    let candidates = || Candidates {
+        same: vec![item(1, Kind::Task, "Deploy the release")],
+        ..Candidates::default()
+    };
+    let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    let body = format!("push with {token}");
+    for new in [
+        New {
+            body: Some(&body),
+            ..NEW
+        },
+        New {
+            title: &body,
+            ..NEW
+        },
+    ] {
+        let Err(e) = judge(&Never, &new, candidates()) else {
+            panic!("judged")
+        };
+        assert!(e.contains("GitHub token") && !e.contains("ghp_"), "{e}");
+    }
 }
