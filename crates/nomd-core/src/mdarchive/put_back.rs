@@ -88,11 +88,11 @@ pub(super) struct Way {
     /// The worktree's folder.
     root: Root,
     /// The folders of the path, outermost first.
-    pub(super) steps: Vec<Step>,
+    pub(super) folders: Vec<WayFolder>,
 }
 
 /// A folder on a [`Way`].
-pub(super) struct Step {
+pub(super) struct WayFolder {
     name: std::ffi::OsString,
     dir: Folder,
     /// Which one it is: [`Way::in_place`] checks it by name.
@@ -106,7 +106,7 @@ pub(super) struct Step {
 impl Way {
     /// The folder the file goes in.
     fn last(&self) -> &Folder {
-        self.steps.last().map_or(&self.root.dir, |s| &s.dir)
+        self.folders.last().map_or(&self.root.dir, |f| &f.dir)
     }
 
     /// One folder further: `name`, at `at` (for what is said), the folder
@@ -114,7 +114,7 @@ impl Way {
     /// instead, to follow its name: a link (symbolic, or a junction), which
     /// would take the copy where it points, out of the worktree or into
     /// another one, or no folder.
-    fn step(&mut self, name: &std::ffi::OsStr, at: &Path) -> std::result::Result<(), String> {
+    fn enter(&mut self, name: &std::ffi::OsStr, at: &Path) -> std::result::Result<(), String> {
         let up = self.last();
         let mut tried = false;
         let (dir, made) = loop {
@@ -149,7 +149,7 @@ impl Way {
                 return Err(format!("cannot be read ({e})"));
             }
         };
-        self.steps.push(Step {
+        self.folders.push(WayFolder {
             name: name.to_os_string(),
             dir,
             id,
@@ -171,12 +171,12 @@ impl Way {
             return false;
         }
         let mut up = &self.root.dir;
-        for s in &self.steps {
-            match up.look(&s.name) {
-                Ok(Some(m)) if m.kind == Kind::Folder && m.id == s.id => {}
+        for f in &self.folders {
+            match up.look(&f.name) {
+                Ok(Some(m)) if m.kind == Kind::Folder && m.id == f.id => {}
                 _ => return false,
             }
-            up = &s.dir;
+            up = &f.dir;
         }
         true
     }
@@ -186,29 +186,29 @@ impl Way {
     /// says nothing. Says, to follow an error, each that stays for another
     /// reason.
     fn unmake(self) -> Vec<String> {
-        let Way { root, mut steps } = self;
+        let Way { root, mut folders } = self;
         let mut left = Vec::new();
-        while let Some(s) = steps.pop() {
-            if !s.made {
+        while let Some(f) = folders.pop() {
+            if !f.made {
                 continue;
             }
-            let up = steps.last().map_or(&root.dir, |u| &u.dir);
+            let up = folders.last().map_or(&root.dir, |u| &u.dir);
             // Deleted by someone else (no name left): nothing to say.
-            let deleted = s.dir.meta().is_ok_and(|m| m.links == 0);
-            match up.unmake(&s.name, s.dir) {
+            let deleted = f.dir.meta().is_ok_and(|m| m.links == 0);
+            match up.unmake(&f.name, f.dir) {
                 Ok(Removed::Done) => {}
                 Ok(Removed::Moved | Removed::Replaced) if deleted => {}
                 Ok(Removed::Moved) => left.push(format!(
                     "the folder made at {} was moved away meanwhile, and is left where it went",
-                    s.at.display()
+                    f.at.display()
                 )),
                 Ok(Removed::Replaced) => left.push(format!(
                     "the folder made at {} was moved away meanwhile, and is left where it \
                      went; the one there now is left as it is",
-                    s.at.display()
+                    f.at.display()
                 )),
                 Err(e) if folder::not_empty(&e) => {}
-                Err(e) => left.push(format!("the folder made at {} stays ({e})", s.at.display())),
+                Err(e) => left.push(format!("the folder made at {} stays ({e})", f.at.display())),
             }
         }
         left
@@ -217,7 +217,7 @@ impl Way {
 
 /// What of a put back taken back stays, each after `; `, to follow an
 /// error; empty when nothing.
-pub(super) fn said(left: Vec<String>) -> String {
+fn what_stays(left: Vec<String>) -> String {
     left.iter().map(|l| format!("; {l}")).collect()
 }
 
@@ -321,14 +321,14 @@ impl Written {
         (way, left)
     }
 
-    /// Takes back the file and the folders made for it, each only while it
-    /// is the one made ([`Written::unwrite`], [`Way::unmake`]): what
-    /// someone put in their place, or in them, meanwhile stays. What of it
-    /// stays, and why, is said ([`said`]).
+    /// Takes back the file and the folders made for it, each only while
+    /// it is the one made ([`Written::unwrite`], [`Way::unmake`]): what
+    /// someone put in their place, or in them, meanwhile stays. What of
+    /// it stays, and why, is said ([`what_stays`]).
     pub(super) fn undo(self) -> String {
         let (way, mut left) = self.unwrite();
         left.extend(way.unmake());
-        said(left)
+        what_stays(left)
     }
 }
 
@@ -379,29 +379,29 @@ pub(super) fn write_back(
     let mut at = into.at.clone();
     let mut way = Way {
         root: into,
-        steps: Vec::new(),
+        folders: Vec::new(),
     };
     for (i, n) in folders.iter().enumerate() {
         at.push(n);
-        if let Err(why) = way.step(n, &at) {
+        if let Err(why) = way.enter(n, &at) {
             let shown: Vec<_> = folders[..=i].iter().map(|n| n.to_string_lossy()).collect();
-            let left = said(way.unmake());
+            let left = what_stays(way.unmake());
             return Err(NotBack::Cannot(format!("{} {why}{left}", shown.join("/"))));
         }
     }
     meanwhile("walked");
     match way.last().look(name) {
         Ok(None) => {}
-        Ok(Some(_)) => return already(way, name, sha256),
+        Ok(Some(_)) => return there_already(way, name, sha256),
         Err(e) => {
-            let left = said(way.unmake());
+            let left = what_stays(way.unmake());
             return Err(NotBack::Cannot(format!("{e}{left}")));
         }
     }
     // Only now: the file as archived, there already, is put back whatever
     // became of the copy.
     if sha256_hex(&content) != sha256 {
-        let left = said(way.unmake());
+        let left = what_stays(way.unmake());
         return Err(NotBack::Cannot(format!(
             "the archived copy at {} changed since it was archived (checksum){left}",
             copy.display()
@@ -410,7 +410,7 @@ pub(super) fn write_back(
     let (temp, file) = match way.last().create() {
         Ok(made) => made,
         Err(e) => {
-            let left = said(way.unmake());
+            let left = what_stays(way.unmake());
             return Err(NotBack::Cannot(format!("{e}{left}")));
         }
     };
@@ -446,9 +446,9 @@ pub(super) fn write_back(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let (way, left) = written.unwrite();
             if left.is_empty() {
-                return already(way, name, sha256);
+                return there_already(way, name, sha256);
             }
-            let left = said(left) + &said(way.unmake());
+            let left = what_stays(left) + &what_stays(way.unmake());
             return Err(NotBack::Cannot(format!(
                 "its name was taken while it was put back{left}"
             )));
@@ -471,7 +471,11 @@ pub(super) fn write_back(
 /// Something is at the path already: its archived copy ([`found_there`]),
 /// [`Back::Found`], or anything else, not overwritten. The folders made,
 /// if any, are taken back.
-fn already(way: Way, name: &std::ffi::OsStr, sha256: &str) -> std::result::Result<Back, NotBack> {
+fn there_already(
+    way: Way,
+    name: &std::ffi::OsStr,
+    sha256: &str,
+) -> std::result::Result<Back, NotBack> {
     let found = found_there(&way, name, sha256);
     way.unmake();
     if found {

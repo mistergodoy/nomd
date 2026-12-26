@@ -539,7 +539,7 @@ fn taking_a_put_back_back_leaves_what_it_did_not_make() {
 
     // Taken back whole.
     let w = put();
-    assert_eq!(w.way.steps.iter().filter(|s| s.made).count(), 2);
+    assert_eq!(w.way.folders.iter().filter(|f| f.made).count(), 2);
     assert!(file.is_file());
     assert_eq!(w.undo(), "");
     assert!(!into.join("a").exists());

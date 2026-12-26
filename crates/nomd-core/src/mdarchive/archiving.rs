@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::inventory::{Action, Found, is_symlink, put_back};
+use super::inventory::{Action, Found, is_symlink, put_back_row};
 use super::origin::canonical;
 use super::text::{EMPTY_NOTE, sha256_hex};
 use super::{MdFile, MdStatus, md_row, meanwhile};
@@ -371,25 +371,25 @@ fn archive_one(
     take_out(store, id, f, root, is_link, &copied)
 }
 
-/// Takes `f`, recorded as row `id` with its copy `copied`, out of the
-/// worktree at `root` ([`remove`], #415). In a transaction that takes the database
+/// Takes `f`, recorded as row `id` with its copy `copied`, out of the worktree
+/// at `root` ([`remove`], #415). In a transaction that takes the database
 /// first, as a put back does ([`Store::md_restore`]), which looks at the
 /// worktree and writes in it with that lock held: the two take turns, and
-/// neither sees the other halfway (#474). The rows are read again under
-/// the lock, and the file stays where it is when the scan, run now, would
-/// leave it there: put back at its path with its content ([`put_back`]),
-/// by its own row or by another. A put back meanwhile found the file still
-/// there, as archived, and took it as put back, the user's again; the row
-/// put back may be another than this one, which read alone would still say
-/// archived: two scans of the worktree record the file twice before either
-/// takes it out, the second row a duplicate of the first, and either one is
-/// put back. The row put back comes back `restored`; another stays archived
-/// with its copy, to convert as it says (the first copy put back unread
-/// has handed it the conversion, `hand_over`), its file the one put back.
-/// Otherwise it leaves, if it is still what was archived (a link is only a
-/// name: what it points to stays), and a put back after that writes it
-/// again. Either way, what is returned is the row as it stood under the
-/// lock, and which row put the file back.
+/// neither sees the other halfway (#474). The rows are read again under the
+/// lock, and the file stays where it is when the scan, run now, would leave it
+/// there: put back at its path with its content ([`put_back_row`]), by its own
+/// row or by another. A put back meanwhile found the file still there, as
+/// archived, and took it as put back, the user's again; the row put back may
+/// be another than this one, which read alone would still say archived: two
+/// scans of the worktree record the file twice before either takes it out, the
+/// second row a duplicate of the first, and either one is put back. The row
+/// put back comes back `restored`; another stays archived with its copy, to
+/// convert as it says (the first copy put back unread has handed it the
+/// conversion, `hand_over`), its file the one put back. Otherwise it leaves,
+/// if it is still what was archived (a link is only a name: what it points to
+/// stays), and a put back after that writes it again. Either way, what is
+/// returned is the row as it stood under the lock, and which row put the file
+/// back.
 ///
 /// When it cannot leave (it changed, or cannot be removed), the row is
 /// deleted in the same transaction and the copy taken back, and `Err` says
@@ -419,7 +419,7 @@ fn take_out(
     let left = if row.status == MdStatus::Restored {
         Some(id)
     } else {
-        put_back(&tx, &f.sha256, &f.path).map_err(again)?
+        put_back_row(&tx, &f.sha256, &f.path).map_err(again)?
     };
     if left.is_some() {
         return Ok(Archived { row, left });

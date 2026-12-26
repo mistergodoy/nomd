@@ -240,7 +240,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         });
         let Text { text, lost } = decode(&raw);
         let sha = sha256_hex(&raw);
-        let back = put_back(store.connection(), &sha, &path)?;
+        let back = put_back_row(store.connection(), &sha, &path)?;
         // What the archive will most likely point it at: chosen again when
         // the row is written, under the database's lock (`insert_md`).
         let known = first_copy(store.connection(), &sha)?;
@@ -302,7 +302,7 @@ pub(super) fn exclusions(exclude: &[String]) -> Result<globset::GlobSet> {
 /// duplicate of (#274). Whichever worktree the row was archived from: one
 /// gone went back into the one asking (#421), and the row does not say
 /// which that was.
-pub(super) fn put_back(
+pub(super) fn put_back_row(
     conn: &rusqlite::Connection,
     sha256: &str,
     path: &str,

@@ -36,7 +36,7 @@ use std::path::Path;
 
 use rusqlite::params;
 
-use super::order::{MdCategory, Stage, is_agent_file, queue, step_label};
+use super::order::{MdCategory, Step, is_agent_file, queue, step_label};
 use super::parts::{PART_CHARS, split_parts};
 use super::text::{EMPTY_NOTE, Text, decode, is_empty_text, sha256_hex};
 use super::{MdFile, MdStatus, meanwhile};
@@ -142,7 +142,7 @@ impl Store {
             return self.md_empty(&f);
         }
         if f.status == MdStatus::Pending
-            && let Some(step) = Stage::now(&self.md_files(Some(MdStatus::Pending))?)
+            && let Some(step) = Step::now(&self.md_files(Some(MdStatus::Pending))?)
         {
             step.admit(&f)?;
         }
@@ -393,7 +393,7 @@ impl Store {
         } else {
             format!(" Next in the order: md #{} {}.", next.id, next.path)
         };
-        let step = Stage::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
+        let step = Step::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
         Ok(next + &step)
     }
 
@@ -593,7 +593,7 @@ impl Store {
                     1 => "1 part".to_owned(),
                     n => format!("{n} parts"),
                 };
-                format!("md #{} {} ({parts}{})", f.id, f.path, held(f))
+                format!("md #{} {} ({parts}{})", f.id, f.path, converting_by(f))
             })
             .collect();
         if q.len() > LISTED {
@@ -608,7 +608,7 @@ impl Store {
         } else {
             format!(" {unskimmed} not classified yet.")
         };
-        let step = Stage::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
+        let step = Step::now(&pending).map_or_else(String::new, |s| format!(" {}", s.line()));
         let memory = match q.iter().filter(|f| f.is_memory()).count() {
             0 => String::new(),
             n => format!(" ({n} copied from Claude Code's auto memory)"),
@@ -627,7 +627,7 @@ impl Store {
 }
 
 /// Who is converting `f`, for the lists of pending files (#422).
-fn held(f: &MdFile) -> String {
+fn converting_by(f: &MdFile) -> String {
     f.held_by
         .map(|s| format!(", session-{s} is converting it"))
         .unwrap_or_default()
@@ -645,7 +645,7 @@ pub fn inventory_text(files: &[MdFile]) -> String {
     if !pending.is_empty() {
         out.push_str("to convert, in this order:\n");
     }
-    if let Some(step) = Stage::now(files) {
+    if let Some(step) = Step::now(files) {
         out.push_str(&format!("{}\n", step.line()));
     }
     for (n, f) in pending.iter().enumerate() {
@@ -660,7 +660,7 @@ pub fn inventory_text(files: &[MdFile]) -> String {
             f.parts_read.len(),
             f.parts,
             &f.sha256[..12],
-            held(f)
+            converting_by(f)
         ));
         if let Some(s) = &f.summary {
             out.push_str(&format!("                     {s}\n"));

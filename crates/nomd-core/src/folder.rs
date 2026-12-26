@@ -1,7 +1,7 @@
-//! A folder held open, and what is done in it one name at a time, relative
-//! to it (#421): an archived file put back ([`crate::mdarchive`]) goes into
-//! the worktree this way, never by a path from the root, which another
-//! process could change on the way.
+//! A folder held open, and what is done in it one name at a time, relative to
+//! it (#421): an archived file put back ([`crate::mdarchive`]) goes into the
+//! worktree this way, and a file archived leaves it this way (#643), never by
+//! a path from the root, which another process could change on the way.
 //!
 //! On Unix, `openat` and its kin (`rustix`, which keeps `unsafe` out of
 //! nomd-core); on Windows, `NtCreateFile` relative to a folder's handle,
@@ -12,25 +12,25 @@
 //! What holding gives is not the same on both:
 //!
 //! - **Windows**: a folder held ([`Folder::open`], [`Folder::sub`],
-//!   [`Folder::make`]) is not shared for deleting, so while it is open
-//!   nobody renames, moves or deletes it, nor a folder above it (Windows
-//!   does not rename a folder with something open below it); a file made
-//!   ([`Folder::create`]) is shared with nobody, so no other process opens
-//!   it to read it, write in it or move it. Another name (a hard link) can
-//!   still be given to it, which its link count ([`Meta::links`]) tells. A
-//!   folder is made and opened in one step, and what was made is removed
-//!   by its handle ([`Folder::remove`]): that one, never what is at its
-//!   name.
+//!   [`Folder::make`]) is not shared for deleting, so while it is open nobody
+//!   renames, moves or deletes it, nor a folder above it (Windows does not
+//!   rename a folder with something open below it); a file made
+//!   ([`Folder::create`]) is shared with nobody, so no other process opens it
+//!   to read it, write in it or move it. Another name (a hard link) can still
+//!   be given to it, which its link count ([`Meta::links`]) tells. A folder is
+//!   made and opened in one step, and what was made, or is held to be taken
+//!   away ([`Folder::take`]), is removed by its handle ([`Folder::remove`]):
+//!   that one, never what is at its name.
 //! - **Unix**: nothing keeps another process from moving a folder held, or
 //!   from linking or moving a file made. What is held is which one it is
 //!   ([`Id`]), and that is checked by name from the folder above
 //!   ([`Folder::look`]), or for the first one by its path ([`Meta::at`]). A
-//!   folder made is made under a fresh name and given its own by a rename
-//!   that replaces nothing ([`Folder::make`]), so the one opened is the one
-//!   made. Removing goes by the name in the folder
-//!   held, once what is there is checked to be the one made: a swap in
-//!   between, by a process that knows the name, is a window no Unix call
-//!   closes (`unlinkat` has no "only if it is this one").
+//!   folder made is made under a fresh name and given its own by a rename that
+//!   replaces nothing ([`Folder::make`]), so the one opened is the one made.
+//!   Removing goes by the name in the folder held, once what is there is
+//!   checked to be the one held: a swap in between, by a process that knows
+//!   the name, is a window no Unix call closes (`unlinkat` has no "only if it
+//!   is this one").
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -88,13 +88,12 @@ pub(crate) enum Reached {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Removed {
     Done,
-    /// Nothing at the name: the one made was moved away, and stays where
-    /// it went. Only on Unix: on Windows what was made cannot move while
-    /// it is held.
+    /// Nothing at the name: the one held was moved away, and stays where it
+    /// went. Only on Unix: on Windows it cannot move while it is held.
     #[cfg_attr(windows, allow(dead_code))]
     Moved,
-    /// Another entry at the name, left as it is: the one made was moved
-    /// away, and stays where it went. Only on Unix, as [`Removed::Moved`].
+    /// Another entry at the name, left as it is: the one held was moved away,
+    /// and stays where it went. Only on Unix, as [`Removed::Moved`].
     #[cfg_attr(windows, allow(dead_code))]
     Replaced,
 }
@@ -251,26 +250,25 @@ impl Folder {
         sys::rename(&self.0, from, file, to)
     }
 
-    /// Takes away `made`, a file or folder this put back made at `name`
-    /// here, held open ([`Folder::create`], [`Folder::make`]), or a file
-    /// there held to be taken away ([`Folder::take`]); a folder
-    /// only when empty (`DirectoryNotEmpty`, or on some Unix
-    /// `AlreadyExists`). Windows: by its handle, that one wherever it is.
-    /// Unix: by its name here, once what is there is checked to be it.
-    pub(crate) fn remove(&self, name: &OsStr, made: &File) -> io::Result<Removed> {
-        sys::remove(&self.0, name, made)
+    /// Takes away `held`, a file held open at `name` here: one made here
+    /// ([`Folder::create`]), or one to be taken away ([`Folder::take`]).
+    /// Windows: by its handle, that one wherever it is. Unix: by its name
+    /// here, once what is there is checked to be it.
+    pub(crate) fn remove(&self, name: &OsStr, held: &File) -> io::Result<Removed> {
+        sys::remove(&self.0, name, held)
     }
 
-    /// [`Folder::remove`] for `made`, a folder made at `name` here, which
-    /// is closed once taken away (on Windows, a folder deleted while open
-    /// may stay until its last handle closes, and the one above is not
-    /// empty until then).
+    /// Takes away `made`, a folder made at `name` here ([`Folder::make`]), as
+    /// [`Folder::remove`] a file, only when empty ([`not_empty`]), and closes
+    /// it (on Windows, a folder deleted while open may stay until its last
+    /// handle closes, and the one above is not empty until then).
     pub(crate) fn unmake(&self, name: &OsStr, made: Folder) -> io::Result<Removed> {
         sys::remove(&self.0, name, &made.0)
     }
 }
 
-/// Whether `e` says a folder taken away was not empty.
+/// Whether `e` says that a folder to take away is not empty:
+/// `DirectoryNotEmpty`, or on some Unix `AlreadyExists`.
 pub(crate) fn not_empty(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -487,8 +485,8 @@ mod sys {
         Ok(())
     }
 
-    pub(super) fn remove(dir: &File, name: &OsStr, made: &File) -> io::Result<Removed> {
-        let mine = meta(made)?;
+    pub(super) fn remove(dir: &File, name: &OsStr, held: &File) -> io::Result<Removed> {
+        let mine = meta(held)?;
         match look(dir, name)? {
             None => Ok(Removed::Moved),
             Some(there) if there.id != mine.id => Ok(Removed::Replaced),
@@ -654,8 +652,8 @@ mod sys {
         nomd_win::rename_at(file, dir, to)
     }
 
-    pub(super) fn remove(_: &File, _: &OsStr, made: &File) -> io::Result<Removed> {
-        nomd_win::delete(made)?;
+    pub(super) fn remove(_: &File, _: &OsStr, held: &File) -> io::Result<Removed> {
+        nomd_win::delete(held)?;
         Ok(Removed::Done)
     }
 }

@@ -67,7 +67,7 @@ pub(super) fn queue(files: &[MdFile]) -> Vec<&MdFile> {
 }
 
 /// The step the conversion is at (#705): the first with a file open.
-pub(super) struct Stage<'a> {
+pub(super) struct Step<'a> {
     /// Its name, as said to the agent.
     name: &'static str,
     /// Its files still open, in the order they are converted.
@@ -80,16 +80,16 @@ const CLASSIFY: &str = "classification";
 /// How many files a step or a refusal names.
 const STEP_LISTED: usize = 6;
 
-impl<'a> Stage<'a> {
+impl<'a> Step<'a> {
     /// The step `files` are at, or `None` with nothing left to read. A
     /// pending file with no part (empty, left by an older version, #354)
     /// holds no step.
-    pub(super) fn now(files: &'a [MdFile]) -> Option<Stage<'a>> {
+    pub(super) fn now(files: &'a [MdFile]) -> Option<Step<'a>> {
         let mut open = queue(files);
         open.retain(|f| f.parts > 0);
         let of = |name, keep: &dyn Fn(&MdFile) -> bool| {
             let open: Vec<&MdFile> = open.iter().copied().filter(|f| keep(f)).collect();
-            (!open.is_empty()).then_some(Stage { name, open })
+            (!open.is_empty()).then_some(Step { name, open })
         };
         of("AGENTS.md and CLAUDE.md", &|f| is_agent_file(&f.path))
             .or_else(|| of(CLASSIFY, &|f| f.category.is_none()))
