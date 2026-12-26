@@ -7,8 +7,8 @@ use super::SimilarJudge;
 use super::conflicts::{ConflictCheck, edited};
 use super::found::Found;
 use super::objective::{
-    Act, AgentReading, Asker, HOLDS, Stance, Text, decide, objective_not_run, objective_reading,
-    objective_unknown_judge,
+    Act, AgentReading, Asker, Attempt, HOLDS, Stance, Text, decide, objective_not_run,
+    objective_reading, objective_unknown_judge,
 };
 use crate::via::Via;
 
@@ -253,6 +253,32 @@ fn owner_first(id: i64, who: &str, via: Via) -> String {
     )
 }
 
+/// Why an update is refused when another write made item `id` a decision
+/// while the update was checking it as one (#668, review of abed461). `jev` is
+/// how sure Jev is that what the update makes of it diverges from the
+/// objective, when it read it so, and `own` how the agent did: read as
+/// diverging, it is not sent to an edit, which would write it unasked
+/// ([`owner_first`], review of 4455366).
+fn made_meanwhile(id: i64, jev: Option<f64>, own: Option<Stance>, via: Via) -> String {
+    const LOOK: &str = "Look at the decision as it is now before you change it.";
+    let who = match (jev, own) {
+        (Some(p), Some(Stance::Diverges)) => Some(format!("You and Jev ({p:.2})")),
+        (Some(p), _) => Some(format!("Jev ({p:.2})")),
+        (None, Some(Stance::Diverges)) => Some("You".to_owned()),
+        (None, _) => None,
+    };
+    let then = match (who, own) {
+        (Some(who), _) => owner_first(id, &who, via),
+        (None, Some(_)) => LOOK.to_owned(),
+        (None, None) => format!("{LOOK} {EDIT_UNCHECKED}"),
+    };
+    format!(
+        "not changed: another write made item {id} a decision while this update was checking it \
+         against the project objective as one (#668), and what the update gives would be written \
+         over that decision with no word of the check. {then}"
+    )
+}
+
 /// Applies `patch` to item `id` once the check of what it makes a
 /// decision is over (#668, review of aff91a9: `nomd update --kind
 /// decision` and `update_item` made an open note a decision with no check,
@@ -287,60 +313,34 @@ pub fn retype(
     own: Option<&AgentReading>,
     via: Via,
 ) -> nomd_core::Result<(bool, Option<(i64, Asker)>)> {
+    let stance = own.map(|o| o.stance);
     let mut by = None;
     let (title, body) = (patch.title.clone(), patch.body.clone());
     let (changed, task) = store.update_decision_with(id, patch, |cur, now| {
+        let refused = |why: String| Err(nomd_core::Error::Invalid(why));
         let check = match (check, cur.kind == Kind::Decision) {
+            (Some(check), false) => check,
+            (Some(check), true) => {
+                return refused(made_meanwhile(id, check.found.diverges(), stance, via));
+            }
             // A decision when the update began, which says it makes it
             // one (review of fc18780).
-            (None, true) => {
-                return Err(nomd_core::Error::Invalid(already_a_decision(
-                    id,
-                    own.map(|o| o.stance),
-                    via,
-                )));
-            }
+            (None, true) => return refused(already_a_decision(id, stance, via)),
             (None, false) => {
-                return Err(nomd_core::Error::Invalid(format!(
+                return refused(format!(
                     "not changed: item {id} changed while it was being updated, and the update \
                      now makes it a decision, which is checked against the project objective \
                      (#668). Try again."
-                )));
+                ));
             }
-            (Some(check), true) => {
-                // Read as diverging, by Jev or the agent: not to an edit,
-                // which would write it unasked (review of 4455366).
-                let who = match (check.found.diverges(), own.map(|o| o.stance)) {
-                    (Some(p), Some(Stance::Diverges)) => Some(format!("You and Jev ({p:.2})")),
-                    (Some(p), _) => Some(format!("Jev ({p:.2})")),
-                    (None, Some(Stance::Diverges)) => Some("You".to_owned()),
-                    (None, _) => None,
-                };
-                let then = match (who, own) {
-                    (Some(who), _) => owner_first(id, &who, via),
-                    (None, Some(_)) => {
-                        "Look at the decision as it is now before you change it.".to_owned()
-                    }
-                    (None, None) => format!(
-                        "Look at the decision as it is now before you change it. \
-                         {EDIT_UNCHECKED}"
-                    ),
-                };
-                return Err(nomd_core::Error::Invalid(format!(
-                    "not changed: another write made item {id} a decision while this update was \
-                     checking it against the project objective as one (#668), and what the \
-                     update gives would be written over that decision with no word of the check. \
-                     {then}"
-                )));
-            }
-            (Some(check), false) => check,
         };
-        if check.retype.discarded && cur.status != nomd_core::Status::Discarded {
-            return Err(nomd_core::Error::Invalid(format!(
+        let retype = &check.retype;
+        if retype.discarded && cur.status != nomd_core::Status::Discarded {
+            return refused(format!(
                 "not changed: item {id} was reopened while it was being updated, and the update \
                  makes it a decision, which is checked against the project objective (#668). Try \
                  again."
-            )));
+            ));
         }
         // The text the decision is written with, as this write reads it:
         // the check's, or it was not checked.
@@ -348,31 +348,26 @@ pub fn retype(
             title.as_ref().unwrap_or(&cur.title),
             body.as_ref().unwrap_or(&cur.body),
         );
-        if leaves != (&check.retype.title, &check.retype.body) {
-            return Err(nomd_core::Error::Invalid(format!(
+        if leaves != (&retype.title, &retype.body) {
+            return refused(format!(
                 "not changed: another write changed the title or body of item {id} while it was \
                  being checked against the project objective as a decision (#668): the check \
                  read another text than the decision would have. Try again: it is checked as it \
                  is now."
-            )));
+            ));
         }
-        let given = check.given.as_ref().map(|o| o.as_deref());
-        let text = Text {
-            title: &check.retype.title,
-            body: check.retype.body.as_deref(),
-        };
-        let ask = decide(
-            &check.retype.title,
-            &check.found,
-            given,
-            own,
-            now,
-            Some(text),
-            Act::Retype,
+        let attempt = Attempt {
+            act: Act::Retype,
+            text: Some(Text {
+                title: &retype.title,
+                body: retype.body.as_deref(),
+            }),
             via,
-        )?;
-        by = ask.as_ref().map(|(_, by)| *by);
-        Ok(ask.map(|(ask, _)| ask))
+        };
+        let given = check.given.as_ref().map(|o| o.as_deref());
+        let (ask, asker) = decide(&retype.title, &check.found, given, own, now, attempt)?.unzip();
+        by = asker;
+        Ok(ask)
     })?;
     Ok((changed, task.zip(by)))
 }

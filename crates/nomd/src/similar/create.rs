@@ -5,7 +5,7 @@ use nomd_core::render::one_line;
 use nomd_core::{Item, Kind, NewItem, Store};
 
 use super::found::Found;
-use super::objective::{Act, AgentReading, Asker, below_min, decide};
+use super::objective::{Act, AgentReading, Asker, Attempt, below_min, decide};
 use crate::via::Via;
 
 /// How many times Jev reads one new item, when others close to it in words
@@ -89,11 +89,16 @@ pub(super) fn create(
         });
     }
     let title = new.title.clone();
+    let attempt = Attempt {
+        act: Act::Create,
+        text: None,
+        via,
+    };
     let mut by = None;
     let (id, task) = store.create_decision_with(new, |now| {
-        let ask = decide(&title, found, given, own, now, None, Act::Create, via)?;
-        by = ask.as_ref().map(|(_, by)| *by);
-        Ok(ask.map(|(ask, _)| ask))
+        let (ask, asker) = decide(&title, found, given, own, now, attempt)?.unzip();
+        by = asker;
+        Ok(ask)
     })?;
     Ok(Created {
         id,
@@ -169,6 +174,11 @@ pub fn promote(
     given: Option<Option<&str>>,
 ) -> nomd_core::Result<(nomd_core::rounds::Promoted, Option<(i64, Asker)>)> {
     let title = item.title.clone();
+    let attempt = Attempt {
+        act: Act::Promote,
+        text: None,
+        via: Via::Cli,
+    };
     let mut by = None;
     let (made, task) = store.atomically(|s| {
         if let Some(i) = found.missed(s, &item)?.first() {
@@ -181,18 +191,9 @@ pub fn promote(
             )));
         }
         s.promote_candidate_with(c, item, |now| {
-            let ask = decide(
-                &title,
-                found,
-                given,
-                None,
-                now,
-                None,
-                Act::Promote,
-                Via::Cli,
-            )?;
-            by = ask.as_ref().map(|(_, by)| *by);
-            Ok(ask.map(|(ask, _)| ask))
+            let (ask, asker) = decide(&title, found, given, None, now, attempt)?.unzip();
+            by = asker;
+            Ok(ask)
         })
     })?;
     Ok((made, task.zip(by)))

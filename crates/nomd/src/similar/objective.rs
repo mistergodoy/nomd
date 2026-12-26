@@ -233,59 +233,131 @@ impl Act {
     }
 }
 
-/// How to give the agent's reading again, against objective version
-/// `version` and, on an update that makes an item a decision, of the
-/// item's text, version `item`.
-fn give_reading(version: &str, item: Option<&str>, via: Via) -> String {
-    match (via, item) {
-        (Via::Mcp, None) => {
-            format!("objective: \"agrees\" or \"diverges\", and objective_version: \"{version}\"")
+/// A write of a decision, as a refusal of it says how to try again (#668).
+#[derive(Clone, Copy)]
+pub(super) struct Attempt<'a> {
+    pub(super) act: Act,
+    /// On an update that makes an item a decision, the item's title and body
+    /// as the update leaves them, which the agent's reading names the version
+    /// of (review of abed461).
+    pub(super) text: Option<Text<'a>>,
+    pub(super) via: Via,
+}
+
+impl Attempt<'_> {
+    /// How to give the agent's reading again: of `objective` and, on an
+    /// update that makes an item a decision, of the item's text.
+    fn give_reading(self, objective: &str) -> String {
+        let version = nomd_core::objective_version(objective);
+        match (self.via, self.text.map(Text::version)) {
+            (Via::Mcp, None) => format!(
+                "objective: \"agrees\" or \"diverges\", and objective_version: \"{version}\""
+            ),
+            (Via::Mcp, Some(item)) => format!(
+                "objective: \"agrees\" or \"diverges\", objective_version: \"{version}\" and \
+                 item_version: \"{item}\""
+            ),
+            (Via::Cli, None) => format!(
+                "--objective agrees or --objective diverges, and --objective-version {version}"
+            ),
+            (Via::Cli, Some(item)) => format!(
+                "--objective agrees or --objective diverges, --objective-version {version} and \
+                 --item-version {item}"
+            ),
         }
-        (Via::Mcp, Some(item)) => format!(
-            "objective: \"agrees\" or \"diverges\", objective_version: \"{version}\" and \
-             item_version: \"{item}\""
-        ),
-        (Via::Cli, None) => {
-            format!("--objective agrees or --objective diverges, and --objective-version {version}")
-        }
-        (Via::Cli, Some(item)) => format!(
-            "--objective agrees or --objective diverges, --objective-version {version} and \
-             --item-version {item}"
-        ),
+    }
+
+    /// How to try again with no reading, when the project has no objective
+    /// ([`no_objective_now`]).
+    fn give_none(self) -> String {
+        let flags = match (self.via, self.act) {
+            (Via::Mcp, Act::Retype) => "objective, objective_version and item_version",
+            (Via::Mcp, _) => "objective and objective_version",
+            (Via::Cli, Act::Retype) => "--objective, --objective-version and --item-version",
+            (Via::Cli, _) => "--objective and --objective-version",
+        };
+        format!(
+            "With no objective there is nothing to read it against: {} without {flags}",
+            self.act.again()
+        )
+    }
+
+    /// What to read again: `objective` as it is and, on an update that makes
+    /// an item a decision, the item's text.
+    fn shown(self, objective: &str) -> String {
+        format!(
+            "The objective, version {}:\n{objective}{}",
+            nomd_core::objective_version(objective),
+            self.text.map(Text::shown).unwrap_or_default()
+        )
+    }
+}
+
+/// The version a reading names, if any.
+fn named_version(given: Option<&str>) -> Option<&str> {
+    given.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// The version a reading names as a refusal shows it, which is what the agent
+/// wrote, of any size.
+fn shown_version(given: &str) -> String {
+    given.chars().take(16).collect()
+}
+
+/// Why a reading that names version `given` does not count for what is at
+/// version `now`: `other` of the version it names, when that is another, or
+/// `none`, when it names none. `None` when it counts.
+fn stale_version(
+    given: Option<&str>,
+    now: &str,
+    other: impl FnOnce(String) -> String,
+    none: &str,
+) -> Option<String> {
+    match named_version(given) {
+        Some(v) if v.eq_ignore_ascii_case(now) => None,
+        Some(v) => Some(other(shown_version(v))),
+        None => Some(none.to_owned()),
     }
 }
 
 /// Why the agent's reading `own`, on an update that makes an item a
 /// decision, does not count for `text`, the item's title and body as the
 /// transaction that writes reads them: it names no version of them, or
-/// another (review of abed461). `None` when it counts, or there is none.
-fn stale_text(own: Option<&AgentReading>, text: Text<'_>) -> Option<String> {
-    let own = own?;
+/// another (review of abed461). `None` when it counts.
+fn stale_text(own: &AgentReading, text: Text<'_>) -> Option<String> {
     let now = text.version();
-    let given = own.item.as_deref().map(str::trim);
-    match given.filter(|v| !v.is_empty()) {
-        Some(v) if v.eq_ignore_ascii_case(&now) => None,
-        Some(v) => Some(format!(
-            "your reading is of version {} of the item's title and body, and as the update leaves \
-             them they are version {now} now: another write changed them since you read them",
-            v.chars().take(16).collect::<String>()
-        )),
-        None => Some(
-            "your reading does not name the version of the item's title and body you read, which \
-             another write may have changed since"
-                .to_owned(),
-        ),
-    }
+    let other = |v| {
+        format!(
+            "your reading is of version {v} of the item's title and body, and as the update leaves \
+             them they are version {now} now: another write changed them since you read them"
+        )
+    };
+    let none = "your reading does not name the version of the item's title and body you read, \
+                which another write may have changed since";
+    stale_version(own.item.as_deref(), &now, other, none)
+}
+
+/// Why the agent's reading `own` does not count against `objective`, the
+/// project objective as the decision is written: it names no version, or
+/// another (review of fab0c21). `None` when it counts.
+fn stale_reading(own: &AgentReading, objective: &str) -> Option<String> {
+    let now = nomd_core::objective_version(objective);
+    let other = |v| {
+        format!(
+            "your reading of the decision against the project objective is of its version {v}, \
+             and the objective is version {now} now: it changed since you read it"
+        )
+    };
+    let none = "your reading of the decision against the project objective does not name the \
+                version of the objective you read, which may have changed since";
+    stale_version(own.version.as_deref(), &now, other, none)
 }
 
 /// Why the agent's reading `own` does not count against `objective` and,
 /// on an update that makes an item a decision, for its `text`: each
-/// reason, or `None` when it counts.
-pub(super) fn stale(
-    own: Option<&AgentReading>,
-    objective: &str,
-    text: Option<Text<'_>>,
-) -> Option<String> {
+/// reason, or `None` when it counts, or there is none.
+fn stale(own: Option<&AgentReading>, objective: &str, text: Option<Text<'_>>) -> Option<String> {
+    let own = own?;
     let whys: Vec<String> = [
         stale_reading(own, objective),
         text.and_then(|t| stale_text(own, t)),
@@ -296,50 +368,23 @@ pub(super) fn stale(
     (!whys.is_empty()).then(|| whys.join("; and "))
 }
 
-/// Why the agent's reading `own` does not count against `objective`, the
-/// project objective as the decision is written: it names no version, or
-/// another (review of fab0c21). `None` when it counts, or there is none.
-fn stale_reading(own: Option<&AgentReading>, objective: &str) -> Option<String> {
-    let own = own?;
-    let now = nomd_core::objective_version(objective);
-    let given = own.version.as_deref().map(str::trim);
-    match given.filter(|v| !v.is_empty()) {
-        Some(v) if v.eq_ignore_ascii_case(&now) => None,
-        Some(v) => Some(format!(
-            "your reading of the decision against the project objective is of its version {}, \
-             and the objective is version {now} now: it changed since you read it",
-            v.chars().take(16).collect::<String>()
-        )),
-        None => Some(
-            "your reading of the decision against the project objective does not name the \
-             version of the objective you read, which may have changed since"
-                .to_owned(),
-        ),
-    }
-}
-
-/// The agent's reading `own` of a decision, against `objective`, the
-/// project objective as the decision is written: `None` when it gave
-/// none. Refused, with the objective as it is to read again, when the
-/// reading does not name the objective's version, or names another: it is
-/// of an objective that changed since (review of fab0c21). On an update
-/// that makes an item a decision, `text` is the item's title and body as
-/// the update leaves them, and the reading is refused, with the text as it
-/// is, when it does not name their version, or names another (review of
-/// abed461: they changed since the agent read them).
+/// The agent's reading `own` of a decision, against `objective`, the project
+/// objective as the decision is written: `None` when it gave none. Refused,
+/// with the objective as it is to read again, when the reading does not name
+/// the objective's version, or names another: it is of an objective that
+/// changed since (review of fab0c21). On an update that makes an item a
+/// decision, the reading is refused, with the item's text as it is, when it
+/// does not name the version of that text, or names another (review of
+/// abed461: it changed since the agent read it).
 fn own_reading(
     own: Option<&AgentReading>,
     objective: &str,
-    text: Option<Text<'_>>,
-    act: Act,
-    via: Via,
+    attempt: Attempt<'_>,
 ) -> nomd_core::Result<Option<Stance>> {
-    let Some(why) = stale(own, objective, text) else {
+    let Some(why) = stale(own, objective, attempt.text) else {
         return Ok(own.map(|o| o.stance));
     };
-    let now = nomd_core::objective_version(objective);
-    let version = text.map(Text::version);
-    let (of, read) = match text {
+    let (of, read) = match attempt.text {
         None => ("", "Read it against this one"),
         Some(_) => (
             ", and for the text it is recorded with",
@@ -348,12 +393,11 @@ fn own_reading(
     };
     Err(nomd_core::Error::Invalid(format!(
         "{}: {why}, and a reading counts only against the objective as it is when the decision \
-         is recorded{of} (#668). {read} and {} with {}. The objective, version \
-         {now}:\n{objective}{}",
-        act.refused(),
-        act.again(),
-        give_reading(&now, version.as_deref(), via),
-        text.map(Text::shown).unwrap_or_default()
+         is recorded{of} (#668). {read} and {} with {}. {}",
+        attempt.act.refused(),
+        attempt.act.again(),
+        attempt.give_reading(objective),
+        attempt.shown(objective)
     )))
 }
 
@@ -361,31 +405,26 @@ fn own_reading(
 /// written, is not the one Jev was given (#668): it changed while Jev read the
 /// decision. With the agent's reading `own` of another version than the
 /// objective's now, or of none named (or, on an update that makes an item a
-/// decision, of another version of its `text`), the refusal brings the
-/// objective as it is, read in the transaction that writes (review of aff91a9:
-/// not the one Jev read, which is no longer the objective), and the text.
+/// decision, of another version of its text), the refusal brings the objective
+/// as it is, read in the transaction that writes (review of aff91a9: not the
+/// one Jev read, which is no longer the objective), and the text.
 fn changed_while_checked(
     own: Option<&AgentReading>,
     now: Option<&str>,
-    text: Option<Text<'_>>,
-    act: Act,
-    via: Via,
+    attempt: Attempt<'_>,
 ) -> nomd_core::Error {
     let mut out = format!(
         "{}: the project objective changed while the decision was being checked against it \
          (#668). Try again: it is checked against the objective as it is now.",
-        act.refused()
+        attempt.act.refused()
     );
     match (now, own) {
         (Some(objective), _) => {
-            if let Some(why) = stale(own, objective, text) {
-                let version = nomd_core::objective_version(objective);
-                let item = text.map(Text::version);
+            if let Some(why) = stale(own, objective, attempt.text) {
                 out.push_str(&format!(
-                    " And {why}: read it against this one and give your reading again with {}. \
-                     The objective, version {version}:\n{objective}{}",
-                    give_reading(&version, item.as_deref(), via),
-                    text.map(Text::shown).unwrap_or_default()
+                    " And {why}: read it against this one and give your reading again with {}. {}",
+                    attempt.give_reading(objective),
+                    attempt.shown(objective)
                 ));
             }
         }
@@ -394,7 +433,7 @@ fn changed_while_checked(
         (None, Some(own)) => out.push_str(&format!(
             " And {}. {}.",
             no_objective_now(own),
-            give_none(act, via)
+            attempt.give_none()
         )),
         (None, None) => {}
     }
@@ -406,32 +445,13 @@ fn changed_while_checked(
 /// after the agent read it let the decision through before its version
 /// was looked at): there is no objective it can be of.
 fn no_objective_now(own: &AgentReading) -> String {
-    let of = own
-        .version
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| format!(" (version {})", v.chars().take(16).collect::<String>()))
+    let of = named_version(own.version.as_deref())
+        .map(|v| format!(" (version {})", shown_version(v)))
         .unwrap_or_default();
     format!(
         "you gave your reading of the decision against the project objective{of}, and the \
          project has no objective now: a reading counts only against the objective it is of \
          (#668)"
-    )
-}
-
-/// How to `act` again with no reading, when the project has no objective
-/// ([`no_objective_now`]).
-fn give_none(act: Act, via: Via) -> String {
-    let flags = match (via, act) {
-        (Via::Mcp, Act::Retype) => "objective, objective_version and item_version",
-        (Via::Mcp, _) => "objective and objective_version",
-        (Via::Cli, Act::Retype) => "--objective, --objective-version and --item-version",
-        (Via::Cli, _) => "--objective and --objective-version",
-    };
-    format!(
-        "With no objective there is nothing to read it against: {} without {flags}",
-        act.again()
     )
 }
 
@@ -443,10 +463,9 @@ fn give_none(act: Act, via: Via) -> String {
 /// refused when it is of another version than the objective's now, and when
 /// there is no objective now (review of 39a57ad: cleared after the agent read
 /// it, the reading is of none there is; it was taken, the decision written,
-/// before its version was looked at). `text` is, on an update that makes an
-/// item a decision, the item's title and body as the update leaves them: the
-/// reading names their version too, and is refused when it names none or
-/// another (review of abed461).
+/// before its version was looked at). On an update that makes an item a
+/// decision, the reading names the version of the item's text too, and is
+/// refused when it names none or another (review of abed461).
 ///
 /// Checked by the judge: refused when the objective is no longer the one
 /// it read ([`changed_while_checked`]); asked when the judge read a
@@ -454,22 +473,16 @@ fn give_none(act: Act, via: Via) -> String {
 /// an objective, refused without the agent's reading ([`undeclared`]), and
 /// asked when it reads a divergence; a promotion, where no agent reads
 /// each decision, asks always ([`Asker::Round`]).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each is what one of the three writes knows of the decision"
-)]
 pub(super) fn decide(
     title: &str,
     found: &Found,
     given: Option<Option<&str>>,
     own: Option<&AgentReading>,
     now: Option<&str>,
-    text: Option<Text<'_>>,
-    act: Act,
-    via: Via,
+    attempt: Attempt<'_>,
 ) -> nomd_core::Result<Option<(AskOwner<'static>, Asker)>> {
     if given.is_some_and(|given| given != now) {
-        return Err(changed_while_checked(own, now, text, act, via));
+        return Err(changed_while_checked(own, now, attempt));
     }
     let Some(objective) = now else {
         // No objective as it is written: a reading of one is of an
@@ -478,24 +491,22 @@ pub(super) fn decide(
         return match own {
             Some(own) => Err(nomd_core::Error::Invalid(format!(
                 "{}: {}. {}.",
-                act.refused(),
+                attempt.act.refused(),
                 no_objective_now(own),
-                give_none(act, via)
+                attempt.give_none()
             ))),
             None => Ok(None),
         };
     };
-    let own = own_reading(own, objective, text, act, via)?;
+    let own = own_reading(own, objective, attempt)?;
     let by = match (given, found.diverges(), own) {
         (Some(_), Some(p), _) => Asker::Jev(p),
         (Some(_), None, Some(Stance::Diverges)) => {
             Asker::Agent(found.objective.as_ref().map(|(_, p)| *p))
         }
-        (None, _, _) if act == Act::Promote => Asker::Round,
+        (None, _, _) if attempt.act == Act::Promote => Asker::Round,
         (None, _, None) => {
-            return Err(nomd_core::Error::Invalid(undeclared(
-                objective, text, act, via,
-            )));
+            return Err(nomd_core::Error::Invalid(undeclared(objective, attempt)));
         }
         (None, _, Some(Stance::Diverges)) => Asker::Agent(None),
         _ => return Ok(None),
@@ -536,76 +547,95 @@ pub(super) fn below_min(p: f64) -> String {
 /// holds, not about a change of it after.
 pub(super) const HOLDS: &str = "does it hold, or does the objective change?";
 
+/// Why a decision goes to the owner, as the question on it says.
+struct Why {
+    /// What it did, after `Decision #N` in the title and in the question.
+    heading: &'static str,
+    /// Who read it so, after that in the question; empty when no one did.
+    reader: String,
+    /// The same told whole: how the body begins.
+    how: String,
+}
+
+impl Asker {
+    /// Why it puts decision `id` to the owner.
+    fn why(self, id: i64) -> Why {
+        const DIVERGES: &str = "diverges from the project objective";
+        match self {
+            Asker::Jev(p) => Why {
+                heading: DIVERGES,
+                reader: format!(" (Jev, {p:.2})"),
+                how: format!(
+                    "Jev read decision #{id} as diverging from the project objective ({p:.2}) \
+                     when it was recorded."
+                ),
+            },
+            Asker::Agent(None) => Why {
+                heading: DIVERGES,
+                reader: " (the agent's reading)".to_owned(),
+                how: format!(
+                    "The agent that recorded decision #{id} read it as diverging from the \
+                     project objective, with no judge to check it."
+                ),
+            },
+            Asker::Agent(Some(p)) => Why {
+                heading: DIVERGES,
+                reader: format!(" (the agent's reading; Jev {})", below_min(p)),
+                how: format!(
+                    "The agent that recorded decision #{id} read it as diverging from the \
+                     project objective; Jev, which checked it too, did not ({}, below the \
+                     {OBJECTIVE_MIN:.2} that asks).",
+                    below_min(p)
+                ),
+            },
+            Asker::Import => Why {
+                heading: "was imported with no check against the project objective",
+                reader: String::new(),
+                how: format!(
+                    "Decision #{id} came in with nomd import-md, and no judge ran to check it \
+                     against the project objective: with none, an import puts every decision it \
+                     brings to the owner."
+                ),
+            },
+            Asker::Round => Why {
+                heading: "was promoted from a review round with no check against the project \
+                          objective",
+                reader: String::new(),
+                how: format!(
+                    "Decision #{id} came in from a review round (nomd round promote), and no \
+                     judge ran to check it against the project objective: with none, a promotion \
+                     puts every decision it makes to the owner."
+                ),
+            },
+        }
+    }
+}
+
 /// The question to the owner about decision `id`, titled `title`, and
 /// `objective`, as `by` came to ask it (#668).
 pub(super) fn owner_question(id: i64, title: &str, objective: &str, by: Asker) -> OwnerQuestion {
     let title = one_line(title);
-    let (heading, how, asked) = match by {
-        Asker::Jev(p) => (
-            "diverges from the project objective",
-            format!(
-                "Jev read decision #{id} as diverging from the project objective ({p:.2}) when \
-                 it was recorded."
-            ),
-            format!("diverges from the project objective (Jev, {p:.2})"),
-        ),
-        Asker::Agent(None) => (
-            "diverges from the project objective",
-            format!(
-                "The agent that recorded decision #{id} read it as diverging from the project \
-                 objective, with no judge to check it."
-            ),
-            "diverges from the project objective (the agent's reading)".to_owned(),
-        ),
-        Asker::Agent(Some(p)) => (
-            "diverges from the project objective",
-            format!(
-                "The agent that recorded decision #{id} read it as diverging from the project \
-                 objective; Jev, which checked it too, did not ({}, below the \
-                 {OBJECTIVE_MIN:.2} that asks).",
-                below_min(p)
-            ),
-            format!(
-                "diverges from the project objective (the agent's reading; Jev {})",
-                below_min(p)
-            ),
-        ),
-        Asker::Import => (
-            "was imported with no check against the project objective",
-            format!(
-                "Decision #{id} came in with nomd import-md, and no judge ran to check it \
-                 against the project objective: with none, an import puts every decision it \
-                 brings to the owner."
-            ),
-            "was imported with no check against the project objective".to_owned(),
-        ),
-        Asker::Round => (
-            "was promoted from a review round with no check against the project objective",
-            format!(
-                "Decision #{id} came in from a review round (nomd round promote), and no judge \
-                 ran to check it against the project objective: with none, a promotion puts \
-                 every decision it makes to the owner."
-            ),
-            "was promoted from a review round with no check against the project objective"
-                .to_owned(),
-        ),
-    };
+    let Why {
+        heading,
+        reader,
+        how,
+    } = by.why(id);
     // The import's was not checked: the owner reads it against the
     // objective, which the question does not say was done (review of
     // aff91a9). Nor does any say that every decision is checked before it
     // is recorded (review of 39a57ad): with no judge, an import and a
     // promotion record it first, and the owner reads it after.
-    let why = match by {
+    let unread = match by {
         Asker::Import | Asker::Round => {
-            "A decision that diverges from the objective is the owner's to settle (#668), and \
-             this one was not read against it: the owner reads it"
+            ", and this one was not read against it: the owner reads it"
         }
-        _ => "A decision that diverges from the objective is the owner's to settle (#668)",
+        Asker::Jev(_) | Asker::Agent(_) => "",
     };
     OwnerQuestion {
         title: format!("Decision #{id} {heading}: {title}"),
         body: format!(
-            "{how} {why}: the decision is recorded, and holds unless the answer says \
+            "{how} A decision that diverges from the objective is the owner's to settle \
+             (#668){unread}: the decision is recorded, and holds unless the answer says \
              otherwise.\n\n\
              Decision #{id}: {title}\n\n\
              Objective:\n{objective}\n\n\
@@ -616,7 +646,7 @@ pub(super) fn owner_question(id: i64, title: &str, objective: &str, by: Asker) -
              - c) change the objective: rewrite it so it takes the decision in \
              (set_objective, or nomd objective --set), with the owner's words."
         ),
-        question: format!("Decision #{id} {asked}: {HOLDS}"),
+        question: format!("Decision #{id} {heading}{reader}: {HOLDS}"),
         choices: vec![
             Choice::new(
                 "Keep the decision",
@@ -677,27 +707,24 @@ pub fn objective_not_run(why: &str, act: Act) -> String {
     )
 }
 
-/// Why a decision no judge checked is not created, or an item not made
-/// one (`act`), while the project has `objective` and the agent gave no
-/// reading of its own ([`AgentReading`], the owner's answer of 20/12/2026):
-/// the agent checks it, and calls again with what it read and the
-/// objective's version. The objective comes along, to read it against;
-/// and, on an update that makes an item a decision, the item's `text` as
-/// the update leaves it, with its version, which the reading names too
-/// (review of abed461).
-fn undeclared(objective: &str, text: Option<Text<'_>>, act: Act, via: Via) -> String {
-    let now = nomd_core::objective_version(objective);
-    let item = text.map(Text::version);
+/// Why a decision no judge checked is not created, or an item not made one,
+/// while the project has `objective` and the agent gave no reading of its own
+/// ([`AgentReading`], the owner's answer of 20/12/2026): the agent checks it,
+/// and calls again with what it read and the objective's version. The
+/// objective comes along, to read it against; and, on an update that makes an
+/// item a decision, the item's text as the update leaves it, with its version,
+/// which the reading names too (review of abed461).
+fn undeclared(objective: &str, attempt: Attempt<'_>) -> String {
     format!(
         "{}: no judge runs here to check the decision against the project objective (Jev, with \
          TYPESAFE_API_KEY, and NOMD_KIND_JUDGE unset or jev), and a decision that diverges from \
          it is the owner's to settle (#668): with no judge, you read it. Read it against the \
          objective yourself and {} with {}: diverges records it with a question to the owner (a \
-         task awaiting_owner). The objective, version {now}:\n{objective}{}",
-        act.refused(),
-        act.again(),
-        give_reading(&now, item.as_deref(), via),
-        text.map(Text::shown).unwrap_or_default()
+         task awaiting_owner). {}",
+        attempt.act.refused(),
+        attempt.act.again(),
+        attempt.give_reading(objective),
+        attempt.shown(objective)
     )
 }
 
@@ -812,8 +839,9 @@ mod tests {
         for act in [Act::Create, Act::Retype, Act::Promote] {
             texts.push(objective_not_run("no answer in 10 s", act));
             for via in [Via::Mcp, Via::Cli] {
-                texts.push(undeclared(objective, None, act, via));
-                texts.push(undeclared(objective, Some(text), act, via));
+                for text in [None, Some(text)] {
+                    texts.push(undeclared(objective, Attempt { act, text, via }));
+                }
             }
         }
         let stale = AgentReading {
@@ -821,22 +849,28 @@ mod tests {
             version: None,
             item: None,
         };
+        let create = Attempt {
+            act: Act::Create,
+            text: None,
+            via: Via::Mcp,
+        };
+        let retype = Attempt {
+            act: Act::Retype,
+            text: Some(text),
+            via: Via::Mcp,
+        };
+        let retype_cli = Attempt {
+            via: Via::Cli,
+            ..retype
+        };
         let refusals = [
-            own_reading(Some(&stale), objective, None, Act::Create, Via::Mcp)
+            own_reading(Some(&stale), objective, create).err().unwrap(),
+            own_reading(Some(&stale), objective, retype_cli)
                 .err()
                 .unwrap(),
-            own_reading(Some(&stale), objective, Some(text), Act::Retype, Via::Cli)
-                .err()
-                .unwrap(),
-            changed_while_checked(Some(&stale), Some(objective), None, Act::Create, Via::Mcp),
-            changed_while_checked(
-                Some(&stale),
-                Some(objective),
-                Some(text),
-                Act::Retype,
-                Via::Mcp,
-            ),
-            changed_while_checked(Some(&stale), None, None, Act::Create, Via::Mcp),
+            changed_while_checked(Some(&stale), Some(objective), create),
+            changed_while_checked(Some(&stale), Some(objective), retype),
+            changed_while_checked(Some(&stale), None, create),
         ];
         texts.extend(refusals.iter().map(ToString::to_string));
         for t in &texts {
