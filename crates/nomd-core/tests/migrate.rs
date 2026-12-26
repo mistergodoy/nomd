@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use nomd_core::mdarchive::{MdCategory, MdStatus};
 use nomd_core::verify::VerifyOptions;
 use nomd_core::{Actor, ItemPatch, Kind, SessionBy, SessionKey, Status, Store, db};
 use rusqlite::{Connection, OptionalExtension};
@@ -786,17 +787,17 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
     assert_eq!(
         (
             f.path.as_str(),
-            f.status.as_str(),
+            f.status,
             f.note.as_deref(),
-            f.category.as_deref(),
+            f.category,
             f.summary.as_deref(),
             f.parts,
         ),
         (
             "docs/notas.md",
-            "converted",
+            MdStatus::Converted,
             Some("note #9"),
-            Some("other"),
+            Some(MdCategory::Other),
             Some("Notas."),
             1
         )
@@ -817,8 +818,8 @@ fn a_markdown_file_archived_before_0028_goes_back_into_the_worktree_asking() {
     );
     let f = s.md_file(1).unwrap();
     assert_eq!(
-        (f.status.as_str(), f.note.as_deref()),
-        ("restored", Some("note #9"))
+        (f.status, f.note.as_deref()),
+        (MdStatus::Restored, Some("note #9"))
     );
 }
 

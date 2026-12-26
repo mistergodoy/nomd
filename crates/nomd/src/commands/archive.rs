@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use nomd_core::mdarchive::{self, Action, Archived, EMPTY_NOTE, Found};
+use nomd_core::mdarchive::{self, Action, Archived, EMPTY_NOTE, Found, MdStatus};
 use nomd_core::{Store, mdrefs};
 
 use crate::claude;
@@ -45,8 +45,8 @@ pub(super) fn run(store: &mut Store, command: MdCommand, root: &Path) -> Result<
             category,
             summary,
         } => {
-            store.md_classify(id, &category, &summary)?;
-            outln!("md #{id}: {}", category.trim().to_lowercase());
+            let category = store.md_classify(id, &category, &summary)?;
+            outln!("md #{id}: {category}");
         }
         MdCommand::Done { id, note, force } => {
             store.md_done(id, &note, force)?;
@@ -111,7 +111,10 @@ fn scan(
         return Ok(());
     }
     let rows = mdarchive::archive(store, root, archive, &found)?;
-    let pending = rows.iter().filter(|a| a.row.status == "pending").count();
+    let pending = rows
+        .iter()
+        .filter(|a| a.row.status == MdStatus::Pending)
+        .count();
     let moved = rows
         .iter()
         .filter(|a| a.left.is_none() && !a.row.is_memory())
@@ -203,12 +206,12 @@ fn changed_since_scan(found: &[Found], rows: &[Archived]) -> Vec<String> {
             },
             Action::Keep(_) => continue,
         };
-        let now = match (r.status.as_str(), r.duplicate_of) {
-            ("restored", _) => {
+        let now = match (r.status, r.duplicate_of) {
+            (MdStatus::Restored, _) => {
                 "put back meanwhile (`nomd md restore`), so left in the worktree".to_owned()
             }
-            ("converted", Some(of)) => format!("duplicate of md #{of}"),
-            ("converted", None) if r.note.as_deref() == Some(EMPTY_NOTE) => {
+            (MdStatus::Converted, Some(of)) => format!("duplicate of md #{of}"),
+            (MdStatus::Converted, None) if r.note.as_deref() == Some(EMPTY_NOTE) => {
                 "empty: nothing to convert".to_owned()
             }
             _ => "to convert".to_owned(),
@@ -234,7 +237,7 @@ fn changed_since_scan(found: &[Found], rows: &[Archived]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::changed_since_scan;
-    use nomd_core::mdarchive::{Action, Archived, EMPTY_NOTE, Found, MdFile};
+    use nomd_core::mdarchive::{Action, Archived, EMPTY_NOTE, Found, MdFile, MdStatus};
 
     fn found(path: &str, action: Action) -> Found {
         Found {
@@ -249,7 +252,7 @@ mod tests {
         }
     }
 
-    fn row(id: i64, path: &str, status: &str, duplicate_of: Option<i64>) -> MdFile {
+    fn row(id: i64, path: &str, status: MdStatus, duplicate_of: Option<i64>) -> MdFile {
         MdFile {
             id,
             path: path.to_owned(),
@@ -257,11 +260,12 @@ mod tests {
             lines: 1,
             parts: 1,
             archive_path: String::new(),
-            status: status.to_owned(),
+            status,
             parts_read: Vec::new(),
             duplicate_of,
             done_at: None,
-            note: (status == "converted" && duplicate_of.is_none()).then(|| EMPTY_NOTE.to_owned()),
+            note: (status == MdStatus::Converted && duplicate_of.is_none())
+                .then(|| EMPTY_NOTE.to_owned()),
             category: None,
             summary: None,
             worktree: None,
@@ -295,20 +299,20 @@ mod tests {
             found("ideas.md", Action::Archive),
         ];
         let rows = [
-            out(row(10, "AGENTS.md", "pending", None), None),
-            out(row(11, "CLAUDE.md", "converted", Some(10)), None),
-            out(row(12, "TODO.md", "converted", None), None),
+            out(row(10, "AGENTS.md", MdStatus::Pending, None), None),
+            out(row(11, "CLAUDE.md", MdStatus::Converted, Some(10)), None),
+            out(row(12, "TODO.md", MdStatus::Converted, None), None),
             // The first copy was put back meanwhile: the heir.
-            out(row(13, "docs/a.md", "converted", Some(4)), None),
+            out(row(13, "docs/a.md", MdStatus::Converted, Some(4)), None),
             // None left archived on its own: to convert.
-            out(row(14, "docs/b.md", "pending", None), None),
-            out(row(15, "notes.md", "restored", None), Some(15)),
+            out(row(14, "docs/b.md", MdStatus::Pending, None), None),
+            out(row(15, "notes.md", MdStatus::Restored, None), Some(15)),
             // Recorded by another scan too, as md #5, put back meanwhile,
             // which handed this one the conversion.
-            out(row(16, "todo.md", "pending", None), Some(5)),
+            out(row(16, "todo.md", MdStatus::Pending, None), Some(5)),
             // Recorded by another scan too, as md #6, put back before this
             // row was written: to convert, as the scan said, but left.
-            out(row(17, "ideas.md", "pending", None), Some(6)),
+            out(row(17, "ideas.md", MdStatus::Pending, None), Some(6)),
         ];
         assert_eq!(
             changed_since_scan(&found, &rows),

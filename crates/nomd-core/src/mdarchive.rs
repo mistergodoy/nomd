@@ -25,6 +25,7 @@ use std::path::PathBuf;
 
 use rusqlite::OptionalExtension;
 
+use crate::model::str_enum;
 use crate::{Error, Result, Store, db};
 
 mod archiving;
@@ -44,11 +45,24 @@ pub use convert::{CONVERT_GUIDE, inventory_text};
 pub use inventory::{Action, Found, scan};
 pub(crate) use inventory::{is_markdown, markdown_files};
 pub use memory::scan_memory;
-pub use order::{CATEGORIES, is_agent_file};
+pub use order::{MdCategory, is_agent_file};
 pub use parts::{PART_CHARS, Part, split_parts};
 pub use text::{EMPTY_NOTE, Text, decode, sha256_hex};
 
 use memory::MEMORY_ROOT;
+
+str_enum!(
+    /// Where an archived file stands.
+    MdStatus {
+        /// To convert.
+        Pending => "pending",
+        /// What it holds is in the database, or it had nothing of its own to
+        /// convert: a duplicate, or an empty file.
+        Converted => "converted",
+        /// Put back in a worktree.
+        Restored => "restored",
+    }
+);
 
 /// One row of `md_files`.
 #[derive(Debug, Clone)]
@@ -60,7 +74,7 @@ pub struct MdFile {
     pub parts: i64,
     /// Relative to [`Store::md_archive_dir`].
     pub archive_path: String,
-    pub status: String,
+    pub status: MdStatus,
     /// Parts read so far (1-based).
     pub parts_read: Vec<i64>,
     pub duplicate_of: Option<i64>,
@@ -72,8 +86,8 @@ pub struct MdFile {
     /// What it became. Put back, the reason follows: `rule R1; put back:
     /// for people` (#348).
     pub note: Option<String>,
-    /// Its main subject, from the skim: one of [`CATEGORIES`].
-    pub category: Option<String>,
+    /// Its main subject, from the skim.
+    pub category: Option<MdCategory>,
     /// One line on what the file does, from the skim.
     pub summary: Option<String>,
     /// The root of the worktree it was archived from, which `path` is
@@ -158,7 +172,7 @@ impl Store {
     }
 
     /// The inventory: every file archived, or those with `status`.
-    pub fn md_files(&self, status: Option<&str>) -> Result<Vec<MdFile>> {
+    pub fn md_files(&self, status: Option<MdStatus>) -> Result<Vec<MdFile>> {
         db::rows(
             self.connection(),
             &format!(

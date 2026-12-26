@@ -56,9 +56,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 
 use super::archiving::hand_over;
-use super::meanwhile;
 use super::origin::{Root, home};
 use super::text::sha256_hex;
+use super::{MdStatus, meanwhile};
 use crate::folder::{self, Folder, Id, Kind, Meta, Removed, Sub};
 use crate::{Error, Result, Store};
 
@@ -568,7 +568,7 @@ impl Store {
         crate::secrets::refuse_opt("the note", note)?;
         let f = self.md_file(id)?;
         let already = || Error::invalid(format!("md #{id} was already put back"));
-        if f.status == "restored" {
+        if f.status == MdStatus::Restored {
             return Err(already());
         }
         if f.is_memory() {
@@ -591,9 +591,10 @@ impl Store {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         // What it is under the lock: it may have been converted since.
-        let was: String = tx.query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })?;
+        let was: MdStatus =
+            tx.query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
         // Old values on the right, whatever the order: a converted row
         // keeps its note, its date and its session (#348). Only a row not
         // put back yet, read under the lock.
@@ -619,7 +620,7 @@ impl Store {
         }
         // Before the file moves: a failure here leaves the worktree as it
         // is, and one after it undoes this too.
-        let heir = if was == "pending" {
+        let heir = if was == MdStatus::Pending {
             hand_over(&tx, id)?
         } else {
             None

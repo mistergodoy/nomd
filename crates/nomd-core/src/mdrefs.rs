@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::git;
-use crate::mdarchive::{Found, MdFile, is_markdown, markdown_files};
+use crate::mdarchive::{Found, MdFile, MdStatus, is_markdown, markdown_files};
 
 /// How many files are listed for each archived file, code and citations
 /// each, and how many lines of each.
@@ -75,7 +75,9 @@ pub fn of_scan(root: &Path, found: &[Found]) -> Option<References> {
 pub fn of_inventory(root: &Path, files: &[MdFile]) -> Option<References> {
     let targets: BTreeSet<String> = files
         .iter()
-        .filter(|f| f.status != "restored" && !f.is_memory() && !root.join(&f.path).exists())
+        .filter(|f| {
+            f.status != MdStatus::Restored && !f.is_memory() && !root.join(&f.path).exists()
+        })
         .map(|f| f.path.clone())
         .collect();
     let there = markdown_files(root).unwrap_or_default();

@@ -1010,7 +1010,7 @@ mod tests {
         assert!(refused.to_string().contains("not read"), "{refused}");
         assert!(s.connection().is_autocommit(), "undone first");
         let f = s.md_file(md).unwrap();
-        assert_eq!(f.status, "pending");
+        assert_eq!(f.status, crate::mdarchive::MdStatus::Pending);
         assert!(f.parts_read.is_empty(), "{:?}", f.parts_read);
 
         strand(&mut s, &refusals, |s| {

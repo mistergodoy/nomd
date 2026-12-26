@@ -1,12 +1,34 @@
 //! The order of the conversion (#136, #705), and the step it is at.
 
-use super::MdFile;
+use super::{MdFile, MdStatus};
+use crate::model::str_enum;
 use crate::{Error, Result};
 
-/// The categories a skim gives a file, in the order they are converted:
-/// standing instructions for the agent, decisions and notes, work to do
-/// (tasks, bugs, debts, next steps), anything else.
-pub const CATEGORIES: [&str; 4] = ["rules", "decisions", "todo", "other"];
+str_enum!(
+    /// The main subject of a file, as its skim says it. They are converted in
+    /// this order.
+    MdCategory {
+        /// Standing instructions for the agent.
+        Rules => "rules",
+        /// Decisions and notes.
+        Decisions => "decisions",
+        /// Work to do: tasks, bugs, debts, next steps.
+        Todo => "todo",
+        /// Anything else.
+        Other => "other",
+    }
+);
+
+impl MdCategory {
+    /// Every category, as the agent is told them.
+    pub(super) fn all_named() -> String {
+        MdCategory::ALL
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
 
 /// A file an agent harness loads as its instructions, in any folder:
 /// converted before everything else, and not skimmed. `AGENTS.md`,
@@ -29,16 +51,17 @@ fn conversion_rank(f: &MdFile) -> (usize, usize, i64) {
         0
     } else {
         f.category
-            .as_deref()
-            .and_then(|c| CATEGORIES.iter().position(|k| *k == c))
-            .map_or(CATEGORIES.len() + 1, |k| k + 1)
+            .map_or(MdCategory::ALL.len() + 1, |c| c as usize + 1)
     };
     (rank, f.path.matches('/').count(), f.id)
 }
 
 /// The pending files in the order they are converted.
 pub(super) fn queue(files: &[MdFile]) -> Vec<&MdFile> {
-    let mut q: Vec<&MdFile> = files.iter().filter(|f| f.status == "pending").collect();
+    let mut q: Vec<&MdFile> = files
+        .iter()
+        .filter(|f| f.status == MdStatus::Pending)
+        .collect();
     q.sort_by_key(|f| conversion_rank(f));
     q
 }
@@ -71,9 +94,9 @@ impl<'a> Stage<'a> {
         of("AGENTS.md and CLAUDE.md", &|f| is_agent_file(&f.path))
             .or_else(|| of(CLASSIFY, &|f| f.category.is_none()))
             .or_else(|| {
-                CATEGORIES
-                    .into_iter()
-                    .find_map(|c| of(c, &|f| f.category.as_deref() == Some(c)))
+                MdCategory::ALL
+                    .iter()
+                    .find_map(|&c| of(c.as_str(), &|f| f.category == Some(c)))
             })
     }
 
@@ -136,10 +159,10 @@ impl<'a> Stage<'a> {
 }
 
 /// Where a pending file stands in the order, for the inventory.
-pub(super) fn step_label(f: &MdFile) -> &str {
+pub(super) fn step_label(f: &MdFile) -> &'static str {
     if is_agent_file(&f.path) {
         "first"
     } else {
-        f.category.as_deref().unwrap_or("not skimmed")
+        f.category.map_or("not skimmed", MdCategory::as_str)
     }
 }

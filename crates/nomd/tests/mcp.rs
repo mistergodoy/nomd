@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use fake_api::{serve, serve_always, serve_once};
 use nomd_core::context::GUIDE;
+use nomd_core::mdarchive::MdStatus;
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
 
@@ -6056,7 +6057,7 @@ fn archived_markdown_is_converted_over_mcp() {
     // Parts unread: refused, and force closes it as converted, archived.
     let err = c.refused("md_done", json!({"id": rules, "note": "rules R1-R3"}));
     assert!(err.contains("not read; read them, or force"), "{err}");
-    assert_eq!(file(rules), ("pending".into(), None, 2));
+    assert_eq!(file(rules), (MdStatus::Pending, None, 2));
     let r = c.ok(
         "md_done",
         json!({"id": rules, "note": "rules R1-R3", "force": true}),
@@ -6064,7 +6065,7 @@ fn archived_markdown_is_converted_over_mcp() {
     assert_eq!(r, format!("md #{rules}: converted"));
     assert_eq!(
         file(rules),
-        ("converted".into(), Some("rules R1-R3".into()), 2)
+        (MdStatus::Converted, Some("rules R1-R3".into()), 2)
     );
     assert!(!dir.path().join("RULES.md").exists());
 
@@ -6082,7 +6083,7 @@ fn archived_markdown_is_converted_over_mcp() {
     );
     assert_eq!(
         file(people),
-        ("restored".into(), Some("for people".into()), 1)
+        (MdStatus::Restored, Some("for people".into()), 1)
     );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("GUIDE.md")).unwrap(),

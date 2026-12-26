@@ -139,7 +139,7 @@ fn a_folder_moved_or_made_a_link_while_the_file_goes_back_leaves_nothing_out_of_
             err.contains(why) && err.contains(done) && err.contains("still archived"),
             "{err}"
         );
-        assert_eq!(s.md_file(id).unwrap().status, "pending");
+        assert_eq!(s.md_file(id).unwrap().status, MdStatus::Pending);
         assert!(!docs.join("notas.md").exists());
     };
 
@@ -236,7 +236,7 @@ fn a_folder_moved_or_made_a_link_while_the_file_goes_back_leaves_nothing_out_of_
         std::fs::read_to_string(docs.join("notas.md")).unwrap(),
         "# Notas\n"
     );
-    assert_eq!(s.md_file(id).unwrap().status, "restored");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Restored);
     assert!(empty(&outside));
     let names: Vec<_> = docs
         .read_dir()
@@ -363,7 +363,7 @@ fn the_worktree_moved_or_made_a_link_while_a_file_goes_back_leaves_nothing_out_o
                 err.contains(why) && err.contains(done) && err.contains("still archived"),
                 "{err}"
             );
-            assert_eq!(s.md_file(row).unwrap().status, "pending");
+            assert_eq!(s.md_file(row).unwrap().status, MdStatus::Pending);
             assert!(files_under(&other).is_empty() && files_under(&elsewhere).is_empty());
         };
         let moved = format!(
@@ -737,7 +737,7 @@ fn two_put_backs_at_once_never_write_over_each_other() {
         "# Notes, second\n"
     );
     let s = Store::open(&db, Actor::default()).unwrap();
-    assert_eq!(s.md_file(first).unwrap().status, "pending");
+    assert_eq!(s.md_file(first).unwrap().status, MdStatus::Pending);
 }
 
 /// A store on a database file in `dir`, and its archive.
@@ -788,7 +788,7 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
         *said.borrow(),
         "notes.md (it was there already, as archived)"
     );
-    assert_eq!(rows[0].row.status, "restored");
+    assert_eq!(rows[0].row.status, MdStatus::Restored);
     assert_eq!(
         std::fs::read_to_string(root.join("notes.md")).unwrap(),
         "# Notes\n"
@@ -807,7 +807,7 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
         let asking = Rc::clone(&asking);
         at_step("taking", move || {
             let mut other = Store::open(&db, Actor::default()).unwrap();
-            let id = other.md_files(Some("pending")).unwrap()[0].id;
+            let id = other.md_files(Some(MdStatus::Pending)).unwrap()[0].id;
             let waits = Arc::new(AtomicBool::new(false));
             let told = Arc::clone(&waits);
             other
@@ -837,7 +837,10 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
     let rows = archive(&mut s, &root, &archive_dir, &found).unwrap();
     let thread = asking.borrow_mut().take().expect("the hook ran");
     assert_eq!(thread.join().unwrap().unwrap(), "todo.md");
-    assert_eq!(s.md_file(rows[0].row.id).unwrap().status, "restored");
+    assert_eq!(
+        s.md_file(rows[0].row.id).unwrap().status,
+        MdStatus::Restored
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("todo.md")).unwrap(),
         "# Todo\n"
@@ -971,7 +974,7 @@ fn a_file_put_back_while_it_is_closed_ends_put_back() {
     let thread = asking.borrow_mut().take().expect("the hook ran");
     assert_eq!(thread.join().unwrap().unwrap(), "notes.md");
     let f = s.md_file(id).unwrap();
-    assert_eq!(f.status, "restored");
+    assert_eq!(f.status, MdStatus::Restored);
     assert_eq!(f.note.as_deref(), Some("into items"));
     assert_eq!(
         std::fs::read_to_string(root.join("notes.md")).unwrap(),
@@ -980,7 +983,7 @@ fn a_file_put_back_while_it_is_closed_ends_put_back() {
 
     let err = s.md_done(id, "again", true).unwrap_err().to_string();
     assert!(err.contains("is already restored"), "{err}");
-    assert_eq!(s.md_file(id).unwrap().status, "restored");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Restored);
 }
 
 /// #474: two scans of one worktree record the same file before either
@@ -1066,7 +1069,11 @@ fn a_file_put_back_by_either_of_two_rows_of_its_path_stays_put_back() {
             format!("notes.md (it was there already, as archived){heir}")
         );
         for (row, id) in [(first, first.id), (second, second.id)] {
-            let status = if id == put { "restored" } else { "pending" };
+            let status = if id == put {
+                MdStatus::Restored
+            } else {
+                MdStatus::Pending
+            };
             assert_eq!(row.status, status, "md #{id}");
             assert_eq!(s.md_file(id).unwrap().status, status, "md #{id}");
         }
@@ -1113,7 +1120,7 @@ fn two_scans_of_one_path_and_content_never_share_a_copy() {
             let mut other = Store::open(&db, Actor::default()).unwrap();
             let found = scan(&other, &two, &[]).unwrap();
             let rows = archive(&mut other, &two, &archive_dir, &found).unwrap();
-            assert_eq!(rows[0].row.status, "pending");
+            assert_eq!(rows[0].row.status, MdStatus::Pending);
             std::fs::write(one.join("notes.md"), "# Notes, edited\n").unwrap();
         });
     }

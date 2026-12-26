@@ -36,10 +36,10 @@ use std::path::Path;
 
 use rusqlite::params;
 
-use super::order::{CATEGORIES, Stage, is_agent_file, queue, step_label};
+use super::order::{MdCategory, Stage, is_agent_file, queue, step_label};
 use super::parts::{PART_CHARS, split_parts};
 use super::text::{EMPTY_NOTE, Text, decode, is_empty_text, sha256_hex};
-use super::{MdFile, meanwhile};
+use super::{MdFile, MdStatus, meanwhile};
 use crate::markdown::Fences;
 use crate::{Error, Result, Store, db};
 
@@ -141,8 +141,8 @@ impl Store {
             }
             return self.md_empty(&f);
         }
-        if f.status == "pending"
-            && let Some(step) = Stage::now(&self.md_files(Some("pending"))?)
+        if f.status == MdStatus::Pending
+            && let Some(step) = Stage::now(&self.md_files(Some(MdStatus::Pending))?)
         {
             step.admit(&f)?;
         }
@@ -151,7 +151,7 @@ impl Store {
                 "md #{id} has {total} part(s); ask for 1 to {total}"
             )));
         };
-        let others = if f.status == "pending" {
+        let others = if f.status == MdStatus::Pending {
             self.md_other_readers(id, part)?
         } else {
             Vec::new()
@@ -246,7 +246,7 @@ impl Store {
     pub fn md_take_over(&mut self, archive_root: &Path, id: i64, part: i64) -> Result<String> {
         self.atomically(|s| {
             let f = s.md_file(id)?;
-            if f.status != "pending" {
+            if f.status != MdStatus::Pending {
                 return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
             }
             s.md_hold(id)?;
@@ -271,7 +271,7 @@ impl Store {
         if f.parts != total
             || !f.parts_read.contains(&part)
             || f.parts_read.iter().any(|k| *k > total)
-            || (f.status == "pending" && f.held_by != who.session_id)
+            || (f.status == MdStatus::Pending && f.held_by != who.session_id)
         {
             return Ok(false);
         }
@@ -294,7 +294,7 @@ impl Store {
         // Read here, in the transaction that writes it: of two sessions that
         // read the file at once, one holds it and the other is refused.
         let session = self.actor().session_id;
-        if f.status == "pending" && session.is_some() && f.held_by.is_none() {
+        if f.status == MdStatus::Pending && session.is_some() && f.held_by.is_none() {
             self.md_hold(id)?;
         }
         // The parts as split now: a file archived by an older version may
@@ -381,7 +381,7 @@ impl Store {
     /// end of a file: the next pending file, or that none is left, and the
     /// step the conversion is at (#705).
     fn md_next(&self, id: i64) -> Result<String> {
-        let pending = self.md_files(Some("pending"))?;
+        let pending = self.md_files(Some(MdStatus::Pending))?;
         let Some(next) = queue(&pending).into_iter().find(|n| n.id != id) else {
             return Ok(" It is the last file to convert.".to_owned());
         };
@@ -400,7 +400,7 @@ impl Store {
     /// What reading or skimming empty file `f` says (#354): nothing to
     /// read and, left to convert by an older version, how to close it.
     fn md_empty(&self, f: &MdFile) -> Result<String> {
-        let close = if f.status == "pending" {
+        let close = if f.status == MdStatus::Pending {
             format!(
                 " Close it with `md_done` and the note \"{EMPTY_NOTE}\".{}",
                 self.md_next(f.id)?
@@ -431,7 +431,6 @@ impl Store {
             f.lines,
             f.parts,
             f.category
-                .as_deref()
                 .map(|c| format!(", classified {c}"))
                 .unwrap_or_default()
         );
@@ -465,29 +464,30 @@ impl Store {
         out.push_str(&format!(
             "\n(skim only, not counted as read. Record it: `md_classify` id {id}, a category \
              ({}) and a one-line summary of what the file does.)\n",
-            CATEGORIES.join(", ")
+            MdCategory::all_named()
         ));
         Ok(out)
     }
 
-    /// Records what the skim of pending file `id` found: its main subject
-    /// (one of [`CATEGORIES`]) and a one-line summary. Classifying again
-    /// replaces both. A write around the Store's: it asks
-    /// `Store::check_atomic` before it reads the row, as [`Store::md_part`]
-    /// does.
-    pub fn md_classify(&mut self, id: i64, category: &str, summary: &str) -> Result<()> {
+    /// Records what the skim of pending file `id` found: its main
+    /// subject, one of [`MdCategory`] whatever its case, and a one-line
+    /// summary. Classifying again replaces both. Returns the subject
+    /// recorded. A write around the Store's: it asks
+    /// `Store::check_atomic` before it reads the row, as
+    /// [`Store::md_part`] does.
+    pub fn md_classify(&mut self, id: i64, category: &str, summary: &str) -> Result<MdCategory> {
         self.check_atomic()?;
         let f = self.md_file(id)?;
-        if f.status != "pending" {
+        if f.status != MdStatus::Pending {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
         }
-        let category = category.trim().to_lowercase();
-        if !CATEGORIES.contains(&category.as_str()) {
-            return Err(Error::invalid(format!(
-                "category {category:?}: one of {}",
-                CATEGORIES.join(", ")
-            )));
-        }
+        let given = category.trim().to_lowercase();
+        let category: MdCategory = given.parse().map_err(|_| {
+            Error::invalid(format!(
+                "category {given:?}: one of {}",
+                MdCategory::all_named()
+            ))
+        })?;
         let summary = crate::text::flat(summary);
         if summary.is_empty() {
             return Err(Error::invalid("say in a line what the file does"));
@@ -497,7 +497,7 @@ impl Store {
             "UPDATE md_files SET category = ?1, summary = ?2 WHERE id = ?3",
             params![category, summary, id],
         )?;
-        Ok(())
+        Ok(category)
     }
 
     /// File `id` was converted: closed with `note` (what it became).
@@ -518,7 +518,7 @@ impl Store {
     /// [`Store::md_done`], in its transaction.
     fn md_convert(&mut self, id: i64, note: &str, force: bool) -> Result<()> {
         let f = self.md_file(id)?;
-        if f.status != "pending" {
+        if f.status != MdStatus::Pending {
             return Err(Error::invalid(format!("md #{id} is already {}", f.status)));
         }
         if !force {
@@ -577,7 +577,7 @@ impl Store {
     /// For the start of a session: the archived files still to convert,
     /// in the order they are converted (#136), in one line, or `None`.
     pub fn md_pending_line(&self) -> Result<Option<String>> {
-        let pending = self.md_files(Some("pending"))?;
+        let pending = self.md_files(Some(MdStatus::Pending))?;
         if pending.is_empty() {
             return Ok(None);
         }
@@ -666,7 +666,10 @@ pub fn inventory_text(files: &[MdFile]) -> String {
             out.push_str(&format!("                     {s}\n"));
         }
     }
-    let rest: Vec<&MdFile> = files.iter().filter(|f| f.status != "pending").collect();
+    let rest: Vec<&MdFile> = files
+        .iter()
+        .filter(|f| f.status != MdStatus::Pending)
+        .collect();
     if !rest.is_empty() {
         if !pending.is_empty() {
             out.push('\n');

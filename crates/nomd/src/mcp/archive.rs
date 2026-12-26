@@ -108,12 +108,8 @@ impl Nomd {
     )]
     fn md_classify(&self, Parameters(p): Parameters<MdClassify>) -> ToolResult {
         self.with(true, |s| {
-            s.md_classify(p.id, &p.category, &p.summary)?;
-            Ok(format!(
-                "md #{}: {}",
-                p.id,
-                p.category.trim().to_lowercase()
-            ))
+            let category = s.md_classify(p.id, &p.category, &p.summary)?;
+            Ok(format!("md #{}: {category}", p.id))
         })
     }
 

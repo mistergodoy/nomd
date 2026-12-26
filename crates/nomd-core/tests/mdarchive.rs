@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{git, new_repo};
-use nomd_core::mdarchive::{self, Action, Found, MdFile, PART_CHARS, split_parts};
+use nomd_core::mdarchive::{
+    self, Action, Found, MdCategory, MdFile, MdStatus, PART_CHARS, split_parts,
+};
 use nomd_core::{Actor, Store};
 
 /// The files `found` in `root` archived: their rows.
@@ -672,7 +674,7 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
     let err = s.md_done(log, "parts 2-3", false).unwrap_err().to_string();
     assert!(err.contains("part(s) 1 were read by other"), "{err}");
     assert!(err.contains("read those parts too"), "{err}");
-    assert_eq!(s.md_file(log).unwrap().status, "pending");
+    assert_eq!(s.md_file(log).unwrap().status, MdStatus::Pending);
 
     // The main conversation, which read none before.
     s.set_agent(None);
@@ -821,7 +823,7 @@ fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
     };
     for p in empty {
         let r = row(&s, p);
-        assert_eq!(r.status, "converted", "{p}");
+        assert_eq!(r.status, MdStatus::Converted, "{p}");
         assert_eq!(r.note.as_deref(), Some(mdarchive::EMPTY_NOTE), "{p}");
         assert!(r.duplicate_of.is_none() && r.done_at.is_some(), "{p}");
         assert!(!root.join(p).exists(), "{p}");
@@ -1085,8 +1087,8 @@ fn inventory_archive_read_convert_and_put_back() {
     let copy = rows.iter().find(|r| r.path == "docs/copy.md").unwrap();
     let dup = rows.iter().find(|r| r.path == "docs/notes.md").unwrap();
     assert_eq!(
-        (dup.status.as_str(), dup.duplicate_of),
-        ("converted", Some(copy.id))
+        (dup.status, dup.duplicate_of),
+        (MdStatus::Converted, Some(copy.id))
     );
 
     // The start says what waits.
@@ -1182,7 +1184,7 @@ fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
     let rows = archive_all(&mut s, root, &archive);
     let row = |p: &str| rows.iter().find(|r| r.path == p).unwrap().clone();
     let (agents, claude) = (row("AGENTS.md"), row("CLAUDE.md"));
-    assert_eq!(agents.status, "pending");
+    assert_eq!(agents.status, MdStatus::Pending);
     assert_eq!(claude.duplicate_of, Some(agents.id));
 
     // The duplicate goes back; the first copy stays archived.
@@ -1220,7 +1222,7 @@ fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
 /// Classifies every pending file as `other`, so that their parts can be
 /// read (#705).
 fn classify_all(s: &mut Store) {
-    for f in s.md_files(Some("pending")).unwrap() {
+    for f in s.md_files(Some(MdStatus::Pending)).unwrap() {
         s.md_classify(f.id, "other", "a file").unwrap();
     }
 }
@@ -1233,20 +1235,20 @@ fn copies(s: &mut Store, root: &Path, archive: &Path, paths: &[&str]) -> Vec<MdF
         write(root, p, "# Rules\n\n- Run the tests before a commit.\n");
     }
     let mut rows = archive_all(s, root, archive);
-    rows.sort_by_key(|r| (r.status != "pending", r.id));
+    rows.sort_by_key(|r| (r.status != MdStatus::Pending, r.id));
     assert_eq!(rows.len(), paths.len());
-    assert_eq!(rows[0].status, "pending");
+    assert_eq!(rows[0].status, MdStatus::Pending);
     for dup in &rows[1..] {
         assert_eq!(
-            (dup.status.as_str(), dup.duplicate_of),
-            ("converted", Some(rows[0].id))
+            (dup.status, dup.duplicate_of),
+            (MdStatus::Converted, Some(rows[0].id))
         );
     }
     rows
 }
 
 /// Status, duplicate_of and note of row `id`.
-fn state(s: &Store, id: i64) -> (String, Option<i64>, Option<String>) {
+fn state(s: &Store, id: i64) -> (MdStatus, Option<i64>, Option<String>) {
     let r = s.md_file(id).unwrap();
     (r.status, r.duplicate_of, r.note)
 }
@@ -1270,11 +1272,11 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
         ("AGENTS.md", "CLAUDE.md")
     );
     let as_archived = |s: &Store| {
-        assert_eq!(state(s, agents.id), ("pending".into(), None, None));
+        assert_eq!(state(s, agents.id), (MdStatus::Pending, None, None));
         assert_eq!(
             state(s, claude.id),
             (
-                "converted".into(),
+                MdStatus::Converted,
                 Some(agents.id),
                 Some(format!("same content as md #{}", agents.id))
             )
@@ -1326,9 +1328,9 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
     );
     assert_eq!(
         state(&s, agents.id),
-        ("restored".into(), None, Some("for another tool".into()))
+        (MdStatus::Restored, None, Some("for another tool".into()))
     );
-    assert_eq!(state(&s, claude.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, claude.id), (MdStatus::Pending, None, None));
     assert!(s.md_file(claude.id).unwrap().done_at.is_none());
     let line = s.md_pending_line().unwrap().unwrap();
     assert!(
@@ -1359,7 +1361,7 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
     assert_eq!(
         state(&s, later[0].id),
         (
-            "converted".into(),
+            MdStatus::Converted,
             Some(claude.id),
             Some(format!("same content as md #{}", claude.id))
         )
@@ -1397,7 +1399,7 @@ fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
     assert_eq!(new.action, Action::Duplicate(format!("md #{}", agents.id)));
     // Another process puts the first copy back, unread, meanwhile.
     s.md_restore(root, &archive, agents.id, None).unwrap();
-    assert_eq!(state(&s, claude.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, claude.id), (MdStatus::Pending, None, None));
 
     let written = archive_found(&mut s, root, &archive, &found);
     assert_eq!(written.len(), 1);
@@ -1406,7 +1408,7 @@ fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
     assert_eq!(
         state(&s, app.id),
         (
-            "converted".into(),
+            MdStatus::Converted,
             Some(claude.id),
             Some(format!("same content as md #{}", claude.id))
         )
@@ -1421,7 +1423,7 @@ fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
             app.id
         )
     );
-    assert_eq!(state(&s, app.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, app.id), (MdStatus::Pending, None, None));
     let line = s.md_pending_line().unwrap().unwrap();
     assert!(
         line.contains(&format!("md #{} app/CLAUDE.md", app.id)),
@@ -1460,7 +1462,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     assert_eq!(action(&found, "CLAUDE.md"), Action::Archive);
     let claude = archive_found(&mut s, root, &archive, &found)[0].clone();
     assert_eq!(claude.path, "CLAUDE.md");
-    assert_eq!(state(&s, claude.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, claude.id), (MdStatus::Pending, None, None));
     let line = s.md_pending_line().unwrap().unwrap();
     assert!(
         line.contains(&format!("md #{} CLAUDE.md", claude.id)),
@@ -1477,7 +1479,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     s.md_restore(root, &archive, claude.id, None).unwrap();
     let gemini = archive_found(&mut s, root, &archive, &found)[0].clone();
     assert_eq!(gemini.path, "GEMINI.md");
-    assert_eq!(state(&s, gemini.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, gemini.id), (MdStatus::Pending, None, None));
 
     // Converted and still archived: a copy is its duplicate.
     classify_all(&mut s);
@@ -1493,7 +1495,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     assert_eq!(
         state(&s, docs.id),
         (
-            "converted".into(),
+            MdStatus::Converted,
             Some(gemini.id),
             Some(format!("same content as md #{}", gemini.id))
         )
@@ -1525,14 +1527,14 @@ fn a_content_archived_by_another_scan_meanwhile_is_read_once() {
     assert_eq!(
         state(&s, rows[0].id),
         (
-            "converted".into(),
+            MdStatus::Converted,
             Some(first.id),
             Some(format!("same content as md #{}", first.id))
         )
     );
     assert!(two.path().join("AGENTS.md").symlink_metadata().is_err());
     let pending: Vec<i64> = s
-        .md_files(Some("pending"))
+        .md_files(Some(MdStatus::Pending))
         .unwrap()
         .iter()
         .map(|r| r.id)
@@ -1568,25 +1570,25 @@ fn with_three_copies_the_first_duplicate_takes_the_place_and_the_other_follows()
             first.path, second.id, second.path
         )
     );
-    assert_eq!(state(&s, second.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, second.id), (MdStatus::Pending, None, None));
     let heir = s.md_file(second.id).unwrap();
     assert_eq!(
-        (heir.category.as_deref(), heir.summary.as_deref()),
+        (heir.category, heir.summary.as_deref()),
         (
-            Some("decisions"),
+            Some(MdCategory::Decisions),
             Some("Why the tests run before a commit.")
         )
     );
     assert_eq!(
         state(&s, third.id),
         (
-            "converted".into(),
+            MdStatus::Converted,
             Some(second.id),
             Some(format!("same content as md #{}", second.id))
         )
     );
     let pending: Vec<i64> = s
-        .md_files(Some("pending"))
+        .md_files(Some(MdStatus::Pending))
         .unwrap()
         .iter()
         .map(|r| r.id)
@@ -1601,9 +1603,9 @@ fn with_three_copies_the_first_duplicate_takes_the_place_and_the_other_follows()
             second.path, third.id, third.path
         )
     );
-    assert_eq!(state(&s, third.id), ("pending".into(), None, None));
-    assert_eq!(state(&s, first.id).0, "restored");
-    assert_eq!(state(&s, second.id).0, "restored");
+    assert_eq!(state(&s, third.id), (MdStatus::Pending, None, None));
+    assert_eq!(state(&s, first.id).0, MdStatus::Restored);
+    assert_eq!(state(&s, second.id).0, MdStatus::Restored);
     for r in [first, second] {
         assert!(root.join(&r.path).is_file(), "{}", r.path);
     }
@@ -1635,7 +1637,7 @@ fn a_duplicate_put_back_hands_nothing_over_nor_is_handed_it() {
     let (first, second, third) = (&rows[0], &rows[1], &rows[2]);
     let dup_of = |of: i64| {
         (
-            "converted".to_owned(),
+            MdStatus::Converted,
             Some(of),
             Some(format!("same content as md #{of}")),
         )
@@ -1645,10 +1647,10 @@ fn a_duplicate_put_back_hands_nothing_over_nor_is_handed_it() {
         s.md_restore(root, &archive, second.id, None).unwrap(),
         second.path
     );
-    assert_eq!(state(&s, first.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, first.id), (MdStatus::Pending, None, None));
     assert_eq!(state(&s, third.id), dup_of(first.id));
     let (status, of, _) = state(&s, second.id);
-    assert_eq!((status.as_str(), of), ("restored", Some(first.id)));
+    assert_eq!((status, of), (MdStatus::Restored, Some(first.id)));
 
     let said = s.md_restore(root, &archive, first.id, None).unwrap();
     assert_eq!(
@@ -1658,9 +1660,9 @@ fn a_duplicate_put_back_hands_nothing_over_nor_is_handed_it() {
             first.path, third.id, third.path
         )
     );
-    assert_eq!(state(&s, third.id), ("pending".into(), None, None));
+    assert_eq!(state(&s, third.id), (MdStatus::Pending, None, None));
     let (status, of, _) = state(&s, second.id);
-    assert_eq!((status.as_str(), of), ("restored", Some(first.id)));
+    assert_eq!((status, of), (MdStatus::Restored, Some(first.id)));
 }
 
 /// #474: the first copy put back once converted hands nothing over: its
@@ -1689,7 +1691,7 @@ fn the_first_copy_put_back_once_converted_hands_nothing_over() {
     assert_eq!(
         state(&s, first.id),
         (
-            "restored".into(),
+            MdStatus::Restored,
             None,
             Some("rule R1; put back: for another tool".into())
         )
@@ -1698,7 +1700,7 @@ fn the_first_copy_put_back_once_converted_hands_nothing_over() {
         assert_eq!(
             state(&s, dup.id),
             (
-                "converted".into(),
+                MdStatus::Converted,
                 Some(first.id),
                 Some(format!("same content as md #{}", first.id))
             )
@@ -2233,13 +2235,10 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
     );
     let row = |p: &str| rows.iter().find(|r| r.path == p).unwrap();
     let a = row("AGENTS.md");
-    assert_eq!(a.status, "pending");
+    assert_eq!(a.status, MdStatus::Pending);
     assert_eq!(
-        (
-            row("CLAUDE.md").status.as_str(),
-            row("CLAUDE.md").duplicate_of
-        ),
-        ("converted", Some(a.id))
+        (row("CLAUDE.md").status, row("CLAUDE.md").duplicate_of),
+        (MdStatus::Converted, Some(a.id))
     );
     assert!(
         s.md_part(&archive, a.id, 1)
@@ -2503,7 +2502,7 @@ fn a_file_that_cannot_be_recorded_stays_in_the_worktree_with_nothing_archived() 
     );
     archive_found(&mut s, root, &archive, &again);
     assert!(!root.join("b.md").exists() && !root.join("c.md").exists());
-    assert_eq!(s.md_files(Some("pending")).unwrap().len(), 3);
+    assert_eq!(s.md_files(Some(MdStatus::Pending)).unwrap().len(), 3);
 }
 
 #[test]
@@ -2654,7 +2653,7 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
         .to_string();
     assert!(err.contains("database is locked"), "{err}");
     assert!(root.join("notes.md").symlink_metadata().is_err());
-    assert_eq!(s.md_file(id).unwrap().status, "pending");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Pending);
     s.connection()
         .execute_batch("DROP TRIGGER no_restore")
         .unwrap();
@@ -2670,12 +2669,12 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
         "{err}"
     );
     assert!(root.join("notes.md").symlink_metadata().is_err());
-    assert_eq!(s.md_file(id).unwrap().status, "pending");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Pending);
 
     std::fs::rename(root.join("elsewhere"), &copy).unwrap();
     s.md_restore(root, &archive, id, Some("for people"))
         .unwrap();
-    assert_eq!(s.md_file(id).unwrap().status, "restored");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Restored);
     assert!(root.join("notes.md").is_file());
 }
 
@@ -2708,13 +2707,13 @@ fn a_changed_archived_copy_is_not_put_back() {
         "{err}"
     );
     assert!(!docs.exists());
-    assert_eq!(s.md_file(id).unwrap().status, "pending");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Pending);
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), "# Changed\n");
 
     write(root, "docs/notes.md", "# Notes\n");
     let said = s.md_restore(root, &archive, id, None).unwrap();
     assert_eq!(said, "docs/notes.md (it was there already, as archived)");
-    assert_eq!(s.md_file(id).unwrap().status, "restored");
+    assert_eq!(s.md_file(id).unwrap().status, MdStatus::Restored);
 }
 
 /// #348: a converted file put back keeps what it became, when and by which
@@ -2766,7 +2765,7 @@ fn a_converted_file_put_back_keeps_what_it_became() {
     }
     let row = |id: i64| s.md_file(id).unwrap();
     let r = row(readme);
-    assert_eq!(r.status, "restored");
+    assert_eq!(r.status, MdStatus::Restored);
     assert_eq!(r.note.as_deref(), Some("brief and notes #40-#42"));
     assert_eq!(
         (r.done_at, session(&s, readme)),
@@ -2927,7 +2926,10 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     );
     assert!(main.join("docs/notas.md").is_file());
     assert!(!feat.join("docs").exists());
-    assert_eq!(s.md_file(id("docs/notas.md")).unwrap().status, "restored");
+    assert_eq!(
+        s.md_file(id("docs/notas.md")).unwrap().status,
+        MdStatus::Restored
+    );
     // Asked again from feat: refused, and nothing written in either.
     std::fs::write(main.join("docs/notas.md"), "# Notas, edited\n").unwrap();
     let err = s
@@ -2960,7 +2962,7 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
         "{err}"
     );
     assert!(!feat.join("again.md").exists());
-    assert_eq!(s.md_file(id("again.md")).unwrap().status, "pending");
+    assert_eq!(s.md_file(id("again.md")).unwrap().status, MdStatus::Pending);
 
     // From where it came from, written another way.
     let said = s
@@ -3186,7 +3188,10 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
         );
     }
     assert!(!outside.path().join("notas.md").exists());
-    assert_eq!(s.md_file(id("docs/notas.md")).unwrap().status, "pending");
+    assert_eq!(
+        s.md_file(id("docs/notas.md")).unwrap().status,
+        MdStatus::Pending
+    );
 
     // Deeper: docs a folder, docs/sub a link.
     unlink_folder(&main.join("docs"));
@@ -3200,7 +3205,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     assert!(!outside.path().join("fundo.md").exists());
     assert_eq!(
         s.md_file(id("docs/sub/fundo.md")).unwrap().status,
-        "pending"
+        MdStatus::Pending
     );
 
     // A file where a folder is.
@@ -3268,7 +3273,7 @@ fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
         "{err}"
     );
     assert!(!main.join("d.md").exists() && !feat.join("d.md").exists());
-    assert_eq!(s.md_file(d).unwrap().status, "pending");
+    assert_eq!(s.md_file(d).unwrap().status, MdStatus::Pending);
 
     let said = s.md_restore(&main, &archive, d, None).unwrap();
     assert!(said.ends_with("where it was archived from"), "{said}");
@@ -3320,7 +3325,7 @@ fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
                 && err.contains("still archived"),
             "{err}"
         );
-        assert_eq!(s.md_file(id(p)).unwrap().status, "pending");
+        assert_eq!(s.md_file(id(p)).unwrap().status, MdStatus::Pending);
     };
 
     // Removed by hand, and a folder made again where it was.
@@ -3402,7 +3407,7 @@ fn a_link_where_the_worktree_was_is_not_the_one_asking() {
         "{err}"
     );
     assert!(!main.join("f.md").exists());
-    assert_eq!(s.md_file(f).unwrap().status, "pending");
+    assert_eq!(s.md_file(f).unwrap().status, MdStatus::Pending);
 
     // No record of it: gone, and into the one asking.
     git(&main, &["worktree", "unlock", "feat"]);
@@ -3459,7 +3464,7 @@ fn a_worktree_whose_git_leads_to_another_ones_record_is_not_its_checkout() {
         for w in [&main, &feat, &bee] {
             assert!(!w.join("b.md").exists(), "{how}: {}", w.display());
         }
-        assert_eq!(s.md_file(b).unwrap().status, "pending", "{how}");
+        assert_eq!(s.md_file(b).unwrap().status, MdStatus::Pending, "{how}");
     };
 
     std::fs::remove_file(&dotgit).unwrap();
@@ -3510,8 +3515,8 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
     assert_eq!(said, "notes.md (it was there already, as archived)");
     let row = s.md_file(id("notes.md")).unwrap();
     assert_eq!(
-        (row.status.as_str(), row.note.as_deref()),
-        ("restored", Some("for people"))
+        (row.status, row.note.as_deref()),
+        (MdStatus::Restored, Some("for people"))
     );
     assert_eq!(
         std::fs::read_to_string(root.join("notes.md")).unwrap(),
@@ -3542,7 +3547,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
     );
     std::fs::remove_file(root.join("half.md")).unwrap();
     write(root, "half.md", "# Half\n");
-    assert_eq!(s.md_file(id("half.md")).unwrap().status, "pending");
+    assert_eq!(s.md_file(id("half.md")).unwrap().status, MdStatus::Pending);
     assert_eq!(
         std::fs::read_to_string(root.join("half.md")).unwrap(),
         "# Half\n"
@@ -3557,7 +3562,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
             .unwrap_err()
             .to_string();
         assert!(err.contains("exists again"), "{err}");
-        assert_eq!(s.md_file(id("half.md")).unwrap().status, "pending");
+        assert_eq!(s.md_file(id("half.md")).unwrap().status, MdStatus::Pending);
     }
 }
 

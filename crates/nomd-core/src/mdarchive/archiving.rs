@@ -51,7 +51,7 @@ use rusqlite::{OptionalExtension, params};
 use super::inventory::{Action, Found, is_symlink, put_back};
 use super::origin::canonical;
 use super::text::{EMPTY_NOTE, sha256_hex};
-use super::{MdFile, md_row, meanwhile};
+use super::{MdFile, MdStatus, md_row, meanwhile};
 use crate::folder::{self, Folder, Removed, Sub};
 use crate::{Error, Result, Store};
 
@@ -416,7 +416,7 @@ fn take_out(
         copied.undo();
         return Err(format!("its row, md #{id}, went while it was archived"));
     };
-    let left = if row.status == "restored" {
+    let left = if row.status == MdStatus::Restored {
         Some(id)
     } else {
         put_back(&tx, &f.sha256, &f.path).map_err(again)?
