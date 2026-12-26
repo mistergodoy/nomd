@@ -85,7 +85,7 @@ pub(super) fn reference(kind: RefKind, value: &str) -> String {
     } else if kind == RefKind::Image && images::is_stored_name(value) {
         format!("<a href=\"/files/{0}\"><code>{0}</code></a>", esc(value))
     } else {
-        format!("<code>{}</code>", esc(value))
+        code(value)
     };
     format!("<span class=\"muted\">{kind}</span> {shown}")
 }
@@ -96,7 +96,7 @@ pub(super) fn reference(kind: RefKind, value: &str) -> String {
 /// reference or a topic read from the target is masked where it is shown
 /// (#498).
 pub(super) fn masked_value(masked: &str) -> String {
-    format!("<code>{}</code>", esc(masked))
+    code(masked)
 }
 
 pub(super) fn kind_badge(k: Kind) -> String {
@@ -149,6 +149,11 @@ pub(super) fn due_text(i: &Item) -> Option<String> {
 /// A fact of a `<dl>`: its name, and what it is (HTML).
 pub(super) fn fact(label: &str, said: &str) -> String {
     format!("<dt>{label}</dt><dd>{said}</dd>")
+}
+
+/// `text` as code.
+pub(super) fn code(text: &str) -> String {
+    format!("<code>{}</code>", esc(text))
 }
 
 /// What a list with nothing in it says instead (HTML).

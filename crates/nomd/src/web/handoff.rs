@@ -11,7 +11,7 @@ use super::i18n::{t, tf};
 use super::layout::layout;
 use super::markdown::text;
 use super::pieces::{
-    automatic_badge, empty, esc, limit_field, note, section_head, select, session_link,
+    automatic_badge, code, empty, esc, limit_field, note, section_head, select, session_link,
 };
 use super::query::Params;
 
@@ -165,7 +165,7 @@ fn card_head(s: &Session, no_room: bool) -> String {
         let _ = write!(c, " <span class=\"badge\">{}</span>", esc(b));
     }
     if let Some(hash) = &s.commit_hash {
-        let _ = write!(c, " <code>{}</code>", esc(&hash[..hash.len().min(10)]));
+        let _ = write!(c, " {}", code(&hash[..hash.len().min(10)]));
     }
     c
 }

@@ -10,7 +10,7 @@ use nomd_core::{Event, LinkKind, PriorityBy, RefKind, ReturnedPriority, render, 
 use super::i18n::{t, tf};
 use super::markdown::text;
 use super::pieces::{
-    empty, esc, item_link, link_verb, masked_value, reference, table, tag_link, th,
+    code, empty, esc, item_link, link_verb, masked_value, reference, table, tag_link, th,
 };
 
 /// An event's value longer than this, in characters, folds into a
@@ -76,7 +76,7 @@ pub(super) fn event_table(
 /// What an event did, with the field it changed: `update <code>title</code>`.
 pub(super) fn event_action(e: &Event) -> String {
     match &e.field {
-        Some(f) => format!("{} <code>{}</code>", esc(&e.action), esc(f)),
+        Some(f) => format!("{} {}", esc(&e.action), code(f)),
         None => esc(&e.action),
     }
 }

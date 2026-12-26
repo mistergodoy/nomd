@@ -16,7 +16,7 @@ use super::form::{
 use super::i18n::{t, tf};
 use super::layout::layout;
 use super::markdown::text;
-use super::pieces::{checkbox, empty, esc, section_head};
+use super::pieces::{checkbox, code, empty, esc, section_head};
 use super::query::Params;
 
 pub(super) fn rules(store: &Store, q: &Params, refused: Option<&Refused>) -> Res {
@@ -297,10 +297,7 @@ pub(super) fn rule_card(r: &Rule, form: &str) -> String {
 fn rule_triggers(triggers: &[RuleTrigger]) -> String {
     let (words, commands) = RuleTrigger::split(triggers);
     let words: Vec<String> = words.iter().map(|w| format!("\"{}\"", esc(w))).collect();
-    let commands: Vec<String> = commands
-        .iter()
-        .map(|p| format!("<code>{}</code>", esc(p)))
-        .collect();
+    let commands: Vec<String> = commands.iter().map(|p| code(p)).collect();
     let mut out = String::new();
     if !words.is_empty() {
         let _ = write!(

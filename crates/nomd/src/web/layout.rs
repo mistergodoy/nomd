@@ -8,58 +8,79 @@ use nomd_core::Store;
 use super::i18n::{self, Lang, t};
 use super::pieces::esc;
 
+/// The menu: each entry's key, its address and its name.
+const NAV: &[(&str, &str, &str)] = &[
+    ("start", "/", "Start"),
+    ("owner", "/owner", "Waiting on you"),
+    ("rules", "/rules", "Rules"),
+    ("handoff", "/handoff", "Handoff"),
+    ("sessions", "/sessions", "Sessions"),
+    ("items", "/items", "Items"),
+    ("rounds", "/rounds", "Rounds"),
+    ("topics", "/topics", "Topics"),
+    ("docs", "/docs", "Docs"),
+];
+
+/// Views of the items: tabs under Items, not menu entries of their own.
+const ITEM_TABS: &[(&str, &str, &str)] = &[
+    ("items", "/items", "All"),
+    ("todo", "/todo", "TODO"),
+    ("review", "/items?status=review", "In review"),
+    ("task", "/items?kind=task", "Tasks"),
+    ("bug", "/items?kind=bug", "Bugs"),
+    ("debt", "/items?kind=debt", "Debts"),
+    ("decision", "/items?kind=decision", "Decisions"),
+    ("note", "/items?kind=note", "Notes"),
+];
+
 /// The page: `content` (HTML) in its frame, under its title and `intro`. `nav`:
 /// its entry in the menu, or its tab among the items'.
 pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
-    const NAV: &[(&str, &str, &str)] = &[
-        ("start", "/", "Start"),
-        ("owner", "/owner", "Waiting on you"),
-        ("rules", "/rules", "Rules"),
-        ("handoff", "/handoff", "Handoff"),
-        ("sessions", "/sessions", "Sessions"),
-        ("items", "/items", "Items"),
-        ("rounds", "/rounds", "Rounds"),
-        ("topics", "/topics", "Topics"),
-        ("docs", "/docs", "Docs"),
-    ];
-    // Views of the items: tabs under Items, not menu entries of their own.
-    const ITEM_TABS: &[(&str, &str, &str)] = &[
-        ("items", "/items", "All"),
-        ("todo", "/todo", "TODO"),
-        ("review", "/items?status=review", "In review"),
-        ("task", "/items?kind=task", "Tasks"),
-        ("bug", "/items?kind=bug", "Bugs"),
-        ("debt", "/items?kind=debt", "Debts"),
-        ("decision", "/items?kind=decision", "Decisions"),
-        ("note", "/items?kind=note", "Notes"),
-    ];
+    let title = esc(title);
     let in_items = nav == "item" || ITEM_TABS.iter().any(|(k, _, _)| *k == nav);
     let mut out = String::with_capacity(content.len() + 4096);
     let _ = write!(
         out,
         "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{} · nomd</title><style>{CSS}</style></head><body><header><nav>\
-         <a class=\"brand\" href=\"/\">nomd</a>",
-        i18n::lang().code(),
-        esc(title)
+         <title>{title} · nomd</title><style>{CSS}</style></head><body><header>",
+        i18n::lang().code()
     );
+    out.push_str(&menu(store, if in_items { "items" } else { nav }));
+    if in_items {
+        out.push_str(&tabs(nav));
+    }
+    let _ = write!(out, "</header><main><h1>{title}</h1>");
+    if !intro.is_empty() {
+        let _ = write!(out, "<p class=\"intro\">{}</p>", esc(intro));
+    }
+    out.push_str(content);
+    let _ = write!(
+        out,
+        "</main><footer>nomd web · {} · {} · {}</footer></body></html>",
+        t("context manager for AI coding agents"),
+        t("writes only through its forms"),
+        esc(store.connection().path().unwrap_or("(in memory)"))
+    );
+    in_language(out)
+}
+
+/// The menu, with the entry `nav` as the page's.
+fn menu(store: &Store, nav: &str) -> String {
+    let mut out = String::from("<nav><a class=\"brand\" href=\"/\">nomd</a>");
     // How many wait on the owner (#554), by the menu entry.
     let asked = store.awaiting_owner().map_or(0, |v| v.len());
     for (key, href, label) in NAV {
-        let active = *key == nav || (*key == "items" && in_items);
-        let class = if active { " class=\"active\"" } else { "" };
         let count = if *key == "owner" && asked > 0 {
             format!(" <span class=\"count\">{asked}</span>")
         } else {
             String::new()
         };
-        let _ = write!(
-            out,
-            "<a href=\"{}\"{class}>{}{count}</a>",
-            esc(href),
-            t(label)
-        );
+        out.push_str(&nav_link(
+            href,
+            &format!("{}{count}", t(label)),
+            *key == nav,
+        ));
     }
     let _ = write!(
         out,
@@ -68,43 +89,39 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
          <input type=\"hidden\" name=\"closed\" value=\"1\"></form>{LANG_LINK}</nav>",
         t("Search items")
     );
-    if in_items {
-        let _ = write!(
-            out,
-            "<nav class=\"tabs\" aria-label=\"{}\">",
-            t("Item views")
-        );
-        for (key, href, label) in ITEM_TABS {
-            let class = if *key == nav { " class=\"active\"" } else { "" };
-            let _ = write!(out, "<a href=\"{}\"{class}>{}</a>", esc(href), t(label));
-        }
-        out.push_str("</nav>");
-    }
-    out.push_str("</header><main>");
-    let _ = write!(out, "<h1>{}</h1>", esc(title));
-    if !intro.is_empty() {
-        let _ = write!(out, "<p class=\"intro\">{}</p>", esc(intro));
-    }
-    out.push_str(content);
-    let db = store.connection().path().unwrap_or("(in memory)");
-    let _ = write!(
-        out,
-        "</main><footer>nomd web · {} · {} · {}</footer></body></html>",
-        t("context manager for AI coding agents"),
-        t("writes only through its forms"),
-        esc(db)
-    );
-    // Every link of the page stays in its language: the pages build them
-    // from `/`, and in Portuguese they move under `/pt/`. Database text is
-    // escaped, so these are only the page's own. Then the language link,
-    // which goes out of it.
+    out
+}
+
+/// The tabs of the views of the items, with `nav` as the page's.
+fn tabs(nav: &str) -> String {
+    let links: String = ITEM_TABS
+        .iter()
+        .map(|(key, href, label)| nav_link(href, t(label), *key == nav))
+        .collect();
+    format!(
+        "<nav class=\"tabs\" aria-label=\"{}\">{links}</nav>",
+        t("Item views")
+    )
+}
+
+/// A link of the menu or of the tabs: `label` (HTML), and whether it is the
+/// page's.
+fn nav_link(href: &str, label: &str, active: bool) -> String {
+    let class = if active { " class=\"active\"" } else { "" };
+    format!("<a href=\"{}\"{class}>{label}</a>", esc(href))
+}
+
+/// The page with every link in its language: the pages build them from `/`,
+/// and in Portuguese they move under `/pt/`. Database text is escaped, so these
+/// are only the page's own. Then the language link, which goes out of it.
+fn in_language(mut page: String) -> String {
     if i18n::lang() == Lang::Pt {
-        out = out
+        page = page
             .replace("href=\"/", "href=\"/pt/")
             .replace("action=\"/", "action=\"/pt/");
     }
     let (href, code, name) = i18n::other();
-    out.replacen(
+    page.replacen(
         LANG_LINK,
         &format!(
             "<a class=\"lang\" href=\"{}\" hreflang=\"{code}\" lang=\"{code}\">{name}</a>",
@@ -114,7 +131,7 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
     )
 }
 
-/// Where the language link goes in the menu (`layout`).
+/// Where the language link goes in the [`menu`].
 const LANG_LINK: &str = "<!--lang-->";
 
 const CSS: &str = r#"

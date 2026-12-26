@@ -28,7 +28,7 @@ use super::Res;
 use super::i18n::{self, Lang, t, tf};
 use super::layout::layout;
 use super::markdown::inline_code;
-use super::pieces::{esc, note};
+use super::pieces::{code, esc, note, table, th};
 use super::query::Params;
 use crate::usage::{self, Entry};
 
@@ -36,24 +36,21 @@ pub(super) fn docs(store: &Store, q: &Params) -> Res {
     let open = q.flag("open");
     let mut cli = crate::Cli::command();
     cli.build();
+    let commands = commands(&cli);
     let tools = crate::mcp::tools();
-
-    let mut c = String::new();
-    let _ = write!(
-        c,
+    let (href, label) = if open {
+        ("/docs", t("Collapse all"))
+    } else {
+        ("/docs?open=1", t("Expand all"))
+    };
+    let mut c = format!(
         "<p class=\"more\"><a href=\"#cli\">{}</a> ({}) · \
-         <a href=\"#mcp\">{}</a> ({}) · {}</p>",
+         <a href=\"#mcp\">{}</a> ({}) · <a href=\"{href}\">{label}</a></p>",
         t("Command line"),
-        commands(&cli).len(),
+        commands.len(),
         t("MCP tools"),
-        tools.len(),
-        if open {
-            format!("<a href=\"/docs\">{}</a>", t("Collapse all"))
-        } else {
-            format!("<a href=\"/docs?open=1\">{}</a>", t("Expand all"))
-        }
+        tools.len()
     );
-
     if i18n::lang() == Lang::Pt {
         // The summaries and examples are translated (`usage.rs`); the
         // details come from the binary's definitions, in English (#115).
@@ -67,14 +64,14 @@ pub(super) fn docs(store: &Store, q: &Params) -> Res {
         c.push_str(&note(&tf(
             "Every command also takes {}: {} ({}).",
             &[
-                &format!("<code>{}</code>", esc(&arg_name(db))),
+                &code(&arg_name(db)),
                 &paragraphs(&help_of(db)).join(" "),
                 &arg_facts(db).join(" · "),
             ],
         )));
     }
-    for (path, cmd) in commands(&cli) {
-        c.push_str(&cli_entry(&path, cmd, open));
+    for (path, cmd) in &commands {
+        c.push_str(&cli_entry(path, cmd, open));
     }
 
     let _ = write!(
@@ -99,22 +96,30 @@ pub(super) fn docs(store: &Store, q: &Params) -> Res {
     ))
 }
 
-/// Visible commands in definition order, depth first, with their path
-/// (`["rule", "add"]`). The generated `help` subcommand is left out.
+/// The subcommands of `cmd` the page shows: not the hidden ones, nor the
+/// generated `help`.
+fn visible(cmd: &clap::Command) -> impl Iterator<Item = &clap::Command> {
+    cmd.get_subcommands()
+        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+}
+
+/// The path of `sub`, a subcommand of the command at `parent`:
+/// `["rule", "add"]`.
+fn under(parent: &[String], sub: &clap::Command) -> Vec<String> {
+    [parent, &[sub.get_name().to_owned()]].concat()
+}
+
+/// The visible commands in definition order, depth first, with their path.
 fn commands(root: &clap::Command) -> Vec<(Vec<String>, &clap::Command)> {
     fn walk<'a>(
         cmd: &'a clap::Command,
         path: &[String],
         out: &mut Vec<(Vec<String>, &'a clap::Command)>,
     ) {
-        for sub in cmd.get_subcommands() {
-            if sub.is_hide_set() || sub.get_name() == "help" {
-                continue;
-            }
-            let mut p = path.to_vec();
-            p.push(sub.get_name().to_owned());
-            out.push((p.clone(), sub));
-            walk(sub, &p, out);
+        for sub in visible(cmd) {
+            let path = under(path, sub);
+            out.push((path.clone(), sub));
+            walk(sub, &path, out);
         }
     }
     let mut out = Vec::new();
@@ -136,13 +141,14 @@ fn entry_head(id: &str, name: &str, summary: &str, open: bool) -> String {
     )
 }
 
+/// A command, or a group with its subcommands.
 fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
-    let about = cmd.get_about().map(|s| s.to_string()).unwrap_or_default();
-    let summary = paragraphs(&about).into_iter().next().unwrap_or_default();
-    let entry = usage::cli(&path.join(" "));
+    let name = path.join(" ");
+    let summary = summary_of(cmd);
+    let entry = usage::cli(&name);
     let mut s = entry_head(
         &anchor("cli", path),
-        &format!("nomd {}", path.join(" ")),
+        &format!("nomd {name}"),
         &summary_in_lang(entry, &summary),
         open,
     );
@@ -158,71 +164,75 @@ fn cli_entry(path: &[String], cmd: &clap::Command, open: bool) -> String {
             let _ = write!(s, "<p>{p}</p>");
         }
     }
-
-    let subs: Vec<_> = cmd
-        .get_subcommands()
-        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
-        .collect();
-    if !subs.is_empty() {
-        let _ = write!(s, "<p>{}</p><ul>", t("Subcommands:"));
-        for sub in subs {
-            let mut p = path.to_vec();
-            p.push(sub.get_name().to_owned());
-            let about = sub.get_about().map(|a| a.to_string()).unwrap_or_default();
-            // The same summary as the subcommand's own entry, in the page's
-            // language (#407).
-            let summary = paragraphs(&about).into_iter().next().unwrap_or_default();
-            let _ = write!(
-                s,
-                "<li><a href=\"#{}\"><code>nomd {}</code></a> {}</li>",
-                esc(&anchor("cli", &p)),
-                esc(&p.join(" ")),
-                summary_in_lang(usage::cli(&p.join(" ")), &summary)
-            );
-        }
-        s.push_str("</ul></details>");
-        return s;
+    if let Some(subs) = subcommands(path, cmd) {
+        s.push_str(&subs);
+    } else {
+        let usage_line = cmd.clone().render_usage().to_string();
+        let usage_line = usage_line.trim().trim_start_matches("Usage:").trim();
+        let _ = write!(s, "<p class=\"usage\">{}</p>", code(usage_line));
+        s.push_str(&examples(entry, None));
+        s.push_str(&arguments(cmd));
     }
+    s.push_str("</details>");
+    s
+}
 
-    let usage_line = cmd.clone().render_usage().to_string();
-    let usage_line = usage_line.trim().trim_start_matches("Usage:").trim();
-    let _ = write!(s, "<p class=\"usage\"><code>{}</code></p>", esc(usage_line));
-    s.push_str(&examples(entry, None));
+/// The summary of `cmd`: the first paragraph of its help.
+fn summary_of(cmd: &clap::Command) -> String {
+    let about = cmd.get_about().map(|a| a.to_string()).unwrap_or_default();
+    paragraphs(&about).into_iter().next().unwrap_or_default()
+}
 
-    let args: Vec<_> = cmd
+/// The subcommands of the group `cmd`, at `path`, each with the summary its
+/// own entry has, in the page's language (#407); `None` for a command that has
+/// none.
+fn subcommands(path: &[String], cmd: &clap::Command) -> Option<String> {
+    let subs: String = visible(cmd)
+        .map(|sub| {
+            let path = under(path, sub);
+            let name = path.join(" ");
+            format!(
+                "<li><a href=\"#{}\"><code>nomd {}</code></a> {}</li>",
+                esc(&anchor("cli", &path)),
+                esc(&name),
+                summary_in_lang(usage::cli(&name), &summary_of(sub))
+            )
+        })
+        .collect();
+    (!subs.is_empty()).then(|| format!("<p>{}</p><ul>{subs}</ul>", t("Subcommands:")))
+}
+
+/// The table of the arguments of `cmd`.
+fn arguments(cmd: &clap::Command) -> String {
+    let rows: String = cmd
         .get_arguments()
         .filter(|a| {
             !a.is_hide_set()
                 && !a.is_global_set()
                 && !matches!(a.get_id().as_str(), "help" | "version")
         })
+        .map(|a| {
+            format!(
+                "<tr><td>{}</td><td>{}</td></tr>",
+                code(&arg_name(a)),
+                what_it_is(&help_of(a), &arg_facts(a))
+            )
+        })
         .collect();
-    if args.is_empty() {
-        let _ = write!(s, "<p class=\"muted\">{}</p>", t("No arguments."));
-    } else {
-        s.push_str(&format!(
-            "<table class=\"args\"><thead><tr><th>{}</th><th>{}</th></tr></thead><tbody>",
-            t("Argument"),
-            t("What it is")
-        ));
-        for a in args {
-            let facts = arg_facts(a);
-            let facts = if facts.is_empty() {
-                String::new()
-            } else {
-                format!("<div class=\"note\">{}</div>", facts.join(" · "))
-            };
-            let _ = write!(
-                s,
-                "<tr><td><code>{}</code></td><td>{}{facts}</td></tr>",
-                esc(&arg_name(a)),
-                paragraphs(&help_of(a)).join("<br>"),
-            );
-        }
-        s.push_str("</tbody></table>");
+    if rows.is_empty() {
+        return format!("<p class=\"muted\">{}</p>", t("No arguments."));
     }
-    s.push_str("</details>");
-    s
+    table("args", &[th(t("Argument")), th(t("What it is"))], &rows)
+}
+
+/// The cell of an argument that says what it is: its help, and its facts
+/// under it.
+fn what_it_is(help: &str, facts: &[String]) -> String {
+    let mut c = paragraphs(help).join("<br>");
+    if !facts.is_empty() {
+        let _ = write!(c, "<div class=\"note\">{}</div>", facts.join(" · "));
+    }
+    c
 }
 
 fn takes_value(a: &clap::Arg) -> bool {
@@ -277,16 +287,13 @@ fn arg_facts(a: &clap::Arg) -> Vec<String> {
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
         if !defaults.is_empty() {
-            facts.push(tf(
-                "default {}",
-                &[&format!("<code>{}</code>", esc(&defaults.join(" ")))],
-            ));
+            facts.push(default_fact(&defaults.join(" ")));
         }
         let values: Vec<_> = a
             .get_possible_values()
             .iter()
             .filter(|v| !v.is_hide_set())
-            .map(|v| format!("<code>{}</code>", esc(v.get_name())))
+            .map(|v| code(v.get_name()))
             .collect();
         if !values.is_empty() {
             facts.push(tf("one of {}", &[&values.join(", ")]));
@@ -295,87 +302,83 @@ fn arg_facts(a: &clap::Arg) -> Vec<String> {
     if let Some(env) = a.get_env() {
         facts.push(tf(
             "environment variable {}",
-            &[&format!("<code>{}</code>", esc(&env.to_string_lossy()))],
+            &[&code(&env.to_string_lossy())],
         ));
     }
     facts
 }
 
+fn default_fact(value: &str) -> String {
+    tf("default {}", &[&code(value)])
+}
+
 fn mcp_entry(tool: &rmcp::model::Tool, open: bool) -> String {
     let description = tool.description.as_deref().unwrap_or_default();
+    let summary = first_sentence(description);
     let entry = usage::mcp(&tool.name);
     let mut s = entry_head(
         &format!("mcp-{}", tool.name),
         &tool.name,
-        &summary_in_lang(
-            entry,
-            &esc_code(first_sentence(description).trim_end_matches('.')),
-        ),
+        &summary_in_lang(entry, &esc_code(summary.trim_end_matches('.'))),
         open,
     );
-    if first_sentence(description).len() < description.trim().len() {
+    if summary.len() < description.trim().len() {
         for p in paragraphs(description) {
             let _ = write!(s, "<p>{p}</p>");
         }
     }
+    s.push_str(&parameters(tool));
+    s.push_str(&examples(entry, Some(&tool.name)));
+    s.push_str("</details>");
+    s
+}
 
-    let required: Vec<&str> = tool
-        .input_schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|r| r.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+/// The table of the parameters of `tool`, from its input schema.
+fn parameters(tool: &rmcp::model::Tool) -> String {
     let props = tool
         .input_schema
         .get("properties")
         .and_then(Value::as_object)
         .filter(|p| !p.is_empty());
     let Some(props) = props else {
-        let _ = write!(s, "<p class=\"muted\">{}</p>", t("No parameters."));
-        s.push_str(&examples(entry, Some(&tool.name)));
-        s.push_str("</details>");
-        return s;
+        return format!("<p class=\"muted\">{}</p>", t("No parameters."));
     };
-    s.push_str(&format!(
-        "<table class=\"args\"><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
-        t("Parameter"),
-        t("Type"),
-        t("What it is")
-    ));
-    for (name, p) in props {
-        let help = p.get("description").and_then(Value::as_str).unwrap_or("");
-        let mut facts = Vec::new();
-        if required.contains(&name.as_str()) {
-            facts.push(t("required").to_owned());
-        }
-        match p.get("default") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(a)) if a.is_empty() => {}
-            Some(Value::String(d)) => {
-                facts.push(tf("default {}", &[&format!("<code>{}</code>", esc(d))]))
-            }
-            Some(d) => facts.push(tf(
-                "default {}",
-                &[&format!("<code>{}</code>", esc(&d.to_string()))],
-            )),
-        }
-        let facts = if facts.is_empty() {
-            String::new()
-        } else {
-            format!("<div class=\"note\">{}</div>", facts.join(" · "))
-        };
-        let _ = write!(
-            s,
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}{facts}</td></tr>",
-            esc(name),
-            esc(&schema_type(p)),
-            paragraphs(help).join("<br>")
-        );
+    let required: Vec<&str> = tool
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let rows: String = props
+        .iter()
+        .map(|(name, p)| {
+            let help = p.get("description").and_then(Value::as_str).unwrap_or("");
+            let facts = param_facts(p, required.contains(&name.as_str()));
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                code(name),
+                esc(&schema_type(p)),
+                what_it_is(help, &facts)
+            )
+        })
+        .collect();
+    let heads = [th(t("Parameter")), th(t("Type")), th(t("What it is"))];
+    table("args", &heads, &rows)
+}
+
+/// Required, and the default.
+fn param_facts(p: &Value, required: bool) -> Vec<String> {
+    let mut facts = Vec::new();
+    if required {
+        facts.push(t("required").to_owned());
     }
-    s.push_str("</tbody></table>");
-    s.push_str(&examples(entry, Some(&tool.name)));
-    s.push_str("</details>");
-    s
+    match p.get("default") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.is_empty() => {}
+        Some(Value::String(d)) => facts.push(default_fact(d)),
+        Some(d) => facts.push(default_fact(&d.to_string())),
+    }
+    facts
 }
 
 /// The summary in the page's language: the definition's in English, the
@@ -399,7 +402,7 @@ fn examples(entry: Option<&Entry>, tool: Option<&str>) -> String {
         t("Examples")
     );
     for x in e.examples {
-        let code = match tool {
+        let call = match tool {
             Some(name) => format!("{name} {}", x.code),
             None => x.code.to_owned(),
         };
@@ -407,12 +410,7 @@ fn examples(entry: Option<&Entry>, tool: Option<&str>) -> String {
             Lang::En => x.en,
             Lang::Pt => x.pt,
         };
-        let _ = write!(
-            s,
-            "<dt><code>{}</code></dt><dd>{}</dd>",
-            esc(&code),
-            esc_code(what)
-        );
+        let _ = write!(s, "<dt>{}</dt><dd>{}</dd>", code(&call), esc_code(what));
     }
     s.push_str("</dl>");
     s
