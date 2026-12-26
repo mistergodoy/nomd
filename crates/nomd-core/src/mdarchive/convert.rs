@@ -170,50 +170,61 @@ impl Store {
             format!("; under: {}", p.under.join(" > "))
         };
         let mut out = format!(
-            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n{}",
+            "md #{id} {}, part {part} of {total} (lines {}-{}{under}):\n\n{}{}{}",
             f.path,
             p.first_line,
             p.last_line,
-            lost_warning(id, lost.as_deref())
+            lost_warning(id, lost.as_deref()),
+            self.md_read_already(part, &others),
+            p.text
         );
-        if !others.is_empty() {
-            // Only a subagent has a batch to keep to: the main conversation
-            // of a later session, told to leave the part, skipped it (#745).
-            let what = if self.actor().agent.is_some() {
-                "if it is not in the batch you were given, leave it; if it is, `search` before \
-                 you record anything from it"
-            } else {
-                "what it says may be recorded already, or not: `search` before you record \
-                 anything from it, and record what is missing"
-            };
-            out.push_str(&format!(
-                "(part {part} was already read by {}: {what}.)\n\n",
-                others.join(", ")
-            ));
-        }
-        out.push_str(&p.text);
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        let unread = unread(&read, total);
-        if unread.is_empty() {
-            let next = self.md_next(id)?;
-            let batch = !self.md_read_by_others(id, total)?.is_empty();
-            let close = match (batch, &self.actor().agent) {
-                (false, _) => FILE_DONE.to_owned(),
-                (true, Some(_)) => BATCH_DONE.to_owned(),
-                (true, None) => format!("{FILE_DONE}{WHOLE_NOTE}"),
-            };
-            out.push_str(&format!(
-                "\n(end of md #{id}: every part read. {close}{next})\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "\n(md #{id}: part(s) {} not read yet)\n",
-                ids("", &unread)
-            ));
-        }
+        out.push_str(&self.md_after_part(id, total, &read)?);
         Ok(out)
+    }
+
+    /// What part `part`, that `others` read already, says before its text
+    /// (#709); empty when nobody did.
+    fn md_read_already(&self, part: i64, others: &[String]) -> String {
+        if others.is_empty() {
+            return String::new();
+        }
+        // Only a subagent has a batch to keep to: the main conversation of a
+        // later session, told to leave the part, skipped it (#745).
+        let what = if self.actor().agent.is_some() {
+            "if it is not in the batch you were given, leave it; if it is, `search` before you \
+             record anything from it"
+        } else {
+            "what it says may be recorded already, or not: `search` before you record anything \
+             from it, and record what is missing"
+        };
+        format!(
+            "(part {part} was already read by {}: {what}.)\n\n",
+            others.join(", ")
+        )
+    }
+
+    /// What a part of file `id`, split in `total` now, says after its text,
+    /// those in `read` read: which are left, or how to close the file and what
+    /// comes after it.
+    fn md_after_part(&self, id: i64, total: i64, read: &[i64]) -> Result<String> {
+        let unread = unread(read, total);
+        if !unread.is_empty() {
+            let unread = ids("", &unread);
+            return Ok(format!("\n(md #{id}: part(s) {unread} not read yet)\n"));
+        }
+        let next = self.md_next(id)?;
+        let batch = !self.md_read_by_others(id, total)?.is_empty();
+        let close = match (batch, &self.actor().agent) {
+            (false, _) => FILE_DONE.to_owned(),
+            (true, Some(_)) => BATCH_DONE.to_owned(),
+            (true, None) => format!("{FILE_DONE}{WHOLE_NOTE}"),
+        };
+        Ok(format!(
+            "\n(end of md #{id}: every part read. {close}{next})\n"
+        ))
     }
 
     /// Archived file `id`, refused unless it is still to convert.

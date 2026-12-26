@@ -51,13 +51,14 @@
 //! it, and a file archived from it goes into the one asking, as from one
 //! gone.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use super::origin::{Root, home};
 use super::rows::{hand_over, md_lock};
-use super::{MdStatus, meanwhile};
+use super::{MdFile, MdStatus, meanwhile};
 use crate::folder::{self, Folder, Id, Kind, Meta, Removed, Sub};
 use crate::text::sha256_hex;
 use crate::{Error, Result, Store};
@@ -93,7 +94,7 @@ pub(super) struct Way {
 
 /// A folder on a [`Way`].
 pub(super) struct WayFolder {
-    name: std::ffi::OsString,
+    name: OsString,
     dir: Folder,
     /// Which one it is: [`Way::in_place`] checks it by name.
     id: Id,
@@ -104,17 +105,38 @@ pub(super) struct WayFolder {
 }
 
 impl Way {
+    /// The way from `into`, the worktree's folder, down `folders`, each
+    /// entered in turn ([`Way::enter`]); when one cannot be, those made are
+    /// taken back.
+    fn down(into: Root, folders: &[&OsStr]) -> std::result::Result<Way, NotBack> {
+        let mut way = Way {
+            root: into,
+            folders: Vec::new(),
+        };
+        for (i, n) in folders.iter().enumerate() {
+            if let Err(why) = way.enter(n) {
+                let shown: Vec<_> = folders[..=i].iter().map(|n| n.to_string_lossy()).collect();
+                return Err(back_out(way, format!("{} {why}", shown.join("/"))));
+            }
+        }
+        Ok(way)
+    }
+
     /// The folder the file goes in.
     fn last(&self) -> &Folder {
         self.folders.last().map_or(&self.root.dir, |f| &f.dir)
     }
 
-    /// One folder further: `name`, at `at` (for what is said), the folder
-    /// there, or one made where nothing is. `Err` says what is there
-    /// instead, to follow its name: a link (symbolic, or a junction), which
-    /// would take the copy where it points, out of the worktree or into
-    /// another one, or no folder.
-    fn enter(&mut self, name: &std::ffi::OsStr, at: &Path) -> std::result::Result<(), String> {
+    /// Where that folder is, for what is said.
+    fn at(&self) -> &Path {
+        self.folders.last().map_or(&self.root.at, |f| &f.at)
+    }
+
+    /// One folder further: `name`, the folder there, or one made where
+    /// nothing is. `Err` says what is there instead, to follow its name: a
+    /// link (symbolic, or a junction), which would take the copy where it
+    /// points, out of the worktree or into another one, or no folder.
+    fn enter(&mut self, name: &OsStr) -> std::result::Result<(), String> {
         let up = self.last();
         let mut tried = false;
         let (dir, made) = loop {
@@ -149,12 +171,13 @@ impl Way {
                 return Err(format!("cannot be read ({e})"));
             }
         };
+        let at = self.at().join(name);
         self.folders.push(WayFolder {
             name: name.to_os_string(),
             dir,
             id,
             made,
-            at: at.to_path_buf(),
+            at,
         });
         Ok(())
     }
@@ -228,7 +251,7 @@ pub(super) struct Written {
     file: std::fs::File,
     /// Its name there: a fresh one ([`Folder::create`]) until it gets its
     /// own.
-    name: std::ffi::OsString,
+    name: OsString,
     /// Where it is, for what is said.
     at: PathBuf,
 }
@@ -261,6 +284,24 @@ impl Written {
             );
         }
         Ok(())
+    }
+
+    /// The file with `content` written in it, checked before the first byte
+    /// and after the last ([`Written::alone`]), or taken back.
+    fn filled(mut self, content: &[u8]) -> std::result::Result<Written, NotBack> {
+        if let Err(why) = self.alone() {
+            return Err(taken(self, &why, false));
+        }
+        let copied =
+            std::io::Write::write_all(&mut self.file, content).and_then(|()| self.file.sync_all());
+        if let Err(e) = copied {
+            return Err(taken(self, &e.to_string(), true));
+        }
+        meanwhile("written");
+        if let Err(why) = self.alone() {
+            return Err(taken(self, &why, true));
+        }
+        Ok(self)
     }
 
     /// Takes the file back, emptied first: whatever has it meanwhile (a
@@ -367,18 +408,7 @@ pub(super) fn write_back(
     // The copy first: missing, nothing in the worktree changes. What is
     // checked is what is written, not the copy read again.
     let content = std::fs::read(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
-    let mut at = into.at.clone();
-    let mut way = Way {
-        root: into,
-        folders: Vec::new(),
-    };
-    for (i, n) in folders.iter().enumerate() {
-        at.push(n);
-        if let Err(why) = way.enter(n, &at) {
-            let shown: Vec<_> = folders[..=i].iter().map(|n| n.to_string_lossy()).collect();
-            return Err(back_out(way, format!("{} {why}", shown.join("/"))));
-        }
-    }
+    let way = Way::down(into, &folders)?;
     meanwhile("walked");
     match way.last().look(name) {
         Ok(None) => {}
@@ -398,25 +428,14 @@ pub(super) fn write_back(
         Ok(made) => made,
         Err(e) => return Err(back_out(way, e.to_string())),
     };
-    let mut written = Written {
-        at: at.join(&temp),
+    let written = Written {
+        at: way.at().join(&temp),
         way,
         file,
         name: temp,
     };
     meanwhile("made");
-    if let Err(why) = written.alone() {
-        return Err(taken(written, &why, false));
-    }
-    let copied = std::io::Write::write_all(&mut written.file, &content)
-        .and_then(|()| written.file.sync_all());
-    if let Err(e) = copied {
-        return Err(taken(written, &e.to_string(), true));
-    }
-    meanwhile("written");
-    if let Err(why) = written.alone() {
-        return Err(taken(written, &why, true));
-    }
+    let mut written = written.filled(&content)?;
     match written
         .way
         .last()
@@ -424,7 +443,7 @@ pub(super) fn write_back(
     {
         Ok(()) => {
             written.name = name.to_os_string();
-            written.at = at.join(name);
+            written.at = written.way.at().join(name);
         }
         // Its name taken meanwhile: as if something had been there.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -454,11 +473,7 @@ pub(super) fn write_back(
 /// Something is at the path already: its archived copy ([`found_there`]),
 /// [`Back::Found`], or anything else, not overwritten. The folders made,
 /// if any, are taken back.
-fn there_already(
-    way: Way,
-    name: &std::ffi::OsStr,
-    sha256: &str,
-) -> std::result::Result<Back, NotBack> {
+fn there_already(way: Way, name: &OsStr, sha256: &str) -> std::result::Result<Back, NotBack> {
     let found = found_there(&way, name, sha256);
     way.unmake();
     if found {
@@ -494,7 +509,7 @@ fn taken(written: Written, why: &str, wrote: bool) -> NotBack {
 /// read by the open file, and still that file, at that name, once read,
 /// on the way still in place. On Windows it is held shared only for
 /// reading, so nobody changes, moves or deletes it while it is read.
-fn found_there(way: &Way, name: &std::ffi::OsStr, sha256: &str) -> bool {
+fn found_there(way: &Way, name: &OsStr, sha256: &str) -> bool {
     let dir = way.last();
     let Ok(Some(mut file)) = dir.read(name) else {
         return false;
@@ -559,18 +574,7 @@ impl Store {
         note: Option<&str>,
     ) -> Result<String> {
         crate::secrets::refuse_opt("the note", note)?;
-        let f = self.md_file(id)?;
-        let already = || Error::invalid(format!("md #{id} was already put back"));
-        if f.status == MdStatus::Restored {
-            return Err(already());
-        }
-        if f.is_memory() {
-            return Err(Error::invalid(format!(
-                "md #{id} is a copy of Claude Code's auto memory: the original never left {}, so \
-                 there is nothing to put back; close it with md_done and a note",
-                f.path
-            )));
-        }
+        let f = self.md_restorable(id)?;
         // Before the transaction: git runs here, not with the database
         // taken. The worktree of a row never changes. Its folder comes
         // held: what is written goes into the one checked.
@@ -580,34 +584,7 @@ impl Store {
         // Immediate: a busy database fails here, before the file is back,
         // and two put backs take turns from here on.
         let tx = md_lock(self.connection())?;
-        // What it is under the lock: it may have been converted since.
-        let was: MdStatus =
-            tx.query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })?;
-        // Old values on the right, whatever the order: a converted row
-        // keeps its note, its date and its session (#348). Only a row not
-        // put back yet, read under the lock.
-        let changed = tx.execute(
-            "UPDATE md_files
-                SET status = 'restored',
-                    note = CASE WHEN ?1 IS NULL OR ?1 = note THEN note
-                                WHEN note IS NULL THEN ?1
-                                ELSE note || '; put back: ' || ?1 END,
-                    session_id = CASE WHEN status = 'converted' THEN session_id
-                                      ELSE ?2 END,
-                    done_at = CASE WHEN status = 'converted' THEN done_at
-                                   ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END
-              WHERE id = ?3 AND status <> 'restored'",
-            params![
-                note.map(str::trim).filter(|n| !n.is_empty()),
-                self.actor().session_id,
-                id
-            ],
-        )?;
-        if changed == 0 {
-            return Err(already());
-        }
+        let was = mark_restored(&tx, id, note, self.actor().session_id)?;
         // Before the file moves: a failure here leaves the worktree as it
         // is, and one after it undoes this too.
         let heir = if was == MdStatus::Pending {
@@ -653,4 +630,58 @@ impl Store {
             .unwrap_or_default();
         Ok(format!("{}{said}{found}{heir}", f.path))
     }
+
+    /// Archived file `id`, refused unless it can go back to a worktree.
+    fn md_restorable(&self, id: i64) -> Result<MdFile> {
+        let f = self.md_file(id)?;
+        if f.status == MdStatus::Restored {
+            return Err(already_back(id));
+        }
+        if f.is_memory() {
+            return Err(Error::invalid(format!(
+                "md #{id} is a copy of Claude Code's auto memory: the original never left {}, so \
+                 there is nothing to put back; close it with md_done and a note",
+                f.path
+            )));
+        }
+        Ok(f)
+    }
+}
+
+/// Records in `tx`, the transaction of its put back, that file `id` goes back
+/// to a worktree, by `session` and because of `note`. What it was is read under
+/// the lock, and returned: it may have been converted since it was read, or put
+/// back by another, which is refused.
+fn mark_restored(
+    tx: &Connection,
+    id: i64,
+    note: Option<&str>,
+    session: Option<i64>,
+) -> Result<MdStatus> {
+    let was: MdStatus = tx.query_row("SELECT status FROM md_files WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })?;
+    if was == MdStatus::Restored {
+        return Err(already_back(id));
+    }
+    // Old values on the right, whatever the order: a converted row keeps its
+    // note, its date and its session (#348).
+    tx.execute(
+        "UPDATE md_files
+            SET status = 'restored',
+                note = CASE WHEN ?1 IS NULL OR ?1 = note THEN note
+                            WHEN note IS NULL THEN ?1
+                            ELSE note || '; put back: ' || ?1 END,
+                session_id = CASE WHEN status = 'converted' THEN session_id
+                                  ELSE ?2 END,
+                done_at = CASE WHEN status = 'converted' THEN done_at
+                               ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END
+          WHERE id = ?3",
+        params![note.map(str::trim).filter(|n| !n.is_empty()), session, id],
+    )?;
+    Ok(was)
+}
+
+fn already_back(id: i64) -> Error {
+    Error::invalid(format!("md #{id} was already put back"))
 }
