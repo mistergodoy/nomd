@@ -227,13 +227,12 @@ fn placeholders(
 
 /// [`Store::tags_by_item`] on `conn`.
 fn tags_by_item(conn: &Connection) -> Result<BTreeMap<i64, Vec<String>>> {
-    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    let mut stmt = conn.prepare("SELECT item_id, name FROM tags ORDER BY item_id, name")?;
-    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (id, name): (i64, String) = row?;
-        out.entry(id).or_default().push(name);
-    }
-    Ok(out)
+    Ok(db::grouped(db::rows(
+        conn,
+        "SELECT item_id, name FROM tags ORDER BY item_id, name",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?))
 }
 
 /// [`Store::todo`] on `conn`.

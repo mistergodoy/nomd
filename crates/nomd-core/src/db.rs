@@ -28,6 +28,7 @@
 //! keeps the deadline for every statement after the open instead
 //! ([`open_within`]).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -827,6 +828,15 @@ pub(crate) fn rows<T>(
         .prepare(sql)?
         .query_map(params, read)?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The rows of each key, in their order.
+pub(crate) fn grouped<K: Ord, V>(rows: Vec<(K, V)>) -> BTreeMap<K, Vec<V>> {
+    let mut groups: BTreeMap<K, Vec<V>> = BTreeMap::new();
+    for (key, row) in rows {
+        groups.entry(key).or_default().push(row);
+    }
+    groups
 }
 
 /// The value of `key` in `meta`, if it is there.

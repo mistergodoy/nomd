@@ -255,8 +255,7 @@ impl Store {
 }
 
 pub(crate) const SESSION_COLUMNS: &str = "id, external_id, started_at, ended_at, summary, \
-    next_step, branch, worktree, commit_hash, taken_over_at, taken_over_by, last_prompt, \
-    activity_at, handoff_source";
+    next_step, branch, commit_hash, taken_over_at, taken_over_by, handoff_source";
 
 pub(crate) fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -267,13 +266,10 @@ pub(crate) fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         summary: r.get(4)?,
         next_step: r.get(5)?,
         branch: r.get(6)?,
-        worktree: r.get(7)?,
-        commit_hash: r.get(8)?,
-        taken_over_at: r.get(9)?,
-        taken_over_by: r.get(10)?,
-        last_prompt: r.get(11)?,
-        activity_at: r.get(12)?,
-        handoff_source: r.get(13)?,
+        commit_hash: r.get(7)?,
+        taken_over_at: r.get(8)?,
+        taken_over_by: r.get(9)?,
+        handoff_source: r.get(10)?,
     })
 }
 

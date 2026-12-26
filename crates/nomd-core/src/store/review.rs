@@ -263,13 +263,13 @@ impl Store {
                 Some(Kept::Notes(ids)) => checked_notes(w.conn, id, ids)?,
                 _ => Vec::new(),
             };
-            let who = if w.actor.session_id.is_some() {
-                by
+            let reviewed = if w.actor.session_id.is_some() {
+                format!("Reviewed by {by}")
             } else {
-                format!("the owner ({from})")
+                format!("{}{from})", Event::REVIEWED)
             };
             let mut resolution = cur.resolution.clone().unwrap_or_default();
-            resolution.push_str(&format!("\n\nReviewed by {who}: {summary}"));
+            resolution.push_str(&format!("\n\n{reviewed}: {summary}"));
             if !notes.is_empty() {
                 resolution.push_str(&format!("\nReview notes: {}", ids("#", &notes)));
             }

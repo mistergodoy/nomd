@@ -5,7 +5,7 @@ use super::items::{clean_opt, clean_title, get_item, tags_of};
 use super::status::{ClaimTo, StatusChange};
 use super::{Store, Writer};
 use crate::model::{
-    Choice, Item, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, Status,
+    Choice, Event, Item, ItemFilter, ItemPatch, Kind, LinkKind, NewItem, OwnerAnswer, Status,
 };
 use crate::{Error, Result, db, secrets};
 
@@ -423,10 +423,9 @@ fn check_answer(cur: &Item, answer: &OwnerAnswer) -> Result<()> {
 
 /// What the owner's answer adds to the body of `cur`
 /// ([`Store::answer_owner`]): the alternative picked and what they added, or
-/// what they want instead, under the question; or their go-ahead, under
-/// what the item waited on (#664), which the release clears. Its first
-/// words are read back from the history
-/// ([`Event::at_terminal`](crate::model::Event::at_terminal)).
+/// what they want instead, under the question; or their go-ahead, under what
+/// the item waited on (#664), which the release clears. Its first words are
+/// read back from the history ([`Event::at_terminal`]).
 ///
 /// With it, the wait an alternative that defers the item leaves (#595).
 fn owner_said(
@@ -436,7 +435,7 @@ fn owner_said(
     via: &str,
 ) -> Result<(String, Option<String>)> {
     let question = cur.blocked_reason.as_deref().unwrap_or_default();
-    let answered = format!("Owner's answer ({today}, {via}) to: {question}");
+    let answered = format!("{}{today}, {via}) to: {question}", Event::ANSWERED);
     let options = || -> String {
         let lines = cur.choices.iter().enumerate();
         lines
@@ -449,7 +448,7 @@ fn owner_said(
         OwnerAnswer::Release(more) => {
             let more = clean_opt(more.as_deref());
             secrets::refuse_opt("the answer", more)?;
-            let said = format!("Released by the owner ({today}, {via}) from: {question}");
+            let said = format!("{}{today}, {via}) from: {question}", Event::RELEASED);
             (said, more)
         }
         OwnerAnswer::Choice(i, comment) => {
@@ -492,12 +491,17 @@ fn owner_said(
 
 /// The wait that alternative `c`, which defers the item, leaves (#595): what
 /// was picked, and `more`, what the owner added, when it fits on the line.
+/// How it begins is for whoever reads it, and is not the mark
+/// ([`Item::owner_wait`]): a reason given by hand may begin so too.
 fn wait_picked(c: &Choice, more: Option<&str>, today: &str) -> String {
     let picked = Choice {
         wait: false,
         ..c.clone()
     };
-    let mut why = format!("{}{today}): {}", Item::OWNER_WAIT, choice_said(&picked));
+    let mut why = format!(
+        "the owner chose to wait ({today}): {}",
+        choice_said(&picked)
+    );
     if let Some(more) = more.filter(|m| !m.contains(crate::render::is_line_break)) {
         why.push_str(&format!("; {more}"));
     }

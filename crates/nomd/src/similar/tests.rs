@@ -56,7 +56,6 @@ pub(super) fn rule(id: i64, text: &str) -> Rule {
         always: true,
         triggers: Vec::new(),
         origin_branch: None,
-        created_at: String::new(),
         updated_at: String::new(),
     }
 }

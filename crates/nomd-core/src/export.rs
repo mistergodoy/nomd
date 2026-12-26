@@ -70,12 +70,7 @@ fn rules(out: &mut String, store: &Store) -> Result<()> {
 /// The vocabulary of tags (#247).
 fn topics(out: &mut String, store: &Store) -> Result<()> {
     out.push_str("\n## Topics\n");
-    let aliases: BTreeMap<String, Vec<String>> = grouped(db::rows(
-        store.connection(),
-        "SELECT topic, alias FROM topic_aliases ORDER BY topic, alias",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?);
+    let aliases = crate::topics::aliases(store.connection())?;
     let topics: Vec<(String, String, Option<String>)> = db::rows(
         store.connection(),
         "SELECT name, description, distinctions FROM topics ORDER BY name",
@@ -103,13 +98,13 @@ fn topics(out: &mut String, store: &Store) -> Result<()> {
 /// The items, with their tags, references and links.
 fn items(out: &mut String, store: &Store) -> Result<()> {
     let conn = store.connection();
-    let links: BTreeMap<i64, Vec<(LinkKind, i64)>> = grouped(db::rows(
+    let links: BTreeMap<i64, Vec<(LinkKind, i64)>> = db::grouped(db::rows(
         conn,
         "SELECT src_id, kind, dst_id FROM links ORDER BY src_id, kind, dst_id",
         [],
         |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
     )?);
-    let refs: BTreeMap<i64, Vec<(RefKind, String)>> = grouped(db::rows(
+    let refs: BTreeMap<i64, Vec<(RefKind, String)>> = db::grouped(db::rows(
         conn,
         "SELECT item_id, kind, value FROM refs ORDER BY item_id, kind, value",
         [],
@@ -264,15 +259,6 @@ fn branches(out: &mut String, store: &Store) -> Result<()> {
         let _ = writeln!(out, "- {}: {}{when}", b.name, b.state);
     }
     Ok(())
-}
-
-/// The rows of each key, in their order.
-fn grouped<K: Ord, V>(rows: Vec<(K, V)>) -> BTreeMap<K, Vec<V>> {
-    let mut groups: BTreeMap<K, Vec<V>> = BTreeMap::new();
-    for (key, row) in rows {
-        groups.entry(key).or_default().push(row);
-    }
-    groups
 }
 
 /// Each line of `text` under a 4-space indent: it keeps its line breaks.

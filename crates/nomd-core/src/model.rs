@@ -97,9 +97,9 @@ impl Kind {
         matches!(self, Kind::Task | Kind::Bug | Kind::Debt)
     }
 
-    /// The tiebreak inside one priority (#178): a bug before a debt, a
-    /// debt before a task, then the rest. The SQL of the same order is
-    /// `store::ORDER`.
+    /// The tiebreak inside one priority (#178): a bug before a debt, a debt
+    /// before a task, then the rest. The SQL of the same order is `ORDER`, in
+    /// `store/lists.rs`.
     pub fn rank(self) -> u8 {
         match self {
             Kind::Bug => 0,
@@ -316,11 +316,6 @@ pub struct Item {
 }
 
 impl Item {
-    /// How the reason of an item the owner told to wait starts (#595):
-    /// `the owner chose to wait (AAAA-MM-DD): ...`. Text for whoever reads
-    /// it, not the mark: a reason given by hand may start so too.
-    pub(crate) const OWNER_WAIT: &'static str = "the owner chose to wait (";
-
     /// Blocked by the owner's choice to wait (an alternative that defers
     /// it, #595), not by something outside: it waits for the owner's
     /// go-ahead ([`OwnerAnswer::Release`], #664). Read from the mark the
@@ -499,6 +494,14 @@ impl Event {
     /// says it, so that it shows.
     pub const AT_TERMINAL: &'static str = "terminal, no session";
 
+    /// How the text of an approval by the owner begins, and those of their
+    /// answer and of their go-ahead, up to where it was given:
+    /// [`Event::at_terminal`] finds it by them, in what is already written
+    /// too.
+    pub(crate) const REVIEWED: &'static str = "Reviewed by the owner (";
+    pub(crate) const ANSWERED: &'static str = "Owner's answer (";
+    pub(crate) const RELEASED: &'static str = "Released by the owner (";
+
     /// Whether this status change is an approval or an owner's answer
     /// given at a terminal, with no session (#593). Read from what the same
     /// write added after it in `events` (the item's, oldest first): the
@@ -525,8 +528,8 @@ impl Event {
         let old = written.old_value.as_deref().unwrap_or_default();
         let added = written.new_value.as_deref()?.strip_prefix(old.trim_end())?;
         let heads: &[&str] = match did {
-            AtTerminal::Approved => &["Reviewed by the owner ("],
-            AtTerminal::Answered => &["Owner's answer (", "Released by the owner ("],
+            AtTerminal::Approved => &[Self::REVIEWED],
+            AtTerminal::Answered => &[Self::ANSWERED, Self::RELEASED],
         };
         let added = added.trim_start();
         let from = heads.iter().find_map(|h| added.strip_prefix(h))?;
@@ -627,7 +630,6 @@ pub struct Rule {
     /// ([`RuleTrigger`]).
     pub triggers: Vec<RuleTrigger>,
     pub origin_branch: Option<String>,
-    pub created_at: String,
     pub updated_at: String,
 }
 
@@ -744,17 +746,12 @@ pub struct Session {
     pub summary: Option<String>,
     pub next_step: Option<String>,
     pub branch: Option<String>,
-    pub worktree: Option<String>,
     pub commit_hash: Option<String>,
     /// When the handoff stopped being pending: a session that received it
     /// recorded its own, or it was closed by hand.
     pub taken_over_at: Option<String>,
     /// The session that took it over (`None` when closed outside one).
     pub taken_over_by: Option<i64>,
-    /// The user's last message, cut (the draft).
-    pub last_prompt: Option<String>,
-    /// Last time a hook saw the session.
-    pub activity_at: Option<String>,
     /// Who wrote the handoff: `None` the agent; `draft` nomd, when the
     /// session ended without one; `model` a model, from the transcript.
     pub handoff_source: Option<String>,

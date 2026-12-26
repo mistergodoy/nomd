@@ -26,7 +26,13 @@ fn sessions_are_started_lazily_and_tag_events() {
 
     let sess = s.get_session(sid).unwrap().unwrap();
     assert_eq!(sess.branch.as_deref(), Some("main"));
-    assert_eq!(sess.worktree.as_deref(), Some("/repo"));
+    let worktree: Option<String> = s
+        .connection()
+        .query_row("SELECT worktree FROM sessions WHERE id = ?1", [sid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(worktree.as_deref(), Some("/repo"));
 }
 
 /// #655: among the sessions an environment names, the one opened last that
@@ -1471,7 +1477,11 @@ fn a_session_that_did_nothing_leaves_no_handoff() {
     s.end_session(None).unwrap();
     let h = s.get_session(sid).unwrap().unwrap();
     assert_eq!(h.summary, None);
-    assert_eq!(h.last_prompt.as_deref(), Some("what does verify check?"));
+    let draft = s.draft(sid).unwrap();
+    assert_eq!(
+        draft.last_prompt.as_deref(),
+        Some("what does verify check?")
+    );
     assert!(pending(&s).is_empty());
 }
 

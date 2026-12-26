@@ -55,8 +55,8 @@ const LOCAL_DIR: &str = ".nomd";
 /// there would be a second database beside the one in git.
 pub fn default_path(cwd: &Path) -> Result<PathBuf, git::Failed> {
     Ok(match git::read(cwd)? {
-        Some(g) => g.common_dir.join(GIT_SUBDIR).join(FILE_NAME),
-        None => cwd.join(LOCAL_DIR).join(FILE_NAME),
+        Some(g) => in_git(&g.common_dir),
+        None => in_folder(cwd),
     })
 }
 
@@ -292,6 +292,11 @@ fn in_git(common: &Path) -> PathBuf {
     common.join(GIT_SUBDIR).join(FILE_NAME)
 }
 
+/// The one outside git, in the `.nomd` of `dir`.
+fn in_folder(dir: &Path) -> PathBuf {
+    dir.join(LOCAL_DIR).join(FILE_NAME)
+}
+
 /// [`places`] on its way up.
 #[derive(Default)]
 struct Walk {
@@ -338,7 +343,7 @@ impl Walk {
     /// A folder with no repository's `.git` entry: its `.nomd`, after the
     /// database in git of the repository it is in.
     fn folder(&mut self, dir: &Path) {
-        let found = self.probe(dir.join(LOCAL_DIR).join(FILE_NAME), dir);
+        let found = self.probe(in_folder(dir), dir);
         self.below.extend(found);
     }
 
@@ -351,7 +356,7 @@ impl Walk {
         self.folder(root);
         let main = common
             .and_then(main_worktree_root)
-            .and_then(|m| self.probe(m.join(LOCAL_DIR).join(FILE_NAME), root));
+            .and_then(|m| self.probe(in_folder(m), root));
         self.close(head, main);
     }
 
@@ -425,16 +430,16 @@ fn common_of(git_dir: &Path) -> Result<PathBuf, (PathBuf, io::Error)> {
     }
 }
 
-/// The common dir of the folder `dot_git` (a `.git`) when git takes it for
-/// a repository's, as it does when it looks for the repository a folder
-/// is in (`is_git_directory` in git's `setup.c`): a `HEAD` git takes for
-/// one ([`head`]), and `objects` and `refs` folders in its common dir.
-/// `None` when it does not (an empty `.git`, a copy without its `HEAD` or
-/// its `objects`): git goes past it, to the repository above or to none,
-/// and so does nomd, with git and without it (#455). What it holds is not
-/// looked at, a database in its `nomd` folder included: no repository's.
-/// A part of it that cannot be read is an error: git goes past that one
-/// too, but it may be a repository's, whose database would come first.
+/// The common dir of the folder `dot_git` (a `.git`) when git takes it for a
+/// repository's, as it does when it looks for the repository a folder is in
+/// (`is_git_directory` in git's `setup.c`): a `HEAD` git takes for one
+/// ([`is_head`]), and `objects` and `refs` folders in its common dir. `None`
+/// when it does not (an empty `.git`, a copy without its `HEAD` or its
+/// `objects`): git goes past it, to the repository above or to none, and so
+/// does nomd, with git and without it (#455). What it holds is not looked at,
+/// a database in its `nomd` folder included: no repository's. A part of it
+/// that cannot be read is an error: git goes past that one too, but it may be
+/// a repository's, whose database would come first.
 ///
 /// Git's environment (`env`) counts as it does there: the common dir is
 /// `GIT_COMMON_DIR`, when set, instead of the one the folder names, and
@@ -458,7 +463,7 @@ fn git_dir(dot_git: &Path, env: &GitEnv) -> io::Result<Option<PathBuf>> {
         )
     };
     let at_head = dot_git.join("HEAD");
-    if !head(&at_head).map_err(|e| fail(&at_head, e))? {
+    if !is_head(&at_head).map_err(|e| fail(&at_head, e))? {
         return Ok(None);
     }
     let common = match &env.common {
@@ -493,7 +498,7 @@ fn git_dir(dot_git: &Path, env: &GitEnv) -> io::Result<Option<PathBuf>> {
 /// (`validate_headref` in git): a link into `refs/`, or a file that
 /// starts with a symbolic ref into `refs/` (`ref: refs/heads/main`) or
 /// with an object id. `false` when it is not there.
-fn head(path: &Path) -> io::Result<bool> {
+fn is_head(path: &Path) -> io::Result<bool> {
     use std::io::Read;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,

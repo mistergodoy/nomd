@@ -427,13 +427,18 @@ struct Known {
     terms: BTreeSet<String>,
 }
 
+/// The aliases of each topic that has any, by name.
+pub(crate) fn aliases(conn: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
+    Ok(db::grouped(db::rows(
+        conn,
+        "SELECT topic, alias FROM topic_aliases ORDER BY topic, alias",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?))
+}
+
 fn known(conn: &Connection) -> Result<Vec<Known>> {
-    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut stmt = conn.prepare("SELECT alias, topic FROM topic_aliases ORDER BY alias")?;
-    for r in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (alias, topic) = r?;
-        aliases.entry(topic).or_default().push(alias);
-    }
+    let mut aliases = aliases(conn)?;
     let rows = db::rows(
         conn,
         "SELECT name, description FROM topics ORDER BY name",

@@ -83,8 +83,7 @@ fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
 
 // ------------------------------------------------------ sessions and rules
 
-const RULE_COLUMNS: &str =
-    "id, scope, text, active, always, origin_branch, created_at, updated_at, triggers";
+const RULE_COLUMNS: &str = "id, scope, text, active, always, origin_branch, updated_at, triggers";
 
 fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
     Ok(Rule {
@@ -94,10 +93,9 @@ fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {
         active: r.get(3)?,
         always: r.get(4)?,
         origin_branch: r.get(5)?,
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
+        updated_at: r.get(6)?,
         triggers: r
-            .get::<_, Option<String>>(8)?
+            .get::<_, Option<String>>(7)?
             .map(|t| t.lines().filter_map(RuleTrigger::parse).collect())
             .unwrap_or_default(),
     })
@@ -109,7 +107,7 @@ pub(super) fn get_rule(conn: &Connection, id: i64) -> Result<(Rule, Option<Strin
     conn.query_row(
         &format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"),
         [id],
-        |r| Ok((rule_from_row(r)?, r.get(8)?)),
+        |r| Ok((rule_from_row(r)?, r.get(7)?)),
     )
     .optional()?
     .ok_or_else(|| Error::invalid(format!("rule {id} not found")))
@@ -156,7 +154,6 @@ impl Store {
             always,
             triggers: triggers.to_vec(),
             origin_branch: None,
-            created_at: String::new(),
             updated_at: String::new(),
         };
         fits_command(&rule, "the rule")
