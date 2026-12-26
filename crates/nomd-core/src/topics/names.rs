@@ -4,11 +4,9 @@
 use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension};
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
 
 use super::gates::{Closeness, closeness, known};
-use crate::search::{name_words, name_words_unstemmed};
+use crate::search::{fold, name_words, name_words_unstemmed};
 use crate::{Error, Result};
 
 /// Kinds and statuses, in English and Portuguese: they already have their
@@ -53,13 +51,7 @@ const RESERVED: &[&str] = &[
 /// Lowercase, no accents, words joined by `-` (`"Busca de Contexto"` →
 /// `busca-de-contexto`).
 pub fn slug(raw: &str) -> String {
-    let folded: String = raw
-        .trim()
-        .to_lowercase()
-        .nfd()
-        .filter(|c| !is_combining_mark(*c))
-        .collect();
-    folded
+    fold(raw)
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()

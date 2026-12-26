@@ -11,22 +11,18 @@ use super::rules::get_rule;
 use crate::Result;
 use crate::db;
 use crate::model::{Item, Kind, Rule};
-use crate::search::{ITEMS_RANK, any_of, fts_query, terms};
+use crate::search::{CLOSE_MIN_TERMS, ITEMS_RANK, any_of, fts_query, text_terms};
 
-/// Terms of a new item or rule that the searches for what is close to it
+/// Hits the searches for what is close to a new item or rule
 /// ([`Store::similar_items`], [`Store::related_items`],
-/// [`Store::conflict_items`], [`Store::conflict_rules`]) look for, at most.
-const SIMILAR_TERMS: usize = 48;
-/// Hits those searches read before keeping the ones that share enough
-/// terms.
+/// [`Store::conflict_items`], [`Store::conflict_rules`]) read before
+/// keeping the ones that share enough of its terms.
 const SIMILAR_CANDIDATES: usize = 30;
-/// Terms an item or a rule shares with the new one to be a candidate.
-const SIMILAR_MIN_TERMS: usize = 3;
 
 /// The terms of a new item or rule those searches look for, and the query
 /// for the texts with any of them; `None` for a text with no term.
 fn new_terms(title: &str, body: Option<&str>) -> Option<(Vec<String>, String)> {
-    let terms = terms(&format!("{title} {}", body.unwrap_or("")), SIMILAR_TERMS);
+    let terms = text_terms(title, body);
     let query = any_of(&terms)?;
     Some((terms, query))
 }
@@ -41,7 +37,7 @@ fn sharing_enough<T>(
     let enough = |text: &str| {
         let words: HashSet<&str> = text.split(' ').collect();
         let shared = terms.iter().filter(|t| words.contains(t.as_str())).count();
-        shared >= SIMILAR_MIN_TERMS.min(terms.len())
+        shared >= CLOSE_MIN_TERMS.min(terms.len())
     };
     Ok(hits
         .filter(|hit| hit.as_ref().map_or(true, |(_, text)| enough(text)))

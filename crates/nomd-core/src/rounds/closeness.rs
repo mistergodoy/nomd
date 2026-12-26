@@ -4,16 +4,12 @@
 //! recorded runs only at the promotion, against the items that existed
 //! (`nomd round promote`).
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use super::candidates::Candidate;
+use crate::search::{CLOSE_MIN_TERMS, CLOSE_TERMS, terms, text_terms};
 use crate::{Result, Store};
-
-/// Terms of a candidate's text read for closeness, at most (as the
-/// closeness of a new item, `Store::similar_items`).
-const TERMS: usize = 48;
-/// Terms two candidates share, at least, to be close at all.
-const CLOSE_MIN_TERMS: usize = 3;
 
 /// A candidate close in words to another, with the terms they share.
 #[derive(Debug, Clone)]
@@ -42,10 +38,9 @@ fn is_alike(
 }
 
 /// Terms of a candidate's title, and of its whole text.
-fn candidate_terms(title: &str, body: Option<&str>) -> (Vec<String>, HashSet<String>) {
-    let title_terms = crate::search::terms(title, TERMS);
-    let all = crate::search::terms(&format!("{title} {}", body.unwrap_or("")), TERMS);
-    (title_terms, all.into_iter().collect())
+fn candidate_terms(c: &Candidate) -> (Vec<String>, HashSet<String>) {
+    let all = text_terms(&c.title, c.body.as_deref());
+    (terms(&c.title, CLOSE_TERMS), all.into_iter().collect())
 }
 
 impl Store {
@@ -55,47 +50,26 @@ impl Store {
     /// instead of every title of the round.
     pub fn similar_candidates(&self, id: i64, max: usize) -> Result<Vec<Close>> {
         let c = self.candidate(id)?;
-        self.close_to(c.round_id, &c.title, c.body.as_deref(), Some(id), max)
-    }
-
-    /// The candidates of round `round` closest in words to `title` and
-    /// `body`, `exclude` left out, as [`Store::similar_candidates`].
-    fn close_to(
-        &self,
-        round: i64,
-        title: &str,
-        body: Option<&str>,
-        exclude: Option<i64>,
-        max: usize,
-    ) -> Result<Vec<Close>> {
-        let (title_terms, all) = candidate_terms(title, body);
+        let (title, all) = candidate_terms(&c);
         let mut out = Vec::new();
-        for other in self.candidates(round, None)? {
-            if Some(other.id) == exclude {
+        for other in self.candidates(c.round_id, None)? {
+            if other.id == id {
                 continue;
             }
-            let (other_title, other_all) = candidate_terms(&other.title, other.body.as_deref());
+            let (other_title, other_all) = candidate_terms(&other);
             let shared = all.intersection(&other_all).count();
             if shared < CLOSE_MIN_TERMS.min(all.len()).max(1) {
                 continue;
             }
-            let shared_title = title_terms
-                .iter()
-                .filter(|t| other_title.contains(t))
-                .count();
+            let shared_title = title.iter().filter(|t| other_title.contains(t)).count();
             out.push(Close {
-                alike: is_alike(title_terms.len(), other_title.len(), shared_title, shared),
+                alike: is_alike(title.len(), other_title.len(), shared_title, shared),
                 candidate: other,
                 title_terms: shared_title,
                 terms: shared,
             });
         }
-        out.sort_by_key(|c| {
-            (
-                std::cmp::Reverse(c.title_terms * 10 + c.terms),
-                c.candidate.id,
-            )
-        });
+        out.sort_by_key(|c| (Reverse(c.title_terms * 10 + c.terms), c.candidate.id));
         out.truncate(max);
         Ok(out)
     }

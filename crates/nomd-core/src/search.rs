@@ -96,10 +96,15 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|w| !w.is_empty())
 }
 
+/// Whether a search and a name leave out a folded word: [`STOPWORDS`].
+fn stopword(w: &str) -> bool {
+    STOPWORDS.contains(&w)
+}
+
 /// Whether prose leaves out a folded word: [`STOPWORDS`] and
 /// [`PROSE_STOPWORDS`].
 fn prose_stopword(w: &str) -> bool {
-    STOPWORDS.contains(&w) || PROSE_STOPWORDS.contains(&w)
+    stopword(w) || PROSE_STOPWORDS.contains(&w)
 }
 
 fn is_consonant(c: char) -> bool {
@@ -251,7 +256,7 @@ pub fn fts_query(input: &str) -> Option<String> {
                     if let Some(noun) = cut_noun_stem(&folded) {
                         optional.push(format!("\"{noun}\""));
                     }
-                } else if !STOPWORDS.contains(&folded.as_str()) {
+                } else if !stopword(&folded) {
                     optional.push(format!("\"{}\"", stem(&folded)));
                 }
             }
@@ -272,13 +277,13 @@ pub fn fts_query(input: &str) -> Option<String> {
 /// those of prose included (`todo`, #366), in order of appearance, at most
 /// `max`. No query syntax: quotes and `*` are plain characters here.
 pub fn terms(text: &str, max: usize) -> Vec<String> {
-    collect_terms(text, max, prose_stopword, stem)
+    collect_terms(words(text), max, prose_stopword, stem)
 }
 
 /// Terms of a name, a topic's or an alias's: as [`terms`], with the
 /// [`PROSE_STOPWORDS`] kept (#366): a topic `todo` is about the list.
 pub(crate) fn name_words(name: &str, max: usize) -> Vec<String> {
-    collect_terms(name, max, |w| STOPWORDS.contains(&w), stem)
+    collect_terms(words(name), max, stopword, stem)
 }
 
 /// As [`name_words`], with the plurals joined but no stemmer: for a name
@@ -287,20 +292,19 @@ pub(crate) fn name_words(name: &str, max: usize) -> Vec<String> {
 /// meets Portuguese ones that are no form of it (done and dono, note and
 /// notar, progress and progresso).
 pub(crate) fn name_words_unstemmed(name: &str, max: usize) -> Vec<String> {
-    collect_terms(name, max, |w| STOPWORDS.contains(&w), fold_plural)
+    collect_terms(words(name), max, stopword, fold_plural)
 }
 
+/// The distinct normal forms of `words`, folded already, in order, at most
+/// `max`: without those `left_out` says, nor those of one letter.
 fn collect_terms(
-    text: &str,
+    words: impl Iterator<Item = String>,
     max: usize,
-    stopword: impl Fn(&str) -> bool,
+    left_out: fn(&str) -> bool,
     normal: fn(&str) -> String,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in words(text) {
-        if stopword(&w) {
-            continue;
-        }
+    for w in words.filter(|w| !left_out(w)) {
         let s = normal(&w);
         if s.len() > 1 && !out.contains(&s) {
             out.push(s);
@@ -312,29 +316,35 @@ fn collect_terms(
     out
 }
 
-/// Terms (as in [`terms`]) of the words of `text` written like a name:
-/// two or more capitals (PostgreSQL, SQLite, WAL) or letters mixed with
-/// digits (FTS5, BM25). Plain words, capitalized or not, are left out: a
+/// Terms (as in [`terms`]) of the words of `text` written like a name
+/// ([`written_as_name`]). Plain words, capitalized or not, are left out: a
 /// sentence can start with any of them.
 pub(crate) fn name_terms(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for w in text.split(|c: char| !word_char(c)) {
-        let upper = w.chars().filter(|c| c.is_uppercase()).count();
-        let letters = w.chars().any(char::is_alphabetic);
-        let digits = w.chars().any(|c| c.is_ascii_digit());
-        if !letters || (upper < 2 && !digits) {
-            continue;
-        }
-        let folded = fold(w);
-        if prose_stopword(&folded) {
-            continue;
-        }
-        let s = stem(&folded);
-        if s.len() > 1 && !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
+    let names = text
+        .split(|c: char| !word_char(c))
+        .filter(|w| written_as_name(w))
+        .map(fold);
+    collect_terms(names, usize::MAX, prose_stopword, stem)
+}
+
+/// Whether the word `w` is written like a name: two or more capitals
+/// (PostgreSQL, SQLite, WAL) or letters mixed with digits (FTS5, BM25).
+fn written_as_name(w: &str) -> bool {
+    let capitals = w.chars().filter(|c| c.is_uppercase()).count();
+    let letters = w.chars().any(char::is_alphabetic);
+    let digits = w.chars().any(|c| c.is_ascii_digit());
+    letters && (capitals >= 2 || digits)
+}
+
+/// Terms of a text looked for, at most, in what may be close to it.
+pub(crate) const CLOSE_TERMS: usize = 48;
+/// Terms a text shares with another, at least, to be close to it: all of
+/// them, when it has fewer.
+pub(crate) const CLOSE_MIN_TERMS: usize = 3;
+
+/// The terms of a title and its body, to look for what is close to them.
+pub(crate) fn text_terms(title: &str, body: Option<&str>) -> Vec<String> {
+    terms(&format!("{title} {}", body.unwrap_or("")), CLOSE_TERMS)
 }
 
 /// FTS5 query matching any of `terms` (from [`terms`]).
