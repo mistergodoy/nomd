@@ -1,15 +1,22 @@
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{git, new_repo};
+use common::{add_worktree, git, new_repo};
 use nomd_core::encoding::decode;
 use nomd_core::mdarchive::{
     self, Action, Found, MdCategory, MdFile, MdStatus, PART_CHARS, split_parts,
 };
 use nomd_core::text::sha256_hex;
 use nomd_core::{Actor, Store};
+
+/// A database in memory, and the folder where nomd archives the files of the
+/// repository at `root`.
+fn in_memory(root: &Path) -> (Store, PathBuf) {
+    let s = Store::open_in_memory(Actor::default()).unwrap();
+    (s, root.join(".git").join("nomd").join("archive"))
+}
 
 /// The files `found` in `root` archived: their rows.
 fn archive_found(s: &mut Store, root: &Path, archive: &Path, found: &[Found]) -> Vec<MdFile> {
@@ -21,6 +28,26 @@ fn archive_found(s: &mut Store, root: &Path, archive: &Path, found: &[Found]) ->
 fn archive_all(s: &mut Store, root: &Path, archive: &Path) -> Vec<MdFile> {
     let found = mdarchive::scan(s, root, &[]).unwrap();
     archive_found(s, root, archive, &found)
+}
+
+/// The same, but the `CLAUDE.md` of [`repo_with_rules`].
+fn archive_but_rules(s: &mut Store, root: &Path, archive: &Path) -> Vec<MdFile> {
+    let found = mdarchive::scan(s, root, &["CLAUDE.md".to_owned()]).unwrap();
+    archive_found(s, root, archive, &found)
+}
+
+/// The file at `path` among those a scan `found`.
+fn file_at<'a>(found: &'a [Found], path: &str) -> &'a Found {
+    found
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} not found"))
+}
+
+/// Why file `id` does not go back into `root`.
+fn restore_refused(s: &mut Store, root: &Path, archive: &Path, id: i64) -> String {
+    let refused = s.md_restore(root, archive, id, None).unwrap_err();
+    refused.to_string()
 }
 
 /// A long document: sections with paragraphs of numbered sentences, a
@@ -325,8 +352,7 @@ fn the_skim_of_a_japanese_file_opens_with_whole_sentences() {
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "notes.md", &text);
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let f = archive_all(&mut s, root, &archive)[0].clone();
     assert_eq!(f.parts, split_parts(&text, PART_CHARS).len() as i64);
     assert!(f.parts > 2, "{}", f.parts);
@@ -548,8 +574,7 @@ fn parts_and_skim_read_code_fences_as_commonmark_does() {
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "guide.md", text);
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let f = archive_all(&mut s, root, &archive)[0].clone();
     let skim = s.md_skim(&archive, f.id).unwrap();
     let outline = skim.split("opening:").next().unwrap();
@@ -586,8 +611,7 @@ fn parts_and_skim_take_no_heading_from_indented_code() {
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "README.md", text);
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let f = archive_all(&mut s, root, &archive)[0].clone();
     let skim = s.md_skim(&archive, f.id).unwrap();
     let outline = skim.split("opening:").next().unwrap();
@@ -607,8 +631,7 @@ fn the_part_count_follows_the_split_when_a_part_is_read() {
     git(root, &["init", "-q"]);
     let text = format!("## Log\n\n```\n{}\n```\n", "x".repeat(5986));
     write(root, "log.md", &text);
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let f = archive_all(&mut s, root, &archive)[0].clone();
     assert_eq!(f.parts, 1);
     // As an older version recorded it: the heading alone in part 1.
@@ -643,8 +666,7 @@ fn a_file_read_in_batches_is_closed_by_the_agent_that_started_them() {
             .collect();
         write(root, name, &text);
     }
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
     let (log, old) = (id("log.md"), id("old.md"));
@@ -810,11 +832,10 @@ fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
     write(root, "docs/blank.md", " \n\n\t\n");
     std::fs::write(root.join("bom.md"), b"\xef\xbb\xbf").unwrap();
     write(root, "CLAUDE.md", "# Rules\n\n- Test first.\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
     for p in empty {
-        let f = found.iter().find(|f| f.path == p).unwrap();
+        let f = file_at(&found, p);
         assert_eq!((&f.action, f.parts), (&Action::Empty, 0), "{p}");
     }
     let rows = archive_found(&mut s, root, &archive, &found);
@@ -876,7 +897,7 @@ fn an_empty_file_is_archived_as_converted_and_reads_as_empty() {
         .unwrap();
     assert_eq!(std::fs::read(root.join("TODO.md")).unwrap(), b"");
     let again = mdarchive::scan(&s, root, &[]).unwrap();
-    let f = again.iter().find(|f| f.path == "TODO.md").unwrap();
+    let f = file_at(&again, "TODO.md");
     assert!(
         matches!(&f.action, Action::Keep(why) if why.contains("put back")),
         "{:?}",
@@ -917,25 +938,17 @@ fn claude_code_configuration_stays_at_any_depth() {
     for p in kept.iter().chain(&archived) {
         write(root, p, &format!("# {p}\n"));
     }
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let action = |p: &str| {
-        found
-            .iter()
-            .find(|f| f.path == p)
-            .map(|f| f.action.clone())
-            .unwrap_or_else(|| panic!("{p} not found"))
-    };
     for p in kept {
         assert_eq!(
-            action(p),
+            file_at(&found, p).action,
             Action::Keep("Claude Code configuration".into()),
             "{p}"
         );
     }
     for p in archived {
-        assert_eq!(action(p), Action::Archive, "{p}");
+        assert_eq!(file_at(&found, p).action, Action::Archive, "{p}");
     }
     let rows = archive_found(&mut s, root, &archive, &found);
     assert_eq!(rows.len(), archived.len());
@@ -997,21 +1010,13 @@ fn other_harnesses_configuration_stays_at_any_depth() {
     for p in kept.iter().map(|(p, _)| *p).chain(archived) {
         write(root, p, &format!("# {p}\n"));
     }
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let action = |p: &str| {
-        found
-            .iter()
-            .find(|f| f.path == p)
-            .map(|f| f.action.clone())
-            .unwrap_or_else(|| panic!("{p} not found"))
-    };
     for (p, why) in kept {
-        assert_eq!(action(p), Action::Keep(why.into()), "{p}");
+        assert_eq!(file_at(&found, p).action, Action::Keep(why.into()), "{p}");
     }
     for p in archived {
-        assert_eq!(action(p), Action::Archive, "{p}");
+        assert_eq!(file_at(&found, p).action, Action::Archive, "{p}");
     }
     let rows = archive_found(&mut s, root, &archive, &found);
     assert_eq!(rows.len(), archived.len());
@@ -1049,34 +1054,29 @@ fn inventory_archive_read_convert_and_put_back() {
     write(root, "ignored.md", "ignored\n");
     write(root, "src/main.rs", "fn main() {}\n");
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &["docs/guide.md".to_owned()]).unwrap();
-    let action = |p: &str| {
-        found
-            .iter()
-            .find(|f| f.path == p)
-            .map(|f| f.action.clone())
-            .unwrap_or_else(|| panic!("{p} not found"))
-    };
-    assert_eq!(action("CLAUDE.md"), Action::Archive);
-    assert_eq!(action("docs/copy.md"), Action::Archive);
+    assert_eq!(file_at(&found, "CLAUDE.md").action, Action::Archive);
+    assert_eq!(file_at(&found, "docs/copy.md").action, Action::Archive);
     assert_eq!(
-        action("docs/notes.md"),
+        file_at(&found, "docs/notes.md").action,
         Action::Duplicate("docs/copy.md".into())
     );
     // By content, not by name: a README goes too, the agent judges it.
-    assert_eq!(action("README.md"), Action::Archive);
+    assert_eq!(file_at(&found, "README.md").action, Action::Archive);
     assert!(matches!(
-        action(".claude/skills/x/SKILL.md"),
+        file_at(&found, ".claude/skills/x/SKILL.md").action,
         Action::Keep(_)
     ));
-    assert_eq!(action("docs/guide.md"), Action::Keep("--exclude".into()));
+    assert_eq!(
+        file_at(&found, "docs/guide.md").action,
+        Action::Keep("--exclude".into())
+    );
     assert!(
         found.iter().all(|f| f.path != "ignored.md"),
         "ignored by git"
     );
-    let notes = found.iter().find(|f| f.path == "docs/notes.md").unwrap();
+    let notes = file_at(&found, "docs/notes.md");
     assert_eq!(notes.sha256.len(), 64);
     assert!(notes.parts > 1);
 
@@ -1154,7 +1154,7 @@ fn inventory_archive_read_convert_and_put_back() {
         .unwrap();
     assert!(s.md_pending_line().unwrap().is_none());
     let again = mdarchive::scan(&s, root, &[]).unwrap();
-    let c = again.iter().find(|f| f.path == "CLAUDE.md").unwrap();
+    let c = file_at(&again, "CLAUDE.md");
     assert!(
         matches!(&c.action, Action::Keep(why) if why.contains("put back")),
         "{:?}",
@@ -1181,8 +1181,7 @@ fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
     write(root, "AGENTS.md", text);
     write(root, "CLAUDE.md", text);
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     let row = |p: &str| rows.iter().find(|r| r.path == p).unwrap().clone();
     let (agents, claude) = (row("AGENTS.md"), row("CLAUDE.md"));
@@ -1193,13 +1192,12 @@ fn a_duplicate_put_back_stays_and_a_new_copy_elsewhere_does_not() {
     s.md_restore(root, &archive, claude.id, None).unwrap();
     write(root, "app/CLAUDE.md", text);
     let again = mdarchive::scan(&s, root, &[]).unwrap();
-    let action = |p: &str| again.iter().find(|f| f.path == p).unwrap().action.clone();
     assert_eq!(
-        action("CLAUDE.md"),
+        file_at(&again, "CLAUDE.md").action,
         Action::Keep(format!("put back before (md #{})", claude.id))
     );
     assert_eq!(
-        action("app/CLAUDE.md"),
+        file_at(&again, "app/CLAUDE.md").action,
         Action::Duplicate(format!("md #{}", agents.id))
     );
     let rows = archive_found(&mut s, root, &archive, &again);
@@ -1265,8 +1263,7 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
     common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = copies(&mut s, root, &archive, &["AGENTS.md", "CLAUDE.md"]);
     let (agents, claude) = (rows[0].clone(), rows[1].clone());
     assert_eq!(
@@ -1293,10 +1290,7 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
              BEGIN SELECT RAISE(ABORT, 'no hand-over'); END;",
         )
         .unwrap();
-    let err = s
-        .md_restore(root, &archive, agents.id, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, agents.id);
     assert!(err.contains("no hand-over"), "{err}");
     as_archived(&s);
     s.connection()
@@ -1305,10 +1299,7 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
     // The file that cannot go back: nothing handed over.
     let copy = archive.join(&agents.archive_path);
     std::fs::rename(&copy, root.join("elsewhere")).unwrap();
-    let err = s
-        .md_restore(root, &archive, agents.id, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, agents.id);
     assert!(err.contains("cannot put AGENTS.md back"), "{err}");
     as_archived(&s);
     std::fs::rename(root.join("elsewhere"), &copy).unwrap();
@@ -1347,13 +1338,12 @@ fn the_first_copy_put_back_before_its_conversion_hands_it_to_its_duplicate() {
         "# Rules\n\n- Run the tests before a commit.\n",
     );
     let again = mdarchive::scan(&s, root, &[]).unwrap();
-    let action = |p: &str| again.iter().find(|f| f.path == p).unwrap().action.clone();
     assert_eq!(
-        action("AGENTS.md"),
+        file_at(&again, "AGENTS.md").action,
         Action::Keep(format!("put back before (md #{})", agents.id))
     );
     assert_eq!(
-        action("app/CLAUDE.md"),
+        file_at(&again, "app/CLAUDE.md").action,
         Action::Duplicate(format!("md #{}", claude.id))
     );
     // And recorded so.
@@ -1386,8 +1376,7 @@ fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
     common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = copies(&mut s, root, &archive, &["AGENTS.md", "CLAUDE.md"]);
     let (agents, claude) = (rows[0].clone(), rows[1].clone());
 
@@ -1397,7 +1386,7 @@ fn a_copy_archived_after_a_put_back_follows_the_copy_to_convert_then() {
         "# Rules\n\n- Run the tests before a commit.\n",
     );
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let new = found.iter().find(|f| f.path == "app/CLAUDE.md").unwrap();
+    let new = file_at(&found, "app/CLAUDE.md");
     assert_eq!(new.action, Action::Duplicate(format!("md #{}", agents.id)));
     // Another process puts the first copy back, unread, meanwhile.
     s.md_restore(root, &archive, agents.id, None).unwrap();
@@ -1446,8 +1435,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     git(root, &["init", "-q"]);
     let text = "# Rules\n\n- Run the tests before a commit.\n";
     write(root, "AGENTS.md", text);
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let agents = archive_all(&mut s, root, &archive)[0].clone();
     assert_eq!(
         s.md_restore(root, &archive, agents.id, Some("for another tool"))
@@ -1458,10 +1446,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     // A copy for Claude Code, made from the file put back.
     write(root, "CLAUDE.md", text);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let action = |found: &[mdarchive::Found], p: &str| {
-        found.iter().find(|f| f.path == p).unwrap().action.clone()
-    };
-    assert_eq!(action(&found, "CLAUDE.md"), Action::Archive);
+    assert_eq!(file_at(&found, "CLAUDE.md").action, Action::Archive);
     let claude = archive_found(&mut s, root, &archive, &found)[0].clone();
     assert_eq!(claude.path, "CLAUDE.md");
     assert_eq!(state(&s, claude.id), (MdStatus::Pending, None, None));
@@ -1475,7 +1460,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     write(root, "GEMINI.md", text);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
     assert_eq!(
-        action(&found, "GEMINI.md"),
+        file_at(&found, "GEMINI.md").action,
         Action::Duplicate(format!("md #{}", claude.id))
     );
     s.md_restore(root, &archive, claude.id, None).unwrap();
@@ -1490,7 +1475,7 @@ fn a_copy_of_a_content_put_back_is_archived_to_convert() {
     write(root, "docs/AGENTS.md", text);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
     assert_eq!(
-        action(&found, "docs/AGENTS.md"),
+        file_at(&found, "docs/AGENTS.md").action,
         Action::Duplicate(format!("md #{}", gemini.id))
     );
     let docs = archive_found(&mut s, root, &archive, &found)[0].clone();
@@ -1513,8 +1498,7 @@ fn a_content_archived_by_another_scan_meanwhile_is_read_once() {
     common::out_of_git_env!();
     let one = tempfile::tempdir().unwrap();
     let two = tempfile::tempdir().unwrap();
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = one.path().join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(one.path());
     git(two.path(), &["init", "-q"]);
     write(
         two.path(),
@@ -1550,10 +1534,10 @@ fn a_content_archived_by_another_scan_meanwhile_is_read_once() {
 /// conversion on to the last.
 #[test]
 fn with_three_copies_the_first_duplicate_takes_the_place_and_the_other_follows() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = copies(
         &mut s,
         root,
@@ -1626,10 +1610,10 @@ fn with_three_copies_the_first_duplicate_takes_the_place_and_the_other_follows()
 /// archived is.
 #[test]
 fn a_duplicate_put_back_hands_nothing_over_nor_is_handed_it() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = copies(
         &mut s,
         root,
@@ -1671,10 +1655,10 @@ fn a_duplicate_put_back_hands_nothing_over_nor_is_handed_it() {
 /// content is in the database, and its duplicates stay converted.
 #[test]
 fn the_first_copy_put_back_once_converted_hands_nothing_over() {
+    common::out_of_git_env!();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = copies(
         &mut s,
         root,
@@ -1731,8 +1715,7 @@ fn the_conversion_goes_agent_files_first_then_by_category() {
     write(root, "notes.md", "# Style\n\n- Short commits.\n");
     write(root, "guide.md", "# Guide\n\nFor people.\n");
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
     let order = |s: &Store| -> Vec<String> {
@@ -1824,8 +1807,7 @@ fn a_part_is_refused_out_of_the_order_of_the_conversion() {
     write(root, "README.md", "# App\n\nFor people.\n");
     write(root, "blank.md", "");
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
     // The first copy of the two; the other is its duplicate.
@@ -1923,8 +1905,7 @@ fn a_byte_order_mark_hides_no_heading_and_the_archive_keeps_it() {
     let text = format!("\u{feff}{}", document());
     write(root, "notes.md", &text);
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     let f = &rows[0];
     assert_eq!(f.parts, split_parts(&document(), PART_CHARS).len() as i64);
@@ -2030,10 +2011,9 @@ fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
     std::fs::write(root.join("notas.md"), &raw).unwrap();
     std::fs::write(root.join("cp.md"), b"# Notes\n\n- a\xe7\xe3o\n").unwrap();
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let cp = found.iter().find(|f| f.path == "cp.md").unwrap();
+    let cp = file_at(&found, "cp.md");
     assert_eq!(
         cp.action,
         Action::Keep(
@@ -2042,7 +2022,7 @@ fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
                 .into()
         )
     );
-    let notas = found.iter().find(|f| f.path == "notas.md").unwrap();
+    let notas = file_at(&found, "notas.md");
     assert_eq!(notas.action, Action::Archive);
     assert_eq!(notas.lines, doc.lines().count() + 2);
     assert_eq!(notas.bytes, raw.len() as u64);
@@ -2079,7 +2059,7 @@ fn a_utf16_file_reads_as_text_and_one_not_utf8_stays_with_the_reason() {
     // Saved as UTF-8, the CP1252 file goes.
     std::fs::write(root.join("cp.md"), "# Notes\n\n- ação\n").unwrap();
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let cp = found.iter().find(|f| f.path == "cp.md").unwrap();
+    let cp = file_at(&found, "cp.md");
     assert_eq!(cp.action, Action::Archive);
 }
 
@@ -2095,8 +2075,7 @@ fn a_file_archived_before_that_is_not_utf8_reads_with_a_warning() {
     let raw = b"# Notes\n\n- a\xe7\xe3o\n";
     std::fs::write(root.join("cp.md"), raw).unwrap();
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     // As an older scan found it: to archive.
     let mut found = mdarchive::scan(&s, root, &[]).unwrap();
     assert!(matches!(found[0].action, Action::Keep(_)));
@@ -2158,11 +2137,6 @@ fn symlink(target: &Path, link: &Path, dir: bool) -> bool {
     }
 }
 
-fn is_link(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-}
-
 #[test]
 fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
     common::out_of_git_env!();
@@ -2193,10 +2167,9 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
         false
     ));
 
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
-    let get = |p: &str| found.iter().find(|f| f.path == p).unwrap();
+    let get = |p: &str| file_at(&found, p);
     let agents = get("AGENTS.md");
     assert_eq!(agents.link.as_deref(), Some("CLAUDE.md"));
     assert_eq!(agents.action, Action::Archive);
@@ -2225,12 +2198,12 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
     for r in &rows {
         let copy = archive.join(&r.archive_path);
         assert!(
-            !is_link(&copy) && copy.is_file(),
+            !copy.is_symlink() && copy.is_file(),
             "{} archived as a file of its own",
             r.path
         );
     }
-    assert!(is_link(&old), "what was there before is left as it is");
+    assert!(old.is_symlink(), "what was there before is left as it is");
     assert!(
         outside.path().join("shared.md").is_file(),
         "what a link points to stays"
@@ -2262,7 +2235,7 @@ fn a_symbolic_link_is_archived_by_its_content_and_leaves_the_worktree() {
     // Put back, it comes back as a file.
     s.md_restore(root, &archive, a.id, None).unwrap();
     let back = root.join("AGENTS.md");
-    assert!(!is_link(&back));
+    assert!(!back.is_symlink());
     assert_eq!(
         std::fs::read_to_string(back).unwrap(),
         "# Rules\n\n- Run the tests before a commit.\n"
@@ -2285,8 +2258,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
     if !symlink(Path::new("CLAUDE.md"), &root.join("AGENTS.md"), false) {
         return;
     }
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
     let copied = || {
         !copies_of(
@@ -2306,7 +2278,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
         err.contains("AGENTS.md") && err.contains("changed since the scan"),
         "{err}"
     );
-    assert!(is_link(&root.join("AGENTS.md")));
+    assert!(root.join("AGENTS.md").is_symlink());
     assert!(!copied());
     assert!(s.md_files(None).unwrap().is_empty());
 
@@ -2319,7 +2291,7 @@ fn a_symbolic_link_that_cannot_be_archived_stays_with_nothing_recorded() {
         err.contains("AGENTS.md") && err.contains("cannot read"),
         "{err}"
     );
-    assert!(is_link(&root.join("AGENTS.md")));
+    assert!(root.join("AGENTS.md").is_symlink());
     assert!(!copied());
     assert!(s.md_files(None).unwrap().is_empty());
 }
@@ -2335,16 +2307,12 @@ fn a_restore_is_refused_where_a_symbolic_link_is_even_one_pointing_nowhere() {
         "CLAUDE.md",
         "# Rules\n\n- Run the tests before a commit.\n",
     );
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     if !symlink(Path::new("elsewhere.md"), &root.join("CLAUDE.md"), false) {
         return;
     }
-    let err = s
-        .md_restore(root, &archive, rows[0].id, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, rows[0].id);
     assert!(err.contains("exists again"), "{err}");
     assert!(
         root.join("elsewhere.md").symlink_metadata().is_err(),
@@ -2467,8 +2435,7 @@ fn a_file_that_cannot_be_recorded_stays_in_the_worktree_with_nothing_archived() 
     write(root, "a.md", "# A\n");
     write(root, "b.md", "# B\n");
     write(root, "c.md", "# C\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     // The INSERT of b.md fails, as a busy or full database would.
     s.connection()
         .execute_batch(
@@ -2514,8 +2481,7 @@ fn a_file_changed_since_the_scan_or_whose_copy_cannot_be_written_stays_in_place(
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "notes.md", "# Notes\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
 
     write(root, "notes.md", "# Notes\n\n- edited since the scan\n");
@@ -2610,8 +2576,7 @@ fn a_file_that_cannot_be_removed_stays_with_nothing_recorded() {
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "docs/notes.md", "# Notes\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let found = mdarchive::scan(&s, root, &[]).unwrap();
     let Some(held) = Unremovable::new(&root.join("docs/notes.md")) else {
         return;
@@ -2639,8 +2604,7 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "notes.md", "# Notes\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let id = archive_all(&mut s, root, &archive)[0].id;
 
     s.connection()
@@ -2662,10 +2626,7 @@ fn a_restore_changes_the_row_and_the_worktree_together() {
 
     let copy = archive.join(s.md_file(id).unwrap().archive_path);
     std::fs::rename(&copy, root.join("elsewhere")).unwrap();
-    let err = s
-        .md_restore(root, &archive, id, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, id);
     assert!(
         err.contains("cannot put notes.md back") && err.contains("still archived"),
         "{err}"
@@ -2690,8 +2651,7 @@ fn a_changed_archived_copy_is_not_put_back() {
     let root = dir.path();
     git(root, &["init", "-q"]);
     write(root, "docs/notes.md", "# Notes\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let id = archive_all(&mut s, root, &archive)[0].id;
     let copy = archive.join(s.md_file(id).unwrap().archive_path);
     let docs = root.join("docs");
@@ -2700,10 +2660,7 @@ fn a_changed_archived_copy_is_not_put_back() {
     }
 
     std::fs::write(&copy, "# Changed\n").unwrap();
-    let err = s
-        .md_restore(root, &archive, id, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, id);
     assert!(
         err.contains("changed since it was archived (checksum)") && err.contains("still archived"),
         "{err}"
@@ -2731,8 +2688,7 @@ fn a_converted_file_put_back_keeps_what_it_became() {
     write(root, "TODO.md", "- [ ] Ship it\n");
     write(root, "docs/TODO.md", "- [ ] Ship it\n");
     write(root, "notes.md", "# Notes\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let converting = s.start_session(Some("converting")).unwrap();
     let rows = archive_all(&mut s, root, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
@@ -2891,19 +2847,8 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     write(&main, "again.md", "# Again\n");
     write(&main, "old.md", "# Old\n");
     let feat = dir.path().join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
+    add_worktree(&main, "feat", &feat);
+    let (mut s, archive) = in_memory(&main);
     let rows = archive_all(&mut s, &main, &archive);
     assert_eq!(rows.len(), 6, "{rows:?}");
     assert!(
@@ -2934,10 +2879,7 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     );
     // Asked again from feat: refused, and nothing written in either.
     std::fs::write(main.join("docs/notas.md"), "# Notas, edited\n").unwrap();
-    let err = s
-        .md_restore(&feat, &archive, id("docs/notas.md"), None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, &feat, &archive, id("docs/notas.md"));
     assert!(err.contains("was already put back"), "{err}");
     assert!(!feat.join("docs").exists());
     assert_eq!(
@@ -2952,10 +2894,7 @@ fn a_file_goes_back_into_the_worktree_it_was_archived_from() {
     assert!(main.join("CLAUDE.md").is_file());
     // Written there again: refused, saying where, and nothing in feat.
     write(&main, "again.md", "# Again, by hand\n");
-    let err = s
-        .md_restore(&feat, &archive, id("again.md"), None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, &feat, &archive, id("again.md"));
     assert!(
         err.contains(&format!(
             "again.md exists again in {}, where it was archived from; not overwritten",
@@ -3011,24 +2950,12 @@ fn a_file_from_a_worktree_that_is_gone_goes_into_the_one_asking() {
     let main = dir.path().join("repo");
     repo_with_rules(&main);
     let feat = main.join(".claude").join("worktrees").join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&main, "feat", &feat);
     write(&feat, "a.md", "# A\n");
     write(&feat, "b.md", "# B\n");
     write(&feat, "c.md", "# C\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
-    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
-    let rows = archive_found(&mut s, &feat, &archive, &found);
+    let (mut s, archive) = in_memory(&main);
+    let rows = archive_but_rules(&mut s, &feat, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
 
     let moved = dir.path().join("moved");
@@ -3130,7 +3057,7 @@ fn folder_link(target: &Path, link: &Path) {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    assert!(is_link(link), "{} is a link", link.display());
+    assert!(link.is_symlink(), "{} is a link", link.display());
 }
 
 /// Takes away the link [`folder_link`] made, not what it points to: on
@@ -3156,21 +3083,9 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     write(&main, "docs/notas.md", "# Notas\n");
     write(&main, "docs/sub/fundo.md", "# Fundo\n");
     let feat = dir.path().join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
-    let found = mdarchive::scan(&s, &main, &["CLAUDE.md".to_owned()]).unwrap();
-    let rows = archive_found(&mut s, &main, &archive, &found);
+    add_worktree(&main, "feat", &feat);
+    let (mut s, archive) = in_memory(&main);
+    let rows = archive_but_rules(&mut s, &main, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
     let outside = tempfile::tempdir().unwrap();
 
@@ -3178,10 +3093,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     let _ = std::fs::remove_dir_all(main.join("docs"));
     folder_link(outside.path(), &main.join("docs"));
     for asking in [&feat, &main] {
-        let err = s
-            .md_restore(asking, &archive, id("docs/notas.md"), None)
-            .unwrap_err()
-            .to_string();
+        let err = restore_refused(&mut s, asking, &archive, id("docs/notas.md"));
         assert!(
             err.contains("cannot put docs/notas.md back")
                 && err.contains("docs is a link")
@@ -3199,10 +3111,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     unlink_folder(&main.join("docs"));
     std::fs::create_dir(main.join("docs")).unwrap();
     folder_link(outside.path(), &main.join("docs").join("sub"));
-    let err = s
-        .md_restore(&feat, &archive, id("docs/sub/fundo.md"), None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, &feat, &archive, id("docs/sub/fundo.md"));
     assert!(err.contains("docs/sub is a link"), "{err}");
     assert!(!outside.path().join("fundo.md").exists());
     assert_eq!(
@@ -3213,10 +3122,7 @@ fn a_file_never_goes_back_through_a_folder_made_a_link() {
     // A file where a folder is.
     unlink_folder(&main.join("docs").join("sub"));
     std::fs::write(main.join("docs").join("sub"), "a file\n").unwrap();
-    let err = s
-        .md_restore(&feat, &archive, id("docs/sub/fundo.md"), None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, &feat, &archive, id("docs/sub/fundo.md"));
     assert!(err.contains("docs/sub is not a folder"), "{err}");
 
     // Real folders again (docs/sub made by the put back).
@@ -3240,22 +3146,10 @@ fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
     let main = dir.path().join("repo");
     repo_with_rules(&main);
     let feat = dir.path().join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&main, "feat", &feat);
     write(&feat, "d.md", "# D\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
-    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
-    let rows = archive_found(&mut s, &feat, &archive, &found);
+    let (mut s, archive) = in_memory(&main);
+    let rows = archive_but_rules(&mut s, &feat, &archive);
     let d = rows[0].id;
 
     // A configuration git cannot read: every git command fails.
@@ -3263,10 +3157,7 @@ fn when_git_cannot_tell_the_worktree_is_still_there_the_file_stays_archived() {
     let kept = std::fs::read(&config).unwrap();
     std::fs::write(&config, "[core\n").unwrap();
     assert!(nomd_core::git::worktree_list(&main).is_none());
-    let err = s
-        .md_restore(&main, &archive, d, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, &main, &archive, d);
     std::fs::write(&config, &kept).unwrap();
     assert!(
         err.contains("cannot tell whether")
@@ -3299,28 +3190,20 @@ fn a_worktree_git_would_prune_or_keeps_locked_is_not_taken_for_gone() {
     repo_with_rules(&main);
     let add = |name: &str| {
         let w = dir.path().join(name);
-        git(
-            &main,
-            &["worktree", "add", "-q", "-b", name, w.to_str().unwrap()],
-        );
+        add_worktree(&main, name, &w);
         w
     };
     let (feat, kept) = (add("feat"), add("kept"));
     write(&feat, "a.md", "# A\n");
     write(&kept, "k.md", "# K\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(&main);
     let mut rows = Vec::new();
     for w in [&feat, &kept] {
-        let found = mdarchive::scan(&s, w, &["CLAUDE.md".to_owned()]).unwrap();
-        rows.extend(archive_found(&mut s, w, &archive, &found));
+        rows.extend(archive_but_rules(&mut s, w, &archive));
     }
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
     let refused = |s: &mut Store, p: &str, why: &str| {
-        let err = s
-            .md_restore(&main, &archive, id(p), None)
-            .unwrap_err()
-            .to_string();
+        let err = restore_refused(s, &main, &archive, id(p));
         assert!(
             err.contains("cannot tell whether")
                 && err.contains(why)
@@ -3377,31 +3260,16 @@ fn a_link_where_the_worktree_was_is_not_the_one_asking() {
     let main = dir.path().join("repo");
     repo_with_rules(&main);
     let feat = dir.path().join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&main, "feat", &feat);
     write(&feat, "f.md", "# F\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
-    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
-    let rows = archive_found(&mut s, &feat, &archive, &found);
+    let (mut s, archive) = in_memory(&main);
+    let rows = archive_but_rules(&mut s, &feat, &archive);
     let f = rows[0].id;
 
     git(&main, &["worktree", "lock", "feat"]);
     std::fs::remove_dir_all(&feat).unwrap();
     folder_link(&main, &feat);
-    let err = s
-        .md_restore(&main, &archive, f, None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, &main, &archive, f);
     assert!(
         err.contains("cannot tell whether")
             && err.contains("a link (symbolic link or junction) or a file is where its folder was")
@@ -3435,27 +3303,19 @@ fn a_worktree_whose_git_leads_to_another_ones_record_is_not_its_checkout() {
     repo_with_rules(&main);
     let add = |name: &str| {
         let w = dir.path().join(name);
-        git(
-            &main,
-            &["worktree", "add", "-q", "-b", name, w.to_str().unwrap()],
-        );
+        add_worktree(&main, name, &w);
         w
     };
     let (feat, bee) = (add("feat"), add("bee"));
     write(&bee, "b.md", "# B\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
-    let found = mdarchive::scan(&s, &bee, &["CLAUDE.md".to_owned()]).unwrap();
-    let rows = archive_found(&mut s, &bee, &archive, &found);
+    let (mut s, archive) = in_memory(&main);
+    let rows = archive_but_rules(&mut s, &bee, &archive);
     let b = rows[0].id;
     git(&main, &["worktree", "lock", "bee"]);
     let dotgit = bee.join(".git");
     let own = std::fs::read(&dotgit).unwrap();
     let refused = |s: &mut Store, how: &str| {
-        let err = s
-            .md_restore(&main, &archive, b, None)
-            .unwrap_err()
-            .to_string();
+        let err = restore_refused(s, &main, &archive, b);
         assert!(
             err.contains("cannot tell whether")
                 && err
@@ -3505,8 +3365,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
     git(root, &["init", "-q"]);
     write(root, "notes.md", "# Notes\n");
     write(root, "half.md", "# Half\n\n- One.\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = root.join(".git").join("nomd").join("archive");
+    let (mut s, archive) = in_memory(root);
     let rows = archive_all(&mut s, root, &archive);
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
 
@@ -3526,10 +3385,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
     );
 
     write(root, "half.md", "# Half\n");
-    let err = s
-        .md_restore(root, &archive, id("half.md"), None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, id("half.md"));
     assert!(
         err.contains("half.md exists again; not overwritten"),
         "{err}"
@@ -3539,10 +3395,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
     std::fs::remove_file(root.join("half.md")).unwrap();
     let copy = copy_of(&archive, "half.md", "# Half\n\n- One.\n");
     std::fs::hard_link(&copy, root.join("half.md")).unwrap();
-    let err = s
-        .md_restore(root, &archive, id("half.md"), None)
-        .unwrap_err()
-        .to_string();
+    let err = restore_refused(&mut s, root, &archive, id("half.md"));
     assert!(
         err.contains("half.md exists again; not overwritten"),
         "{err}"
@@ -3559,10 +3412,7 @@ fn the_archived_copy_left_at_its_path_is_taken_as_put_back() {
         std::fs::remove_file(root.join("half.md")).unwrap();
         write(root, "elsewhere.txt", "# Half\n\n- One.\n");
         std::os::unix::fs::symlink(root.join("elsewhere.txt"), root.join("half.md")).unwrap();
-        let err = s
-            .md_restore(root, &archive, id("half.md"), None)
-            .unwrap_err()
-            .to_string();
+        let err = restore_refused(&mut s, root, &archive, id("half.md"));
         assert!(err.contains("exists again"), "{err}");
         assert_eq!(s.md_file(id("half.md")).unwrap().status, MdStatus::Pending);
     }
@@ -3580,17 +3430,7 @@ fn a_worktree_with_a_line_break_in_its_name_is_still_one() {
     let main = dir.path().join("repo");
     repo_with_rules(&main);
     let feat = dir.path().join("fe\nat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&main, "feat", &feat);
     assert!(
         nomd_core::git::worktree_list(&main)
             .unwrap()
@@ -3598,10 +3438,8 @@ fn a_worktree_with_a_line_break_in_its_name_is_still_one() {
             .any(|w| w.path.ends_with("fe\nat")),
     );
     write(&feat, "n.md", "# N\n");
-    let mut s = Store::open_in_memory(Actor::default()).unwrap();
-    let archive = main.join(".git").join("nomd").join("archive");
-    let found = mdarchive::scan(&s, &feat, &["CLAUDE.md".to_owned()]).unwrap();
-    let rows = archive_found(&mut s, &feat, &archive, &found);
+    let (mut s, archive) = in_memory(&main);
+    let rows = archive_but_rules(&mut s, &feat, &archive);
     let said = s.md_restore(&main, &archive, rows[0].id, None).unwrap();
     assert!(said.ends_with("where it was archived from"), "{said}");
     assert!(feat.join("n.md").is_file());

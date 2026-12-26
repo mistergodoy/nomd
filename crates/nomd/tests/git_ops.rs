@@ -8,7 +8,7 @@ mod common;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::{git, git_cmd, new_repo};
+use common::{add_worktree, git, git_cmd, new_repo};
 
 /// The nomd binary, out of the git environment of whoever runs the tests
 /// ([`common::command`]). Every nomd of these tests comes from here
@@ -1475,10 +1475,7 @@ fn a_session_in_another_worktree_is_asked_once() {
     let tmp = repo();
     let d = tmp.path();
     let wt = d.join(".claude").join("worktrees").join("feat");
-    git(
-        d,
-        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
-    );
+    add_worktree(d, "feat", &wt);
     commit(&wt, "f0.txt");
     hook(d, "session-start", "cc-a");
     hook(d, "prompt", "cc-a");
@@ -1654,10 +1651,7 @@ fn mcp_writes_take_the_branch_of_the_worktree_the_call_comes_from() {
     hook(d, "prompt", "cc-a");
     let mut mcp = Mcp::start(d, "cc-a");
     let wt = d.join(".claude").join("worktrees").join("feat");
-    git(
-        d,
-        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
-    );
+    add_worktree(d, "feat", &wt);
 
     // Into the worktree in the same turn (EnterWorktree): no hook read
     // HEAD there yet.
@@ -1726,10 +1720,7 @@ fn a_command_trigger_adds_the_hook_where_the_call_comes_from() {
         {"type": "command", "command": "nomd", "args": ["hook", "session-start"]}]}]}})
     .to_string();
     let wt = d.join(".claude").join("worktrees").join("feat");
-    git(
-        d,
-        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
-    );
+    add_worktree(d, "feat", &wt);
     for root in [d, wt.as_path()] {
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         std::fs::write(settings(root), &start).unwrap();
@@ -2633,8 +2624,7 @@ fn a_database_made_before_git_init_serves_every_worktree() {
     let inside = d.join(".claude").join("worktrees").join("w");
     let beside = tmp.path().join("proj-feat");
     for (wt, branch) in [(&inside, "w"), (&beside, "feat")] {
-        let path = wt.to_str().unwrap();
-        git(&d, &["worktree", "add", "-q", "-b", branch, path]);
+        add_worktree(&d, branch, wt);
         assert!(ok(wt, &["ls"]).contains("Before git"), "from {wt:?}");
         let out = run(wt, &["init"]);
         assert!(!out.status.success(), "a second database from {wt:?}");
@@ -2690,7 +2680,7 @@ fn adding_moving_and_removing_worktrees() {
     let side = tempfile::tempdir().unwrap();
     let wt = side.path().join("wt");
     let wt_s = wt.to_str().unwrap();
-    git(d, &["worktree", "add", "-q", "-b", "feat", wt_s]);
+    add_worktree(d, "feat", &wt);
 
     // The same database, the worktree's branch.
     hook(&wt, "session-start", "cc-w");
@@ -2766,17 +2756,7 @@ fn putting_back_a_markdown_file_from_another_worktree() {
     assert!(!d.join("docs/notas.md").exists());
     let side = tempfile::tempdir().unwrap();
     let feat = side.path().join("feat");
-    git(
-        d,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
+    add_worktree(d, "feat", &feat);
     let db = d.join(".git").join("nomd").join("state.db");
     let id = |path: &str| -> i64 {
         rusqlite::Connection::open(&db)
@@ -3339,10 +3319,7 @@ fn codexs_folder_is_kept_out_of_git() {
 
     // Another worktree: its own .codex/, the same exclude.
     let wt = d.join("wt");
-    git(
-        d,
-        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
-    );
+    add_worktree(d, "feat", &wt);
     let out = ok(&wt, &["init", "--harness", "codex"]);
     assert!(wt.join(".codex").join("hooks.json").is_file(), "{out}");
     assert!(!out.contains(".codex/ added"), "{out}");

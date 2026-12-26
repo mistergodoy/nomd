@@ -3,9 +3,9 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{
-    CHILD_WITHOUT_GIT_CONFIG, IndexWatch, callers_git_environments, each_shows_where_it_says,
-    git as sh, git_cmd, make_outside, new_repo, out_of_git_env, reaches_no_test, stat_changed,
-    without_callers_git_env,
+    CHILD_WITHOUT_GIT_CONFIG, IndexWatch, add_worktree, callers_git_environments,
+    each_shows_where_it_says, git as sh, git_cmd, make_outside, new_repo, out_of_git_env,
+    reaches_no_test, stat_changed, without_callers_git_env,
 };
 use nomd_core::{git, location, process};
 
@@ -384,8 +384,7 @@ fn finding_without_git_gives_what_find_gives() {
     let inside = d.join(".claude").join("worktrees").join("w");
     let beside = tmp.path().join("repo-feat");
     for (wt, branch) in [(&inside, "w"), (&beside, "feat")] {
-        let path = wt.to_str().unwrap();
-        sh(&d, &["worktree", "add", "-q", "-b", branch, path]);
+        add_worktree(&d, branch, wt);
     }
     let roots = [&d, &inside, &beside];
 

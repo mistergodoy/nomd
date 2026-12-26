@@ -2,6 +2,10 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::origin::Root;
 use super::put_back::{Back, NotBack, write_back};
@@ -23,6 +27,12 @@ fn at_step(step: &'static str, hook: impl FnOnce() + 'static) {
     MEANWHILE.with(|m| m.borrow_mut().insert(step, Box::new(hook)));
 }
 
+/// What was put for a step ([`at_step`]) ran.
+#[track_caller]
+fn every_step_came() {
+    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+}
+
 pub(super) fn git(dir: &Path, args: &[&str]) {
     let out = git::git().args(args).current_dir(dir).output().unwrap();
     assert!(
@@ -30,6 +40,30 @@ pub(super) fn git(dir: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// A repository in `dir`.
+fn repo_in(dir: &Path) -> PathBuf {
+    let root = dir.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    root
+}
+
+/// A repository in `dir`, with a commit, and a worktree of it at `feat`.
+pub(super) fn repo_with_worktree(dir: &Path, feat: &Path) -> PathBuf {
+    let main = repo_in(dir);
+    let by = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "start"];
+    git(&main, &[&by[..], &commit].concat());
+    add_worktree(&main, "feat", feat);
+    main
+}
+
+/// A worktree of `repo` at `at`, on a new branch `branch`.
+pub(super) fn add_worktree(repo: &Path, branch: &str, at: &Path) {
+    let at = at.to_str().unwrap();
+    git(repo, &["worktree", "add", "-q", "-b", branch, at]);
 }
 
 /// A link at `link` to the folder `target`: a symbolic link, or on
@@ -67,6 +101,58 @@ fn unlink(link: &Path) {
 /// The folder at `dir`, held, as [`home`] gives it.
 pub(super) fn held(dir: &Path) -> Root {
     Root::open(dir).unwrap()
+}
+
+/// A store on a database file in `dir`, and its archive.
+fn store_in(dir: &Path) -> (PathBuf, Store, PathBuf) {
+    let db = dir.join("db").join("state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let s = Store::open(&db, Actor::default()).unwrap();
+    let archive_dir = s.md_archive_dir().unwrap();
+    (db, s, archive_dir)
+}
+
+/// What a put back asked in a thread of its own says.
+type Asked = std::thread::JoinHandle<std::result::Result<String, String>>;
+
+/// File `id` put back into `root` by `s`, while another connection holds its
+/// database: returns once it waits for the lock, past its first look at the
+/// row, told by the busy handler of its connection, which SQLite calls only
+/// once it asks for the lock, not by a time to wait.
+fn put_back_waiting(mut s: Store, root: &Path, archive_dir: &Path, id: i64) -> Asked {
+    let waits = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&waits);
+    s.connection_mut()
+        .busy_handler(Some(move |tries: i32| {
+            told.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            tries < 2000
+        }))
+        .unwrap();
+    let (root, archive_dir) = (root.to_path_buf(), archive_dir.to_path_buf());
+    let asking = std::thread::spawn(move || {
+        s.md_restore(&root, &archive_dir, id, None)
+            .map_err(|e| e.to_string())
+    });
+    let since = Instant::now();
+    while !waits.load(Ordering::SeqCst) {
+        if asking.is_finished() {
+            panic!("it did not wait for the lock: {:?}", asking.join());
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "never waited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    asking
+}
+
+/// Every copy in the archive has its row, and is as it was archived.
+#[track_caller]
+fn archive_is_whole(s: &Store, archive_dir: &Path) {
+    let check = s.md_archive_check(archive_dir).unwrap();
+    assert!(
+        check.missing.is_empty() && check.changed.is_empty() && check.unrecorded.is_empty(),
+        "{check:?}"
+    );
 }
 
 fn empty(dir: &Path) -> bool {
@@ -114,9 +200,8 @@ fn swap_back(root: &Path) {
 #[test]
 fn a_folder_moved_or_made_a_link_while_the_file_goes_back_leaves_nothing_out_of_place() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
-    std::fs::create_dir_all(root.join("docs")).unwrap();
-    git(&root, &["init", "-q"]);
+    let root = repo_in(dir.path());
+    std::fs::create_dir(root.join("docs")).unwrap();
     std::fs::write(root.join("docs").join("notas.md"), "# Notas\n").unwrap();
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     let archive_dir = root.join(".git").join("nomd").join("archive");
@@ -231,7 +316,7 @@ fn a_folder_moved_or_made_a_link_while_the_file_goes_back_leaves_nothing_out_of_
         s.md_restore(&root, &archive_dir, id, None).unwrap(),
         "docs/notas.md"
     );
-    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+    every_step_came();
     assert_eq!(
         std::fs::read_to_string(docs.join("notas.md")).unwrap(),
         "# Notas\n"
@@ -302,36 +387,9 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn the_worktree_moved_or_made_a_link_while_a_file_goes_back_leaves_nothing_out_of_place() {
     let dir = tempfile::tempdir().unwrap();
-    let main = dir.path().join("repo");
-    std::fs::create_dir(&main).unwrap();
-    git(&main, &["init", "-q", "-b", "main"]);
-    git(
-        &main,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "start",
-        ],
-    );
     let trees = dir.path().join("trees");
     let feat = trees.join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
+    let main = repo_with_worktree(dir.path(), &feat);
     std::fs::write(feat.join("notes.md"), "# Notes\n").unwrap();
     std::fs::create_dir(feat.join("docs")).unwrap();
     std::fs::write(feat.join("docs").join("notas.md"), "# Notas\n").unwrap();
@@ -491,7 +549,7 @@ fn the_worktree_moved_or_made_a_link_while_a_file_goes_back_leaves_nothing_out_o
             feat.display()
         )
     );
-    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+    every_step_came();
     assert_eq!(
         std::fs::read_to_string(feat.join("notes.md")).unwrap(),
         "# Notes\n"
@@ -624,43 +682,10 @@ fn taking_a_put_back_back_leaves_what_it_did_not_make() {
 /// it asks for the lock, not by a time to wait.
 #[test]
 fn two_put_backs_at_once_never_write_over_each_other() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
-    let main = dir.path().join("repo");
-    std::fs::create_dir_all(&main).unwrap();
-    git(&main, &["init", "-q", "-b", "main"]);
-    git(
-        &main,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "start",
-        ],
-    );
     let feat = dir.path().join("feat");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat.to_str().unwrap(),
-        ],
-    );
-    let db = dir.path().join("db").join("state.db");
-    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-    let mut s = Store::open(&db, Actor::default()).unwrap();
-    let archive_dir = s.md_archive_dir().unwrap();
+    let main = repo_with_worktree(dir.path(), &feat);
+    let (db, mut s, archive_dir) = store_in(dir.path());
     std::fs::write(main.join("same.md"), "# Same\n").unwrap();
     let mut rows = Vec::new();
     for text in ["# Notes, first\n", "# Notes, second\n"] {
@@ -684,30 +709,8 @@ fn two_put_backs_at_once_never_write_over_each_other() {
     let race = |row: i64, other: i64, path: &str, text: &str| -> String {
         let holder = rusqlite::Connection::open(&db).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let mut s = Store::open(&db, Actor::default()).unwrap();
-        let waits = Arc::new(AtomicBool::new(false));
-        let told = Arc::clone(&waits);
-        s.connection_mut()
-            .busy_handler(Some(move |tries: i32| {
-                told.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(5));
-                tries < 2000
-            }))
-            .unwrap();
-        let (feat, archive_dir) = (feat.clone(), archive_dir.clone());
-        let asking = std::thread::spawn(move || {
-            s.md_restore(&feat, &archive_dir, row, None)
-                .map_err(|e| e.to_string())
-        });
-        // Past its first look at the row, waiting for the lock.
-        let since = Instant::now();
-        while !waits.load(Ordering::SeqCst) {
-            if asking.is_finished() {
-                panic!("it did not wait for the lock: {:?}", asking.join());
-            }
-            assert!(since.elapsed() < Duration::from_secs(60), "never waited");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let s = Store::open(&db, Actor::default()).unwrap();
+        let asking = put_back_waiting(s, &feat, &archive_dir, row);
         holder
             .execute(
                 "UPDATE md_files SET status = 'restored' WHERE id = ?1",
@@ -740,15 +743,6 @@ fn two_put_backs_at_once_never_write_over_each_other() {
     assert_eq!(s.md_file(first).unwrap().status, MdStatus::Pending);
 }
 
-/// A store on a database file in `dir`, and its archive.
-fn store_in(dir: &Path) -> (PathBuf, Store, PathBuf) {
-    let db = dir.join("db").join("state.db");
-    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-    let s = Store::open(&db, Actor::default()).unwrap();
-    let archive_dir = s.md_archive_dir().unwrap();
-    (db, s, archive_dir)
-}
-
 /// #474: the scan records a file, then takes it out of the worktree. A
 /// put back of its row in between, by another process, finds the file
 /// still there, as archived, and takes it as put back: the scan, which
@@ -759,14 +753,8 @@ fn store_in(dir: &Path) -> (PathBuf, Store, PathBuf) {
 /// the file again.
 #[test]
 fn a_file_put_back_while_it_is_archived_stays_put_back() {
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
-    std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q"]);
+    let root = repo_in(dir.path());
     let (db, mut s, archive_dir) = store_in(dir.path());
 
     // Between its row and taking it out.
@@ -783,7 +771,7 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
         });
     }
     let rows = archive(&mut s, &root, &archive_dir, &found).unwrap();
-    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+    every_step_came();
     assert_eq!(
         *said.borrow(),
         "notes.md (it was there already, as archived)"
@@ -800,38 +788,14 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
     // While the scan takes it out, holding the lock.
     std::fs::write(root.join("todo.md"), "# Todo\n").unwrap();
     let found = scan(&s, &root, &[]).unwrap();
-    type Asking = std::thread::JoinHandle<std::result::Result<String, String>>;
-    let asking: Rc<RefCell<Option<Asking>>> = Rc::new(RefCell::new(None));
+    let asking: Rc<RefCell<Option<Asked>>> = Rc::default();
     {
         let (db, root, archive_dir) = (db.clone(), root.clone(), archive_dir.clone());
         let asking = Rc::clone(&asking);
         at_step("taking", move || {
-            let mut other = Store::open(&db, Actor::default()).unwrap();
+            let other = Store::open(&db, Actor::default()).unwrap();
             let id = other.md_files(Some(MdStatus::Pending)).unwrap()[0].id;
-            let waits = Arc::new(AtomicBool::new(false));
-            let told = Arc::clone(&waits);
-            other
-                .connection_mut()
-                .busy_handler(Some(move |tries: i32| {
-                    told.store(true, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(5));
-                    tries < 2000
-                }))
-                .unwrap();
-            let thread = std::thread::spawn(move || {
-                other
-                    .md_restore(&root, &archive_dir, id, None)
-                    .map_err(|e| e.to_string())
-            });
-            let since = Instant::now();
-            while !waits.load(Ordering::SeqCst) {
-                if thread.is_finished() {
-                    panic!("it did not wait for the lock: {:?}", thread.join());
-                }
-                assert!(since.elapsed() < Duration::from_secs(60), "never waited");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            *asking.borrow_mut() = Some(thread);
+            *asking.borrow_mut() = Some(put_back_waiting(other, &root, &archive_dir, id));
         });
     }
     let rows = archive(&mut s, &root, &archive_dir, &found).unwrap();
@@ -856,10 +820,9 @@ fn a_file_put_back_while_it_is_archived_stays_put_back() {
 #[test]
 fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
+    let root = repo_in(dir.path());
     let docs = root.join("docs");
-    std::fs::create_dir_all(&docs).unwrap();
-    git(&root, &["init", "-q"]);
+    std::fs::create_dir(&docs).unwrap();
     let (_, mut s, archive_dir) = store_in(dir.path());
     let outside = dir.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
@@ -879,7 +842,7 @@ fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
     let err = archive(&mut s, &root, &archive_dir, &found)
         .unwrap_err()
         .to_string();
-    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+    every_step_came();
     assert!(err.contains("docs in its path is now a link"), "{err}");
     assert!(outside.join("notes.md").is_file(), "not the worktree's");
     assert!(kept.join("notes.md").is_file());
@@ -888,9 +851,9 @@ fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
     std::fs::rename(&kept, &docs).unwrap();
 
     // Saved over between the check and the removal.
-    let saved = std::rc::Rc::new(RefCell::new(false));
+    let saved = Rc::new(RefCell::new(false));
     {
-        let (docs, saved) = (docs.clone(), std::rc::Rc::clone(&saved));
+        let (docs, saved) = (docs.clone(), Rc::clone(&saved));
         at_step("checked", move || {
             let new = docs.join("notes.tmp");
             std::fs::write(&new, "# New\n").unwrap();
@@ -898,7 +861,7 @@ fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
         });
     }
     let archived = archive(&mut s, &root, &archive_dir, &found);
-    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+    every_step_came();
     assert_eq!(*saved.borrow(), cfg!(unix));
     if cfg!(unix) {
         let err = archived.unwrap_err().to_string();
@@ -922,14 +885,8 @@ fn a_file_swapped_as_it_leaves_the_worktree_is_not_taken_away() {
 /// the file back in the worktree. One put back earlier is refused.
 #[test]
 fn a_file_put_back_while_it_is_closed_ends_put_back() {
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
-    std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q"]);
+    let root = repo_in(dir.path());
     let (db, mut s, archive_dir) = store_in(dir.path());
     std::fs::write(root.join("notes.md"), "# Notes\n").unwrap();
     let found = scan(&s, &root, &[]).unwrap();
@@ -937,37 +894,13 @@ fn a_file_put_back_while_it_is_closed_ends_put_back() {
         .row
         .id;
 
-    type Asking = std::thread::JoinHandle<std::result::Result<String, String>>;
-    let asking: Rc<RefCell<Option<Asking>>> = Rc::new(RefCell::new(None));
+    let asking: Rc<RefCell<Option<Asked>>> = Rc::default();
     {
         let (root, archive_dir) = (root.clone(), archive_dir.clone());
         let asking = Rc::clone(&asking);
         at_step("converting", move || {
-            let mut other = Store::open(&db, Actor::default()).unwrap();
-            let waits = Arc::new(AtomicBool::new(false));
-            let told = Arc::clone(&waits);
-            other
-                .connection_mut()
-                .busy_handler(Some(move |tries: i32| {
-                    told.store(true, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(5));
-                    tries < 2000
-                }))
-                .unwrap();
-            let thread = std::thread::spawn(move || {
-                other
-                    .md_restore(&root, &archive_dir, id, None)
-                    .map_err(|e| e.to_string())
-            });
-            let since = Instant::now();
-            while !waits.load(Ordering::SeqCst) {
-                if thread.is_finished() {
-                    panic!("it did not wait for the lock: {:?}", thread.join());
-                }
-                assert!(since.elapsed() < Duration::from_secs(60), "never waited");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            *asking.borrow_mut() = Some(thread);
+            let other = Store::open(&db, Actor::default()).unwrap();
+            *asking.borrow_mut() = Some(put_back_waiting(other, &root, &archive_dir, id));
         });
     }
     s.md_done(id, "into items", true).unwrap();
@@ -998,11 +931,8 @@ fn a_file_put_back_while_it_is_closed_ends_put_back() {
 /// back, the first is still the copy to convert.
 #[test]
 fn a_file_put_back_by_either_of_two_rows_of_its_path_stays_put_back() {
-    use std::rc::Rc;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
-    std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q"]);
+    let root = repo_in(dir.path());
     let (db, mut s, archive_dir) = store_in(dir.path());
     // Which row is put back: the first scan's (0), or the second's (1).
     for (back, text) in [(0, "# Notes\n"), (1, "# Notes, again\n")] {
@@ -1042,7 +972,7 @@ fn a_file_put_back_by_either_of_two_rows_of_its_path_stays_put_back() {
             });
         }
         let ours = archive(&mut s, &root, &archive_dir, &found).unwrap();
-        assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+        every_step_came();
         let theirs = theirs.borrow();
         let (first, second) = (&ours[0].row, &theirs[0].row);
         let (put, kept) = if back == 0 {
@@ -1089,11 +1019,7 @@ fn a_file_put_back_by_either_of_two_rows_of_its_path_stays_put_back() {
             Action::Keep(format!("put back before (md #{put})"))
         );
     }
-    let check = s.md_archive_check(&archive_dir).unwrap();
-    assert!(
-        check.missing.is_empty() && check.changed.is_empty() && check.unrecorded.is_empty(),
-        "{check:?}"
-    );
+    archive_is_whole(&s, &archive_dir);
 }
 
 /// #474: each copy goes into a folder of its own in the archive. Two
@@ -1127,7 +1053,7 @@ fn two_scans_of_one_path_and_content_never_share_a_copy() {
     let err = archive(&mut s, &one, &archive_dir, &found)
         .unwrap_err()
         .to_string();
-    assert!(MEANWHILE.with(|m| m.borrow().is_empty()));
+    every_step_came();
     assert!(
         err.contains("notes.md: it changed while it was archived; left in place"),
         "{err}"
@@ -1147,11 +1073,7 @@ fn two_scans_of_one_path_and_content_never_share_a_copy() {
             .unwrap()
             .contains("# Notes")
     );
-    let check = s.md_archive_check(&archive_dir).unwrap();
-    assert!(
-        check.missing.is_empty() && check.changed.is_empty() && check.unrecorded.is_empty(),
-        "{check:?}"
-    );
+    archive_is_whole(&s, &archive_dir);
     s.md_restore(&two, &archive_dir, row.id, None).unwrap();
     assert_eq!(
         std::fs::read_to_string(two.join("notes.md")).unwrap(),

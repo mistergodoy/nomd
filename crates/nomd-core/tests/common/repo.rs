@@ -31,6 +31,12 @@ pub fn new_repo(dir: &Path, branch: &str) {
     git(dir, &["config", "user.email", "t@example.invalid"]);
 }
 
+/// A worktree of `repo` at `at`, on a new branch `branch`.
+pub fn add_worktree(repo: &Path, branch: &str, at: &Path) {
+    let at = at.to_str().unwrap();
+    git(repo, &["worktree", "add", "-q", "-b", branch, at]);
+}
+
 /// 2001: a time no file of a repository made by a test has.
 fn in_2001() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_000_000_000)

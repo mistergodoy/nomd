@@ -57,6 +57,8 @@ fn every_test_that_reads_git_in_its_process_is_run_out_of_the_environment() {
                 "nomd_core::git::",
                 "mdarchive::scan(",
                 "archive_all(",
+                "archive_but_rules(",
+                "copies(",
             ];
             if reads.iter().any(|r| test.contains(r)) {
                 found += 1;

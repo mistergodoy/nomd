@@ -460,7 +460,7 @@ fn fold(name: &std::ffi::OsStr) -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mdarchive::tests::{folder_link, git, held};
+    use crate::mdarchive::tests::{add_worktree, folder_link, git, held, repo_with_worktree};
     #[cfg(unix)]
     use crate::process::command;
 
@@ -528,35 +528,8 @@ mod tests {
     #[test]
     fn a_folder_is_a_worktree_only_as_its_checkout() {
         let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().join("repo");
-        std::fs::create_dir(&main).unwrap();
-        git(&main, &["init", "-q", "-b", "main"]);
-        git(
-            &main,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "start",
-            ],
-        );
         let feat = dir.path().join("feat");
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "feat",
-                feat.to_str().unwrap(),
-            ],
-        );
+        let main = repo_with_worktree(dir.path(), &feat);
         let common = git::common_dir(&main).unwrap();
         assert!(checked_out(&held(&main), &common, true));
         assert!(checked_out(&held(&feat), &common, false));
@@ -583,10 +556,7 @@ mod tests {
         // feat's record names back feat's `.git`, the file this one leads
         // to, but not this one.
         let bee = dir.path().join("bee");
-        git(
-            &main,
-            &["worktree", "add", "-q", "-b", "bee", bee.to_str().unwrap()],
-        );
+        add_worktree(&main, "bee", &bee);
         let (dotgit, own) = (bee.join(".git"), std::fs::read(bee.join(".git")).unwrap());
         assert!(checked_out(&held(&bee), &common, false));
         std::fs::remove_file(&dotgit).unwrap();
