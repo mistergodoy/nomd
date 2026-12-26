@@ -120,7 +120,7 @@ pub struct TopicAsk {
     /// that exists; `None` when only aliases are to be read.
     pub(super) description: Option<String>,
     /// The description the topic goes by, for its aliases.
-    pub(super) own: String,
+    pub(super) own_description: String,
     /// The aliases to add, as slugs.
     pub(super) aliases: Vec<String>,
     /// The topics to compare with: all but the one that changes.
@@ -154,7 +154,7 @@ impl TopicAsk {
             if note.is_some() {
                 break;
             }
-            note = check_alias_meaning(judge, a, &self.name, &self.own, &others)?;
+            note = check_alias_meaning(judge, a, &self.name, &self.own_description, &others)?;
         }
         Ok(TopicReading {
             semantic,

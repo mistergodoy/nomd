@@ -91,7 +91,7 @@ impl Nomd {
         let reading = ask
             .judge(crate::topic_judge::from_env().as_ref())
             .map_err(|e| e.to_string())?;
-        let created = self.with(true, |s| s.create_topic_read(new, &reading))?;
+        let created = self.with(true, |s| s.create_topic_with(new, &reading))?;
         Ok(with_note(
             format!("created topic {}", created.value),
             created.note,
@@ -119,7 +119,7 @@ impl Nomd {
         let reading = ask
             .judge(crate::topic_judge::from_env().as_ref())
             .map_err(|e| e.to_string())?;
-        let updated = self.with(true, |s| s.update_topic_read(&name, patch, &reading))?;
+        let updated = self.with(true, |s| s.update_topic_with(&name, patch, &reading))?;
         let text = if updated.value {
             format!("updated topic {name}")
         } else {

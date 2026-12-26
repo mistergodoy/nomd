@@ -21,18 +21,18 @@
 //!    their words. Refused unless the caller says, for each close topic,
 //!    why this one is different (`distinct_from`), which is kept.
 //!
-//! Gates 2 and 3 are lexical: synonyms with no word in common get past
-//! them. A [`TopicJudge`] adds the meaning: a language model that says
-//! whether the new topic is the same subject as an existing one (refused,
-//! like gate 2) or related to some (added to gate 3). It runs before the
-//! write transaction (it takes seconds) and the write checks the version
-//! again, for a new alias too: a verdict on topics that changed meanwhile
-//! is not used. A caller whose store others wait for (the MCP server's, one
-//! for every call, #535) asks it with the store free: what to ask
-//! ([`Store::topic_ask`], [`Store::topic_update_ask`]), the judge
-//! ([`TopicAsk::judge`]), the write ([`Store::create_topic_read`],
-//! [`Store::update_topic_read`]). Without a judge, or when it fails, the lexical gates still apply
-//! and the result carries a note saying the semantic check did not run.
+//! Gates 2 and 3 are lexical: synonyms with no word in common get past them. A
+//! [`TopicJudge`] adds the meaning: a language model that says whether the new
+//! topic is the same subject as an existing one (refused, like gate 2) or
+//! related to some (added to gate 3). It runs before the write transaction (it
+//! takes seconds) and the write checks the version again, for a new alias too:
+//! a verdict on topics that changed meanwhile is not used. A caller whose
+//! store others wait for (the MCP server's, one for every call, #535) asks it
+//! with the store free: what to ask ([`Store::topic_ask`],
+//! [`Store::topic_update_ask`]), the judge ([`TopicAsk::judge`]), the write
+//! ([`Store::create_topic_with`], [`Store::update_topic_with`]). Without a
+//! judge, or when it fails, the lexical gates still apply and the result
+//! carries a note saying the semantic check did not run.
 //!
 //! What a name is compared by, and the topic a word stands for, is in `names`;
 //! gates 2 and 3 in `gates`; the judge's in `meaning`.
@@ -48,7 +48,6 @@ mod gates;
 mod meaning;
 mod names;
 
-pub use gates::Closeness;
 pub(crate) use gates::aliases;
 pub use meaning::{NoJudge, TopicAsk, TopicJudge, TopicReading, Verdict};
 pub use names::slug;
@@ -58,7 +57,7 @@ use gates::{
     Known, check_close, check_description, check_reasons, description_terms, known, new_aliases,
     refuse_same_name,
 };
-use names::{check_slug, key, reserved};
+use names::{checked_slug, reserved};
 
 /// The topic `nomd import-md` tags what it brings in with (migration 0006).
 /// It marks where an item came from, not what it is about, so the semantic
@@ -66,7 +65,7 @@ use names::{check_slug, key, reserved};
 /// "items still to sort" (#31). [`Store::merge_topic`] refuses it either way
 /// (#370): merged, the next import would tag with another subject.
 pub const IMPORTED: &str = "imported";
-/// Active topics per project: past this, merge before adding.
+/// Topics per project: past this, merge before adding.
 pub const MAX_TOPICS: usize = 40;
 /// Tags per item.
 pub const MAX_TAGS_PER_ITEM: usize = 3;
@@ -136,6 +135,11 @@ pub(crate) fn check_how_many(topics: usize) -> Result<()> {
 pub struct Judged<T> {
     pub value: T,
     pub note: Option<String>,
+}
+
+/// The refusal of a name no topic has.
+fn no_topic(name: &str) -> Error {
+    Error::invalid(format!("no topic '{name}'"))
 }
 
 fn version(conn: &Connection) -> Result<i64> {
@@ -257,21 +261,13 @@ impl Store {
         judge: &dyn TopicJudge,
     ) -> Result<Judged<String>> {
         let reading = self.topic_ask(&new)?.judge(judge)?;
-        self.create_topic_read(new, &reading)
+        self.create_topic_with(new, &reading)
     }
 
     /// The first step of [`Store::create_topic`]: what to ask the judge of
     /// `new`, once the lexical checks let it through.
     pub fn topic_ask(&self, new: &NewTopic) -> Result<TopicAsk> {
-        let name = slug(&new.name);
-        check_slug(&name, "topic name", &new.name)?;
-        let k = key(&name);
-        if k.is_empty() {
-            return Err(Error::invalid(format!(
-                "topic name {:?} has no meaningful word",
-                new.name
-            )));
-        }
+        let name = checked_slug(&new.name, "topic name")?;
         if let Some(r) = reserved(&name) {
             return Err(Error::invalid(format!(
                 "'{name}' repeats '{r}', a kind or status: items already have that field \
@@ -297,7 +293,7 @@ impl Store {
 
         Ok(TopicAsk {
             name,
-            own: description.clone(),
+            own_description: description.clone(),
             description: Some(description),
             aliases,
             others: all,
@@ -307,7 +303,7 @@ impl Store {
 
     /// The last step of [`Store::create_topic`]: the write, with what the
     /// judge read. The checks run again: the topics may have changed since.
-    pub fn create_topic_read(
+    pub fn create_topic_with(
         &mut self,
         new: NewTopic,
         reading: &TopicReading,
@@ -352,7 +348,7 @@ impl Store {
         judge: &dyn TopicJudge,
     ) -> Result<Judged<bool>> {
         let reading = self.topic_update_ask(name, &patch)?.judge(judge)?;
-        self.update_topic_read(name, patch, &reading)
+        self.update_topic_with(name, patch, &reading)
     }
 
     /// The first step of [`Store::update_topic`]: what to ask the judge, the
@@ -370,7 +366,7 @@ impl Store {
         };
         let mut all = known(self.connection())?;
         let Some(at) = all.iter().position(|k| k.name == name) else {
-            return Err(Error::invalid(format!("no topic '{name}'")));
+            return Err(no_topic(&name));
         };
         if !patch.add_aliases.is_empty() {
             check_seen(self.connection(), Some(seen))?;
@@ -383,7 +379,7 @@ impl Store {
         let current = all.remove(at);
         Ok(TopicAsk {
             name,
-            own: description.unwrap_or(current.description),
+            own_description: description.unwrap_or(current.description),
             description: changed,
             aliases,
             others: all,
@@ -393,7 +389,7 @@ impl Store {
 
     /// The last step of [`Store::update_topic`]: the write, with what the
     /// judge read, refused if the topics changed since.
-    pub fn update_topic_read(
+    pub fn update_topic_with(
         &mut self,
         name: &str,
         patch: TopicPatch,
@@ -404,7 +400,7 @@ impl Store {
         let changed = self.write(|w| {
             let all = known(w.conn)?;
             let Some(cur) = all.iter().find(|k| k.name == name) else {
-                return Err(Error::invalid(format!("no topic '{name}'")));
+                return Err(no_topic(&name));
             };
             if !patch.add_aliases.is_empty() {
                 check_seen(w.conn, Some(reading.seen))?;
@@ -474,7 +470,7 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 if !exists {
-                    return Err(Error::invalid(format!("no topic '{t}'")));
+                    return Err(no_topic(t));
                 }
             }
             // Where the merge's events begin, kept in its last one: a tag

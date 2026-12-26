@@ -58,14 +58,23 @@ pub fn slug(raw: &str) -> String {
         .join("-")
 }
 
-pub(super) fn check_slug(s: &str, what: &str, raw: &str) -> Result<()> {
+/// The slug of `raw`, the name of a topic or an alias (`what` it is), once
+/// it is one a topic can have: its length, a letter first, a word that says
+/// something.
+pub(super) fn checked_slug(raw: &str, what: &str) -> Result<String> {
+    let s = slug(raw);
     let n = s.chars().count();
     if !(2..=32).contains(&n) || !s.starts_with(|c: char| c.is_ascii_lowercase()) {
         return Err(Error::invalid(format!(
             "{what} {raw:?} must have 2 to 32 letters, digits or '-' and start with a letter"
         )));
     }
-    Ok(())
+    if key(&s).is_empty() {
+        return Err(Error::invalid(format!(
+            "{what} {raw:?} has no meaningful word"
+        )));
+    }
+    Ok(s)
 }
 
 /// Normalized words of a name (search stems, stopwords dropped; not the
@@ -183,7 +192,7 @@ fn resolve(conn: &Connection, raw: &str, stored: bool) -> Result<String> {
 }
 
 /// Topic name for a name or alias, if there is one.
-pub(crate) fn lookup(conn: &Connection, slug: &str) -> Result<Option<String>> {
+fn lookup(conn: &Connection, slug: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT name FROM topics WHERE name = ?1

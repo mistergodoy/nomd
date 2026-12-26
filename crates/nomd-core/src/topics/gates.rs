@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use rusqlite::Connection;
 
 use super::meaning::Semantic;
-use super::names::{check_slug, key, levenshtein, reserved, slug, without_digits};
+use super::names::{checked_slug, key, levenshtein, reserved, slug, without_digits};
 use crate::search::terms;
 use crate::{Error, Result, db};
 
@@ -21,7 +21,7 @@ const DESCRIPTION_MIN_COMMON: usize = 3;
 
 /// Why a name or description looks like an existing topic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Closeness {
+pub(super) enum Closeness {
     /// Same words once normalized: refused outright.
     SameName,
     /// A typo away.
@@ -265,14 +265,7 @@ pub(super) fn refuse_same_name(slug: &str, pool: &[&Known]) -> Result<()> {
 
 /// An alias must not be (close to) any topic but its own.
 fn check_alias(raw: &str, own: &str, all: &[Known]) -> Result<String> {
-    let a = slug(raw);
-    check_slug(&a, "alias", raw)?;
-    let k = key(&a);
-    if k.is_empty() {
-        return Err(Error::invalid(format!(
-            "alias {raw:?} has no meaningful word"
-        )));
-    }
+    let a = checked_slug(raw, "alias")?;
     if let Some(r) = reserved(&a) {
         return Err(Error::invalid(format!(
             "alias '{a}' repeats '{r}', a kind or status: items already have that field"
