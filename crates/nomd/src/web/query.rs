@@ -2,13 +2,15 @@
 
 use std::fmt::Write as _;
 
-/// Decoded query string; repeated keys keep every value (checkboxes).
+/// The names and values of a query string, or of a form's body (the same
+/// encoding), decoded. A name given more than once keeps every value
+/// (checkboxes).
 #[derive(Debug, Default)]
-pub struct Query(pub(super) Vec<(String, String)>);
+pub(super) struct Params(pub(super) Vec<(String, String)>);
 
-impl Query {
-    pub fn parse(raw: &str) -> Self {
-        Query(
+impl Params {
+    pub(super) fn parse(raw: &str) -> Self {
+        Params(
             raw.split('&')
                 .filter(|p| !p.is_empty())
                 .map(|p| {
@@ -109,7 +111,7 @@ mod tests {
 
     #[test]
     fn query_decoding() {
-        let q = Query::parse("q=sess%C3%B5es+abertas&kind=task&kind=&x");
+        let q = Params::parse("q=sess%C3%B5es+abertas&kind=task&kind=&x");
         assert_eq!(q.get("q"), Some("sessões abertas"));
         assert_eq!(q.all("kind").collect::<Vec<_>>(), vec!["task"]);
         assert!(!q.flag("x"));

@@ -1,8 +1,7 @@
-//! `/owner` (#554): what waits on the owner, with the forms that answer it.
-//!
-//! `/owner`: the owner's answer to each question (`Store::answer_owner`),
-//! and the go-ahead on an item the owner told to wait (#664, an
-//! alternative that keeps it waiting), through the same path.
+//! `/owner` (#554): the items that wait on the owner, each with its question
+//! and a form to answer it (`Store::answer_owner`), and those the owner told
+//! to wait (#664, an alternative that keeps the item waiting), each with a
+//! form to release it, through the same path.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,13 +12,13 @@ use super::Res;
 use super::form::form_token;
 use super::i18n::{t, tf};
 use super::layout::{esc, layout};
-use super::query::Query;
+use super::query::Params;
 
 /// The item and the answer of the form of `/owner`: `choice` is a letter,
 /// or `other` with `text` (what the owner wants instead); with a letter,
 /// `text` is what they add. `release`: the go-ahead on an item the owner
 /// told to wait (#664), with what they add in `text`, if anything.
-pub(super) fn owner_answer(form: &Query) -> nomd_core::Result<(i64, OwnerAnswer)> {
+pub(super) fn owner_answer(form: &Params) -> nomd_core::Result<(i64, OwnerAnswer)> {
     let id = form
         .get("id")
         .and_then(|v| v.parse::<i64>().ok())
@@ -51,7 +50,7 @@ pub(super) fn owner_answer(form: &Query) -> nomd_core::Result<(i64, OwnerAnswer)
 /// (#664), each with a form to release it. `answered`: the item just
 /// answered; `released`: the one just released; `refused`: why the last
 /// answer was not taken.
-pub(super) fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
+pub(super) fn owner(store: &Store, q: &Params, refused: Option<&str>) -> Res {
     let waiting = store.awaiting_owner()?;
     let told = store.owner_waits()?;
     let mut c = String::new();
@@ -199,9 +198,10 @@ pub(super) fn owner(store: &Store, q: &Query, refused: Option<&str>) -> Res {
     ))
 }
 
-/// Under each item the owner told to wait (#664), in the lists of what
-/// waits on something outside: where to release it.
-pub(super) fn release_notes(items: &[&Item]) -> BTreeMap<i64, String> {
+/// Of `items`, those the owner told to wait (#664), by id, each with the
+/// link to where it is released: it goes under the item in the lists of
+/// what waits on something outside.
+pub(super) fn release_links(items: &[&Item]) -> BTreeMap<i64, String> {
     items
         .iter()
         .filter(|i| i.waits_for_owner_release())

@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 
 use nomd_core::{Error, Store};
 
-use super::Res;
 use super::i18n::{t, tf};
 use super::layout::{esc, kind_label, layout};
 use super::markdown::text;
+use super::{Res, no_page};
 
 /// `/rounds` (#431): the review rounds, each with where its candidates
 /// stand. A round's candidates are not items until promoted: only here
@@ -72,7 +72,7 @@ pub(super) fn rounds(store: &Store) -> Res {
 pub(super) fn round(store: &Store, id: i64) -> Res {
     // No such round: the page that is not there.
     let st = store.round_status(id).map_err(|e| match e {
-        Error::Invalid(_) => Error::Invalid(String::new()),
+        Error::Invalid(_) => no_page(),
         e => e,
     })?;
     let r = &st.round;

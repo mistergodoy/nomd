@@ -21,7 +21,7 @@ use nomd_core::{Error, OwnerAnswer, Store, secrets};
 use super::http::{Headers, host_ok};
 use super::item::item_change;
 use super::owner::owner_answer;
-use super::query::{Query, decode};
+use super::query::{Params, decode};
 use super::rules::rule_change;
 use super::{Page, route_with};
 
@@ -32,7 +32,7 @@ pub(super) const ONLY_FORMS: &str =
 
 /// The pages that take a POST, their forms' (#591, #667).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
+enum FormPage {
     /// `/owner`: the owner's answers.
     Owner,
     /// `/rules`: a change to a rule (#717).
@@ -41,20 +41,20 @@ enum Form {
     Item(i64),
 }
 
-impl Form {
+impl FormPage {
     /// The page `path` names, in either language, if it takes a POST.
-    fn of(path: &str) -> Option<Form> {
+    fn of(path: &str) -> Option<FormPage> {
         let path = match path.strip_prefix("/pt") {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
             _ => path,
         };
         match path.trim_end_matches('/') {
-            "/owner" => Some(Form::Owner),
-            "/rules" => Some(Form::Rules),
+            "/owner" => Some(FormPage::Owner),
+            "/rules" => Some(FormPage::Rules),
             p => p
                 .strip_prefix("/item/")
                 .and_then(|n| n.parse().ok())
-                .map(Form::Item),
+                .map(FormPage::Item),
         }
     }
 }
@@ -63,7 +63,7 @@ impl Form {
 /// to show again with it.
 pub(super) struct Refused<'a> {
     pub(super) why: String,
-    pub(super) form: &'a Query,
+    pub(super) form: &'a Params,
 }
 
 /// A POST (#591, #667): a form of `/owner`, `/rules` or an item's page, written
@@ -84,7 +84,7 @@ pub(super) fn post<S: Borrow<Store>>(
     let target = request_line.split_whitespace().nth(1).unwrap_or("");
     let (path, _) = target.split_once('?').unwrap_or((target, ""));
     let path = decode(path);
-    let Some(to) = Form::of(&path) else {
+    let Some(to) = FormPage::of(&path) else {
         return Page::plain(405, ONLY_FORMS);
     };
     if !host_ok(h.host.as_deref(), port) {
@@ -111,7 +111,7 @@ pub(super) fn post<S: Borrow<Store>>(
     if !h.content_type.as_deref().is_some_and(is_form) {
         return Page::plain(400, "expected the page's form");
     }
-    let form = Query::parse(body);
+    let form = Params::parse(body);
     if form.get("token") != Some(form_token()) {
         return Page::plain(
             403,
@@ -124,7 +124,7 @@ pub(super) fn post<S: Borrow<Store>>(
     };
     let lang = if path.starts_with("/pt/") { "/pt" } else { "" };
     let written = match to {
-        Form::Owner => owner_answer(&form).and_then(|(id, given)| {
+        FormPage::Owner => owner_answer(&form).and_then(|(id, given)| {
             let mut w = writes()?;
             w.answer_owner(id, &given, "web", false)?;
             Ok(if matches!(given, OwnerAnswer::Release(_)) {
@@ -133,12 +133,12 @@ pub(super) fn post<S: Borrow<Store>>(
                 format!("{lang}/owner?answered={id}#i{id}")
             })
         }),
-        Form::Rules => writes()
+        FormPage::Rules => writes()
             .and_then(|mut w| w.atomically(|w| rule_change(w, &form)))
             .map(|to| format!("{lang}{to}")),
         // Read, checked against what the form was made from and written
         // in one transaction: no other writer lands in between.
-        Form::Item(id) => writes()
+        FormPage::Item(id) => writes()
             .and_then(|mut w| {
                 w.set_on_web();
                 w.atomically(|w| item_change(w, id, &form))
@@ -154,7 +154,7 @@ pub(super) fn post<S: Borrow<Store>>(
                 why: masked_why(&e.to_string(), &form),
                 form: &form,
             };
-            let mut page = route_with(store.borrow(), &path, &Query::default(), Some(&refused));
+            let mut page = route_with(store.borrow(), &path, &Params::default(), Some(&refused));
             if page.status == 200 {
                 page.status = 400;
             }
@@ -232,7 +232,7 @@ fn masks_in(text: &str) -> usize {
 /// sent and `masked` as shown again. The number stays until the form is
 /// taken: sent again as it came, the masks are plain text. Empty when no
 /// secret was masked.
-pub(super) fn left_mask_input(field: &str, value: &str, masked: &str, form: &Query) -> String {
+pub(super) fn left_mask_input(field: &str, value: &str, masked: &str, form: &Params) -> String {
     let own = form
         .get(&format!("masked_{field}"))
         .and_then(|n| n.parse::<usize>().ok())
@@ -249,7 +249,7 @@ pub(super) fn left_mask_input(field: &str, value: &str, masked: &str, form: &Que
 /// place of a secret ([`left_mask_input`], #725): it would be written as if
 /// the owner had typed it. The files of an item have their own check
 /// ([`edit_patch`](super::item_edit::edit_patch)).
-pub(super) fn refuse_left_mask(field: &str, value: &str, form: &Query) -> nomd_core::Result<()> {
+pub(super) fn refuse_left_mask(field: &str, value: &str, form: &Params) -> nomd_core::Result<()> {
     let own = form
         .get(&format!("masked_{field}"))
         .and_then(|n| n.parse::<usize>().ok());
@@ -267,7 +267,7 @@ pub(super) fn refuse_left_mask(field: &str, value: &str, form: &Query) -> nomd_c
 /// carried. What it quotes with `{:?}` has its quotes escaped, where the
 /// detector no longer reads the value whole, so each text of the form with
 /// a secret, and each line of it, is masked first as it was typed.
-fn masked_why(why: &str, form: &Query) -> String {
+fn masked_why(why: &str, form: &Params) -> String {
     let quoted = |s: &str| {
         let s = format!("{s:?}");
         s[1..s.len() - 1].to_owned()

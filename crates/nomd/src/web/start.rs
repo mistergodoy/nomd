@@ -11,7 +11,7 @@ use super::i18n::{t, tf};
 use super::items::{item_table, item_table_noted};
 use super::layout::layout;
 use super::markdown::{inline_code, text};
-use super::owner::release_notes;
+use super::owner::release_links;
 use super::rules::rule_card;
 
 pub(super) fn start(store: &Store) -> Res {
@@ -121,7 +121,8 @@ pub(super) fn start(store: &Store) -> Res {
         .iter()
         .filter(|i| i.status == Status::InProgress)
         .collect();
-    // The agent gets one title line per item in these three lists (#92).
+    // The agent gets one title line per item in the lists from here on (#92):
+    // what is started, what waits on someone, and the to-do list.
     let _ = write!(c, "<section><h2>{}</h2>", t("In progress"));
     if in_progress.is_empty() {
         let _ = write!(c, "<p class=\"empty\">{}</p>", t("Nothing in progress."));
@@ -146,7 +147,7 @@ pub(super) fn start(store: &Store) -> Res {
             &these,
             &tags,
             false,
-            &release_notes(&these),
+            &release_links(&these),
         ));
         if status == Status::AwaitingOwner {
             let _ = write!(

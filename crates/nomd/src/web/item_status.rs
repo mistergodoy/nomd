@@ -8,7 +8,7 @@ use nomd_core::{Error, Item, ReturnPriority, Status, Store};
 use super::i18n::{t, tf};
 use super::item::item_form;
 use super::layout::esc;
-use super::query::Query;
+use super::query::Params;
 
 /// The statuses an item's page moves item `i` to (#667) from the one it
 /// is in, as the CLI's `nomd status` makes them: [`status_forms`] shows
@@ -183,7 +183,7 @@ pub(super) fn status_forms(i: &Item, review: bool) -> (String, String) {
 /// ([`status_moves`]) is taken: the go-ahead on what the owner told to
 /// wait is `/owner`'s. Run in the transaction of the write
 /// ([`Store::atomically`]): the item checked is the one written.
-pub(super) fn status_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<()> {
+pub(super) fn status_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<()> {
     let to: Status = form.get("status").unwrap_or_default().parse()?;
     let Some(from) = form.get("from") else {
         return Err(Error::Invalid(

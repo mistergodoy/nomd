@@ -1,23 +1,20 @@
 //! The HTTP side: a connection read and answered, one thread each.
 //!
-//! The HTTP side is the standard library only: GET and HEAD, and POST on
-//! `/owner`, `/rules` and `/item/N` alone; one thread per connection (browsers open
-//! idle connections ahead, and one must not hold up the others), bound to
-//! 127.0.0.1. The request line and headers are up to 16 KiB, a form's
-//! body up to 256 KiB (an item's body goes whole in it, percent-encoded):
-//! longer headers are refused with 431, a longer form with 413, and what
-//! the client still sends is read and thrown away for a moment, so the
-//! refusal is not cut short by a reset. It all has to arrive within 10 s
-//! of the connection, however it is spread out (#401); a connection that
-//! sends nothing in that time (one opened ahead and not used) is closed
-//! with nothing printed, and only a request begun and not ended is an
-//! error on the terminal (#403). Pages are HTML
-//! built here, with no JavaScript; filters are GET forms, so every view is
-//! a URL. Only `Host` `127.0.0.1:<port>` or `localhost:<port>` is served
-//! (DNS rebinding); all database text is escaped; responses carry a
-//! script-less `Content-Security-Policy` (images from this server only,
-//! forms to it only), `frame-ancestors 'none'`, `nosniff`, `no-referrer`
-//! and `no-store`.
+//! The standard library only: GET and HEAD, and POST on `/owner`, `/rules` and
+//! `/item/N` alone; one thread per connection (browsers open idle connections
+//! ahead, and one must not hold up the others), bound to 127.0.0.1. The
+//! request line and headers are up to 16 KiB, a form's body up to 256 KiB (an
+//! item's body goes whole in it, percent-encoded): longer headers are refused
+//! with 431, a longer form with 413, and what the client still sends is read
+//! and thrown away for a moment, so the refusal is not cut short by a reset.
+//! It all has to arrive within 10 s of the connection, however it is spread
+//! out (#401); a connection that sends nothing in that time (one opened ahead
+//! and not used) is closed with nothing printed, and only a request begun and
+//! not ended is an error on the terminal (#403). Only `Host`
+//! `127.0.0.1:<port>` or `localhost:<port>` is served (DNS rebinding); all
+//! database text is escaped; responses carry a script-less
+//! `Content-Security-Policy` (images from this server only, forms to it only),
+//! `frame-ancestors 'none'`, `nosniff`, `no-referrer` and `no-store`.
 
 use std::io::{BufRead, BufReader, Read, Take, Write};
 use std::net::{Shutdown, TcpStream};

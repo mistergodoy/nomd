@@ -5,11 +5,11 @@ use crate::web::form::post;
 use crate::web::http::Headers;
 use crate::web::route;
 
-/// The one write of the page (#591, the exception to #63): the owner's
-/// answer from the form of `/owner`, written through the store; a form
-/// from another site, host or process, or to another path, is refused.
+/// The owner's answer from the form of `/owner` (#591), written through the
+/// store; a form from another site, host or process, or to a path that
+/// takes none, is refused.
 #[test]
-fn the_owners_answer_is_the_only_write() {
+fn the_owners_answer_is_written_only_from_the_pages_own_form() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     let mut w = Store::open(&path, Actor::default()).unwrap();
@@ -28,7 +28,7 @@ fn the_owners_answer_is_the_only_write() {
     drop(w);
     let read = Store::open_read_only(&path).unwrap();
 
-    let page = route(&read, "/owner", &Query::default());
+    let page = route(&read, "/owner", &Params::default());
     assert_eq!(page.status, 200);
     let b = &page.body;
     assert!(
@@ -44,7 +44,7 @@ fn the_owners_answer_is_the_only_write() {
         b.contains("Waiting on you <span class=\"count\">2</span>"),
         "{b}"
     );
-    let todo = route(&read, "/todo", &Query::default()).body;
+    let todo = route(&read, "/todo", &Params::default()).body;
     assert!(
         todo.contains("<h2 id=\"owner\">Waiting on you</h2>"),
         "{todo}"
@@ -139,7 +139,7 @@ fn the_owners_answer_is_the_only_write() {
         body.contains("web) to: Which storage?\nb) Postgres <server>\na small one"),
         "{body}"
     );
-    let after = route(&read, "/owner", &Query::parse("answered=1")).body;
+    let after = route(&read, "/owner", &Params::parse("answered=1")).body;
     assert!(
         after.contains("Answer recorded: <a href=\"/item/1\">#1</a>"),
         "{after}"
@@ -197,7 +197,7 @@ fn an_alternative_that_waits_says_so() {
     .unwrap();
     drop(w);
     let read = Store::open_read_only(&path).unwrap();
-    let b = route(&read, "/owner", &Query::default()).body;
+    let b = route(&read, "/owner", &Params::default()).body;
     assert!(
         b.contains(
             "<b>b) wait</b> not for now <span class=\"badge\">keeps it waiting, out of the \
@@ -205,7 +205,7 @@ fn an_alternative_that_waits_says_so() {
         ),
         "{b}"
     );
-    let b = route(&read, "/pt/owner", &Query::default()).body;
+    let b = route(&read, "/pt/owner", &Params::default()).body;
     assert!(b.contains("deixa esperando, fora da lista"), "{b}");
     let h = Headers {
         host: Some("127.0.0.1:7700".into()),
@@ -224,7 +224,7 @@ fn an_alternative_that_waits_says_so() {
     );
     assert_eq!(p.status, 303, "{}", p.body);
     assert_eq!(read.get_item(1).unwrap().status, Status::Blocked);
-    let after = route(&read, "/owner", &Query::parse("answered=1")).body;
+    let after = route(&read, "/owner", &Params::parse("answered=1")).body;
     assert!(
         after.contains("Answer recorded: <a href=\"/item/1\">#1</a> waits, out of the to-do list"),
         "{after}"
@@ -261,7 +261,7 @@ fn what_the_owner_told_to_wait_is_released_on_the_page() {
     drop(w);
     let read = Store::open_read_only(&path).unwrap();
 
-    let b = route(&read, "/owner", &Query::default()).body;
+    let b = route(&read, "/owner", &Params::default()).body;
     assert!(!b.contains("Nothing waits on you."), "{b}");
     assert!(b.contains("<h2 id=\"told\">Told to wait</h2>"), "{b}");
     assert!(
@@ -276,7 +276,7 @@ fn what_the_owner_told_to_wait_is_released_on_the_page() {
     // Not a question: the count of the menu is the questions'.
     assert!(!b.contains("Waiting on you <span class=\"count\">"), "{b}");
     for page in ["/todo", "/"] {
-        let p = route(&read, page, &Query::default()).body;
+        let p = route(&read, page, &Params::default()).body;
         assert_eq!(
             p.matches("<a href=\"/owner#i1\">Release it on Waiting on you →</a>")
                 .count(),
@@ -285,7 +285,7 @@ fn what_the_owner_told_to_wait_is_released_on_the_page() {
         );
         assert!(!p.contains("/owner#i2"), "{page}: {p}");
     }
-    let pt = route(&read, "/pt/owner", &Query::default()).body;
+    let pt = route(&read, "/pt/owner", &Params::default()).body;
     assert!(pt.contains("Você mandou esperar"), "{pt}");
     assert!(pt.contains(">Liberar</button>"), "{pt}");
 
@@ -322,7 +322,7 @@ fn what_the_owner_told_to_wait_is_released_on_the_page() {
     let body = i.body.unwrap();
     assert!(body.contains("Released by the owner ("), "{body}");
     assert!(body.ends_with("\nthe licenses are in"), "{body}");
-    let after = route(&read, "/owner", &Query::parse("released=1")).body;
+    let after = route(&read, "/owner", &Params::parse("released=1")).body;
     assert!(
         after.contains("Released: <a href=\"/item/1\">#1</a> goes back to the to-do list"),
         "{after}"

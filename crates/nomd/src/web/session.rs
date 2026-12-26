@@ -5,20 +5,20 @@ use std::fmt::Write as _;
 
 use nomd_core::metrics::{Injection, MissEntry, SessionStats};
 use nomd_core::session_log::{Call, CallVia, Change, Entry};
-use nomd_core::{Error, Event, Rule, Store, render};
+use nomd_core::{Event, Rule, Store, render};
 
-use super::Res;
 use super::handoff::{open_session_card, session_card};
-use super::history::{change, event_object};
+use super::history::{before_after, event_object};
 use super::i18n::{t, tf};
 use super::layout::{checked, esc, layout, select};
-use super::query::{Query, encode};
+use super::query::{Params, encode};
+use super::{Res, no_page};
 
-/// `/session/N`: the session, its handoff, its numbers and every entry of
-/// context it got, in order.
-pub(super) fn session(store: &Store, id: i64, q: &Query) -> Res {
+/// `/session/N`: the session's handoff (or its draft, if open), its numbers
+/// and its log (#499, [`log_section`]).
+pub(super) fn session(store: &Store, id: i64, q: &Params) -> Res {
     let (Some(s), Some(st)) = (store.get_session(id)?, store.session_stat(id)?) else {
-        return Err(Error::Invalid(String::new()));
+        return Err(no_page());
     };
     let mut c = String::new();
     c.push_str(&if s.ended_at.is_none() && s.summary.is_none() {
@@ -34,7 +34,8 @@ pub(super) fn session(store: &Store, id: i64, q: &Query) -> Res {
         t("Numbers"),
         t("Context"),
         {
-            // The sum of the history's lines (#212), subagents' included.
+            // The sum of the log's entries of context (#212), subagents'
+            // included.
             let mut line = tf(
                 "~{} tokens: {} at start, {} over {} message(s), {} pulled by the agent, {} \
                  from the Stop hook and compactions",
@@ -123,7 +124,7 @@ struct LogFilter {
 }
 
 impl LogFilter {
-    fn from(q: &Query) -> Self {
+    fn from(q: &Params) -> Self {
         let show: Vec<&str> = q.all("show").collect();
         let all = show.is_empty();
         Self {
@@ -220,7 +221,9 @@ fn event_items(e: &Event) -> Vec<i64> {
     }
 }
 
-/// Keys of a tool's arguments that hold item ids.
+/// Keys of a tool's arguments that hold item ids. `id` is also a rule's
+/// (`update_rule`), a session's (`close_handoff`) and a Markdown file's
+/// (`md_read`): those calls match the item of the same number.
 const ID_KEYS: &[&str] = &[
     "id",
     "item",
@@ -280,7 +283,7 @@ fn call_items(via: CallVia, args: &str) -> Vec<i64> {
 
 /// The session's log (#499): every call, every entry of context and every
 /// change, in order, filtered and a page at a time.
-fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Query) -> Res {
+fn log_section(store: &Store, id: i64, st: &SessionStats, q: &Params) -> Res {
     let log = store.session_log(id)?;
     let f = LogFilter::from(q);
     let mut c = format!(
@@ -647,9 +650,9 @@ fn change_row(ch: &Change, miss: bool) -> String {
             // What a topic merge keeps as the value before is the id of its
             // first event (#756), for the metrics: nothing to show (#779).
             None if e.target_type == "topic" && e.field.as_deref() == Some("merged_into") => {
-                change(None, e.new_value.as_deref())
+                before_after(None, e.new_value.as_deref())
             }
-            None => change(e.old_value.as_deref(), e.new_value.as_deref()),
+            None => before_after(e.old_value.as_deref(), e.new_value.as_deref()),
         }
     )
 }
@@ -718,9 +721,10 @@ fn whose(how: String, agent: Option<&str>) -> String {
     }
 }
 
-/// The What cell of the context history: what the entry is about and
-/// exactly the text that went into the conversation (#92). `label` gives
-/// the current title, for entries recorded before the text was kept.
+/// The What cell of an entry of context in the session's log: what the entry
+/// is about and exactly the text that went into the conversation (#92).
+/// `label` gives the current title, for entries recorded before the text
+/// was kept.
 fn what_cell(j: &Injection, label: impl FnOnce() -> String) -> String {
     let id = j.target_id;
     let target = match j.target_type.as_str() {
@@ -800,9 +804,9 @@ fn piece_label(piece: &str) -> &'static str {
     }
 }
 
-/// The How cell of the context history: what brought the entry. Entries
-/// recorded before nomd kept it get the hook, or the tools that could
-/// have pulled them, muted.
+/// The How cell of an entry of context in the session's log: what brought
+/// it. Entries recorded before nomd kept it get the hook, or the tools that
+/// could have pulled them, muted.
 fn how(j: &Injection) -> String {
     if let Some(via) = &j.via {
         // A subagent's entry says whose it is (#150).

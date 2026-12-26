@@ -1,15 +1,20 @@
-//! The history of an item's page: its events, newest first.
+//! The history of an item's page, its events, newest first; and how an
+//! event is drawn, there and in a session's log: what it is about and its
+//! value before and after.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use nomd_core::{Event, LinkKind, PriorityBy, RefKind, ReturnedPriority, render, secrets};
 
-use super::EVENT_VALUE_MAX;
 use super::i18n::{t, tf};
 use super::item::{link_verb, reference};
 use super::layout::{esc, tag_link};
 use super::markdown::text;
+
+/// An event's value longer than this, in characters, folds into a
+/// `<details>`.
+const EVENT_VALUE_MAX: usize = 160;
 
 /// Item `item`'s history (`events`, oldest first), newest first. A link,
 /// file or topic event shows what it is about in the Change column, as the
@@ -50,7 +55,7 @@ pub(super) fn event_table(
             None => format!("{} {}", esc(&e.target_type), esc(&e.action)),
         };
         let mut changed = event_object(e, Some(item))
-            .unwrap_or_else(|| change(e.old_value.as_deref(), e.new_value.as_deref()));
+            .unwrap_or_else(|| before_after(e.old_value.as_deref(), e.new_value.as_deref()));
         // A return from review says what it did to the priority, and who
         // decided it (#691), with its status.
         if let Some((_, r)) = returns.iter().find(|(event, _)| *event == e.id) {
@@ -148,7 +153,10 @@ pub(super) fn masked_value(masked: &str) -> String {
     format!("<code>{}</code>", esc(masked))
 }
 
-pub(super) fn change(old: Option<&str>, new: Option<&str>) -> String {
+/// A value before and after, each as [`text`]: `old → new`, with `∅` for
+/// none, or the new one alone where there was none. Folded when either is
+/// over [`EVENT_VALUE_MAX`] characters.
+pub(super) fn before_after(old: Option<&str>, new: Option<&str>) -> String {
     let long = old.is_some_and(|o| o.chars().count() > EVENT_VALUE_MAX)
         || new.is_some_and(|n| n.chars().count() > EVENT_VALUE_MAX);
     let side =

@@ -17,16 +17,17 @@
 //! | `/item/N` | — | the whole item and its event history (newest first; reverted ones struck through; a link, file or topic by what it is about, #498), with the forms that change it (#667, see below) |
 //! | `/topics` | — | topics with description, aliases and counts by status |
 //! | `/rounds` | — | the review rounds by agents (#431), each with its candidates by state; `/round/N`: its batches with who holds them, and its candidates with severity, verdict and the item each became. Candidates are no items: only these pages show them |
-//! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is the history's, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
+//! | `/sessions` | `nomd stats` | every session that got context or wrote, newest first: tokens at start, by messages, pulled by the agent and from the Stop hook and compactions (their sum is that of the main conversation's entries in the session's log, #212), items given and what became of them (hit, read, noise, miss), handoff by the agent or automatic |
 //! | `/session/N` | — | the session's handoff (or draft, if open), its numbers by signal, and its log (#499, `nomd_core::session_log`), in order: every call (an MCP tool with its arguments, a CLI command, a hook with the message and the commits it saw; read-only ones included; what it failed with, what its answer weighed), everything nomd put into the conversation (the guide, headings, notes, the Stop request, the MCP instructions and the MCP tools' one-line hints included, #103, #406) with what brought it, signals, score, tokens and outcome, every change the session wrote (and the claims nomd let go at its end), and where a compaction started a new context window. Filtered by kind (`show`: calls, context, changes), item (`item`) and conversation (`who`: main or a subagent), 300 entries a page (`page`) |
 //! | `/docs` | `nomd --help` | every command (CLI and MCP tools), each with a summary and, opened, its details: read from the binary's own definitions, see [`docs`] |
 //! | `/files/<name>` | — | an image attached to an item (`nomd attach`, see `nomd_core::images`); 404 for any name no item has |
 //!
-//! Item bodies are rendered from the Markdown agents already write in them
-//! ([`markdown`](markdown::markdown): paragraphs, lists, tables, fences, headings, code, bold,
-//! http(s) links, `![alt](name)` for attached images), escaped throughout; other
-//! texts (rules, handoffs) stay plain with line breaks kept. The context
-//! injected into the agent is never rendered: it carries the text.
+//! Item bodies and what an item was closed with are rendered from the Markdown
+//! agents already write in them ([`markdown`](markdown::markdown): paragraphs,
+//! lists, tables, fences, headings, code, bold, http(s) links, `![alt](name)`
+//! for attached images), escaped throughout; other texts (rules, handoffs)
+//! stay plain with line breaks kept. The context injected into the agent is
+//! never rendered: it carries the text.
 //!
 //! Every page also exists in Portuguese under `/pt/` (`/pt/items?kind=bug`),
 //! with a link in the menu to the same page in the other language: see
@@ -66,6 +67,12 @@
 //! standard library only, bound to 127.0.0.1. Pages are HTML built here, with
 //! no JavaScript (`layout`, `markdown`); filters are GET forms, so every view
 //! is a URL.
+//!
+//! Each page of the table is in the file of its name: `/` in `start`,
+//! `/item/N` in `item` (its forms in `item_edit` and `item_status`),
+//! `/session/N` in `session`; `/files/<name>` is here. `history` draws the
+//! events of an item and of a session's log, and `query` reads and writes
+//! addresses.
 
 use std::borrow::Borrow;
 use std::io::Write;
@@ -110,7 +117,7 @@ use item::item;
 use items::items;
 use layout::{esc, layout};
 use owner::owner;
-use query::{Query, decode, link_path};
+use query::{Params, decode, link_path};
 use rounds::{round, rounds};
 use rules::rules;
 use session::session;
@@ -120,9 +127,6 @@ use todo::todo;
 use topics::topics;
 
 pub const DEFAULT_PORT: u16 = 7700;
-
-/// Longer event values fold into a `<details>`.
-const EVENT_VALUE_MAX: usize = 160;
 
 /// Where the page's forms write (#591, #667): the database, opened for
 /// writing only for a form sent, as `actor` (the person at the terminal
@@ -207,22 +211,21 @@ fn answer<S: Borrow<Store>>(
         Err(refused) => return (refused, head),
     };
     (
-        route(store.borrow(), &decode(path), &Query::parse(query)),
+        route(store.borrow(), &decode(path), &Params::parse(query)),
         head,
     )
 }
 
-// ------------------------------------------------------------------ routing
-
+/// What a request is answered with.
 #[derive(Debug)]
-pub struct Page {
-    pub status: u16,
-    pub content_type: &'static str,
-    pub body: String,
+struct Page {
+    status: u16,
+    content_type: &'static str,
+    body: String,
     /// An attached image: sent in place of `body`.
-    pub image: Option<Vec<u8>>,
+    image: Option<Vec<u8>>,
     /// Where a redirect (303) goes.
-    pub location: Option<String>,
+    location: Option<String>,
 }
 
 impl Page {
@@ -246,13 +249,28 @@ impl Page {
         }
     }
 
-    /// After an answer (#591): the browser asks for `to` again.
+    /// After a form was taken (#591, #667, #717): the browser goes to `to`,
+    /// the page the form was on.
     fn redirect(to: &str) -> Self {
         Page {
             location: Some(to.to_owned()),
             ..Page::plain(303, "answered")
         }
     }
+}
+
+/// The HTML of a page, or of a part of one.
+type Res = nomd_core::Result<String>;
+
+/// What a page gives for an address with nothing behind it: an error that
+/// says nothing, which [`route_with`] answers with 404.
+fn no_page() -> Error {
+    Error::Invalid(String::new())
+}
+
+/// Whether `e` is [`no_page`]'s.
+fn is_no_page(e: &Error) -> bool {
+    matches!(e, Error::Invalid(msg) if msg.is_empty())
 }
 
 /// `/files/<name>`: an image attached to some item. Any other name, or a
@@ -284,14 +302,14 @@ fn image(store: &Store, name: &str) -> Page {
     }
 }
 
-pub fn route(store: &Store, path: &str, q: &Query) -> Page {
+fn route(store: &Store, path: &str, q: &Params) -> Page {
     route_with(store, path, q, None)
 }
 
 /// [`route`], with the form refused (#591, #667) for its page to show:
 /// `/owner` says why, an item's page and `/rules` also keep what the edit
 /// form carried.
-fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -> Page {
+fn route_with(store: &Store, path: &str, q: &Params, refused: Option<&Refused>) -> Page {
     // `/pt/…`: the same page in Portuguese (#94).
     let (lang, path) = match path.strip_prefix("/pt") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => (Lang::Pt, rest),
@@ -329,7 +347,7 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -
                 (Some(id), _, _) => item(store, id, q, refused),
                 (_, Some(id), _) => session(store, id, q),
                 (_, _, Some(id)) => round(store, id),
-                _ => Err(Error::Invalid(String::new())),
+                _ => Err(no_page()),
             }
         }
     };
@@ -345,7 +363,7 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -
                 &format!("<p>{}</p>", tf("There is no item #{}.", &[&id])),
             ),
         ),
-        Err(Error::Invalid(msg)) if msg.is_empty() => Page::html(
+        Err(e) if is_no_page(&e) => Page::html(
             404,
             layout(
                 store,
@@ -370,7 +388,3 @@ fn route_with(store: &Store, path: &str, q: &Query, refused: Option<&Refused>) -
         ),
     }
 }
-
-// -------------------------------------------------------------------- pages
-
-type Res = nomd_core::Result<String>;

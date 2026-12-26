@@ -8,8 +8,9 @@ use nomd_core::markdown::{Fenced, Fences};
 
 use super::layout::esc;
 
-/// Free text (bodies, summaries, rules): escaped, with `#N` linking to
-/// the item. Line breaks are kept by the stylesheet.
+/// Free text (rules, handoffs, the brief, the values of the history):
+/// escaped, with `#N` linking to the item. Line breaks are kept by the
+/// stylesheet.
 pub(super) fn text(s: &str) -> String {
     let escaped = esc(s);
     let mut out = String::with_capacity(escaped.len());
@@ -60,13 +61,13 @@ pub(super) fn inline_code(html: &str) -> String {
     out
 }
 
-/// Item bodies as HTML: the Markdown agents and people already write in
-/// them, a small subset, everything escaped. Paragraphs keep their line
-/// breaks; `- `, `* ` and `1. ` lists (an indented line continues the
-/// item); code fences of backticks or tildes, as CommonMark reads them
-/// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a
-/// heading; GitHub-style tables ([`table_start`]); and [`inline`] inside.
-/// Anything else is plain text.
+/// Item bodies, and how an item ended, as HTML: the Markdown agents and people
+/// already write in them, a small subset, everything escaped. Paragraphs keep
+/// their line breaks; `- `, `* ` and `1. ` lists (an indented line continues
+/// the item); code fences of backticks or tildes, as CommonMark reads them
+/// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a heading;
+/// GitHub-style tables ([`table_start`]); and [`inline`] inside. Anything else
+/// is plain text.
 pub(super) fn markdown(src: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let fenced: Vec<Fenced> = {
@@ -245,7 +246,7 @@ fn table_html(rows: &[Vec<String>], aligns: &[Align]) -> String {
 }
 
 /// A heading line's text: `#` to `###` and a space (`#12` is a reference).
-pub(super) fn heading(line: &str) -> Option<&str> {
+fn heading(line: &str) -> Option<&str> {
     let hashes = line.len() - line.trim_start_matches('#').len();
     let rest = line[hashes..].strip_prefix(' ')?;
     ((1..=3).contains(&hashes) && !rest.trim().is_empty()).then(|| rest.trim())

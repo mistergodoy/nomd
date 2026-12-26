@@ -1,4 +1,28 @@
 //! `/item/N`: the whole item, with its links and the forms that change it.
+//!
+//! The forms (#667) do to one item what the CLI's `update`, `status`,
+//! `link`, `unlink` and `release` do, chosen from the commands for what a
+//! person does by hand: its fields (title, body, kind, priority, parent, due
+//! date and period, permanent, topics, files: [`edit_patch`]); its status,
+//! with the moves that fit the one it is in ([`status_forms`]: unblock, back
+//! to the to-do list, block with what it waits on, close as done, approve or
+//! return work in review, reopen, discard); its links; and the claim of a
+//! session that left it. What only an agent does (start, submit for review,
+//! ask the owner, create with the judge) stays out.
+//!
+//! A form carries what it was made from: the status it saw, the holder of
+//! the claim, a fingerprint of each field (of what it shows, and of what it
+//! holds: a file with a secret is shown masked, #498, and a form refused
+//! shows what was typed masked too). A change to what someone else changed
+//! since the page was loaded is refused and says what; the fields the owner
+//! did not touch are not written, so an agent's change to them stays.
+//!
+//! The item is read, checked against the form and written in one
+//! transaction (`Store::atomically`), so no other writer lands between the
+//! check and the write; only the moves the page offers from the status the
+//! item is in then are taken (the go-ahead on what the owner told to wait
+//! stays `/owner`'s), and only the claim of the holder the page showed,
+//! exactly, is let go.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -15,9 +39,9 @@ use super::item_status::{status_change, status_forms};
 use super::items::item_table;
 use super::layout::{due_text, esc, kind_badge, layout, status_badge, tag_link};
 use super::markdown::markdown;
-use super::query::{Query, encode};
+use super::query::{Params, encode};
 
-pub(super) fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>) -> Res {
+pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>) -> Res {
     let d = store.show(id)?;
     let i = &d.item;
     let mut c = String::new();
@@ -326,8 +350,6 @@ pub(super) fn item(store: &Store, id: i64, q: &Query, refused: Option<&Refused>)
     ))
 }
 
-// ------------------------------------------------------- an item's forms
-
 /// The link the add form of an item's page makes (#667), by the words of
 /// its links (`this blocks #N`, `this is blocked by #N`): the value it
 /// sends and its label. [`item_change`] reads the value.
@@ -360,7 +382,7 @@ pub(super) fn item_form(id: i64, what: &str, class: &str) -> String {
 /// ([`status_change`]), `link`, `unlink` and `release`. Run inside
 /// [`Store::atomically`]: what it reads to check the form against is what
 /// it writes over, and a refusal anywhere writes nothing.
-pub(super) fn item_change(w: &mut Store, id: i64, form: &Query) -> nomd_core::Result<String> {
+pub(super) fn item_change(w: &mut Store, id: i64, form: &Params) -> nomd_core::Result<String> {
     let number = |key: &str| {
         form.get(key)
             .map(|v| v.trim_start_matches('#'))

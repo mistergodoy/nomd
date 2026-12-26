@@ -7,14 +7,14 @@ use nomd_core::{Session, Store, render};
 use super::Res;
 use super::i18n::{t, tf};
 use super::layout::{esc, layout};
-use super::query::Query;
+use super::query::Params;
 
 /// How many sessions `/sessions` shows unless `limit` says otherwise.
 const SESSIONS_LIMIT: usize = 50;
 
 /// `/sessions`: every session that got context or wrote to the database,
 /// newest first, with what became of what it was given (`nomd stats`).
-pub(super) fn sessions(store: &Store, q: &Query) -> Res {
+pub(super) fn sessions(store: &Store, q: &Params) -> Res {
     let limit = q
         .get("limit")
         .and_then(|l| l.parse().ok())

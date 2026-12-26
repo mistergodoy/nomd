@@ -9,7 +9,7 @@ use super::Res;
 use super::i18n::{t, tf};
 use super::items::{item_table, item_table_noted};
 use super::layout::layout;
-use super::owner::release_notes;
+use super::owner::release_links;
 
 pub(super) fn todo(store: &Store) -> Res {
     let tags = store.tags_by_item()?;
@@ -134,7 +134,7 @@ pub(super) fn todo(store: &Store) -> Res {
             &blocked,
             &tags,
             false,
-            &release_notes(&blocked),
+            &release_links(&blocked),
         ));
     }
 

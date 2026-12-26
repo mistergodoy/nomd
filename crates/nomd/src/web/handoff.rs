@@ -10,12 +10,14 @@ use super::Res;
 use super::i18n::{t, tf};
 use super::layout::{esc, layout, select};
 use super::markdown::text;
-use super::query::Query;
+use super::query::Params;
 
-/// Sessions shown on the handoff page unless `limit` says otherwise.
+/// How many of the newest handoffs `/handoff` goes through for the ones
+/// already taken over, unless `limit` says otherwise. The pending ones and
+/// the open sessions are all shown.
 const HANDOFF_LIMIT: usize = 30;
 
-pub(super) fn handoff(store: &Store, q: &Query) -> Res {
+pub(super) fn handoff(store: &Store, q: &Params) -> Res {
     // 0 is read as not given, as text that is not a number (#380): it
     // showed no session, as if there were none.
     let limit = q

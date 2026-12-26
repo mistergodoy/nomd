@@ -17,8 +17,6 @@ pub(super) fn due_text(i: &Item) -> Option<String> {
     })
 }
 
-// ---------------------------------------------------------------- fragments
-
 pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
     const NAV: &[(&str, &str, &str)] = &[
         ("start", "/", "Start"),

@@ -1,26 +1,6 @@
-//! The edit form of an item's page (#667), and the change it makes.
-//!
-//! `/item/N` (#667): what the CLI's `update`, `status`, `link`, `unlink`
-//! and `release` do to one item, chosen from the commands for what a
-//! person does by hand: its fields (title, body, kind, priority, parent,
-//! due date and period, permanent, topics, files: [`edit_patch`]); its
-//! status, with the moves that fit the one it is in ([`status_forms`](super::item_status::status_forms):
-//! unblock, back to the to-do list, block with what it waits on, close as
-//! done, approve or return work in review, reopen, discard); its links;
-//! and the claim of a session that left it. What only an agent does
-//! (start, submit for review, ask the owner, create with the judge) stays
-//! out. A form carries what it was made from: the status it saw, the
-//! holder of the claim, a fingerprint of each field (of what it shows,
-//! and of what it holds: a file with a secret is shown masked, #498, and
-//! a form refused shows what was typed masked too). A change to what
-//! someone else changed since the page was loaded is refused and says
-//! what; the fields the owner did not touch are not written, so an
-//! agent's change to them stays. The item is read, checked against the
-//! form and written in one transaction (`Store::atomically`), so no
-//! other writer lands between the check and the write; only the moves
-//! the page offers from the status the item is in then are taken (the
-//! go-ahead on what the owner told to wait stays `/owner`'s), and only
-//! the claim of the holder the page showed, exactly, is let go.
+//! The edit form of an item's page (#667), and the change it makes: only the
+//! fields the owner changed in it, each checked against what the form was
+//! made from. The rules all the forms of the page follow are in `item`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +15,7 @@ use super::form::{
 use super::i18n::t;
 use super::item::item_form;
 use super::layout::{checked, esc, kind_label};
-use super::query::Query;
+use super::query::Params;
 use crate::changes::file_refs;
 
 /// The fields of an item's edit form (#667), in its order, each carried
@@ -118,7 +98,7 @@ fn masked_typed(field: &str, value: &str, shown: &str) -> String {
 /// only those it carries, each with its `was_` fingerprint. A box left
 /// unchecked is not sent, so the fingerprint says the field was in the
 /// form; a field left out of it is never cleared.
-fn sent_fields(form: &Query) -> BTreeMap<&'static str, String> {
+fn sent_fields(form: &Params) -> BTreeMap<&'static str, String> {
     let text = |k: &str| form_text(form.get(k).unwrap_or_default());
     FIELDS
         .iter()
@@ -149,7 +129,7 @@ fn sent_fields(form: &Query) -> BTreeMap<&'static str, String> {
 /// else changed since, under the same mask, is a change as any other. `d`
 /// is the item as the write finds it, read in its transaction
 /// ([`Store::atomically`]).
-pub(super) fn edit_patch(d: &ItemDetail, form: &Query) -> nomd_core::Result<ItemPatch> {
+pub(super) fn edit_patch(d: &ItemDetail, form: &Params) -> nomd_core::Result<ItemPatch> {
     let now = item_fields(d);
     let held = held_fields(d);
     let mut patch = ItemPatch {

@@ -3,14 +3,15 @@
 //! every other view, so there is no script, cookie or header to read. A
 //! link in the menu goes to the same page in the other language.
 //!
-//! The text of the page is written in English in `web.rs` and goes through
-//! [`t`] (or [`tf`], for text around values): in Portuguese it looks the
-//! English up in [`pt`]. The language is set per request in a thread-local,
-//! since each request is answered by one thread from start to end. What
-//! comes from the binary or the database stays as it is: item titles and
-//! bodies, rules, handoffs, the usage guide and the details of the command
-//! help on the Docs page (written in English with the CLI and MCP; the
-//! summaries and examples there come translated from `usage.rs`).
+//! The text of the pages is written in English in `web.rs` and the files of
+//! `web/`, and goes through [`t`] (or [`tf`], for text around values): in
+//! Portuguese it looks the English up in [`pt`]. The language is set per
+//! request in a thread-local, since each request is answered by one thread
+//! from start to end. What comes from the binary or the database stays as
+//! it is: item titles and bodies, rules, handoffs, the usage guide and the
+//! details of the command help on the Docs page (written in English with
+//! the CLI and MCP; the summaries and examples there come translated from
+//! `usage.rs`).
 //!
 //! In tests, a text missing from [`pt`] is remembered (`missing`), and the
 //! test of the Portuguese pages fails on any; another test reads the
@@ -20,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lang {
+pub(super) enum Lang {
     En,
     Pt,
 }
@@ -29,7 +30,7 @@ thread_local! {
     static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
     /// The page being answered, without the language prefix, with its
     /// query: where the language link goes. Already a path of this server
-    /// (`web::link_path`, #400), never a link out of it.
+    /// (`query::link_path`, #400), never a link out of it.
     static HERE: RefCell<String> = const { RefCell::new(String::new()) };
     #[cfg(test)]
     static MISSING: RefCell<std::collections::BTreeSet<String>> =
@@ -37,17 +38,17 @@ thread_local! {
 }
 
 /// Sets the language and the page for the rest of this request.
-pub fn set(lang: Lang, here: String) {
+pub(super) fn set(lang: Lang, here: String) {
     LANG.with(|l| l.set(lang));
     HERE.with(|h| *h.borrow_mut() = here);
 }
 
-pub fn lang() -> Lang {
+pub(super) fn lang() -> Lang {
     LANG.with(Cell::get)
 }
 
 /// The same page in the other language, and that language's name in it.
-pub fn other() -> (String, &'static str, &'static str) {
+pub(super) fn other() -> (String, &'static str, &'static str) {
     let here = HERE.with(|h| h.borrow().clone());
     match lang() {
         Lang::En => (format!("/pt{here}"), "pt-BR", "Português"),
@@ -56,7 +57,7 @@ pub fn other() -> (String, &'static str, &'static str) {
 }
 
 /// The text in the current language.
-pub fn t(en: &'static str) -> &'static str {
+pub(super) fn t(en: &'static str) -> &'static str {
     match lang() {
         Lang::En => en,
         Lang::Pt => match pt(en) {
@@ -71,7 +72,7 @@ pub fn t(en: &'static str) -> &'static str {
 }
 
 /// [`t`] of a template whose `{}` take `args` in order.
-pub fn tf(template: &'static str, args: &[&dyn Display]) -> String {
+pub(super) fn tf(template: &'static str, args: &[&dyn Display]) -> String {
     let mut out = String::new();
     let mut args = args.iter();
     let mut parts = t(template).split("{}").peekable();
@@ -88,14 +89,14 @@ pub fn tf(template: &'static str, args: &[&dyn Display]) -> String {
 
 /// Texts asked in Portuguese that the table does not have (tests).
 #[cfg(test)]
-pub fn missing() -> Vec<String> {
+pub(super) fn missing() -> Vec<String> {
     MISSING.with(|m| m.borrow().iter().cloned().collect())
 }
 
 /// Portuguese for an English text of the page. The vocabulary follows the
 /// project's: TODO is "A Fazer" and done is "pronto" (#90); hit, read,
 /// noise and miss are acerto, lido, ruído and falta; a topic is an assunto.
-pub fn pt(en: &str) -> Option<&'static str> {
+fn pt(en: &str) -> Option<&'static str> {
     Some(match en {
         // Menu and tabs.
         "Start" => "Início",
@@ -416,7 +417,6 @@ pub fn pt(en: &str) -> Option<&'static str> {
         "hint to close the work" => "dica de fechar o trabalho",
         "hint to review the work" => "dica de revisar o trabalho",
         "text" => "texto",
-        "Nothing was injected." => "Nada foi injetado.",
         "When" => "Quando",
         "How" => "Como",
         "What" => "O quê",

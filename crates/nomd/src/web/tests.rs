@@ -56,7 +56,7 @@ pub(super) fn pull(s: &mut Store, id: i64, via: &str, text: &str) {
 
 pub(super) fn get(s: &Store, target: &str) -> Page {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    route(s, path, &Query::parse(query))
+    route(s, path, &Params::parse(query))
 }
 
 /// Every page in Portuguese (#94): no text of the page left without
@@ -247,7 +247,7 @@ fn the_language_link_stays_on_this_server() {
         ("/pt/\n/evil.example/x", "/%0A/evil.example/x"),
         ("//evil.example/x", "/pt/evil.example/x"),
     ] {
-        let p = route(&s, path, &Query::parse("a=1"));
+        let p = route(&s, path, &Params::parse("a=1"));
         assert_eq!(p.status, 404, "{path:?}");
         assert_eq!(lang_href(&p), format!("{href}?a=1"), "{path:?}");
     }

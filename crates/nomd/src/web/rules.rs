@@ -1,10 +1,8 @@
 //! `/rules`: the rules by scope, each with what brings it and the form that
-//! changes it (#717).
-//!
-//! `/rules` (#717): each rule's text, scope, always, triggers and
-//! whether it is active ([`rule_patch`], `Store::update_rule`), checked
-//! against what the form was made from as an item's fields are. A new
-//! rule comes from the CLI or an agent.
+//! changes it (#717): its text, scope, always, triggers and whether it is
+//! active ([`rule_patch`], `Store::update_rule`), checked against what the
+//! form was made from as an item's fields are. A new rule comes from the CLI
+//! or an agent.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -16,9 +14,9 @@ use super::form::{Refused, fingerprint, form_text, form_token, left_mask_input, 
 use super::i18n::{t, tf};
 use super::layout::{checked, esc, layout};
 use super::markdown::text;
-use super::query::Query;
+use super::query::Params;
 
-pub(super) fn rules(store: &Store, q: &Query, refused: Option<&Refused>) -> Res {
+pub(super) fn rules(store: &Store, q: &Params, refused: Option<&Refused>) -> Res {
     // After a refusal, the inactive ones too: the rule of the form may be
     // one, or have become one since.
     let all = q.flag("all") || refused.is_some();
@@ -122,7 +120,7 @@ fn rule_fields(r: &Rule) -> BTreeMap<&'static str, String> {
 /// The fields of a rule its form changed (#717), as [`rule_fields`] makes
 /// them: those whose text is no longer the one its `was_` fingerprint was
 /// made from. One with no fingerprint was not in the form, and stays.
-fn rule_typed(form: &Query) -> BTreeMap<&'static str, String> {
+fn rule_typed(form: &Params) -> BTreeMap<&'static str, String> {
     RULE_FIELDS
         .iter()
         .filter_map(|&f| {
@@ -147,7 +145,7 @@ fn rule_typed(form: &Query) -> BTreeMap<&'static str, String> {
 /// ([`Store::update_rule`]): the fields the owner changed in it. One that
 /// someone else changed since the page was made is refused, named, as in
 /// an item's form ([`edit_patch`](super::item_edit::edit_patch)). `r` is the rule as the write finds it.
-fn rule_patch(r: &Rule, form: &Query) -> nomd_core::Result<RulePatch> {
+fn rule_patch(r: &Rule, form: &Params) -> nomd_core::Result<RulePatch> {
     let mut now = rule_fields(r);
     let mut patch = RulePatch::default();
     let mut changed_since = Vec::new();
@@ -194,7 +192,7 @@ fn rule_patch(r: &Rule, form: &Query) -> nomd_core::Result<RulePatch> {
 /// Writes what a form of `/rules` sent (#717) through `w`, inside
 /// [`Store::atomically`], and says the page to go back to, at the rule:
 /// with the inactive ones if it showed them, or if the rule is one now.
-pub(super) fn rule_change(w: &mut Store, form: &Query) -> nomd_core::Result<String> {
+pub(super) fn rule_change(w: &mut Store, form: &Params) -> nomd_core::Result<String> {
     let id = form
         .get("rule")
         .and_then(|v| v.parse::<i64>().ok())

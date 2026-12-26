@@ -81,10 +81,10 @@
 //! notes) are no pull, nor is a second `show` of the same item (#306).
 //! Two subagents that pull one item count two: each needed it.
 //!
-//! Tokens (#212): the total is every entry of the main conversation, what
-//! the agent pulled (`show`, `todo`, `claim`) and the Stop and compaction
-//! pieces included, so it is the sum of the context history's lines. An
-//! entry recorded without tokens (pulls before #212) counts what its kept
+//! Tokens (#212): the total is every entry of the main conversation, what the
+//! agent pulled (`show`, `todo`, `claim`) and the Stop and compaction pieces
+//! included, so it is the sum of the entries of context in the session's log.
+//! An entry recorded without tokens (pulls before #212) counts what its kept
 //! text weighs.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,7 +202,7 @@ pub struct SessionStats {
 
 impl SessionStats {
     /// Every token that reached the main conversation: the sum of its
-    /// lines in the context history.
+    /// entries of context in the session's log.
     pub fn tokens(&self) -> i64 {
         self.start_tokens + self.prompt_tokens + self.pulled_tokens + self.other_tokens
     }

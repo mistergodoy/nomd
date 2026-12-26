@@ -11,7 +11,7 @@ use super::layout::{
     checked, due_text, esc, kind_badge, kind_label, layout, select, status_badge, status_label,
     tag_link,
 };
-use super::query::Query;
+use super::query::Params;
 
 /// The item filters, as read from the query string.
 #[derive(Debug, Default)]
@@ -28,7 +28,7 @@ struct ItemQuery {
 }
 
 impl ItemQuery {
-    fn from(q: &Query) -> Self {
+    fn from(q: &Params) -> Self {
         ItemQuery {
             text: q.get("q").map(str::to_owned),
             kinds: q.all("kind").filter_map(|k| k.parse().ok()).collect(),
@@ -64,7 +64,7 @@ impl ItemQuery {
     }
 }
 
-pub(super) fn items(store: &Store, q: &Query) -> Res {
+pub(super) fn items(store: &Store, q: &Params) -> Res {
     let f = ItemQuery::from(q);
     let tags = store.tags_by_item()?;
     let (_, topics) = store.list_topics()?;

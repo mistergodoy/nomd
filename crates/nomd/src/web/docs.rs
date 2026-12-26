@@ -10,11 +10,13 @@
 //! Each command is a `<details>`: closed, its name and summary (the first
 //! paragraph of its help, or the first sentence of a tool's description);
 //! open, the whole text, the usage line, the examples and a table of
-//! arguments (help, default, accepted values, required, repeatable). `/docs?open=1` renders
-//! them all open, to read through or search with the browser. A command
-//! group (`rule`, `topic`, `branch`, `md`) lists its subcommands, with the
-//! same summaries as theirs, and they follow as entries of their own. Hidden commands (the hook entry points) are left
-//! out, and so is the global `--db`, said once at the top.
+//! arguments (help, default, accepted values, required, repeatable).
+//! `/docs?open=1` renders them all open, to read through or search with the
+//! browser. A command group (`rule`, `topic`, `round`...) lists its
+//! subcommands, with the same summaries as theirs, and they follow as
+//! entries of their own. Hidden commands (the hooks' entry point and what
+//! the hooks start in the background) are left out, and so is the global
+//! `--db`, said once at the top.
 
 use std::fmt::Write as _;
 
@@ -22,14 +24,14 @@ use clap::{ArgAction, CommandFactory};
 use nomd_core::Store;
 use serde_json::Value;
 
-use super::i18n::{self, Lang};
+use super::Res;
+use super::i18n::{self, Lang, t, tf};
 use super::layout::{esc, layout};
 use super::markdown::inline_code;
-use super::query::Query;
-use super::{Res, t, tf};
+use super::query::Params;
 use crate::usage::{self, Entry};
 
-pub(super) fn docs(store: &Store, q: &Query) -> Res {
+pub(super) fn docs(store: &Store, q: &Params) -> Res {
     let open = q.flag("open");
     let mut cli = crate::Cli::command();
     cli.build();
@@ -485,14 +487,14 @@ fn paragraphs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Query, route};
+    use super::super::{Params, route};
     use super::*;
     use nomd_core::Actor;
 
     fn page(target: &str) -> String {
         let s = Store::open_in_memory(Actor::default()).unwrap();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let p = route(&s, path, &Query::parse(query));
+        let p = route(&s, path, &Params::parse(query));
         assert_eq!(p.status, 200);
         p.body
     }
@@ -573,7 +575,7 @@ mod tests {
         // In Portuguese (#115): the summary and the examples translated,
         // the details in English, and a note that says so.
         let s = Store::open_in_memory(Actor::default()).unwrap();
-        let pt = route(&s, "/pt/docs", &Query::parse("")).body;
+        let pt = route(&s, "/pt/docs", &Params::parse("")).body;
         assert!(
             pt.contains("os detalhes e os argumentos estão em inglês"),
             "{pt}"
