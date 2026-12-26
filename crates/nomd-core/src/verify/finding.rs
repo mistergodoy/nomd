@@ -4,6 +4,20 @@ use std::fmt;
 
 use crate::Result;
 
+/// The names of the checks whose notes are looked at again
+/// ([`Store::upkeep_notes`]): kept with them in `meta`, by this binary or by
+/// an older one, so they do not change.
+///
+/// [`Store::upkeep_notes`]: crate::Store::upkeep_notes
+pub(super) const INTEGRITY: &str = "integrity";
+pub(super) const FOREIGN_KEYS: &str = "foreign keys";
+pub(super) const SEARCH_INDEX: &str = "search index";
+pub(super) const SECRETS: &str = "secrets";
+pub(super) const BRANCHES: &str = "branches";
+pub(super) const BACKUP: &str = "backup";
+/// The checks themselves, when they failed.
+pub(super) const VERIFY: &str = "verify";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Error,
@@ -126,6 +140,7 @@ impl Finding {
             branch: None,
         }
     }
+
     /// Left for a person: not repaired, and more than information or its
     /// repair failed (#585).
     pub fn needs_attention(&self) -> bool {
@@ -134,7 +149,7 @@ impl Finding {
 
     /// As a session's start gives it.
     pub fn note(&self) -> String {
-        let note = note(self.severity, self.check, &self.message);
+        let note = format!("{} [{}]: {}", self.severity, self.check, self.message);
         match &self.repair_error {
             Some(why) => format!("{note}{REPAIR_FAILED}{why})"),
             None => note,
@@ -144,7 +159,3 @@ impl Finding {
 
 /// Before why the repair failed, at the end of a finding's note.
 pub(super) const REPAIR_FAILED: &str = " (repair failed: ";
-
-pub(super) fn note(severity: Severity, check: &str, message: &str) -> String {
-    format!("{severity} [{check}]: {message}")
-}

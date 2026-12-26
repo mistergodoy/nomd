@@ -1,18 +1,18 @@
 //! The checks a session's start makes, and the slow ones it leaves running.
 //!
-//! A session's start does not wait for all of it (#706): `quick_check`,
-//! the search index, git (worktrees, base, branches) and the scan for
-//! secrets were 50 to 75% of the SessionStart hook, 2 to 5 s. The checks
-//! are in two parts: the light ones, queries of the database alone and
-//! whether the base is still in the repository, run in the start
-//! ([`Store::verify_start`]), and the slow ones after it, in the
-//! background, with the daily backup ([`Store::run_upkeep`]), as a quick
-//! run with `fix`. The base is among the light ones because the session's
-//! first writes go by it: on a base renamed and not followed yet they
-//! would be pending. What the slow ones leave as a warning or error is kept
-//! in `meta` for the next start ([`Store::upkeep_notes`]), which gives it
-//! under "needs attention" with what it found itself (for example, asking
-//! the user about a branch that disappeared).
+//! A session's start does not wait for all of it (#706): `quick_check`, the
+//! search index, git (worktrees, base, branches) and the scan for secrets were
+//! 50 to 75% of the SessionStart hook, 2 to 5 s. The checks are in two parts:
+//! the light ones, queries of the database, whether a few files are there
+//! (images, transcripts) and whether the base is still in the repository, run
+//! in the start ([`Store::verify_start`]), and the slow ones after it, in the
+//! background, with the daily backup ([`Store::run_upkeep`]), as a quick run
+//! with `fix`. The base is among the light ones because the session's first
+//! writes go by it: on a base renamed and not followed yet they would be
+//! pending. What the slow ones leave as a warning or error is kept in `meta`
+//! for the next start ([`Store::upkeep_notes`]), which gives it under "needs
+//! attention" with what it found itself (for example, asking the user about a
+//! branch that disappeared).
 
 use std::path::Path;
 
@@ -20,9 +20,12 @@ use rusqlite::Connection;
 
 use super::VerifyOptions;
 use super::checks::Part;
-use super::finding::{Finding, REPAIR_FAILED, Repair, Severity, note};
-use super::stored_secrets::{FIX_MASKS, REWRITE, UNWRITABLE, WRITTEN};
-use crate::{Result, Store, db, git};
+use super::finding::{
+    BACKUP, BRANCHES, FOREIGN_KEYS, Finding, INTEGRITY, REPAIR_FAILED, Repair, SEARCH_INDEX,
+    SECRETS, Severity, VERIFY,
+};
+use super::stored_secrets::FIX_MASKS;
+use crate::{Error, Result, Store, db, git};
 
 /// The keys of `meta` where the slow checks after a start (#706) leave
 /// what the next one gives: when the last run was asked for, in seconds
@@ -107,6 +110,11 @@ impl UpkeepRound {
     }
 }
 
+/// What is said of a daily backup that was not made.
+fn backup_failed(why: &Error) -> String {
+    format!("daily backup failed: {why}")
+}
+
 /// Added to the database's file name, the file [`UpkeepRound`] locks.
 const UPKEEP_LOCK: &str = "-upkeep";
 
@@ -139,7 +147,7 @@ impl Store {
         let repo = self.actor().worktree.clone().map(std::path::PathBuf::from);
         let light = |s: &mut Self, fix| {
             let opts = VerifyOptions { full: false, fix };
-            s.upkeep(|s| s.checks(repo.as_deref(), opts, current, Part::Light))
+            s.as_upkeep(|s| s.checks(repo.as_deref(), opts, current, Part::Light))
         };
         let mut failed = None;
         if db::daily_backup_due(self.connection())?
@@ -148,8 +156,8 @@ impl Store {
         {
             failed = Some(Finding::new(
                 Severity::Warning,
-                "backup",
-                format!("daily backup failed: {e}"),
+                BACKUP,
+                backup_failed(&e),
                 Repair::None,
             ));
         }
@@ -202,17 +210,17 @@ impl Store {
         };
         let mut notes = Vec::new();
         if let Err(e) = db::daily_backup(self.connection()) {
-            notes.push(failed("backup", format!("daily backup failed: {e}")));
+            notes.push(failed(BACKUP, backup_failed(&e)));
         }
         let current = self.actor().session_id;
         let opts = VerifyOptions {
             full: false,
             fix: true,
         };
-        let checked = self.upkeep(|s| s.checks(repo, opts, current, Part::Slow));
+        let checked = self.as_upkeep(|s| s.checks(repo, opts, current, Part::Slow));
         let unseen = |n: &UpkeepNote| match &checked {
-            Ok(_) => repo.is_none() && n.check == "branches",
-            Err(_) => !matches!(n.check.as_str(), "backup" | "verify"),
+            Ok(_) => repo.is_none() && n.check == BRANCHES,
+            Err(_) => !matches!(n.check.as_str(), BACKUP | VERIFY),
         };
         let kept = db::meta(self.connection(), UPKEEP_NOTES)?.unwrap_or_default();
         notes.extend(kept.lines().filter_map(UpkeepNote::read).filter(unseen));
@@ -226,7 +234,7 @@ impl Store {
                     }
                 }))
             }
-            Err(e) => notes.push(failed("verify", format!("verify failed: {e}"))),
+            Err(e) => notes.push(failed(VERIFY, format!("verify failed: {e}"))),
         }
         self.write_with(false, |w| {
             let lines: Vec<String> = notes.iter().map(UpkeepNote::line).collect();
@@ -268,43 +276,21 @@ impl Store {
                     continue;
                 }
             }
-            let again = |severity, check, message: Option<String>| {
-                message.map(|m| note(severity, check, &m))
+            let now = match n.check.as_str() {
+                BACKUP if db::backed_up_today(conn)? => None,
+                INTEGRITY => self.integrity("quick_check")?,
+                FOREIGN_KEYS => self.foreign_keys()?,
+                SEARCH_INDEX => self.search_problem()?.map(|p| p.finding(Repair::None)),
+                SECRETS if n.text.ends_with(FIX_MASKS) => self.secrets_to_mask(false)?,
+                SECRETS => self.secrets_to_rewrite()?,
+                _ => {
+                    out.push(n.text);
+                    continue;
+                }
             };
-            out.extend(match n.check.as_str() {
-                "backup" if db::backed_up_today(conn)? => None,
-                "integrity" => again(
-                    Severity::Error,
-                    "integrity",
-                    self.integrity_message("quick_check")?,
-                ),
-                "foreign keys" => again(
-                    Severity::Error,
-                    "foreign keys",
-                    self.foreign_keys_message()?,
-                ),
-                "search index" => again(
-                    Severity::Warning,
-                    "search index",
-                    self.search_problem()?.map(|p| p.message()),
-                )
-                // With why its repair failed, as noted (#585).
-                .map(|now| match n.text.find(REPAIR_FAILED) {
-                    Some(at) => now + &n.text[at..],
-                    None => now,
-                }),
-                "secrets" if n.text.ends_with(FIX_MASKS) => again(
-                    Severity::Warning,
-                    "secrets",
-                    self.secrets_message(UNWRITABLE, FIX_MASKS)?,
-                ),
-                "secrets" => again(
-                    Severity::Warning,
-                    "secrets",
-                    self.secrets_message(WRITTEN, REWRITE)?,
-                ),
-                _ => Some(n.text),
-            });
+            // With why its repair failed, as noted (#585).
+            let why = n.text.find(REPAIR_FAILED).map(|at| &n.text[at..]);
+            out.extend(now.map(|f| f.note() + why.unwrap_or_default()));
         }
         if upkeep_running(conn)? == Some(false) {
             out.push(

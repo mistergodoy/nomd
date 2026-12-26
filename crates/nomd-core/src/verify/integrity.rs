@@ -1,7 +1,7 @@
 //! The database itself: what SQLite's own checks and the search index say.
 
 use super::checks::Run;
-use super::finding::{Repair, Severity};
+use super::finding::{FOREIGN_KEYS, Finding, INTEGRITY, Repair, SEARCH_INDEX, Severity};
 use crate::search::{StaleRows, search_body, search_text};
 use crate::{Result, Store, db};
 
@@ -12,44 +12,45 @@ impl Store {
         } else {
             "quick_check"
         };
-        if let Some(message) = self.integrity_message(pragma)? {
-            run.push(Severity::Error, "integrity", message, Repair::None);
-        }
-        if let Some(message) = self.foreign_keys_message()? {
-            run.push(Severity::Error, "foreign keys", message, Repair::None);
-        }
+        run.found.extend(self.integrity(pragma)?);
+        run.found.extend(self.foreign_keys()?);
         Ok(())
     }
 
     pub(super) fn check_search_index(&mut self, run: &mut Run) -> Result<()> {
         if let Some(problem) = self.search_problem()? {
             let repair = Repair::run(run.fix, || self.repair_search(&problem));
-            run.push(Severity::Warning, "search index", problem.message(), repair);
+            run.found.push(problem.finding(repair));
         }
         Ok(())
     }
 
     /// What SQLite's own check `pragma` found, if anything.
-    pub(super) fn integrity_message(&self, pragma: &str) -> Result<Option<String>> {
+    pub(super) fn integrity(&self, pragma: &str) -> Result<Option<Finding>> {
         let problems: Vec<String> =
             db::rows(self.connection(), &format!("PRAGMA {pragma}"), [], |r| {
                 r.get(0)
             })?;
         Ok((problems != ["ok"]).then(|| {
-            format!(
+            let message = format!(
                 "{pragma}: {}; restore a backup (nomd backup --list)",
                 problems.join("; ")
-            )
+            );
+            Finding::new(Severity::Error, INTEGRITY, message, Repair::None)
         }))
     }
 
-    pub(super) fn foreign_keys_message(&self) -> Result<Option<String>> {
+    /// The rows that point to others that do not exist, if any.
+    pub(super) fn foreign_keys(&self) -> Result<Option<Finding>> {
         let fk: i64 = self.connection().query_row(
             "SELECT count(*) FROM pragma_foreign_key_check",
             [],
             |r| r.get(0),
         )?;
-        Ok((fk > 0).then(|| format!("{fk} row(s) point to rows that do not exist")))
+        Ok((fk > 0).then(|| {
+            let message = format!("{fk} row(s) point to rows that do not exist");
+            Finding::new(Severity::Error, FOREIGN_KEYS, message, Repair::None)
+        }))
     }
 
     /// What is wrong with the search index, if anything.
@@ -106,7 +107,8 @@ pub(crate) struct SearchProblem {
 }
 
 impl SearchProblem {
-    pub(super) fn message(&self) -> String {
+    /// As a finding, with what was done about it.
+    pub(super) fn finding(&self, repair: Repair) -> Finding {
         let mut what = Vec::new();
         if !self.broken.is_empty() {
             what.push(format!("{} out of sync", self.broken.join(" and ")));
@@ -117,6 +119,7 @@ impl SearchProblem {
                 self.stale.len()
             ));
         }
-        format!("{}; nomd reindex rebuilds it", what.join(", "))
+        let message = format!("{}; nomd reindex rebuilds it", what.join(", "));
+        Finding::new(Severity::Warning, SEARCH_INDEX, message, repair)
     }
 }

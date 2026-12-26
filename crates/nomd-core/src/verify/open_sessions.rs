@@ -9,10 +9,9 @@
 //! that minute without a hook or a call, it is ended too, and its next
 //! prompt reopens it.
 
-use std::path::Path;
-
 use super::checks::Run;
 use super::finding::{Repair, Severity};
+use super::gone;
 use crate::store::ago;
 use crate::text::ids;
 use crate::{Result, Store, db};
@@ -31,13 +30,6 @@ pub(super) const GONE_MINUTES: i64 = 1;
 pub(crate) const SEEN: &str = "max(coalesce(activity_at, started_at),
                         coalesce((SELECT max(c.at) FROM calls c
                                    WHERE c.session_id = sessions.id), ''))";
-
-/// The transcript was there and is not: an absolute path (one written on
-/// another system, such as a Windows path read from WSL, is not judged)
-/// whose folder still exists and the file does not.
-fn transcript_deleted(path: &Path) -> bool {
-    path.is_absolute() && path.parent().is_some_and(Path::is_dir) && !path.exists()
-}
 
 impl Store {
     pub(super) fn check_open_sessions(&mut self, run: &mut Run) -> Result<()> {
@@ -72,12 +64,12 @@ impl Store {
             [run.current],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let gone: Vec<i64> = candidates
+        let deleted: Vec<i64> = candidates
             .into_iter()
-            .filter(|(_, t)| transcript_deleted(Path::new(t)))
+            .filter(|(_, t)| gone(t))
             .map(|(id, _)| id)
             .collect();
-        self.end_sessions(run, &gone, |n| {
+        self.end_sessions(run, &deleted, |n| {
             format!("{n} session(s) never ended whose transcript was deleted")
         });
         Ok(())

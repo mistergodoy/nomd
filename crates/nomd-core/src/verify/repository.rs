@@ -1,12 +1,15 @@
-//! What is checked against the repository: the base branch, the worktrees and
-//! the files the items refer to.
+//! What is checked against the repository: the base branch, the branches to
+//! resolve, the worktrees and the files the items refer to. And of the
+//! branches, what the database alone tells: the base registered as one, and
+//! writes after a branch was resolved.
 
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
 
 use super::checks::Run;
-use super::finding::{Finding, Repair, Severity};
+use super::finding::{BRANCHES, Finding, Repair, Severity};
+use super::gone;
 use super::open_sessions::{GONE_MINUTES, SEEN};
 use crate::branch::Verdict;
 use crate::store::ago;
@@ -22,13 +25,6 @@ fn same_root(a: &str, b: &str) -> bool {
     } else {
         a == b
     }
-}
-
-/// A worktree root that was removed: absolute, its parent folder still
-/// there, itself gone (not a drive that is just not mounted).
-fn root_gone(root: &str) -> bool {
-    let p = Path::new(root);
-    p.is_absolute() && p.parent().is_some_and(Path::is_dir) && !p.exists()
 }
 
 impl Store {
@@ -111,7 +107,7 @@ impl Store {
         let repair = Repair::run(run.fix, || self.unregister_base());
         run.push(
             Severity::Info,
-            "branches",
+            BRANCHES,
             format!(
                 "the base branch {base} was registered as a branch with pending writes \
                  (by a process opened before the base was set){}",
@@ -155,7 +151,7 @@ impl Store {
             let repair = Repair::run(run.fix, || self.set_base_branch(new));
             run.push(
                 Severity::Warning,
-                "branches",
+                BRANCHES,
                 format!(
                     "the base branch {base} was renamed to {new}{}",
                     if repair.made() {
@@ -182,7 +178,7 @@ impl Store {
         };
         run.push(
             Severity::Warning,
-            "branches",
+            BRANCHES,
             format!(
                 "the base branch {base} is not in the repository: every write on the main line \
                  stays pending and no merge is detected. Set the base: nomd branch base \
@@ -214,7 +210,7 @@ impl Store {
                 Verdict::Renamed { to } => {
                     run.push(
                         Severity::Info,
-                        "branches",
+                        BRANCHES,
                         format!(
                             "{} was renamed to {to}: its writes stay pending until {to} \
                              is merged (to discard them, discard both names: nomd branch \
@@ -243,13 +239,13 @@ impl Store {
                     };
                     run.found.push(Finding {
                         branch: Some(b.name),
-                        ..Finding::new(Severity::Warning, "branches", message, Repair::None)
+                        ..Finding::new(Severity::Warning, BRANCHES, message, Repair::None)
                     });
                     continue;
                 }
             };
             let repair = Repair::run(run.fix, || self.merge_branch(&b.name));
-            run.push(Severity::Info, "branches", merged, repair);
+            run.push(Severity::Info, BRANCHES, merged, repair);
         }
         Ok(())
     }
@@ -272,7 +268,7 @@ impl Store {
         for name in late {
             run.push(
                 Severity::Warning,
-                "branches",
+                BRANCHES,
                 format!("{name} got writes after it was resolved"),
                 Repair::None,
             );
@@ -294,7 +290,7 @@ impl Store {
         let exists = |root: &str| live.iter().any(|(w, _)| same_root(w, root));
         let focused = self.focused_worktrees()?;
         for (root, topics) in &focused {
-            if root.is_empty() || exists(root) || !root_gone(root) {
+            if root.is_empty() || exists(root) || !gone(root) {
                 continue;
             }
             let branch: Option<String> = self
@@ -336,12 +332,12 @@ impl Store {
             [run.current],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let gone: Vec<i64> = open
+        let left: Vec<i64> = open
             .into_iter()
-            .filter(|(_, w)| !exists(w) && root_gone(w))
+            .filter(|(_, w)| !exists(w) && gone(w))
             .map(|(id, _)| id)
             .collect();
-        self.end_sessions(run, &gone, |n| {
+        self.end_sessions(run, &left, |n| {
             format!("{n} session(s) never ended in a worktree that was removed")
         });
         Ok(())

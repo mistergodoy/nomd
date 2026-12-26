@@ -1,67 +1,102 @@
 //! Keys, tokens and passwords stored before nomd refused or masked them
 //! ([`crate::secrets`]): where each text is kept, and what is done about it.
 
+use std::borrow::Cow;
+
+use rusqlite::params;
+
 use super::checks::Run;
-use super::finding::{Repair, Severity};
+use super::finding::{Finding, Repair, SECRETS, Severity};
 use crate::search::search_body;
-use crate::{Result, Store, db};
+use crate::{Result, Store, db, render, secrets};
 
-/// A column of text written on purpose, as [`WRITTEN`] gives it.
-type Written = (&'static str, &'static str, &'static str, &'static str);
+/// The columns of a table with text written on purpose.
+struct TextColumns {
+    table: &'static str,
+    /// The SQL that names a row (NULL: one that is not such text).
+    row: &'static str,
+    /// Each one, and what it is called after the row's name.
+    columns: &'static [(&'static str, &'static str)],
+}
 
-/// The text written on purpose that no command writes again as it is (#769),
-/// as [`WRITTEN`] gives it: the summary of closed work, short of reopening
-/// it, and what tells a topic from another, which stays when its description
-/// changes. A secret is reported by name in any run, as in those, and masked
-/// by `--fix` in the full one ([`Store::mask_unwritable`]): not by the quick
-/// one that follows a session's start, which nobody asked for.
-pub(super) const UNWRITABLE: &[Written] = &[
-    ("items", "resolution", "'item #' || id", "summary"),
-    ("topics", "distinctions", "'topic ' || name", "distinctions"),
+/// The text written on purpose that can be written again without the value,
+/// where a secret is only reported ([`Store::secrets_to_rewrite`]).
+///
+/// Every text column of the schema is here, in [`UNWRITABLE`], in
+/// [`CAPTURED`], in [`HISTORY`] or in the test's list of those left out, with
+/// why (#733).
+const WRITTEN: &[TextColumns] = &[
+    TextColumns {
+        table: "items",
+        row: "'item #' || id",
+        columns: &[
+            ("title", "title"),
+            ("body", "body"),
+            ("blocked_reason", "blocked reason"),
+            ("review_note", "review note"),
+            ("choices", "choices"),
+        ],
+    },
+    TextColumns {
+        table: "refs",
+        row: "'item #' || item_id",
+        columns: &[("value", "reference")],
+    },
+    TextColumns {
+        table: "rules",
+        row: "'rule R' || id",
+        columns: &[
+            ("text", "text"),
+            ("scope", "scope"),
+            ("triggers", "triggers"),
+        ],
+    },
+    TextColumns {
+        table: "meta",
+        row: "CASE key WHEN 'brief' THEN 'the brief' WHEN 'objective' THEN 'the objective' END",
+        columns: &[("value", "")],
+    },
+    TextColumns {
+        table: "sessions",
+        row: "'session ' || id",
+        columns: &[
+            ("summary", "handoff summary"),
+            ("next_step", "handoff next step"),
+        ],
+    },
+    TextColumns {
+        table: "topics",
+        row: "'topic ' || name",
+        columns: &[("description", "description")],
+    },
+    TextColumns {
+        table: "md_files",
+        row: "'md #' || id",
+        columns: &[("summary", "summary"), ("note", "note")],
+    },
+];
+
+/// The text written on purpose that no command writes again as it is (#769):
+/// the summary of closed work, short of reopening it, and what tells a topic
+/// from another, which stays when its description changes. A secret is
+/// reported by name in any run, as in [`WRITTEN`], and masked by `--fix` in the
+/// full one ([`Store::mask_unwritable`]): not by the quick one that follows a
+/// session's start, which nobody asked for.
+const UNWRITABLE: &[TextColumns] = &[
+    TextColumns {
+        table: "items",
+        row: "'item #' || id",
+        columns: &[("resolution", "summary")],
+    },
+    TextColumns {
+        table: "topics",
+        row: "'topic ' || name",
+        columns: &[("distinctions", "distinctions")],
+    },
 ];
 
 /// What is said, short of `--fix`, of a secret in [`UNWRITABLE`].
 pub(super) const FIX_MASKS: &str = "nomd verify --fix masks it";
-
-/// The text written on purpose that can be written again without the value,
-/// where a secret is reported ([`Store::secrets_written`]): table, column,
-/// the SQL that names the row (NULL: a row that is not such text) and what
-/// the column is called there.
-///
-/// Every text column of the schema is here, in [`UNWRITABLE`], in
-/// [`CAPTURED`], in [`HISTORY`] or in the test's list of those left out, with why (#733).
-pub(super) const WRITTEN: &[Written] = &[
-    ("items", "title", "'item #' || id", "title"),
-    ("items", "body", "'item #' || id", "body"),
-    (
-        "items",
-        "blocked_reason",
-        "'item #' || id",
-        "blocked reason",
-    ),
-    ("items", "review_note", "'item #' || id", "review note"),
-    ("items", "choices", "'item #' || id", "choices"),
-    ("refs", "value", "'item #' || item_id", "reference"),
-    ("rules", "text", "'rule R' || id", "text"),
-    ("rules", "scope", "'rule R' || id", "scope"),
-    ("rules", "triggers", "'rule R' || id", "triggers"),
-    (
-        "meta",
-        "value",
-        "CASE key WHEN 'brief' THEN 'the brief' WHEN 'objective' THEN 'the objective' END",
-        "",
-    ),
-    ("sessions", "summary", "'session ' || id", "handoff summary"),
-    (
-        "sessions",
-        "next_step",
-        "'session ' || id",
-        "handoff next step",
-    ),
-    ("topics", "description", "'topic ' || name", "description"),
-    ("md_files", "summary", "'md #' || id", "summary"),
-    ("md_files", "note", "'md #' || id", "note"),
-];
 
 /// The text a secret is masked in, by `--fix` ([`Store::secrets_captured`]):
 /// what nomd captured, and the texts of the review rounds, which were
@@ -94,79 +129,98 @@ const HISTORY: &[(&str, &[&str])] = &[
     ("review_returns", &["why"]),
 ];
 
-/// What to do with a secret in [`WRITTEN`].
-pub(super) const REWRITE: &str = "rewrite it without the value";
-
 impl Store {
     /// The secrets in what was written on purpose, from before #169 (or
     /// written outside the core).
     pub(super) fn check_written_secrets(&self, run: &mut Run) -> Result<()> {
-        if let Some(message) = self.secrets_message(WRITTEN, REWRITE)? {
-            run.push(Severity::Warning, "secrets", message, Repair::None);
-        }
+        run.found.extend(self.secrets_to_rewrite()?);
         // The quick run only says what the full one masks.
-        let fix = run.fix && run.full;
-        let what = if fix { "masked" } else { FIX_MASKS };
-        if let Some(message) = self.secrets_message(UNWRITABLE, what)? {
-            let repair = Repair::run(fix, || self.mask_unwritable());
-            run.push(Severity::Warning, "secrets", message, repair);
-        }
+        run.found.extend(self.secrets_to_mask(run.fix && run.full)?);
         Ok(())
     }
 
     /// The secrets in the captured text and in the history, larger: in the
     /// full run only.
     pub(super) fn check_kept_secrets(&self, run: &mut Run) -> Result<()> {
-        let captured = self.secrets_captured(run.fix)?;
-        if captured > 0 {
-            run.push(
-                Severity::Warning,
-                "secrets",
-                format!(
-                    "{captured} captured message(s), injected text(s), logged call(s) or \
-                     review round text(s) hold a possible secret{}",
-                    if run.fix {
-                        ": masked"
-                    } else {
-                        "; nomd verify --fix masks them"
-                    }
-                ),
-                Repair::done(run.fix),
-            );
-        }
-        let history = self.secrets_in_history(run.fix)?;
-        if history > 0 {
-            run.push(
-                Severity::Warning,
-                "secrets",
-                format!(
-                    "{history} value(s) of the history hold a possible secret{}",
-                    if run.fix {
-                        ": masked (older backups still hold them)"
-                    } else {
-                        "; nomd verify --fix masks them"
-                    }
-                ),
-                Repair::done(run.fix),
-            );
-        }
+        let fix = run.fix;
+        let mut hold = |n: usize, what: &str, masked: &str| {
+            if n > 0 {
+                let done = if fix {
+                    masked
+                } else {
+                    "; nomd verify --fix masks them"
+                };
+                run.push(
+                    Severity::Warning,
+                    SECRETS,
+                    format!("{n} {what} hold a possible secret{done}"),
+                    Repair::done(fix),
+                );
+            }
+        };
+        hold(
+            self.secrets_captured(fix)?,
+            "captured message(s), injected text(s), logged call(s) or review round text(s)",
+            ": masked",
+        );
+        hold(
+            self.secrets_in_history(fix)?,
+            "value(s) of the history",
+            ": masked (older backups still hold them)",
+        );
         Ok(())
     }
 
-    /// What is said of the secrets in what was written on purpose, in
-    /// `columns` ([`Store::secrets_written`]), if any, and `what` to do or done
-    /// about them.
-    pub(super) fn secrets_message(
+    /// The secrets in [`WRITTEN`], if any.
+    pub(super) fn secrets_to_rewrite(&self) -> Result<Option<Finding>> {
+        let what = "rewrite it without the value";
+        self.secrets_written(WRITTEN, what, || Repair::None)
+    }
+
+    /// The secrets in [`UNWRITABLE`], if any: masked, with `fix`.
+    pub(super) fn secrets_to_mask(&self, fix: bool) -> Result<Option<Finding>> {
+        let what = if fix { "masked" } else { FIX_MASKS };
+        self.secrets_written(UNWRITABLE, what, || {
+            Repair::run(fix, || self.mask_unwritable())
+        })
+    }
+
+    /// Where the text written on purpose, in `texts`, holds a secret, if
+    /// anywhere: `item #12 body (a GitHub token)`, never the value. With `what`
+    /// to do about it, or was done by `repair`, which comes after it is read.
+    fn secrets_written(
         &self,
-        columns: &[Written],
+        texts: &[TextColumns],
         what: &str,
-    ) -> Result<Option<String>> {
-        let written = self.secrets_written(columns)?;
-        Ok((!written.is_empty()).then(|| {
-            format!(
+        repair: impl FnOnce() -> Repair,
+    ) -> Result<Option<Finding>> {
+        let mut found = Vec::new();
+        for of in texts {
+            let (table, row) = (of.table, of.row);
+            for (column, called) in of.columns {
+                let rows: Vec<(String, String)> = db::rows(
+                    self.connection(),
+                    &format!(
+                        "SELECT {row}, {column} FROM {table}
+                          WHERE {column} IS NOT NULL AND {row} IS NOT NULL"
+                    ),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                for (row, text) in rows {
+                    if let Some(s) = secrets::scan(&text).first() {
+                        let sep = if called.is_empty() { "" } else { " " };
+                        found.push(format!("{row}{sep}{called} ({})", s.kind));
+                    }
+                }
+            }
+        }
+        Ok((!found.is_empty()).then(|| {
+            let message = format!(
                 "possible key, token or password in {}: {what}",
-                written.join(", ")
-            )
+                found.join(", ")
+            );
+            Finding::new(Severity::Warning, SECRETS, message, repair())
         }))
     }
 
@@ -174,8 +228,6 @@ impl Store {
     /// its summary (#288), and is written with it. A text changed since it
     /// was read is left for the next run.
     fn mask_unwritable(&self) -> Result<()> {
-        use std::borrow::Cow;
-
         let conn = self.connection();
         let summaries: Vec<(i64, Option<String>, String)> = db::rows(
             conn,
@@ -184,12 +236,12 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         for (id, body, text) in summaries {
-            if let Cow::Owned(masked) = crate::secrets::mask(&text) {
+            if let Cow::Owned(masked) = secrets::mask(&text) {
                 let searched = search_body(body.as_deref(), Some(&masked));
                 conn.execute(
                     "UPDATE items SET resolution = ?1, search_body = ?2
                       WHERE id = ?3 AND resolution = ?4 AND body IS ?5",
-                    rusqlite::params![masked, searched, id, text, body],
+                    params![masked, searched, id, text, body],
                 )?;
             }
         }
@@ -200,7 +252,7 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         for (name, text) in distinctions {
-            if let Cow::Owned(masked) = crate::secrets::mask(&text) {
+            if let Cow::Owned(masked) = secrets::mask(&text) {
                 conn.execute(
                     "UPDATE topics SET distinctions = ?1 WHERE name = ?2 AND distinctions = ?3",
                     [masked, name, text],
@@ -210,38 +262,10 @@ impl Store {
         Ok(())
     }
 
-    /// Where text written on purpose, in `columns`, holds a secret: `item
-    /// #12 body (a GitHub token)`. Never the value.
-    fn secrets_written(&self, columns: &[Written]) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for (table, column, place, field) in columns {
-            let rows: Vec<(String, String)> = db::rows(
-                self.connection(),
-                &format!(
-                    "SELECT {place}, {column} FROM {table}
-                      WHERE {column} IS NOT NULL AND {place} IS NOT NULL"
-                ),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            for (place, text) in rows {
-                if let Some(s) = crate::secrets::scan(&text).first() {
-                    let place = if field.is_empty() {
-                        place
-                    } else {
-                        format!("{place} {field}")
-                    };
-                    out.push(format!("{place} ({})", s.kind));
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Values of [`CAPTURED`] with a secret (masked or refused when
     /// recorded, but by the detector of that version, #677); masked with
     /// `fix`. Returns how many. The arguments of an MCP call are JSON,
-    /// masked string by string ([`crate::secrets::mask_json`]).
+    /// masked string by string ([`secrets::mask_json`]).
     fn secrets_captured(&self, fix: bool) -> Result<usize> {
         let conn = self.connection();
         let mut n = 0;
@@ -259,16 +283,16 @@ impl Store {
             )?;
             for (rowid, text, json) in rows {
                 let masked = if json {
-                    crate::secrets::mask_json(&text)
+                    secrets::mask_json(&text)
                 } else {
-                    crate::secrets::mask(&text)
+                    secrets::mask(&text)
                 };
-                if let std::borrow::Cow::Owned(masked) = masked {
+                if let Cow::Owned(masked) = masked {
                     n += 1;
                     if fix {
                         conn.execute(
                             &format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"),
-                            rusqlite::params![masked, rowid],
+                            params![masked, rowid],
                         )?;
                     }
                 }
@@ -283,13 +307,13 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         for (candidate, file) in files {
-            if let std::borrow::Cow::Owned(masked) = crate::secrets::mask(&file) {
+            if let Cow::Owned(masked) = secrets::mask(&file) {
                 n += 1;
                 if fix {
                     conn.execute(
                         "UPDATE OR REPLACE round_refs SET value = ?1
                           WHERE candidate = ?2 AND kind = 'file' AND value = ?3",
-                        rusqlite::params![masked, candidate, file],
+                        params![masked, candidate, file],
                     )?;
                 }
             }
@@ -317,11 +341,11 @@ impl Store {
                 while let Some(r) = rows.next()? {
                     let text: String = r.get(1)?;
                     let masked = if target {
-                        crate::render::masked_target("ref", &text)
+                        render::masked_target("ref", &text)
                     } else {
-                        crate::secrets::mask(&text)
+                        secrets::mask(&text)
                     };
-                    if let std::borrow::Cow::Owned(masked) = masked {
+                    if let Cow::Owned(masked) = masked {
                         changes.push((*column, r.get::<_, i64>(0)?, masked));
                     }
                 }
@@ -341,7 +365,7 @@ impl Store {
             for (column, rowid, masked) in &changes {
                 tx.execute(
                     &format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"),
-                    rusqlite::params![masked, rowid],
+                    params![masked, rowid],
                 )?;
             }
             tx.execute_batch(&sql)?;
@@ -523,7 +547,7 @@ mod tests {
         let mut known: Vec<String> = WRITTEN
             .iter()
             .chain(UNWRITABLE)
-            .map(|(t, c, ..)| format!("{t}.{c}"))
+            .flat_map(|t| t.columns.iter().map(|(c, _)| format!("{}.{c}", t.table)))
             .chain(CAPTURED.iter().map(|(t, c)| format!("{t}.{c}")))
             .chain(
                 HISTORY

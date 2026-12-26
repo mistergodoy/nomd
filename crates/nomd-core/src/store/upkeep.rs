@@ -15,7 +15,7 @@ impl Store {
     /// of every session runs, is not the work of the conversation that runs
     /// it (#285). What a session's events say it wrote is what its draft
     /// and the Stop hook count.
-    pub(crate) fn upkeep<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn as_upkeep<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let session = self.actor.session_id.take();
         let agent = self.actor.agent.take();
         let out = f(self);

@@ -12,7 +12,8 @@ pub(super) enum Part {
     /// Every one: `nomd verify`.
     All,
     /// The ones a session's start waits for: queries of the database, no
-    /// reading of every row's text, and git only for the base.
+    /// reading of every row's text, a look at whether images and transcripts
+    /// are there, and git only for the base.
     Light,
     /// The others.
     Slow,
