@@ -74,28 +74,31 @@ fn a_database_says_whether_it_knows_a_session() {
     let mut s = Store::open(&path, Actor::default()).unwrap();
     s.start_session(Some("claude-abc")).unwrap();
     drop(s);
-    assert!(db::knows_session(&path, " claude-abc\n").unwrap());
-    assert!(!db::knows_session(&path, "claude-xyz").unwrap());
+    assert!(db::knows_session(&path, " claude-abc\n", None).unwrap());
+    assert!(!db::knows_session(&path, "claude-xyz", None).unwrap());
 
     rusqlite::Connection::open(&path)
         .unwrap()
         .pragma_update(None, "user_version", 0)
         .unwrap();
-    assert!(db::knows_session(&path, "claude-abc").unwrap(), "zeroed");
-    assert!(!db::knows_session(&path, "claude-xyz").unwrap());
+    assert!(
+        db::knows_session(&path, "claude-abc", None).unwrap(),
+        "zeroed"
+    );
+    assert!(!db::knows_session(&path, "claude-xyz", None).unwrap());
 
     let empty = tmp.path().join("empty.db");
     std::fs::write(&empty, b"").unwrap();
-    assert!(!db::knows_session(&empty, "claude-abc").unwrap());
+    assert!(!db::knows_session(&empty, "claude-abc", None).unwrap());
     let other = tmp.path().join("other.db");
     rusqlite::Connection::open(&other)
         .unwrap()
         .execute_batch("CREATE TABLE t (x)")
         .unwrap();
-    assert!(!db::knows_session(&other, "claude-abc").unwrap());
+    assert!(!db::knows_session(&other, "claude-abc", None).unwrap());
     let junk = tmp.path().join("junk.db");
     std::fs::write(&junk, vec![b'x'; 4096]).unwrap();
-    assert!(db::knows_session(&junk, "claude-abc").is_err());
+    assert!(db::knows_session(&junk, "claude-abc", None).is_err());
 }
 
 /// #476: asked with a deadline (a hook's search for its database), a
@@ -117,14 +120,15 @@ fn a_database_held_whole_is_waited_for_until_the_deadline() {
     )
     .unwrap();
     let started = Instant::now();
-    let asked = db::knows_session_until(&path, "claude-abc", started + Duration::from_millis(300));
+    let until = started + Duration::from_millis(300);
+    let asked = db::knows_session(&path, "claude-abc", Some(until));
     let took = started.elapsed();
     drop(lock);
     let err = asked.unwrap_err().to_string();
     assert!(err.contains("database is locked"), "{err}");
     assert!(took < Duration::from_secs(2), "{took:?}");
     let until = Instant::now() + Duration::from_secs(5);
-    assert!(db::knows_session_until(&path, "claude-abc", until).unwrap());
+    assert!(db::knows_session(&path, "claude-abc", Some(until)).unwrap());
 }
 
 /// #449: a compaction opens its session's new context window once,

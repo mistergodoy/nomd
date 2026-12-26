@@ -88,14 +88,14 @@ impl UpkeepRound {
     /// `None` when another process has it.
     fn lock(conn: &Connection) -> Option<UpkeepRound> {
         let free = UpkeepRound { _lock: None };
-        let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        let Some(path) = db::file(conn) else {
             return Some(free);
         };
         let Ok(file) = std::fs::File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(format!("{path}{UPKEEP_LOCK}"))
+            .open(format!("{}{UPKEEP_LOCK}", path.display()))
         else {
             return Some(free);
         };

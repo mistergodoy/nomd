@@ -13,7 +13,7 @@ fn backups_are_consistent_copies_and_rotate() {
     s.create_item(NewItem::new(Kind::Task, "kept in the copy"))
         .unwrap();
 
-    let first = db::backup(s.connection(), "manual", 2).unwrap();
+    let first = db::manual_backup(s.connection(), 2).unwrap();
     let copy = Connection::open(&first).unwrap();
     let title: String = copy
         .query_row("SELECT title FROM items", [], |r| r.get(0))
@@ -23,8 +23,8 @@ fn backups_are_consistent_copies_and_rotate() {
     // an open file).
     drop(copy);
 
-    db::backup(s.connection(), "manual", 2).unwrap();
-    let newest = db::backup(s.connection(), "manual", 2).unwrap();
+    db::manual_backup(s.connection(), 2).unwrap();
+    let newest = db::manual_backup(s.connection(), 2).unwrap();
     let dir = db::backup_dir(s.connection()).unwrap();
     let kept = db::backups(&dir, "manual").unwrap();
     assert_eq!(kept.len(), 2, "rotated");
@@ -46,7 +46,7 @@ fn the_copy_just_made_is_never_the_one_rotated() {
     let s = Store::open(&tmp.path().join("state.db"), Actor::default()).unwrap();
     let dir = db::backup_dir(s.connection()).unwrap();
     for keep in [2, 2, 2, 1, 1, 1] {
-        let made = db::backup(s.connection(), "manual", keep).unwrap();
+        let made = db::manual_backup(s.connection(), keep).unwrap();
         let kept = db::backups(&dir, "manual").unwrap();
         assert_eq!(kept.first(), Some(&made), "{kept:?}");
         assert!(kept.len() <= keep, "{kept:?}");
@@ -221,7 +221,7 @@ fn backups_at_the_same_moment_do_not_share_a_name() {
                 scope.spawn(|| {
                     let conn = Connection::open(&path).unwrap();
                     start.wait();
-                    db::backup(&conn, "manual", AT_ONCE).unwrap()
+                    db::manual_backup(&conn, AT_ONCE).unwrap()
                 })
             })
             .collect();

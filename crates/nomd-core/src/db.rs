@@ -18,11 +18,11 @@
 //!
 //! Opening waits for the locks other connections hold (#476): each wait
 //! up to `BUSY_TIMEOUT`, and while another connection migrates, for as
-//! long as the version moves ([`migrate`]). A hook, which Claude Code
+//! long as the version moves (`migrate_with`). A hook, which Claude Code
 //! stops at its time limit, opens with a deadline instead ([`open_until`]):
 //! no wait goes past it, however the version moves, the backup before a
 //! migration and the guard's look at the version
-//! ([`pending_migration_until`]) included. Its store keeps what is left of
+//! ([`pending_migration`]) included. Its store keeps what is left of
 //! it for the waits of all its statements together (`wait_in_all`,
 //! [`crate::Store::open_until`]); one whose time limit covers all its work
 //! keeps the deadline for every statement after the open instead
@@ -31,7 +31,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
+};
 
 use crate::{Error, Result};
 
@@ -101,7 +103,7 @@ pub fn schema_version() -> i64 {
 /// Opens (creating if needed) the database file, brings its schema up to
 /// date and reindexes the search columns if the normalization changed.
 /// A database that already has data is backed up before a migration
-/// changes it (`backups/pre-v<N>-<time>.db`, see [`migrate`]).
+/// changes it (`backups/pre-v<N>-<time>.db`, see `migrate_with`).
 pub fn open(path: &Path) -> Result<Connection> {
     prepare(Connection::open(path)?, Patience::until(None))
 }
@@ -140,17 +142,11 @@ pub fn open_within(path: &Path, until: Instant) -> Result<Connection> {
 /// schema or search normalization this binary does not write: migrating
 /// or reindexing is a write, left to a regular command.
 pub fn open_read_only(path: &Path) -> Result<Connection> {
-    use rusqlite::OpenFlags;
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let conn = reader(path, Patience::until(None))?;
+    each_statement_waits(&conn)?;
     let found = user_version(&conn)?;
+    not_newer(found)?;
     let supported = schema_version();
-    if found > supported {
-        return Err(Error::SchemaTooNew { found, supported });
-    }
     if found < supported {
         return Err(Error::invalid(format!(
             "database schema version {found} is older than this nomd ({supported}); \
@@ -165,7 +161,19 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// In-memory database with the full schema, for tests.
+/// The database at `path`, opened only to read; its waits for the locks of
+/// other connections end as `patience` says.
+fn reader(path: &Path, patience: Patience) -> Result<Connection> {
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    wait_until(&mut conn, patience.deadline())?;
+    Ok(conn)
+}
+
+/// In-memory database with the full schema: for tests, and for `nomd eval`,
+/// which builds the project it measures in one.
 pub fn open_in_memory() -> Result<Connection> {
     prepare(Connection::open_in_memory()?, Patience::until(None))
 }
@@ -204,12 +212,8 @@ pub(crate) fn wait_in_all(conn: &mut Connection, budget: Duration) -> Result<()>
         if left.is_zero() {
             return false;
         }
-        let pause = usize::try_from(tries)
-            .ok()
-            .and_then(|n| PAUSES_MS.get(n))
-            .unwrap_or(&100);
         let paused = Instant::now();
-        std::thread::sleep(Duration::from_millis(*pause).min(left));
+        std::thread::sleep(pause(tries, left));
         left = left.saturating_sub(paused.elapsed());
         true
     }))?;
@@ -263,6 +267,14 @@ impl Patience {
 /// from there on.
 const PAUSES_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
 
+/// The pause of a busy handler called `tries` times before for the same lock
+/// ([`PAUSES_MS`]), never past what is `left` to wait.
+fn pause(tries: i32, left: Duration) -> Duration {
+    let nth = usize::try_from(tries).unwrap_or(usize::MAX);
+    let ms = PAUSES_MS[nth.min(PAUSES_MS.len() - 1)];
+    Duration::from_millis(ms).min(left)
+}
+
 /// Makes `conn` wait for the locks other connections hold until
 /// `deadline` by the clock, then answer `SQLITE_BUSY` (#476). SQLite's
 /// busy timeout (`busy_timeout`) adds up the time its pauses should take,
@@ -276,11 +288,7 @@ fn wait_until(conn: &mut Connection, deadline: Instant) -> Result<()> {
         if left.is_zero() {
             return false;
         }
-        let pause = usize::try_from(tries)
-            .ok()
-            .and_then(|n| PAUSES_MS.get(n))
-            .unwrap_or(&100);
-        std::thread::sleep(Duration::from_millis(*pause).min(left));
+        std::thread::sleep(pause(tries, left));
         true
     }))?;
     Ok(())
@@ -359,29 +367,14 @@ pub fn user_version(conn: &Connection) -> Result<i64> {
 /// The schema version of the database at `path` if opening it would
 /// migrate it (it has data and is older than this binary), read without
 /// opening it for writing. `None`: nothing would be migrated (current, new
-/// or newer: [`open`] refuses a newer one itself).
-pub fn pending_migration(path: &Path) -> Result<Option<i64>> {
-    pending(path, Patience::until(None))
-}
-
-/// [`pending_migration`] that waits for the locks of other connections
-/// never past `until` ([`open_until`]): the guard of a development build
-/// in a hook, before it opens the database (#476).
-pub fn pending_migration_until(path: &Path, until: Instant) -> Result<Option<i64>> {
-    pending(path, Patience::until(Some(until)))
-}
-
-fn pending(path: &Path, patience: Patience) -> Result<Option<i64>> {
-    use rusqlite::OpenFlags;
+/// or newer: [`open`] refuses a newer one itself). The wait for the locks of
+/// other connections never goes past `until` ([`open_until`]): the guard of
+/// a development build in a hook, before it opens the database (#476).
+pub fn pending_migration(path: &Path, until: Option<Instant>) -> Result<Option<i64>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    wait_until(&mut conn, patience.deadline())?;
-    let found = user_version(&conn)?;
+    let found = user_version(&reader(path, Patience::until(until))?)?;
     Ok((found > 0 && found < schema_version()).then_some(found))
 }
 
@@ -394,24 +387,11 @@ fn pending(path: &Path, patience: Patience) -> Result<Option<i64>> {
 /// included, is an error (#455): it may have the session, and whoever asks
 /// must not take another database for the session's. One whose version is
 /// 0 with the table there (zeroed by hand, or by a tool) is asked like any
-/// other: the version alone does not say the session is not there.
-pub fn knows_session(path: &Path, external_id: &str) -> Result<bool> {
-    asks_session(path, external_id, Patience::until(None))
-}
-
-/// [`knows_session`] that waits for the locks of other connections never
-/// past `until` ([`open_until`]): a hook's search for its database.
-pub fn knows_session_until(path: &Path, external_id: &str, until: Instant) -> Result<bool> {
-    asks_session(path, external_id, Patience::until(Some(until)))
-}
-
-fn asks_session(path: &Path, external_id: &str, patience: Patience) -> Result<bool> {
-    use rusqlite::OpenFlags;
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    wait_until(&mut conn, patience.deadline())?;
+/// other: the version alone does not say the session is not there. The wait
+/// for the locks of other connections never goes past `until`
+/// ([`open_until`]): a hook's search for its database.
+pub fn knows_session(path: &Path, external_id: &str, until: Option<Instant>) -> Result<bool> {
+    let conn = reader(path, Patience::until(until))?;
     // One read: the lock its first statement waits for keeps the others
     // from waiting again.
     let read = conn.unchecked_transaction()?;
@@ -437,12 +417,26 @@ fn has_table(conn: &Connection, name: &str) -> Result<bool> {
 /// Refuses a connection whose database a newer binary migrated after it
 /// was opened ([`Error::SchemaTooNew`]).
 pub fn check_version(conn: &Connection) -> Result<()> {
-    let found = user_version(conn)?;
+    not_newer(user_version(conn)?)
+}
+
+/// Refuses schema version `found` when it is past the one this binary writes
+/// ([`Error::SchemaTooNew`]).
+fn not_newer(found: i64) -> Result<()> {
     let supported = schema_version();
     if found > supported {
         return Err(Error::SchemaTooNew { found, supported });
     }
     Ok(())
+}
+
+/// Applies the pending migrations alone (`migrate_with`), with the waits of an
+/// [`open`]: for a test of what they do.
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    let out = migrate_with(conn, Patience::until(None));
+    // Its waits were the migration's: from here on each statement waits up
+    // to the full timeout.
+    out.and(each_statement_waits(conn))
 }
 
 /// Applies pending migrations, each in its own transaction.
@@ -495,14 +489,7 @@ pub fn check_version(conn: &Connection) -> Result<()> {
 /// before it commits. The version read before the lock decides it; if the
 /// one under the lock needs the other setting (another process migrated
 /// meanwhile), the step lets go of the lock and starts over. Foreign keys
-/// are on again when `migrate` returns, whatever happened.
-pub fn migrate(conn: &mut Connection) -> Result<()> {
-    let out = migrate_with(conn, Patience::until(None));
-    // Its waits were the migration's: from here on each statement waits up
-    // to the full timeout.
-    out.and(each_statement_waits(conn))
-}
-
+/// are on again when this returns, whatever happened.
 fn migrate_with(conn: &mut Connection, patience: Patience) -> Result<()> {
     let out = migrate_steps(conn, patience);
     let on = conn.pragma_update(None, "foreign_keys", true);
@@ -602,7 +589,7 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
                 ))
             })?;
         found += 1;
-        migration_reached(&tx, found, supported, keep)?;
+        migration_reached(&tx, found, keep)?;
         tx.pragma_update(None, "user_version", found)?;
         tx.commit()?;
         left = Some(Left {
@@ -612,10 +599,7 @@ fn migrate_steps(conn: &mut Connection, patience: Patience) -> Result<()> {
         });
         meanwhile("migrated");
     }
-    if found > supported {
-        return Err(Error::SchemaTooNew { found, supported });
-    }
-    Ok(())
+    not_newer(found)
 }
 
 /// The key of `meta` that marks a migration by this binary of a database
@@ -672,7 +656,7 @@ fn back_up_if_needed(conn: &Connection, found: i64, patience: Patience) -> Resul
         None => false,
     };
     if !left_so {
-        pre_migration_backup(conn, found, patience)?;
+        pre_migration_backup(conn, patience)?;
     }
     Ok(true)
 }
@@ -686,13 +670,14 @@ fn migration_mark(conn: &Connection) -> Result<Option<String>> {
     meta(conn, MIGRATING)
 }
 
-/// Marks that this binary's migration reached `version` ([`MIGRATING`]),
-/// with the fingerprint of what the database holds, in the transaction of
-/// the step; only in a database with something to keep (`keep`). At
-/// `supported` the migration is done, and the mark goes. The mark of a
-/// creation by an earlier build ([`CREATING`]) goes in any step (`meta`
-/// comes with the first one).
-fn migration_reached(conn: &Connection, version: i64, supported: i64, keep: bool) -> Result<()> {
+/// Marks that this binary's migration reached `version` ([`MIGRATING`]), with
+/// the fingerprint of what the database holds, in the transaction of the step;
+/// only in a database with something to keep (`keep`). At this binary's
+/// version the migration is done, and the mark goes. The mark of a creation by
+/// an earlier build ([`CREATING`]) goes in any step (`meta` comes with the
+/// first one).
+fn migration_reached(conn: &Connection, version: i64, keep: bool) -> Result<()> {
+    let supported = schema_version();
     set_meta(conn, CREATING, None)?;
     if version >= supported {
         return set_meta(conn, MIGRATING, None);
@@ -750,15 +735,14 @@ fn nothing_to_keep(conn: &Connection) -> Result<bool> {
 /// name: not SQLite's (`sqlite_*`), nor the search index, virtual tables
 /// that keep theirs in tables of their own (`shadow`).
 fn data_tables(conn: &Connection) -> Result<Vec<String>> {
-    let names = rows(
+    rows(
         conn,
         r"SELECT name FROM pragma_table_list
            WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
            ORDER BY name",
         [],
         |r| r.get(0),
-    )?;
-    Ok(names)
+    )
 }
 
 /// `name` as an SQL identifier.
@@ -867,7 +851,7 @@ pub(crate) fn set_meta(conn: &Connection, key: &str, value: Option<&str>) -> Res
 
 /// The rows that break a foreign key: `table row N -> parent`.
 fn broken_foreign_keys(conn: &Connection) -> Result<Vec<String>> {
-    let broken = rows(conn, "PRAGMA foreign_key_check", [], |r| {
+    rows(conn, "PRAGMA foreign_key_check", [], |r| {
         Ok(format!(
             "{} row {} -> {}",
             r.get::<_, String>(0)?,
@@ -875,8 +859,7 @@ fn broken_foreign_keys(conn: &Connection) -> Result<Vec<String>> {
                 .map_or_else(|| "?".to_owned(), |n| n.to_string()),
             r.get::<_, String>(2)?
         ))
-    })?;
-    Ok(broken)
+    })
 }
 
 /// Refuses a rebuild that left rows breaking a foreign key (the first
@@ -940,41 +923,37 @@ UPDATE items SET status = 'open', blocked_reason = NULL, closed_at = NULL, archi
 DROP TABLE knowledge_held;
 ";
 
-/// Backs the database up before `conn` migrates it from version `found`
+/// Backs the database up before `conn` migrates it
 /// (`backups/pre-v<N>-<time>.db`, `N` this binary's version). Runs under
 /// the migration's write lock, from a second connection: `VACUUM INTO`
 /// does not run inside a transaction, and the lock lets readers through,
 /// so the copy is the state the migration starts from, taken once even
 /// when two processes migrate together.
 ///
-/// Nothing to copy in memory or in a new database (version 0); nor in one
-/// with nothing to keep, or as a step of this binary left it (not called
-/// then: `back_up_if_needed`, [`MIGRATING`]). So a migration that fails
-/// midway, tried again by every open, takes no copy at each try: the one
-/// from where it started is the one the older binary opens, and the
-/// rotation would push it out.
+/// Nothing to copy in memory. Nor is it called for a new database, one with
+/// nothing to keep, or one as a step of this binary left it
+/// (`back_up_if_needed`, [`MIGRATING`]). So a migration that fails midway,
+/// tried again by every open, takes no copy at each try: the one from where
+/// it started is the one the older binary opens, and the rotation would push
+/// it out.
 ///
 /// The wait for another connection's lock ends by the open's deadline
 /// (#476): the write lock of the database is held all the while.
-fn pre_migration_backup(conn: &Connection, found: i64, patience: Patience) -> Result<()> {
-    use rusqlite::OpenFlags;
-    let (Some(_), Some(path)) = (backup_dir(conn), conn.path()) else {
-        return Ok(());
-    };
-    if found == 0 {
-        return Ok(());
+fn pre_migration_backup(conn: &Connection, patience: Patience) -> Result<()> {
+    if let Some(path) = file(conn) {
+        backup(
+            &reader(path, patience)?,
+            &format!("pre-v{}", schema_version()),
+            PRE_MIGRATION_KEEP,
+        )?;
     }
-    let mut reader = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    wait_until(&mut reader, patience.deadline())?;
-    backup(
-        &reader,
-        &format!("pre-v{}", schema_version()),
-        PRE_MIGRATION_KEEP,
-    )?;
     Ok(())
+}
+
+/// The file of `conn`'s database; `None` in memory, where SQLite gives an
+/// empty path.
+pub(crate) fn file(conn: &Connection) -> Option<&Path> {
+    conn.path().filter(|p| !p.is_empty()).map(Path::new)
 }
 
 /// Images attached to items live next to the database, in `files/`.
@@ -982,19 +961,20 @@ const FILES_DIR: &str = "files";
 
 /// Directory of the attached files of `conn`'s database (`None` in memory).
 pub(crate) fn files_dir(conn: &Connection) -> Option<PathBuf> {
-    let path = conn.path().filter(|p| !p.is_empty())?;
-    Some(Path::new(path).parent()?.join(FILES_DIR))
+    Some(file(conn)?.with_file_name(FILES_DIR))
 }
 
 /// Backups live next to the database, in `backups/`.
 pub const BACKUP_DIR: &str = "backups";
+/// What the names of the daily copies start with, and of the ones asked for.
+const DAILY: &str = "daily";
+const MANUAL: &str = "manual";
 const DAILY_KEEP: usize = 7;
 const PRE_MIGRATION_KEEP: usize = 3;
 
 /// Directory of the backups of `conn`'s database (`None` in memory).
 pub fn backup_dir(conn: &Connection) -> Option<PathBuf> {
-    let path = conn.path().filter(|p| !p.is_empty())?;
-    Some(Path::new(path).parent()?.join(BACKUP_DIR))
+    Some(file(conn)?.with_file_name(BACKUP_DIR))
 }
 
 /// What the name of a copy being written ends with, after the name it will
@@ -1002,7 +982,7 @@ pub fn backup_dir(conn: &Connection) -> Option<PathBuf> {
 const UNFINISHED: &str = "tmp";
 /// How long since its last write an unfinished copy is left by a process
 /// that died, not being written by another. The same for its journal.
-const UNFINISHED_KEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const UNFINISHED_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Consistent copy with `VACUUM INTO` (never a file copy: the WAL may hold
 /// committed pages), named `<prefix>-<UTC time>.db`. Keeps the `keep`
@@ -1011,7 +991,7 @@ const UNFINISHED_KEEP: std::time::Duration = std::time::Duration::from_secs(60 *
 /// It has that name only once whole (#298): it is written as
 /// `<name>.db.tmp`, so a copy a dead process left halfway is not taken for
 /// the day's backup, nor for one of the `keep`.
-pub fn backup(conn: &Connection, prefix: &str, keep: usize) -> Result<PathBuf> {
+fn backup(conn: &Connection, prefix: &str, keep: usize) -> Result<PathBuf> {
     let dir =
         backup_dir(conn).ok_or_else(|| Error::invalid("an in-memory database has no backups"))?;
     std::fs::create_dir_all(&dir)?;
@@ -1090,7 +1070,7 @@ fn write_copy(conn: &Connection, unfinished: &Path, file: &Path) -> Result<()> {
 }
 
 /// Removes the copies processes that died left halfway
-/// ([`UNFINISHED_KEEP`]), and the rollback journal SQLite keeps beside one
+/// ([`UNFINISHED_AGE`]), and the rollback journal SQLite keeps beside one
 /// while `VACUUM INTO` writes it (#754). One that cannot be removed does
 /// not keep a new copy from being made: the next backup tries again.
 fn remove_unfinished(dir: &Path) {
@@ -1103,7 +1083,7 @@ fn remove_unfinished(dir: &Path) {
             .is_some_and(|n| n.ends_with(&copy) || n.ends_with(&journal));
         let left = || {
             let written = entry.metadata().and_then(|m| m.modified()).ok()?;
-            Some(written.elapsed().ok()? > UNFINISHED_KEEP)
+            Some(written.elapsed().ok()? > UNFINISHED_AGE)
         };
         if ours && left() == Some(true) {
             let _ = std::fs::remove_file(entry.path());
@@ -1159,24 +1139,30 @@ fn rotate(dir: &Path, prefix: &str, keep: usize) -> Result<()> {
     Ok(())
 }
 
+/// Takes a backup asked for (`nomd backup`), keeping the `keep` newest of
+/// them. Returns the new file.
+pub fn manual_backup(conn: &Connection, keep: usize) -> Result<PathBuf> {
+    backup(conn, MANUAL, keep)
+}
+
 /// Takes the daily backup if the newest one is older than a day (or there
 /// is none). Returns the new file, if one was made.
 pub fn daily_backup(conn: &Connection) -> Result<Option<PathBuf>> {
     if !daily_backup_due(conn)? {
         return Ok(None);
     }
-    backup(conn, "daily", DAILY_KEEP).map(Some)
+    backup(conn, DAILY, DAILY_KEEP).map(Some)
 }
 
 /// Whether [`daily_backup`] would take one. Never in memory.
 pub(crate) fn daily_backup_due(conn: &Connection) -> Result<bool> {
-    Ok(backup_dir(conn).is_some() && !within_a_day(conn, "daily")?)
+    Ok(backup_dir(conn).is_some() && !within_a_day(conn, DAILY)?)
 }
 
 /// Whether a backup, the daily one or one asked for (`nomd backup`), was
 /// made in the last day.
 pub(crate) fn backed_up_today(conn: &Connection) -> Result<bool> {
-    Ok(within_a_day(conn, "daily")? || within_a_day(conn, "manual")?)
+    Ok(within_a_day(conn, DAILY)? || within_a_day(conn, MANUAL)?)
 }
 
 /// Whether the newest backup with `prefix` is less than a day old.
@@ -1296,7 +1282,7 @@ mod tests {
             self.0
                 .execute_batch(MIGRATIONS[usize::try_from(found).unwrap()])
                 .unwrap();
-            migration_reached(&self.0, found + 1, schema_version(), keep).unwrap();
+            migration_reached(&self.0, found + 1, keep).unwrap();
             self.commit(found + 1);
         }
 
@@ -1450,7 +1436,7 @@ mod tests {
         }
         let fresh = || {
             let conn = open_in_memory().unwrap();
-            migration_reached(&conn, 1, schema_version(), false).unwrap();
+            migration_reached(&conn, 1, false).unwrap();
             conn
         };
         assert!(nothing_to_keep(&fresh()).unwrap(), "v{}", schema_version());
@@ -1484,12 +1470,11 @@ mod tests {
     /// done (#476).
     #[test]
     fn a_step_takes_away_the_mark_of_an_earlier_build() {
-        let supported = schema_version();
-        for (version, keep) in [(10, false), (10, true), (supported, false)] {
+        for (version, keep) in [(10, false), (10, true), (schema_version(), false)] {
             let conn = open_in_memory().unwrap();
             conn.execute("INSERT INTO meta(key, value) VALUES (?1, '9')", [CREATING])
                 .unwrap();
-            migration_reached(&conn, version, supported, keep).unwrap();
+            migration_reached(&conn, version, keep).unwrap();
             let left: bool = conn
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1)",
@@ -1520,7 +1505,7 @@ mod tests {
         let before = fingerprint(&conn).unwrap();
         assert_eq!(before.len(), 32);
         assert_eq!(fingerprint(&conn).unwrap(), before);
-        migration_reached(&conn, 1, schema_version(), true).unwrap();
+        migration_reached(&conn, 1, true).unwrap();
         assert_eq!(fingerprint(&conn).unwrap(), before, "the mark");
         conn.execute_batch("UPDATE items SET title = 'b'").unwrap();
         let written = fingerprint(&conn).unwrap();

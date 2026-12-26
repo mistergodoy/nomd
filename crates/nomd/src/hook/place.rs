@@ -153,11 +153,8 @@ pub(crate) fn locate(
         places.push((i == 0 && own > 0, found));
     }
     let knows = |p: &Path, session: &str| {
-        match until {
-            Some(until) => db::knows_session_until(p, session, until),
-            None => db::knows_session(p, session),
-        }
-        .with_context(|| format!("reading {} to find the session's database", p.display()))
+        db::knows_session(p, session, until)
+            .with_context(|| format!("reading {} to find the session's database", p.display()))
     };
     let alone = places.len() == 1;
     let mut nearest = None;

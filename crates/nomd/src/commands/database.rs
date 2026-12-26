@@ -69,7 +69,7 @@ pub(super) fn backup(store: &Store, list: bool, keep: usize) -> Result<()> {
         }
         return Ok(());
     }
-    let file = db::backup(conn, "manual", keep)?;
+    let file = db::manual_backup(conn, keep)?;
     outln!("backup: {}", file.display());
     Ok(())
 }

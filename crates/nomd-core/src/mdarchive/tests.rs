@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 
 use super::inventory::is_symlink;
 use super::origin::Root;

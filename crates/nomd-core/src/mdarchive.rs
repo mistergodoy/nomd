@@ -21,7 +21,7 @@
 //! A file goes back only when the user asks (`put_back`), into the worktree
 //! that `origin` finds.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rusqlite::OptionalExtension;
 
@@ -150,10 +150,9 @@ impl Store {
     /// Where the archive lives, next to the database file; refused for a
     /// database in memory.
     pub fn md_archive_dir(&self) -> Result<PathBuf> {
-        match self.connection().path() {
-            Some(p) if !p.is_empty() => Ok(Path::new(p).with_file_name("archive")),
-            _ => Err(Error::invalid("the database is in memory: no archive")),
-        }
+        db::file(self.connection())
+            .map(|p| p.with_file_name("archive"))
+            .ok_or_else(|| Error::invalid("the database is in memory: no archive"))
     }
 
     /// One archived file.

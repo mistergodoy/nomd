@@ -136,12 +136,8 @@ pub(crate) fn guard_migration(
     let Some(exe) = dev_build() else {
         return Ok(());
     };
-    let pending = match until {
-        Some(until) => nomd_core::db::pending_migration_until(path, until),
-        None => nomd_core::db::pending_migration(path),
-    };
-    let Some(found) =
-        pending.with_context(|| format!("reading the schema version of {}", path.display()))?
+    let Some(found) = nomd_core::db::pending_migration(path, until)
+        .with_context(|| format!("reading the schema version of {}", path.display()))?
     else {
         return Ok(());
     };
