@@ -17,8 +17,9 @@
 //!   under it, and it must not write into a schema it does not know.
 //!
 //! How an open waits for other connections is in `wait`, the steps of a
-//! migration in `migration`, the backups in `copies`. Every module that reads
-//! rows uses `rows`, and `meta` for the values kept by name.
+//! migration in `migration`, the backups in `copies`. Most of what the other
+//! modules read goes through `rows` (a whole query, as a list) and `meta` (a
+//! value kept by name).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

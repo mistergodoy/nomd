@@ -19,10 +19,10 @@
 //! made the agent call `show` with `full`, and its start came twice.
 //!
 //! The budget is the whole text's (#154): the preamble (the guide, at the
-//! start) counts from the beginning, and an index line goes in only while
-//! it fits. Only the lines that say a list was cut ("… and N more", "did
-//! not fit the budget") may go past it. The start is different: what was
-//! recorded goes in whole there (#171, #172; see above).
+//! start) counts from the beginning, and an index line goes in only while it
+//! fits. Only the lines that say a list was cut ("… and N more", "did not fit
+//! the budget") may go past it. The start is different: what was recorded goes
+//! in whole there (#171, #172; [`start`](super::start)).
 //!
 //! # What is recorded
 //!

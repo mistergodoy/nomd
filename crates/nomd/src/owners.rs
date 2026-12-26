@@ -28,9 +28,9 @@
 //! is taken over.
 //!
 //! The folder goes by the database's own path, links followed
-//! (`hook::real_path`): servers given two paths to one database keep one
-//! list. A server that cannot note itself does not work in the session:
-//! its call is refused (`mcp.rs`, `State::enter`).
+//! (`hook::real_path`): servers given two paths to one database keep one list.
+//! A server that cannot note itself does not work in the session: its call is
+//! refused (`mcp/session.rs`, `State::enter`).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;

@@ -323,11 +323,11 @@ impl Store {
     /// of `START_CHARS` characters: the start hook keeps room for its own
     /// notes (#244), and measures as the harness that runs it does (#649).
     ///
-    /// With `resume`, for a session that starts again in the same epoch:
-    /// its conversation still has the first start, so only what is recorded
-    /// and new comes (rules, handoffs, items in progress), not the guide,
-    /// the brief, the open sessions or the to-do lines. Empty when nothing
-    /// is new.
+    /// With `resume`, for a session that starts again in the same epoch: its
+    /// conversation still has the first start, so only the `always` rules and
+    /// the handoffs that are new, or changed since, come: not the guide, the
+    /// time, the brief, the open sessions or the title lines. Empty when
+    /// nothing is new.
     pub fn context_start_within(
         &mut self,
         resume: bool,

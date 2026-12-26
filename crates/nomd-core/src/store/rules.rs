@@ -81,8 +81,6 @@ fn triggers_text(triggers: &[RuleTrigger]) -> Result<Option<String>> {
     Ok(text)
 }
 
-// ------------------------------------------------------ sessions and rules
-
 const RULE_COLUMNS: &str = "id, scope, text, active, always, origin_branch, updated_at, triggers";
 
 fn rule_from_row(r: &Row<'_>) -> rusqlite::Result<Rule> {

@@ -61,7 +61,7 @@ pub fn second_opinion(reading: &Reading, id: i64, kind: Kind, tags: &[String], v
     }
 }
 
-/// The notes for one opinion (see the module's documentation).
+/// The notes for one opinion ([`kind_judge`](super) says when each comes).
 pub(super) fn notes(id: i64, kind: Kind, o: &Opinion, tags: &[String], via: Via) -> String {
     let mut out = String::new();
     let mut inside: Vec<(Kind, f64)> = o

@@ -48,8 +48,9 @@
 //! epoch is new, nothing counts as given, and the item comes whole.
 //!
 //! Every injection records the signals that brought it (`injections.signals`),
-//! which feeds the hit/read/noise/miss metrics per signal (`metrics.rs`).
-//! The weights here are tuned from those numbers.
+//! which feeds the hit/read/noise/miss metrics per signal (`metrics.rs`). The
+//! points of each signal ([`signal`](super::signal)) are tuned from those
+//! numbers.
 
 use std::fmt::Write as _;
 

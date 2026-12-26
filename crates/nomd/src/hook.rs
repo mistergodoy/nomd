@@ -145,8 +145,8 @@
 //! `post-compact` and the subagent's two do not. The message hook opens a turn
 //! and the Stop hook that lets it end closes it (so do the start and the end
 //! of the session's process): HEAD and files that moved with no turn open are
-//! someone else's, whichever hook sees them first (`draft.rs`, #222, #262,
-//! #263).
+//! someone else's, whichever hook sees them first (`draft/activity.rs`, #222,
+//! #262, #263).
 //!
 //! Everything a hook sends the agent is recorded in `injections` first, so the
 //! session page shows exactly what reached it (#103): the context records

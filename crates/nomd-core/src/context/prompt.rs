@@ -104,8 +104,9 @@ impl Store {
     }
 
     /// [`Store::context_prompt`], with a relevance judge that decides on the
-    /// entries only weak signals brought (see the module doc). If the judge
-    /// fails, the mechanical selection stands and `judge_error` says why.
+    /// entries only weak signals brought (the docs of `judge` say how). If the
+    /// judge fails, the mechanical selection stands and `judge_error` says
+    /// why.
     pub fn context_prompt_with(
         &mut self,
         prompt: &str,

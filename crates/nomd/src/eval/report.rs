@@ -12,8 +12,6 @@ use std::fmt::Write as _;
 
 use super::answer_key::{Case, Outcome, Threshold, Tool};
 
-// ------------------------------------------------------------- the measures
-
 #[derive(Default, Clone, Copy)]
 pub(super) struct Tally {
     cases: usize,

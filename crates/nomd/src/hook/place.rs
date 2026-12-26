@@ -5,7 +5,7 @@
 //! its `cd` and EnterWorktree: the database and git are found from it. In
 //! another worktree of the repository that is the same database, and HEAD is
 //! that worktree's: the handoff names the HEAD of the worktree the hooks last
-//! read it in, wherever it is recorded from (`draft.rs`, #261). In a
+//! read it in, wherever it is recorded from (`draft/activity.rs`, #261). In a
 //! repository nested in the project (a submodule, a clone in vendor/), the
 //! session keeps the database that knows it, found above, and git is read in
 //! that database's worktree ([`locate`]); the nomd its agent runs finds them

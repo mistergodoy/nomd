@@ -21,7 +21,7 @@
 //! before that was refused (#331), claims of ended sessions, claims 3+ days
 //! old, the base branch registered as a branch with pending writes (#330), the
 //! base branch gone from the repository (renamed, it is followed; #269),
-//! branches to resolve (`branch.rs`), branches written to after being
+//! branches to resolve (`branch/review.rs`), branches written to after being
 //! resolved, worktrees gone (the focus of one that was moved follows it, by
 //! its branch; sessions left open in one that was removed are ended), tags
 //! that are not topics, active rules whose scope is not a valid glob, which no

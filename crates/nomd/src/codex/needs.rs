@@ -10,12 +10,12 @@ use crate::hook::{self, Event, PROGRAM};
 /// (`SessionStartSource`, `hooks/src/events/session_start.rs` of
 /// rust-v0.178.0), each by its name. `startup` and `clear` open a session;
 /// `resume` takes one up; `compact` opens a new context window. `fork` is a
-/// thread forked by the user (`/fork`): a new id, so a new session of
-/// nomd's, whose conversation has its parent's start but not one of its
-/// own; without the hook its first message would open the session and say
-/// the start failed (`hook::MISSED_START`). A subagent's fork runs
-/// SubagentStart instead. Named one by one, not `*`: a source Codex adds
-/// later does not run nomd's start until nomd knows it.
+/// thread forked by the user (`/fork`): a new id, so a new session of nomd's,
+/// whose conversation has its parent's start but not one of its own; without
+/// the hook its first message would open the session and say the start failed
+/// (`hook::starts::MISSED_START`). A subagent's fork runs SubagentStart
+/// instead. Named one by one, not `*`: a source Codex adds later does not run
+/// nomd's start until nomd knows it.
 pub(super) const START_MATCHER: &str = "startup|resume|clear|compact|fork";
 
 /// Whether the hook handler `handler` runs nomd's Codex hook for `event`

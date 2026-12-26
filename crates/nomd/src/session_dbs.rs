@@ -6,19 +6,20 @@
 //! A session's context epoch lives in each database it works in, and the hook
 //! after a compaction (SessionStart, or PostCompact in Kimi Code) marks the
 //! compaction next to every database it may work in before it opens any
-//! (`hook::candidates`). Found from the session's current folder, those are
-//! the one there and the ones above it. A session that started in a repository
-//! nested in its project, with a database of its own (a clone in vendor/lib),
-//! and went up out of it (`cd ../..`) is compacted where neither is found: the
-//! nested one's database, where the MCP server the harness started for it goes
-//! on working (it stays in the folder it started in), and where its hooks and
-//! the nomd its agent runs go back if it goes back. So every process of a
-//! session notes here the database it opens, before it reads or gives anything
-//! from it (`hook::take_compactions`: the hooks, the MCP server at each call,
-//! the nomd the agent runs), and the hook after a compaction marks it in every
-//! database noted for the session too. A database that gave the conversation
-//! something before the compaction was noted before it gave it, so before the
-//! compaction: it gets the mark, wherever the session is when it is compacted.
+//! (`hook::place::candidates`). Found from the session's current folder, those
+//! are the one there and the ones above it. A session that started in a
+//! repository nested in its project, with a database of its own (a clone in
+//! vendor/lib), and went up out of it (`cd ../..`) is compacted where neither
+//! is found: the nested one's database, where the MCP server the harness
+//! started for it goes on working (it stays in the folder it started in), and
+//! where its hooks and the nomd its agent runs go back if it goes back. So
+//! every process of a session notes here the database it opens, before it
+//! reads or gives anything from it (`hook::take_compactions`: the hooks, the
+//! MCP server at each call, the nomd the agent runs), and the hook after a
+//! compaction marks it in every database noted for the session too. A database
+//! that gave the conversation something before the compaction was noted before
+//! it gave it, so before the compaction: it gets the mark, wherever the
+//! session is when it is compacted.
 //!
 //! A note is made once per session and database, under a name hashed from the
 //! database's own path, links followed (`hook::real_path`, #644; [`name_of`]),

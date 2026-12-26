@@ -65,11 +65,11 @@ const _: () = assert!(
     "the hook's wait for its database must leave it time for the rest of its work"
 );
 /// The least time the message hook asks a judge with (#700,
-/// [`Time::declines`]): with less left before its [`deadline`] when the
-/// judge would be asked (the hook waited for its session's start, for its
-/// database's locks, for git, and read what the judge reads), the message
-/// goes with the mechanical selection, said on stderr. The hook's wait for
-/// its start ends with that much left (`hook::wait_for_start`).
+/// [`Time::declines`]): with less left before its [`deadline`] when the judge
+/// would be asked (the hook waited for its session's start, for its database's
+/// locks, for git, and read what the judge reads), the message goes with the
+/// mechanical selection, said on stderr. The hook's wait for its start ends
+/// with that much left (`hook::starts::wait_for_start`).
 pub(crate) const JUDGE_MIN: Duration = Duration::from_secs(5);
 const _: () = assert!(
     hook::START_WAIT.as_secs()

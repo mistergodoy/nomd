@@ -112,18 +112,18 @@
 //! or `session_id` for ZCode's), which the MCP server works in per call,
 //! before the environment's: it joins it while open, and otherwise opens it
 //! under that id, or reopens it; one an MCP server opened, the servers that
-//! work in it end, the last of them to stop (`mcp.rs`, `owners.rs`, #644).
-//! Codex's `CODEX_SESSION_ID` (the agent's shell), its `_meta` `sessionId` and
-//! its hooks' `session_id` are one id, the root session's, which a subagent
-//! shares (`exec_env.rs`, `mcp_tool_call.rs` and `hook_runtime.rs` of Codex
-//! rust-v0.178.0, where all three are `Session::session_id`); its
-//! `CODEX_THREAD_ID` is a subagent's own, and so is the `threadId` of the
-//! `_meta`. The `_meta`'s `callId` is the PreToolUse hook's `tool_use_id`
-//! (both the tool call's `call_id`). A real Codex 0.178.0 on Windows sent them
-//! so, and ran the hooks `init --harness codex` writes (#646); its agent's
-//! shell had the hooks' `session_id` as `CODEX_SESSION_ID`, and a subagent's
-//! shell had it too, with its own `agent_id` as `CODEX_THREAD_ID` (review of
-//! f1a6e3e).
+//! work in it end, the last of them to stop (`mcp/session.rs`, `owners.rs`,
+//! #644). Codex's `CODEX_SESSION_ID` (the agent's shell), its `_meta`
+//! `sessionId` and its hooks' `session_id` are one id, the root session's,
+//! which a subagent shares (`exec_env.rs`, `mcp_tool_call.rs` and
+//! `hook_runtime.rs` of Codex rust-v0.178.0, where all three are
+//! `Session::session_id`); its `CODEX_THREAD_ID` is a subagent's own, and so
+//! is the `threadId` of the `_meta`. The `_meta`'s `callId` is the PreToolUse
+//! hook's `tool_use_id` (both the tool call's `call_id`). A real Codex 0.178.0
+//! on Windows sent them so, and ran the hooks `init --harness codex` writes
+//! (#646); its agent's shell had the hooks' `session_id` as
+//! `CODEX_SESSION_ID`, and a subagent's shell had it too, with its own
+//! `agent_id` as `CODEX_THREAD_ID` (review of f1a6e3e).
 //!
 //! A session keeps the harness whose hooks or MCP server opened it, and
 //! which of them ([`Harness::hook_opener`], [`Harness::mcp_opener`]): with
@@ -204,9 +204,9 @@ impl Harness {
     /// The tools that run a shell command, given as `tool_input.command`:
     /// before one of them the PreToolUse hook brings the rules the command
     /// triggers (#202); before any other tool it records the call
-    /// (`hook::record_call`). One exact name each, as the PreToolUse input
-    /// names the tool; a tool missing on a platform never matches. The
-    /// command is read as the shell that runs it writes it
+    /// (`hook::tool_calls::record_call`). One exact name each, as the
+    /// PreToolUse input names the tool; a tool missing on a platform never
+    /// matches. The command is read as the shell that runs it writes it
     /// ([`Harness::command_shell`], #458).
     pub fn shell_tools(self) -> &'static [&'static str] {
         match self {
@@ -223,16 +223,16 @@ impl Harness {
     }
 
     /// The shell that writes a command of `tool`, one of
-    /// [`Harness::shell_tools`], as the rules with a command trigger read
-    /// it (`hook::command_rules`, #458): Claude Code's PowerShell, and
-    /// Codex's `Bash` on Windows, where Codex runs every command with
-    /// PowerShell unless the model asks for another shell, which the hook
-    /// is not told (`shell_detect.rs` and `unified_exec.rs`, Codex
+    /// [`Harness::shell_tools`], as the rules with a command trigger read it
+    /// (`hook::tool_calls::command_rules`, #458): Claude Code's PowerShell,
+    /// and Codex's `Bash` on Windows, where Codex runs every command with
+    /// PowerShell unless the model asks for another shell, which the hook is
+    /// not told (`shell_detect.rs` and `unified_exec.rs`, Codex
     /// rust-v0.178.0). Bash everywhere else: Claude Code's Monitor runs in
-    /// Bash's environment, Kimi Code's Bash is Git Bash on Windows.
-    /// OpenCode's `shell` runs the shell the user has, which its plugin
-    /// names (`named`, #651); with none named, PowerShell on Windows, the
-    /// first OpenCode looks for there.
+    /// Bash's environment, Kimi Code's Bash is Git Bash on Windows. OpenCode's
+    /// `shell` runs the shell the user has, which its plugin names (`named`,
+    /// #651); with none named, PowerShell on Windows, the first OpenCode looks
+    /// for there.
     pub fn command_shell(self, tool: &str, named: Option<&str>) -> Shell {
         match (self, tool) {
             (Harness::ClaudeCode, "PowerShell") | (Harness::Dsh, "pwsh") => Shell::PowerShell,
@@ -382,8 +382,9 @@ impl Harness {
     }
 
     /// Whether the user's message brings the start its conversation lacks,
-    /// whole, instead of saying that it did not come (`hook::MISSED_START`):
-    /// Kimi Code runs no SessionStart after a compaction.
+    /// whole, instead of saying that it did not come
+    /// (`hook::starts::MISSED_START`): Kimi Code runs no SessionStart after a
+    /// compaction.
     pub fn message_brings_start(self) -> bool {
         self == Harness::Kimi
     }
