@@ -7,11 +7,14 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
+use mcp_client::{Client, answered};
 use nomd_core::{Actor, Kind, NewItem, Store};
 use serde_json::{Value, json};
 
@@ -225,7 +228,7 @@ fn codexs_hooks_and_server_work_with_its_input() {
     by_sub["tool_use_id"] = json!("call_Sub4");
     cx("pre-tool-use", "PreToolUse", by_sub);
 
-    let (mut server, _) = Server::start(d, &db, &["--harness", "codex"], &[]);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "codex"], &[]);
     let turn = json!({"session_id": session, "turn_id": "t3", "sandbox": "workspace-write"});
     for (item, meta, holder) in [
         // The hook's record, by Codex's call id.
@@ -689,7 +692,7 @@ fn zcodes_files_hooks_and_server() {
     assert_eq!(run(child, "git status"), Value::Null);
     assert_eq!(run("sess_unknown", "git tag v1.2"), Value::Null);
 
-    let (mut server, init) = Server::start(d, &db, &["--harness", "zcode"], &[]);
+    let (mut server, init) = Client::start(d, &db, &["--harness", "zcode"], &[]);
     let instructions = init["instructions"].as_str().unwrap();
     assert!(
         instructions.contains("Its usage guide opens"),
@@ -1282,7 +1285,7 @@ fn an_opencode_subagent_works_in_its_parents_session() {
     let out = hook(d, &db, Some("opencode"), "subagent-start", &sub);
     assert!(context(&out).contains("You are a subagent"), "{out}");
 
-    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     claim_in(&mut server, 1, "ses_kid", "session-1/ses_kid");
     claim_in(&mut server, 2, "ses_p", "session-1\n");
     let out = ok(
@@ -1355,7 +1358,7 @@ fn init_installs_opencodes_plugin_but_not_over_the_users() {
 
     ok(d, &db, &init, &[]);
     assert!(plugin.is_file());
-    let (server, info) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let (server, info) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     let guide = info["instructions"].as_str().unwrap();
     assert!(guide.contains("opens every session"), "{guide}");
     server.close();
@@ -1401,7 +1404,7 @@ fn deepseek_harness_probes_the_server_then_calls_it_without_initialize() {
     let spawn = || {
         let mut cmd = nomd_cmd(d, &db);
         cmd.env_remove("NOMD_DB").args(["mcp", "--harness", "dsh"]);
-        Server::spawn(cmd)
+        Client::of(&mut cmd)
     };
     let meta = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -1429,71 +1432,16 @@ fn deepseek_harness_probes_the_server_then_calls_it_without_initialize() {
     server.close();
 }
 
-/// An MCP client talking to `nomd mcp` over stdio.
-struct Server {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next: i64,
-}
-
-impl Server {
+/// What these tests call.
+impl Client {
     /// `nomd mcp <args>` in `dir`, with `env`, past the handshake; with the
     /// `initialize` result.
     fn start(dir: &Path, db: &Path, args: &[&str], env: &[(&str, &str)]) -> (Self, Value) {
         let mut cmd = nomd_cmd(dir, db);
         cmd.arg("mcp").args(args).envs(env.iter().copied());
-        let mut server = Self::spawn(cmd);
-        let init = server.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "nomd-test", "version": "0"}
-            }),
-        );
-        server.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let mut server = Self::of(&mut cmd);
+        let init = server.initialize();
         (server, init["result"].clone())
-    }
-
-    /// The server `cmd` runs, with nothing sent to it yet.
-    fn spawn(mut cmd: Command) -> Self {
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin,
-            stdout,
-            next: 1,
-        }
-    }
-
-    fn send(&mut self, msg: &Value) {
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next;
-        self.next += 1;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.stdout.read_line(&mut line).unwrap() > 0,
-                "stdout closed"
-            );
-            let msg: Value = serde_json::from_str(&line).unwrap();
-            if msg["id"] == json!(id) {
-                return msg;
-            }
-        }
     }
 
     /// Calls `tool` with `meta` as the call's `_meta`; its text (it must
@@ -1510,32 +1458,8 @@ impl Server {
             "tools/call",
             json!({"name": tool, "arguments": args, "_meta": meta}),
         );
-        let result = &resp["result"];
-        assert!(result.is_object(), "{tool}: {resp}");
-        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
-        if result["isError"].as_bool().unwrap_or(false) {
-            Err(text)
-        } else {
-            Ok(text)
-        }
-    }
-
-    fn close(self) {
-        let mut child = self.hang_up();
-        assert!(child.wait().unwrap().success());
-    }
-
-    /// Its client goes (stdin closed), and the server stops on its own:
-    /// the process, to wait for.
-    fn hang_up(self) -> Child {
-        drop(self.stdin);
-        self.child
-    }
-
-    /// The server dies without its client going: killed, as by a crash.
-    fn kill(mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+        let (err, text) = answered(&resp);
+        if err { Err(text) } else { Ok(text) }
     }
 }
 
@@ -1594,7 +1518,7 @@ fn holders(db: &Path) -> Vec<(i64, Option<String>)> {
 
 /// Claims item `item` through `server` in OpenCode's conversation
 /// `session` (named in `_meta`); it must be claimed by `holder`.
-fn claim_in(server: &mut Server, item: i64, session: &str, holder: &str) {
+fn claim_in(server: &mut Client, item: i64, session: &str, holder: &str) {
     let meta = json!({"ai.opencode/sessionID": session});
     let text = server.call("claim", json!({"id": item}), meta);
     assert!(
@@ -1628,7 +1552,7 @@ fn an_mcp_call_works_in_the_session_its_meta_names() {
                      "tool_use_id": "toolu_x"});
     hook(d, &db, None, "pre-tool-use", &pre);
 
-    let (mut server, _) = Server::start(
+    let (mut server, _) = Client::start(
         d,
         &db,
         &["--harness", "opencode"],
@@ -1685,7 +1609,7 @@ fn a_server_passes_over_the_session_of_another_harness() {
             "session-3",
         ),
     ] {
-        let (mut server, _) = Server::start(d, &db, args, env);
+        let (mut server, _) = Client::start(d, &db, args, env);
         let text = server.call("claim", json!({"id": item}), json!({}));
         assert!(
             text.starts_with(&format!("#{item} claimed by {holder}")),
@@ -1715,7 +1639,7 @@ fn each_conversation_of_one_server_has_its_own_session() {
     hook(d, &db, None, "session-start", &start);
     let env = [("CLAUDE_CODE_SESSION_ID", "cc-x")];
     let oc = |s: &str| json!({"ai.opencode/sessionID": s});
-    let claim = |server: &mut Server, item: i64, session: &str, holder: &str| {
+    let claim = |server: &mut Client, item: i64, session: &str, holder: &str| {
         let text = server.call("claim", json!({"id": item}), oc(session));
         assert!(
             text.starts_with(&format!("#{item} claimed by {holder}")),
@@ -1723,7 +1647,7 @@ fn each_conversation_of_one_server_has_its_own_session() {
         );
     };
 
-    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &env);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &env);
     claim(&mut server, 1, "ses_a", "session-2");
     claim(&mut server, 2, "ses_b", "session-3");
     claim(&mut server, 3, "ses_a", "session-2");
@@ -1782,7 +1706,7 @@ fn each_conversation_of_one_server_has_its_own_session() {
 
     // OpenCode again, a new process: the conversation it resumes has its
     // session back; a new one gets one of its own.
-    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &env);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &env);
     claim(&mut server, 6, "ses_b", "session-3");
     claim(&mut server, 7, "ses_c", "session-4");
     server.close();
@@ -1809,7 +1733,7 @@ fn two_conversations_with_no_hook_and_no_session_keep_their_handoffs_apart() {
     let d = dir.path();
     let db = project(d, &["A", "B", "C", "D"]);
     let oc = |s: &str| json!({"ai.opencode/sessionID": s});
-    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     for (item, session, holder) in [
         (1, "ses_a", "session-1"),
         (2, "ses_b", "session-2"),
@@ -1821,7 +1745,7 @@ fn two_conversations_with_no_hook_and_no_session_keep_their_handoffs_apart() {
             "{session}: {text}"
         );
     }
-    let handoff = |server: &mut Server, session: &str, said: &str| {
+    let handoff = |server: &mut Client, session: &str, said: &str| {
         let args = json!({"summary": format!("{said} did"), "next_step": format!("{said} next")});
         server.call("record_session", args, oc(session));
     };
@@ -1885,14 +1809,14 @@ fn a_session_whose_server_died_is_ended_by_the_server_that_resumed_it() {
     let db = project(d, &["A", "B", "C"]);
     let args = ["--harness", "opencode"];
 
-    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    let (mut a, _) = Client::start(d, &db, &args, &[]);
     claim_in(&mut a, 1, "ses_a", "session-1");
     a.kill();
     assert_eq!(ended(&db), [(1, false)]);
     let held = Some("session-1".to_owned());
     assert_eq!(holders(&db), [(1, held.clone()), (2, None), (3, None)]);
 
-    let (mut b, _) = Server::start(d, &db, &args, &[]);
+    let (mut b, _) = Client::start(d, &db, &args, &[]);
     claim_in(&mut b, 2, "ses_a", "session-1");
     assert_eq!(holders(&db), [(1, held.clone()), (2, held), (3, None)]);
     b.close();
@@ -1920,8 +1844,8 @@ fn two_servers_in_one_session(first: char) {
     let d = dir.path();
     let db = project(d, &["A", "B", "C"]);
     let args = ["--harness", "opencode"];
-    let (mut a, _) = Server::start(d, &db, &args, &[]);
-    let (mut b, _) = Server::start(d, &db, &args, &[]);
+    let (mut a, _) = Client::start(d, &db, &args, &[]);
+    let (mut b, _) = Client::start(d, &db, &args, &[]);
     claim_in(&mut a, 1, "ses_a", "session-1");
     claim_in(&mut b, 2, "ses_a", "session-1");
     let mut last = if first == 'A' {
@@ -1964,7 +1888,7 @@ fn a_session_a_hook_took_over_is_left_to_its_hooks() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &["A", "B"]);
-    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     claim_in(&mut server, 1, "ses_a", "session-1");
     let input = json!({"session_id": "ses_a", "cwd": d.to_str().unwrap(), "prompt": "go on"});
     hook(d, &db, Some("opencode"), "prompt", &input);
@@ -1998,7 +1922,7 @@ fn a_session_a_hook_takes_over_as_its_last_server_ends_it_is_left_to_the_hook() 
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let db = project(d, &["A"]);
-    let (mut server, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let (mut server, _) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     claim_in(&mut server, 1, "ses_a", "session-1");
     let hook = Store::open(&db, Actor::default()).unwrap();
     let hook = hook.connection();
@@ -2102,10 +2026,10 @@ fn a_server_that_came_by_the_environment_is_an_owner(dies: bool) {
     let d = dir.path();
     let db = project(d, &["A", "B", "C"]);
     let args = ["--harness", "opencode"];
-    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    let (mut a, _) = Client::start(d, &db, &args, &[]);
     claim_in(&mut a, 1, "ses_a", "session-1");
-    let (mut b, _) = Server::start(d, &db, &args, &[("NOMD_SESSION_ID", "ses_a")]);
-    let unnamed = |b: &mut Server, item: i64| {
+    let (mut b, _) = Client::start(d, &db, &args, &[("NOMD_SESSION_ID", "ses_a")]);
+    let unnamed = |b: &mut Client, item: i64| {
         let text = b.call("claim", json!({"id": item}), json!({}));
         assert!(
             text.starts_with(&format!("#{item} claimed by session-1")),
@@ -2152,7 +2076,7 @@ fn a_session_its_hooks_end_is_kept_as_their_end() {
     let d = dir.path();
     let db = project(d, &["A", "B"]);
     let args = ["--harness", "opencode"];
-    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    let (mut a, _) = Client::start(d, &db, &args, &[]);
     claim_in(&mut a, 1, "ses_a", "session-1");
     let end = json!({"session_id": "ses_a", "cwd": d.to_str().unwrap(), "reason": "exit"});
     hook(d, &db, Some("opencode"), "session-end", &end);
@@ -2162,7 +2086,7 @@ fn a_session_its_hooks_end_is_kept_as_their_end() {
     a.close();
     assert_eq!(ended_by(&db), std::slice::from_ref(&hooks));
 
-    let (mut b, _) = Server::start(d, &db, &args, &[("NOMD_SESSION_ID", "ses_a")]);
+    let (mut b, _) = Client::start(d, &db, &args, &[("NOMD_SESSION_ID", "ses_a")]);
     let text = b.call("claim", json!({"id": 2}), json!({}));
     assert!(text.starts_with("#2 claimed by session-2"), "{text}");
     b.close();
@@ -2182,14 +2106,14 @@ fn a_server_that_cannot_note_itself_as_an_owner_works_in_no_session() {
     let d = dir.path();
     let db = project(d, &["A", "B"]);
     let args = ["--harness", "opencode"];
-    let (mut a, _) = Server::start(d, &db, &args, &[]);
+    let (mut a, _) = Client::start(d, &db, &args, &[]);
     claim_in(&mut a, 1, "ses_a", "session-1");
-    let (mut b, _) = Server::start(d, &db, &args, &[]);
+    let (mut b, _) = Client::start(d, &db, &args, &[]);
     let blocked = d
         .join("owners")
         .join("state.db")
         .join("1")
-        .join(b.child.id().to_string());
+        .join(b.pid().to_string());
     std::fs::create_dir_all(&blocked).unwrap();
     let meta = json!({"ai.opencode/sessionID": "ses_a"});
     let refused = b
@@ -2231,8 +2155,8 @@ fn two_paths_to_one_database_keep_one_list_of_owners() {
     let alias = d.join("alias.db");
     std::os::unix::fs::symlink(&db, &alias).unwrap();
     let args = ["--harness", "opencode"];
-    let (mut a, _) = Server::start(d, &db, &args, &[]);
-    let (mut b, _) = Server::start(d, &alias, &args, &[]);
+    let (mut a, _) = Client::start(d, &db, &args, &[]);
+    let (mut b, _) = Client::start(d, &alias, &args, &[]);
     claim_in(&mut a, 1, "ses_a", "session-1");
     claim_in(&mut b, 2, "ses_a", "session-1");
     a.close();
@@ -2260,7 +2184,7 @@ fn claude_codes_server_guesses_only_a_session_its_hooks_opened() {
     let d = dir.path();
     let db = project(d, &["A", "B", "C", "D"]);
     let cwd = d.to_str().unwrap();
-    let unrecorded = |server: &mut Server, item: i64, holder: &str| {
+    let unrecorded = |server: &mut Client, item: i64, holder: &str| {
         let text = server.call("claim", json!({"id": item}), json!({}));
         assert!(
             text.starts_with(&format!("#{item} claimed by {holder}")),
@@ -2268,10 +2192,10 @@ fn claude_codes_server_guesses_only_a_session_its_hooks_opened() {
         );
     };
 
-    let (mut oc, _) = Server::start(d, &db, &["--harness", "opencode"], &[]);
+    let (mut oc, _) = Client::start(d, &db, &["--harness", "opencode"], &[]);
     claim_in(&mut oc, 1, "ses_a", "session-1");
     // No session of Claude Code's hooks: one of its own, ended when it stops.
-    let (mut cc, _) = Server::start(d, &db, &[], &[]);
+    let (mut cc, _) = Client::start(d, &db, &[], &[]);
     unrecorded(&mut cc, 2, "session-2");
     cc.close();
 
@@ -2291,7 +2215,7 @@ fn claude_codes_server_guesses_only_a_session_its_hooks_opened() {
 
     let start = json!({"session_id": "cx-y", "cwd": cwd, "source": "startup"});
     hook(d, &db, Some("codex"), "session-start", &start);
-    let (mut cc, _) = Server::start(d, &db, &[], &[]);
+    let (mut cc, _) = Client::start(d, &db, &[], &[]);
     unrecorded(&mut cc, 4, "session-3");
     cc.close();
     oc.close();
@@ -2333,7 +2257,7 @@ fn the_guide_goes_whole_to_a_harness_whose_start_hook_is_not_there() {
         (&["--harness", "codex"], false),
         (&["--harness", "opencode"], false),
     ] {
-        let (server, info) = Server::start(d, &db, args, &[]);
+        let (server, info) = Client::start(d, &db, args, &[]);
         let text = info["instructions"].as_str().unwrap();
         assert_eq!(
             text.contains("opens every session"),
@@ -2587,7 +2511,7 @@ fn init_writes_codexs_files_keeping_what_is_there() {
 
     // Its start hook there: the guide comes with the start, and Codex's
     // server points to it.
-    let (server, info) = Server::start(d, &db, &["--harness", "codex"], &[]);
+    let (server, info) = Client::start(d, &db, &["--harness", "codex"], &[]);
     let text = info["instructions"].as_str().unwrap();
     assert!(text.contains("opens every session"), "{text}");
     server.close();
@@ -2708,7 +2632,7 @@ fn init_puts_right_what_is_there_of_nomds_in_codexs_files() {
     // Under `startup` alone, as before init, it is not installed as init
     // installs it, and the server gives the whole guide.
     let instructions = || {
-        let (server, info) = Server::start(d, &db, &["--harness", "codex"], &[]);
+        let (server, info) = Client::start(d, &db, &["--harness", "codex"], &[]);
         let text = info["instructions"].as_str().unwrap().to_owned();
         server.close();
         text

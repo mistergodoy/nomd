@@ -4,29 +4,23 @@
 mod common;
 #[path = "common/fake_api.rs"]
 mod fake_api;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use fake_api::{serve, serve_always, serve_once};
+use mcp_client::{Client, answered};
 use nomd_core::context::GUIDE;
 use nomd_core::mdarchive::MdStatus;
 use nomd_core::{Actor, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-struct Client {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: i64,
-    /// What came while [`Client::request`] waited for another answer.
-    skipped: Vec<Value>,
-}
-
+/// What these tests call.
 impl Client {
     /// A server on the database at `db`, ready for its first call.
     fn spawn(db: &Path) -> Self {
@@ -70,55 +64,11 @@ impl Client {
         if let Some(s) = session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
         }
-        cmd.envs(env.iter().copied());
-        let mut child = cmd
+        cmd.envs(env.iter().copied())
             .arg("mcp")
             .env("NOMD_DB", db)
-            .current_dir(db.parent().unwrap())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 1,
-            skipped: Vec::new(),
-        }
-    }
-
-    fn send(&mut self, msg: Value) {
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    /// Sends a request and returns its response, skipping notifications.
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        self.response(id)
-    }
-
-    /// The response to request `id`, sent before.
-    fn response(&mut self, id: i64) -> Value {
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.stdout.read_line(&mut line).unwrap() > 0,
-                "server closed stdout"
-            );
-            let msg: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|e| panic!("stdout is not JSON-RPC ({e}): {line}"));
-            if msg["id"] == json!(id) {
-                return msg;
-            }
-            self.skipped.push(msg);
-        }
+            .current_dir(home);
+        Self::of(&mut cmd)
     }
 
     /// Calls a tool; returns (is_error, text).
@@ -129,7 +79,7 @@ impl Client {
     /// Calls a tool as request `id` and does not wait: what it says is read
     /// with [`Client::answer`].
     fn send_call(&mut self, id: i64, tool: &str, args: Value) {
-        self.send(json!({
+        self.send(&json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": tool, "arguments": args}
         }));
@@ -141,7 +91,7 @@ impl Client {
         if let Some(reason) = reason {
             params["reason"] = json!(reason);
         }
-        self.send(json!({
+        self.send(&json!({
             "jsonrpc": "2.0", "method": "notifications/cancelled", "params": params
         }));
     }
@@ -178,45 +128,6 @@ impl Client {
         assert!(err, "{tool}({args}) should have been refused, got: {text}");
         text
     }
-
-    /// The `initialize` handshake, as every client starts. Returns the
-    /// server's answer.
-    fn initialize(&mut self) -> Value {
-        let answer = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "nomd-test", "version": "0"}
-            }),
-        );
-        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        answer
-    }
-
-    fn close(mut self) {
-        drop(self.stdin);
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "nomd mcp exited with {status}");
-    }
-
-    /// Stops the server without closing its stdin, as a client that kills
-    /// it does (or a crash): nothing of the server's runs at the end.
-    fn kill(mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-    }
-}
-
-/// What a tool answered in `resp`: (is_error, text).
-fn answered(resp: &Value) -> (bool, String) {
-    let result = &resp["result"];
-    assert!(result.is_object(), "protocol error: {resp}");
-    let text = result["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    (result["isError"].as_bool().unwrap_or(false), text)
 }
 
 /// #521: the handoff skill over MCP (SEP-2640), as a client of the

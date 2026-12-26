@@ -4,11 +4,14 @@
 
 #[path = "../../nomd-core/tests/common/mod.rs"]
 mod common;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;
 
 use std::path::Path;
 use std::process::{Command, Output};
 
 use common::{add_worktree, git, git_cmd, new_repo};
+use mcp_client::{Client, answered};
 
 /// The nomd binary, out of the git environment of whoever runs the tests
 /// ([`common::command`]). Every nomd of these tests comes from here
@@ -1512,73 +1515,22 @@ fn a_session_in_another_worktree_is_asked_once() {
     assert!(!hook(d, "stop", "cc-a").contains("record_session"));
 }
 
-/// `nomd mcp` started by Claude Code in `dir` for session `session`,
-/// talked to over stdio the way Claude Code does.
-struct Mcp {
-    child: std::process::Child,
-    stdin: std::process::ChildStdin,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
-    next_id: i64,
-}
-
-impl Mcp {
+/// What these tests call, over stdio as Claude Code does.
+impl Client {
+    /// `nomd mcp` started by Claude Code in `dir` for session `session`.
     fn start(dir: &Path, session: &str) -> Self {
-        use std::process::Stdio;
-        let mut child = nomd_cmd()
-            .arg("mcp")
-            .env("CLAUDE_CODE_SESSION_ID", session)
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_JUDGE", "off")
-            .env("NOMD_RELEVANCE", "off")
-            .env_remove("NOMD_DB")
-            .current_dir(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut mcp = Self {
-            stdin: child.stdin.take().unwrap(),
-            stdout: std::io::BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next_id: 1,
-        };
-        mcp.request(
-            "initialize",
-            serde_json::json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "nomd-test", "version": "0"}
-            }),
+        let mut mcp = Self::of(
+            nomd_cmd()
+                .arg("mcp")
+                .env("CLAUDE_CODE_SESSION_ID", session)
+                .env("NOMD_KIND_JUDGE", "off")
+                .env("NOMD_JUDGE", "off")
+                .env("NOMD_RELEVANCE", "off")
+                .env_remove("NOMD_DB")
+                .current_dir(dir),
         );
-        mcp.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        mcp.initialize();
         mcp
-    }
-
-    fn send(&mut self, msg: serde_json::Value) {
-        use std::io::Write;
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
-        use std::io::BufRead;
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send(
-            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
-        );
-        loop {
-            let mut line = String::new();
-            assert!(
-                self.stdout.read_line(&mut line).unwrap() > 0,
-                "server closed"
-            );
-            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if msg["id"] == serde_json::json!(id) {
-                return msg;
-            }
-        }
     }
 
     /// Calls `tool`, with the call's id in `_meta` when Claude Code's
@@ -1589,15 +1541,9 @@ impl Mcp {
             params["_meta"] = serde_json::json!({"claudecode/toolUseId": c});
         }
         let resp = self.request("tools/call", params);
-        let result = &resp["result"];
-        assert!(
-            result.is_object() && !result["isError"].as_bool().unwrap_or(false),
-            "{tool}: {resp}"
-        );
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
+        let (err, text) = answered(&resp);
+        assert!(!err, "{tool}: {resp}");
+        text
     }
 
     /// Calls `tool` from the folder `dir`, as Claude Code does: its
@@ -1618,12 +1564,6 @@ impl Mcp {
                                "tool_use_id": call, "tool_input": args.clone()}),
         );
         self.call(tool, args, Some(call))
-    }
-
-    fn close(mut self) {
-        drop(self.stdin);
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "nomd mcp exited with {status}");
     }
 }
 
@@ -1649,7 +1589,7 @@ fn mcp_writes_take_the_branch_of_the_worktree_the_call_comes_from() {
     let d = tmp.path();
     hook(d, "session-start", "cc-a");
     hook(d, "prompt", "cc-a");
-    let mut mcp = Mcp::start(d, "cc-a");
+    let mut mcp = Client::start(d, "cc-a");
     let wt = d.join(".claude").join("worktrees").join("feat");
     add_worktree(d, "feat", &wt);
 
@@ -1747,7 +1687,7 @@ fn a_command_trigger_adds_the_hook_where_the_call_comes_from() {
     assert_eq!(std::fs::read_to_string(settings(d)).unwrap(), start);
 
     hook(d, "session-start", "cc-a");
-    let mut mcp = Mcp::start(d, "cc-a");
+    let mut mcp = Client::start(d, "cc-a");
     let said = mcp.call_from(
         &wt,
         "cc-a",
@@ -2004,7 +1944,7 @@ fn a_compaction_after_leaving_a_nested_repository_reaches_its_database() {
         "cc-v",
         serde_json::json!({"source": "startup"}),
     );
-    let mut mcp = Mcp::start(&lib, "cc-v");
+    let mut mcp = Client::start(&lib, "cc-v");
     let todo = mcp.call_from(&lib, "cc-v", "tu-1", "todo", serde_json::json!({}));
     assert!(todo.contains(has), "given by the start: {todo}");
 
@@ -2800,7 +2740,7 @@ fn putting_back_a_markdown_file_from_another_worktree() {
     // A session working in feat, at the user's request.
     hook(d, "session-start", "cc-a");
     hook(d, "prompt", "cc-a");
-    let mut mcp = Mcp::start(d, "cc-a");
+    let mut mcp = Client::start(d, "cc-a");
     let said = mcp.call_from(
         &feat,
         "cc-a",
