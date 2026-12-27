@@ -450,3 +450,45 @@ fn bytes_that_are_not_utf8_get_an_answer() {
         "{foreign}"
     );
 }
+
+/// #838: the times of a review round are local on the command line and on
+/// its pages, as every other (decision #51), not the stored UTC. The
+/// summary keeps UTC: its text is for a note.
+#[test]
+fn a_rounds_times_are_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let nomd = |args: &[&str]| nomd(d, &db, args);
+    let stored = regex::Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ").unwrap();
+    let local = |text: &str, before: &str| {
+        let shown = regex::Regex::new(&format!(r"{before} \d{{4}}-\d\d-\d\d \d\d:\d\d\b")).unwrap();
+        assert!(shown.is_match(text), "{before}: {text}");
+        assert!(!stored.is_match(text), "{text}");
+    };
+    nomd(&["init"]);
+    nomd(&["add", "Review the parser"]);
+    nomd(&["round", "open", "--for", "1"]);
+    std::fs::write(
+        d.join("found.json"),
+        r#"[{"title": "Lexer drops the final token"}]"#,
+    )
+    .unwrap();
+    nomd(&["round", "add", "1", "--input", "found.json"]);
+    nomd(&["round", "batch", "1"]);
+    nomd(&["round", "next", "1", "--as", "checker"]);
+    let status = nomd(&["round", "status", "1"]);
+    local(&status, "opened");
+    local(&status, "held by checker since");
+    nomd(&["round", "verdict", "C1", "refuted", "--as", "checker"]);
+    let shown = nomd(&["round", "show", "C1"]);
+    local(&shown, r"found by \S+ at");
+    local(&shown, "verdict: refuted by checker at");
+    nomd(&["round", "close", "1"]);
+    local(&nomd(&["round", "ls"]), "closed");
+    assert!(stored.is_match(&nomd(&["round", "summary", "1"])));
+
+    let (_server, port) = serve(d, &db);
+    local(&get(port, "/rounds"), "closed");
+    local(&get(port, "/round/1"), "opened");
+}

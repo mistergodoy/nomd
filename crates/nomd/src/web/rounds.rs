@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use nomd_core::rounds::{Candidate, Verdict};
-use nomd_core::{Error, Store};
+use nomd_core::{Error, Store, render};
 
 use super::i18n::{t, tf};
 use super::layout::layout;
@@ -27,7 +27,7 @@ pub(super) fn rounds(store: &Store) -> Res {
     for r in rounds {
         let st = store.round_status(r.id)?;
         let state = match &r.closed_at {
-            Some(at) => tf("closed {}", &[&esc(at)]),
+            Some(at) => tf("closed {}", &[&esc(&render::time(at))]),
             None => t("open").to_owned(),
         };
         let _ = write!(
@@ -78,7 +78,7 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
              promote.",
             &[
                 &item_link(r.item_id),
-                &esc(&r.opened_at),
+                &esc(&render::time(&r.opened_at)),
                 &esc(&r.opened_by),
                 &st.candidates,
                 &st.pending,

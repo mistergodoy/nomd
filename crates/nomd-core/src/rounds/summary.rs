@@ -67,7 +67,8 @@ impl Store {
 
     /// The text of a note that sums round `id` up: what it looked at, the
     /// verdicts, the items it made (by severity), and what stayed
-    /// uncertain. For the agent to record (`create_item`, kind note).
+    /// uncertain. For the agent to record (`create_item`, kind note), so its
+    /// times stay in UTC, as everything stored (decision #51).
     pub fn round_summary(&self, id: i64) -> Result<String> {
         let all = self.candidates(id, None)?;
         let st = RoundStatus::of(self.round(id)?, &all, self.batches(id)?);

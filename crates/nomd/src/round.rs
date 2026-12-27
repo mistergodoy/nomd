@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::Subcommand;
 use nomd_core::file_refs::file_ref;
-use nomd_core::render::one_line;
+use nomd_core::render::{one_line, time};
 use nomd_core::rounds::{Batch, Candidate, Next, Round, Severity, Verdict, VerdictGiven};
 use nomd_core::text::ids;
 use nomd_core::{Kind, Store};
@@ -240,7 +240,7 @@ pub fn line(c: &Candidate) -> String {
 /// Whether a round is open.
 fn state(r: &Round) -> String {
     match &r.closed_at {
-        Some(at) => format!("closed {at}"),
+        Some(at) => format!("closed {}", time(at)),
         None => "open".to_owned(),
     }
 }
@@ -250,7 +250,7 @@ fn batch_line(b: &Batch) -> String {
         (0, _) => "done".to_owned(),
         (n, Some(h)) => format!(
             "{n} to check, held by {h} since {}",
-            b.taken_at.as_deref().unwrap_or("?")
+            b.taken_at.as_deref().map_or_else(|| "?".to_owned(), time)
         ),
         (n, None) => format!("{n} to check, free"),
     };
@@ -527,10 +527,14 @@ fn show(store: &Store, id: i64) -> Result<String> {
             out.push_str(&format!("{label}: {value}\n"));
         }
     }
-    out.push_str(&format!("found by {} at {}\n", c.added_by, c.added_at));
+    out.push_str(&format!(
+        "found by {} at {}\n",
+        c.added_by,
+        time(&c.added_at)
+    ));
     match (c.verdict, &c.verdict_by, &c.verdict_at) {
         (Some(v), Some(by), Some(at)) => {
-            out.push_str(&format!("verdict: {v} by {by} at {at}"));
+            out.push_str(&format!("verdict: {v} by {by} at {}", time(at)));
             match (c.duplicate_of, c.duplicate_item) {
                 (Some(of), _) => out.push_str(&format!(", of C{of}")),
                 (_, Some(item)) => out.push_str(&format!(", of #{item}")),
@@ -568,7 +572,7 @@ fn status(store: &Store, round: i64) -> Result<String> {
         r.item_id,
         one_line(&r.title),
         state(r),
-        r.opened_at,
+        time(&r.opened_at),
         r.opened_by
     );
     let verdicts: Vec<String> = st
