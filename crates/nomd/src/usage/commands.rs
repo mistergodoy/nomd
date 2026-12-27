@@ -710,8 +710,10 @@ pub(super) const CLI: &[Entry] = &[
         pt: "Fecha a rodada: nada mais é gravado nela, e ela fica guardada",
         examples: &[ex(
             "nomd round close 3",
-            "Refused while confirmed candidates wait to be promoted (unless --force).",
-            "Recusado enquanto houver confirmados esperando a promoção (a não ser com --force).",
+            "Refused while confirmed candidates wait to be promoted, or duplicates of each other \
+             leave none kept (unless --force).",
+            "Recusado enquanto houver confirmados esperando a promoção, ou duplicatas uma da outra \
+             sem nenhuma mantida (a não ser com --force).",
         )],
     },
     Entry {

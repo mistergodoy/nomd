@@ -107,7 +107,8 @@ pub enum RoundCommand {
     },
     /// Record the verdict on a candidate: confirmed, refuted, uncertain or
     /// duplicate (of a candidate, --of, or of an item, --item). The last
-    /// one given counts.
+    /// one given counts. A duplicate names the candidate that is kept, never
+    /// one that is itself a duplicate of another.
     Verdict {
         #[arg(value_parser = candidate_id)]
         candidate: i64,
@@ -173,7 +174,8 @@ pub enum RoundCommand {
     /// Close a round: nothing more is written to it, and it is kept.
     Close {
         round: i64,
-        /// Close with confirmed candidates not promoted.
+        /// Close with confirmed candidates not promoted, or with candidates
+        /// that are duplicates of each other.
         #[arg(long)]
         force: bool,
     },

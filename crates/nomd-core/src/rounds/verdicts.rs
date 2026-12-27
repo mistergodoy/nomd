@@ -63,7 +63,9 @@ impl VerdictGiven {
     }
 
     /// Refuses a verdict on candidate `c` that names what is not there: a
-    /// candidate of its round, or an item.
+    /// candidate of its round, or an item. Nor may the candidate named repeat
+    /// another one: two marked as duplicates of each other would both stay out
+    /// of the items, the finding lost with no warning (#826).
     fn check_named(&self, conn: &Connection, c: &Candidate) -> Result<()> {
         if let Some(of) = self.duplicate_of {
             let other = get_candidate(conn, of)?;
@@ -73,6 +75,9 @@ impl VerdictGiven {
                     other.round_id, c.round_id
                 )));
             }
+            if let Some(next) = other.duplicate_of {
+                return Err(repeats_another(conn, c.id, of, next)?);
+            }
         }
         for item in self.duplicate_item.iter().chain(&self.not_same_as) {
             if !item_exists(conn, *item)? {
@@ -81,6 +86,32 @@ impl VerdictGiven {
         }
         Ok(())
     }
+}
+
+/// The refusal of candidate `id` as a duplicate of `of`, itself a duplicate of
+/// `next`: it says which candidate to name instead, the one the chain ends at,
+/// or that the chain comes back to `id` and one of them must be kept.
+fn repeats_another(conn: &Connection, id: i64, of: i64, next: i64) -> Result<Error> {
+    let mut seen = vec![of];
+    let mut end = next;
+    // A round written before #826 may have a cycle: each is looked at once.
+    while end != id && !seen.contains(&end) {
+        seen.push(end);
+        match get_candidate(conn, end)?.duplicate_of {
+            Some(further) => end = further,
+            None => {
+                return Ok(Error::invalid(format!(
+                    "C{of} is itself a duplicate of C{next}: name the one that is kept \
+                     (nomd round verdict C{id} duplicate --of C{end})"
+                )));
+            }
+        }
+    }
+    Ok(Error::invalid(format!(
+        "C{of} is already a duplicate of C{next}: marked as repeating each other, none would \
+         be kept and the finding would be lost. Give one of them a verdict of its own \
+         (confirmed, refuted or uncertain)"
+    )))
 }
 
 /// What a verdict changes of `c` besides the verdict itself, each field as

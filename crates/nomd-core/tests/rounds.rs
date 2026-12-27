@@ -468,6 +468,85 @@ fn verdicts_say_what_they_may() {
     assert!(invalid(promote(&mut s, ids[1])).contains("not confirmed (duplicate)"));
 }
 
+/// Two candidates never end up as duplicates of each other, which would keep
+/// neither: the candidate named must not repeat another, and the refusal says
+/// which one to name. A round already so is not closed without `force` (#826).
+#[test]
+fn duplicates_always_leave_one_candidate_kept() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let names = ["One", "Two", "Three", "Four"].map(found);
+    let c = s.add_candidates(round, &names, "f").unwrap();
+    let dup = |of: i64| {
+        let mut v = VerdictGiven::new(Verdict::Duplicate, "c");
+        v.duplicate_of = Some(of);
+        v
+    };
+    s.give_verdict(c[0], &dup(c[1])).unwrap();
+    // The other way round: refused, and nothing written.
+    let m = invalid(s.give_verdict(c[1], &dup(c[0])));
+    assert!(m.contains(&format!("C{} is already a duplicate of C{}", c[0], c[1])));
+    assert_eq!(s.candidate(c[1]).unwrap().verdict, None);
+    // One that repeats another is not named: the one kept is, however far.
+    s.give_verdict(c[1], &dup(c[2])).unwrap();
+    let m = invalid(s.give_verdict(c[3], &dup(c[0])));
+    assert!(
+        m.contains(&format!("C{} duplicate --of C{})", c[3], c[2])),
+        "{m}"
+    );
+    // Nor does a longer way round come back.
+    let m = invalid(s.give_verdict(c[2], &dup(c[0])));
+    assert!(m.contains("the finding would be lost"), "{m}");
+    // A duplicate of an item may be named: the finding is recorded there.
+    let mut v = VerdictGiven::new(Verdict::Duplicate, "c");
+    v.duplicate_item = Some(review);
+    s.give_verdict(c[2], &v).unwrap();
+    s.give_verdict(c[3], &dup(c[2])).unwrap();
+
+    // A cycle from before the refusal: C3 repeats C1, which repeats C2,
+    // which repeats C3. C4 only leads to it.
+    s.connection()
+        .execute(
+            "UPDATE round_candidates SET duplicate_item = NULL, duplicate_of = ?1 WHERE id = ?2",
+            [c[0], c[2]],
+        )
+        .unwrap();
+    let m = invalid(s.give_verdict(c[3], &dup(c[0])));
+    assert!(m.contains("a verdict of its own"), "{m}");
+    let m = invalid(s.close_round(round, false));
+    let lost = format!("C{}, C{}, C{} of round", c[0], c[1], c[2]);
+    assert!(m.starts_with(&lost), "{m}");
+    // One verdict of its own is enough, and mends it.
+    verdict(&mut s, c[2], Verdict::Refuted);
+    s.close_round(round, false).unwrap();
+}
+
+/// `force` closes a round whose duplicates repeat each other.
+#[test]
+fn force_closes_a_round_with_a_cycle_of_duplicates() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let c = s
+        .add_candidates(round, &[found("One"), found("Two")], "f")
+        .unwrap();
+    let mut v = VerdictGiven::new(Verdict::Duplicate, "c");
+    v.duplicate_item = Some(review);
+    for (id, of) in [(c[0], c[1]), (c[1], c[0])] {
+        s.give_verdict(id, &v).unwrap();
+        s.connection()
+            .execute(
+                "UPDATE round_candidates SET duplicate_item = NULL, duplicate_of = ?1
+                  WHERE id = ?2",
+                [of, id],
+            )
+            .unwrap();
+    }
+    assert!(invalid(s.close_round(round, false)).contains("duplicates of each other"));
+    s.close_round(round, true).unwrap();
+}
+
 /// The item a candidate becomes, and a promotion that never makes one
 /// twice: the priority from the severity, the text, the files, the topics
 /// of the items citing its files, links to what it cites and between

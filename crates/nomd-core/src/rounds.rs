@@ -195,6 +195,24 @@ fn item_exists(conn: &Connection, id: i64) -> Result<bool> {
     )?)
 }
 
+/// The candidates of round `id` whose duplicates come back to themselves, in
+/// order: each repeats another of them, and none is kept.
+fn duplicate_cycles(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    db::rows(
+        conn,
+        "WITH RECURSIVE repeats(start, id) AS (
+           SELECT id, duplicate_of FROM round_candidates
+            WHERE round_id = ?1 AND duplicate_of IS NOT NULL
+           UNION
+           SELECT r.start, c.duplicate_of
+             FROM repeats r JOIN round_candidates c ON c.id = r.id
+            WHERE c.duplicate_of IS NOT NULL)
+         SELECT start FROM repeats WHERE id = start ORDER BY start",
+        [id],
+        |r| r.get(0),
+    )
+}
+
 impl Store {
     /// Opens a review round for the work item `item_id` (the review
     /// task), titled `title` or, without one, as that item. `by` opened it.
@@ -236,7 +254,9 @@ impl Store {
     }
 
     /// Closes round `id`. Refused while confirmed candidates wait to be
-    /// promoted, unless `force`: closed, they would stay out of the items.
+    /// promoted, or while candidates are duplicates of each other with none
+    /// kept (a round written before #826), unless `force`: closed, they would
+    /// stay out of the items.
     pub fn close_round(&mut self, id: i64, force: bool) -> Result<()> {
         self.write_with(false, |w| {
             refuse_closed(w.conn, id)?;
@@ -251,6 +271,17 @@ impl Store {
                     "{left} confirmed candidate(s) of round {id} are not promoted yet: promote \
                      them (nomd round promote {id}), or close with --force to leave them out \
                      of the items"
+                )));
+            }
+            let lost = duplicate_cycles(w.conn, id)?;
+            if !lost.is_empty() && !force {
+                let lost: Vec<String> = lost.iter().map(|c| format!("C{c}")).collect();
+                return Err(Error::invalid(format!(
+                    "{} of round {id} are duplicates of each other, so none is kept and the \
+                     finding is lost: give one of them a verdict of its own (nomd round verdict \
+                     {} confirmed), or close with --force to leave them out of the items",
+                    lost.join(", "),
+                    lost[0]
                 )));
             }
             let at: String = w.conn.query_row(
