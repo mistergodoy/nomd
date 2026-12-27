@@ -697,7 +697,8 @@ impl Store {
     /// read it (`MCP show`, `nomd show`), and `text` what it got, read when
     /// `mark` was the last event ([`Store::event_mark`], taken before the
     /// read): a change after it is not in the text, even in the same
-    /// second. No-op without a session.
+    /// second. No-op without a session, or when the conversation is a guess
+    /// ([`Store::set_guessed`]).
     pub fn record_pull(&mut self, item_id: i64, via: &str, text: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.check_interrupt()?;
@@ -708,7 +709,9 @@ impl Store {
     }
 
     /// The conversation of session `sid` read `text` itself, that of the
-    /// `kind` (`item`, `session`) `id`, when `mark` was the last event.
+    /// `kind` (`item`, `session`) `id`, when `mark` was the last event. Not
+    /// recorded when which conversation read it is a guess (#819): another
+    /// would count as having it.
     pub(super) fn record_pulled(
         &self,
         sid: i64,
@@ -718,6 +721,9 @@ impl Store {
         text: &str,
         mark: i64,
     ) -> Result<()> {
+        if self.guessed {
+            return Ok(());
+        }
         let text = secrets::mask(text.trim_end());
         self.conn.execute(
             "INSERT INTO injections(session_id, origin, target_type, target_id, epoch, via, text,

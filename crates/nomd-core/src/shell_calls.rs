@@ -31,14 +31,18 @@
 //! can read tells its command from the other's (#686). Then whose it is
 //! stays a guess ([`ShellCall::ambiguous`], #720): what it writes and
 //! claims may go to the other conversation, which is accepted, but `show`
-//! and `start` give the item whole ([`Store::set_whole_items`]), not only
+//! and `start` give the item whole ([`Store::set_guessed`]), not only
 //! what changed since a conversation that may be the other one got it. The
 //! first of the two sees both rows; the second finds only the one left, so
 //! the first marks it (`shell_calls.ambiguous`).
 //!
-//! What it gives is still recorded as given to the conversation it took:
-//! when both run, both have the item. If the other's nomd never runs, that
-//! one counts as having an item it did not get, as after any swap.
+//! Nor is what it gives recorded as given to the conversation it took
+//! (#819): that one may never have got it (the other's nomd did not run, or
+//! the row was a finished subagent's, now the main conversation's), and its
+//! next `show` would only say that nothing changed. The cost: the next
+//! `show` of the one that did get it brings the item whole again, a handoff
+//! read this way is not taken over, and `nomd stats` does not count the
+//! read.
 //!
 //! A row goes with the end of its subagent or of its session, or
 //! `WINDOW` after it was made. A marked one outlives its subagent, as the
@@ -136,8 +140,9 @@ impl Store {
     /// the conversation is still the one read: what the command goes on to
     /// write is not the main conversation's for that. The row stays, older
     /// than any recorded later, until its subagent, its session or
-    /// `WINDOW` ends; the next nomd sees it beside the others, so no mark
-    /// is missing.
+    /// `WINDOW` ends, and so do the others with its words, unmarked. The
+    /// next nomd sees them all and is as unsure; if a subagent of one ended
+    /// meanwhile, its row went with it, and the one left is that nomd's own.
     pub fn take_shell_call(&mut self, args: &[String]) -> Result<Option<ShellCall>> {
         let Some(session) = self.actor().session_id else {
             return Ok(None);

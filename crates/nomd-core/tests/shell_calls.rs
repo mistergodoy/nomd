@@ -226,3 +226,27 @@ fn rows_of_two_conversations_with_the_same_words_are_ambiguous() {
     assert_eq!(take_sure(&mut s, &ls), (None, true));
     assert_eq!(rows(&s), 0);
 }
+
+/// #819: what a conversation that is a guess reads does not count as given
+/// to it, an item or a handoff.
+#[test]
+fn what_a_guessed_conversation_reads_is_not_given_to_it() {
+    let mut s = store();
+    let old = s.start_session(Some("old")).unwrap();
+    s.record_session("did x", "do y").unwrap();
+    s.start_session(Some("cc")).unwrap();
+    let read = vec![s.get_session(old).unwrap().unwrap()];
+    let given = |s: &Store| -> i64 {
+        s.connection()
+            .query_row("SELECT count(*) FROM injections", [], |r| r.get(0))
+            .unwrap()
+    };
+    for (guessed, count) in [(true, 0), (false, 2)] {
+        s.set_guessed(guessed);
+        let mark = s.event_mark().unwrap();
+        s.record_pull(1, "nomd show", "#1", mark).unwrap();
+        s.record_handoffs_read(&read, "nomd handoff", mark).unwrap();
+        assert_eq!(given(&s), count);
+        assert_eq!(s.handoff_given(old).unwrap(), !guessed);
+    }
+}

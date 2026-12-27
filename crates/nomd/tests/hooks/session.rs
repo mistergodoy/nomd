@@ -340,6 +340,54 @@ fn two_conversations_with_the_same_line_get_the_item_whole() {
     assert!(started.contains("loses the last token"), "{started}");
 }
 
+/// #819: the row of a subagent that ended is taken as the main
+/// conversation's; what its nomd gives does not count as given to that one,
+/// which never got it.
+#[test]
+fn what_an_ambiguous_line_gives_does_not_count_as_given() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Parser drops BOM"]);
+    let cwd = d.to_str().unwrap();
+    hook(
+        d,
+        &db,
+        "session-start",
+        json!({"session_id": "claude-1", "cwd": cwd, "source": "startup"}),
+    );
+    let before = |agent: Option<&str>| {
+        let mut input = json!({"session_id": "claude-1", "cwd": cwd, "tool_name": "Bash",
+                               "tool_input": {"command": "nomd show 1"},
+                               "tool_use_id": "toolu_1"});
+        if let Some(agent) = agent {
+            input["agent_id"] = json!(agent);
+            input["agent_type"] = json!("general-purpose");
+        }
+        assert_eq!(hook(d, &db, "pre-tool-use", input), Value::Null);
+    };
+    let show = || ok_as(d, &db, &["show", "1"], "claude-1");
+
+    before(Some("agent-1"));
+    before(Some("agent-2"));
+    let whole = show();
+    hook(
+        d,
+        &db,
+        "subagent-stop",
+        json!({"session_id": "claude-1", "cwd": cwd, "agent_id": "agent-1",
+               "agent_type": "general-purpose"}),
+    );
+    assert_eq!(show(), whole, "agent-2's, by the row left to the main one");
+
+    // Neither the main conversation nor agent-2 counts as having it.
+    for agent in [None, Some("agent-2")] {
+        before(agent);
+        assert_eq!(show(), whole, "{agent:?} is given it for the first time");
+        before(agent);
+        assert!(show().len() < whole.len(), "{agent:?} has it now");
+    }
+}
+
 #[test]
 fn session_lifecycle() {
     let (dir, db) = new_project();

@@ -407,7 +407,8 @@ impl Store {
     /// is not in what was read, even in the same second, and the next
     /// reading brings it (#252). `via` is the tool or command that read
     /// them (`MCP todo`, `nomd handoff`). Telemetry; the metrics count
-    /// items only. No-op without a session.
+    /// items only. No-op without a session, or when the conversation is a
+    /// guess ([`Store::set_guessed`]): they stay pending.
     pub fn record_handoffs_read(&mut self, read: &[Session], via: &str, mark: i64) -> Result<()> {
         if let Some(sid) = self.actor.session_id {
             self.check_interrupt()?;

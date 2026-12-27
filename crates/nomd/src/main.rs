@@ -332,9 +332,9 @@ fn join_session(store: &mut Store, db: &Path, sessions: &[String]) -> Result<()>
     match store.take_shell_call(&words()) {
         Ok(Some(call)) => {
             store.set_agent(call.agent);
-            // It may be another's, waiting to run the same words (#720): items
-            // come whole.
-            store.set_whole_items(call.ambiguous);
+            // It may be another's, waiting to run the same words: items come
+            // whole (#720) and do not count as given to it (#819).
+            store.set_guessed(call.ambiguous);
         }
         Ok(None) => {}
         Err(e) if codex::sandboxed(&e) => {}

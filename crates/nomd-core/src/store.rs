@@ -113,8 +113,8 @@ pub struct Store {
     /// What it writes comes from a form of `nomd web`
     /// ([`Store::set_on_web`]).
     on_web: bool,
-    /// Items are shown whole ([`Store::set_whole_items`]).
-    pub(crate) whole_items: bool,
+    /// The conversation may be another ([`Store::set_guessed`]).
+    pub(crate) guessed: bool,
 }
 
 /// Write access inside one transaction.
@@ -174,7 +174,7 @@ impl Store {
             interrupt: None,
             atomic: None,
             on_web: false,
-            whole_items: false,
+            guessed: false,
         })
     }
 
@@ -274,11 +274,14 @@ impl Store {
         self.actor.agent = agent;
     }
 
-    /// Whether [`Store::show_text`] gives every item whole from now on, even
-    /// one the conversation already has: which conversation this is may be
-    /// wrong ([`crate::shell_calls::ShellCall::ambiguous`], #720).
-    pub fn set_whole_items(&mut self, whole: bool) {
-        self.whole_items = whole;
+    /// Whether the conversation set ([`Store::set_agent`]) is a guess that
+    /// may be wrong ([`crate::shell_calls::ShellCall::ambiguous`]): from now
+    /// on [`Store::show_text`] gives every item whole, even one that
+    /// conversation already has (#720), and what is read
+    /// ([`Store::record_pull`], [`Store::record_handoffs_read`]) is not
+    /// recorded as given to it (#819).
+    pub fn set_guessed(&mut self, guessed: bool) {
+        self.guessed = guessed;
     }
 
     /// Recomputes every search column and rebuilds the FTS indexes.
