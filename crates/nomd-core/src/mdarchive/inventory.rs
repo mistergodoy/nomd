@@ -255,6 +255,28 @@ struct Listed {
     unread: Option<String>,
 }
 
+impl Listed {
+    /// The file at `rel`, relative to the root.
+    fn file(rel: &Path) -> Self {
+        Self {
+            path: slashed(rel),
+            unread: rel
+                .to_str()
+                .is_none()
+                .then(|| "its path is not valid Unicode; rename it and scan again".to_owned()),
+        }
+    }
+
+    /// The folder at `rel`, relative to the root, whose listing failed with
+    /// `e`.
+    fn folder(rel: &Path, e: &std::io::Error) -> Self {
+        Self {
+            path: format!("{}/", slashed(rel).trim_end_matches('/')),
+            unread: Some(unlisted(e)),
+        }
+    }
+}
+
 /// Why the folder that failed with `e` stands in the inventory (#851).
 pub(super) fn unlisted(e: &std::io::Error) -> String {
     format!("cannot list this folder ({e}): the files in it are not in this list")
@@ -296,20 +318,31 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
 /// `target` and `node_modules` ([`is_walked`]). Only what reads as a file: a
 /// symbolic link that points nowhere is left out. Outside git a link to a
 /// folder is not followed, as git does not follow one: it may lead out of the
-/// project, or back into it. There
-/// a folder that cannot be listed is given too, with why, and so is a file
-/// whose name is not Unicode, which no path of the inventory can name (#851).
+/// project, or back into it. A folder that cannot be listed is given too,
+/// with why, and so is a file whose name is not Unicode, which no path of the
+/// inventory can name (#851; in git, #881).
 /// When git does not answer in a repository, an error: the walk would take the
 /// files git ignores too (#341).
 fn listing(root: &Path) -> Result<Vec<Listed>> {
-    if let Some(files) = git::list_files(root)? {
-        return Ok(files
-            .into_iter()
-            .filter(|f| is_markdown(f) && may_be_file(&root.join(f)))
-            .map(|path| Listed { path, unread: None })
-            .collect());
-    }
     let mut out = Vec::new();
+    if let Some(git::Paths { files, unopened }) = git::list_paths(root)? {
+        for rel in files {
+            if is_markdown(&rel.to_string_lossy()) && may_be_file(&root.join(&rel)) {
+                out.push(Listed::file(&rel));
+            }
+        }
+        for rel in unopened {
+            // Asked again, for the reason: one gone, or that opens by now,
+            // has nothing to say.
+            if let Err(e) = entries(&root.join(&rel))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                out.push(Listed::folder(&rel, &e));
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        return Ok(out);
+    }
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let inside = match entries(&dir) {
@@ -322,10 +355,7 @@ fn listing(root: &Path) -> Result<Vec<Listed>> {
             }
             Err(e) => {
                 if let Ok(rel) = dir.strip_prefix(root) {
-                    out.push(Listed {
-                        path: format!("{}/", slashed(rel)),
-                        unread: Some(unlisted(&e)),
-                    });
+                    out.push(Listed::folder(rel, &e));
                 }
                 continue;
             }
@@ -345,12 +375,7 @@ fn listing(root: &Path) -> Result<Vec<Listed>> {
                 && may_be_file(&path)
                 && let Ok(rel) = path.strip_prefix(root)
             {
-                out.push(Listed {
-                    path: slashed(rel),
-                    unread: rel.to_str().is_none().then(|| {
-                        "its path is not valid Unicode; rename it and scan again".to_owned()
-                    }),
-                });
+                out.push(Listed::file(rel));
             }
         }
     }

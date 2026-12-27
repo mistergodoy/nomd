@@ -871,42 +871,51 @@ fn a_memory_file_that_cannot_be_read_does_not_stop_the_others() {
     assert_eq!(at("rules.md").action, Action::Archive);
 }
 
-/// #851: outside git, a folder that cannot be listed and a file whose name
-/// is not Unicode stand in the inventory with the reason.
+/// #851, and in git #881: a folder that cannot be listed and a file whose
+/// name is not Unicode, tracked or not, stand in the inventory with the reason.
 #[cfg(unix)]
 #[test]
-fn outside_git_a_folder_that_cannot_be_listed_and_a_name_not_unicode_are_said() {
+fn a_folder_that_cannot_be_listed_and_a_name_not_unicode_are_said() {
     use std::os::unix::ffi::OsStrExt;
     common::out_of_git_env!();
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    if skipped_in_git(root) {
-        return;
-    }
-    write(root, "a.md", "# A\n");
-    write(root, "shut/b.md", "# B\n");
-    let s = Store::open_in_memory(Actor::default()).unwrap();
-    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.md");
-    // Some file systems (macOS) refuse such a name.
-    if std::fs::write(root.join(name), "# C\n").is_ok() {
+    for in_git in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if in_git {
+            git(root, &["init", "-q"]);
+        } else if skipped_in_git(root) {
+            continue;
+        }
+        write(root, "a.md", "# A\n");
+        write(root, "shut/b.md", "# B\n");
+        let s = Store::open_in_memory(Actor::default()).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.md");
+        // Some file systems (macOS) refuse such a name.
+        if std::fs::write(root.join(name), "# C\n").is_ok() {
+            let found = mdarchive::scan(&s, root, &[]).unwrap();
+            assert_eq!(found.len(), 3, "{found:?}");
+            let is_odd = |found: &[Found]| {
+                let odd = file_at(found, "caf\u{fffd}.md");
+                matches!(&odd.action, Action::Keep(why) if why.contains("not valid Unicode"))
+            };
+            assert!(is_odd(&found), "{found:?}");
+            if in_git {
+                git(root, &["add", "-A", "--", ":!shut"]);
+                let found = mdarchive::scan(&s, root, &[]).unwrap();
+                assert!(is_odd(&found), "{found:?}");
+            }
+        }
+        let Some(_shut) = Unreadable::new(&root.join("shut")) else {
+            return;
+        };
         let found = mdarchive::scan(&s, root, &[]).unwrap();
-        assert_eq!(found.len(), 3, "{found:?}");
-        let odd = file_at(&found, "caf\u{fffd}.md");
+        assert_eq!(file_at(&found, "a.md").action, Action::Archive);
+        let shut = file_at(&found, "shut/");
         assert!(
-            matches!(&odd.action, Action::Keep(why) if why.contains("not valid Unicode")),
-            "{odd:?}"
+            matches!(&shut.action, Action::Keep(why) if why.starts_with("cannot list this folder (")),
+            "{shut:?}"
         );
     }
-    let Some(_shut) = Unreadable::new(&root.join("shut")) else {
-        return;
-    };
-    let found = mdarchive::scan(&s, root, &[]).unwrap();
-    assert_eq!(file_at(&found, "a.md").action, Action::Archive);
-    let shut = file_at(&found, "shut/");
-    assert!(
-        matches!(&shut.action, Action::Keep(why) if why.starts_with("cannot list this folder (")),
-        "{shut:?}"
-    );
 }
 
 /// #853: with the database at the root of the worktree, the archive is

@@ -1,16 +1,60 @@
 //! The files git knows in a worktree: listed, searched, left out, changed and
 //! renamed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{Failed, answer, git, output, run_raw};
+use super::{Failed, answer, answer_output, git, output, path_from_bytes, run_raw};
+
+/// The `ls-files` of [`list_files`] and [`list_paths`].
+const LS_FILES: [&str; 4] = ["ls-files", "-co", "--exclude-standard", "-z"];
 
 /// Every file of the worktree git knows or would add (tracked, and
 /// untracked but not ignored), relative to its root, with forward slashes.
 /// `None` outside git, and [`Failed`] when git did not answer (#341).
 pub fn list_files(dir: &Path) -> Result<Option<Vec<String>>, Failed> {
-    let out = answer(dir, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    let out = answer(dir, &LS_FILES)?;
     Ok(out.map(|out| paths_of(&out)))
+}
+
+/// What [`list_paths`] gives.
+pub(crate) struct Paths {
+    /// The files of [`list_files`], each path as git has it, byte for byte.
+    pub files: Vec<PathBuf>,
+    /// The folders git said it could not open: what is in them and is not
+    /// tracked is not in `files`.
+    pub unopened: Vec<PathBuf>,
+}
+
+/// [`list_files`] for who has to tell of every file (#881): a path that is
+/// not UTF-8 (Unix) comes as it is on the disk, not as another that is not
+/// there, and the folders git could not go into come too.
+pub(crate) fn list_paths(dir: &Path) -> Result<Option<Paths>, Failed> {
+    let Some(out) = answer_output(dir, &LS_FILES)? else {
+        return Ok(None);
+    };
+    let mut files: Vec<PathBuf> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| path_from_bytes(f.to_vec()))
+        .collect();
+    files.sort();
+    files.dedup();
+    let unopened = out
+        .stderr
+        .split(|b| *b == b'\n')
+        .filter_map(unopened)
+        .collect();
+    Ok(Some(Paths { files, unopened }))
+}
+
+/// The folder in git's warning that it could not open one (`warning: could
+/// not open directory 'shut/': Permission denied`), which does not make the
+/// command fail.
+fn unopened(line: &[u8]) -> Option<PathBuf> {
+    let rest = line.strip_prefix(b"warning: could not open directory '")?;
+    let end = rest.windows(3).rposition(|w| w == b"': ")?;
+    Some(path_from_bytes(rest[..end].to_vec()))
 }
 
 /// The paths in the output of a `-z`, by name, each once.
@@ -198,4 +242,20 @@ pub fn unpushed_files(dir: &Path) -> Vec<String> {
         ],
     )
     .map_or_else(Vec::new, |out| paths_of(&out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_git_could_not_open_is_read_from_its_warning() {
+        let of = |line: &str| unopened(line.as_bytes());
+        assert_eq!(
+            of("warning: could not open directory 'a/it's': b/': Permission denied"),
+            Some(PathBuf::from("a/it's': b/"))
+        );
+        assert_eq!(of("warning: unable to access 'x': Permission denied"), None);
+        assert_eq!(of(""), None);
+    }
 }

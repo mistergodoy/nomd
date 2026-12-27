@@ -15,10 +15,10 @@
 //! one starts from `git()`, which turns those locks off.
 //!
 //! A folder outside git and a git that did not answer are told apart where it
-//! matters (#341): [`read`], [`write_branch`] and [`list_files`] give
-//! [`Failed`] when git did not run, or refused a repository that is there
-//! ("detected dubious ownership"), with what it said. Taken for "no git", a
-//! write would lose its branch and be definitive in silence, and `nomd init`
+//! matters (#341): [`read`], [`write_branch`], [`list_files`] and
+//! `list_paths` give [`Failed`] when git did not run, or refused a
+//! repository that is there ("detected dubious ownership"), with what it
+//! said. Taken for "no git", a write would lose its branch and be definitive in silence, and `nomd init`
 //! would make a second database. The others give what they give outside git
 //! (`None`, an empty list, `false`).
 //!
@@ -26,7 +26,7 @@
 //! would hold a hook to the limit of its harness, which kills it and takes
 //! nothing from it (#629). So a hook sets the moment by which all its git
 //! calls must have ended ([`end_by`]): one that has not by then is killed, and
-//! the others do not start. Such a call failed: those three give [`Failed`],
+//! the others do not start. Such a call failed: those four give [`Failed`],
 //! the others what they give outside git, and [`cut_short`] says that it
 //! happened, so that nothing read then is taken for what the worktree holds. A
 //! command and the MCP server set none: there a large repository may take its
@@ -58,7 +58,7 @@ pub use branches::{
     left_commits, local_branches, worktree_list, worktrees,
 };
 pub(crate) use branches::{branch_tip, former_names, merged_tips, origin_head, upstream_of};
-pub(crate) use files::grep;
+pub(crate) use files::{Paths, grep, list_paths};
 pub use files::{changed_files, file_moved_to, ignored, list_files, unpushed_files};
 pub(crate) use landed::has_own_commits;
 pub use landed::landed_in;
@@ -208,16 +208,21 @@ fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>, Failed> {
     Ok(answer_bytes(dir, args)?.map(|out| String::from_utf8_lossy(&out).into_owned()))
 }
 
-/// Stdout of a git command in `dir`, telling its failures apart: `None`
+/// The stdout of [`answer_output`], byte for byte.
+fn answer_bytes(dir: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, Failed> {
+    Ok(answer_output(dir, args)?.map(|out| out.stdout))
+}
+
+/// What a git command in `dir` wrote, telling its failures apart: `None`
 /// when there is no worktree there. Git's messages are read in English
 /// (`LC_ALL`), so that the two that say so are known. When git says
 /// anything else, or does not run, the `.git` entries say whether there is
 /// a repository ([`crate::location::in_repository`]): with none, a machine
 /// without git, or with a configuration git cannot read, is outside git.
-fn answer_bytes(dir: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, Failed> {
+fn answer_output(dir: &Path, args: &[&str]) -> Result<Option<Output>, Failed> {
     let why = match output(git().args(args).current_dir(dir).env("LC_ALL", "C")) {
         Ok(out) if out.status.success() => {
-            return Ok(Some(out.stdout));
+            return Ok(Some(out));
         }
         Ok(out) => {
             let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
