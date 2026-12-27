@@ -14,7 +14,8 @@
 //!   (`done\ntoken=…`, #872).
 //!
 //! The quotes of a name and of its value may be escaped, as in JSON inside a
-//! string (`{\"token\":\"…\"}`, #874).
+//! string (`{\"token\":\"…\"}`, #874), or written by their code (`\u0022`,
+//! #877), which [`scan`](super::scan) reads as the same.
 //!
 //! After any of these also with spaces around the separator
 //! (`config.py:12:password = …`, what grep prints, #739). A path is no name

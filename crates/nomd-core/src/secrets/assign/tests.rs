@@ -655,6 +655,90 @@ fn a_name_and_a_value_in_escaped_quotes() {
     }
 }
 
+/// #877: a quote written by its code, as .NET's JSON has it, is read as an
+/// escaped one: the value whole, and nothing around it.
+#[test]
+fn a_name_and_a_value_in_quotes_written_by_their_code() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            r"{\u0022token\u0022:\u0022riverstone\u0022}",
+            format!(r"{{\u0022token\u0022:\u0022{a}\u0022}}"),
+        ),
+        (
+            r"{\u0022dbPassword\u0022 : \u0022river stone\u0022,\u0022a\u0022:1}",
+            format!(r"{{\u0022dbPassword\u0022 : \u0022{a}\u0022,\u0022a\u0022:1}}"),
+        ),
+        (
+            r"{\u0027token\u0027: \u0027riverstone\u0027}",
+            format!(r"{{\u0027token\u0027: \u0027{a}\u0027}}"),
+        ),
+        // One string deeper, and another.
+        (
+            r"{\\u0022token\\u0022:\\u0022riverstone\\u0022,\\u0022a\\u0022:1}",
+            format!(r"{{\\u0022token\\u0022:\\u0022{a}\\u0022,\\u0022a\\u0022:1}}"),
+        ),
+        (
+            r"\\\\u0022token\\\\u0022:\\\\u0022riverstone\\\\u0022",
+            format!(r"\\\\u0022token\\\\u0022:\\\\u0022{a}\\\\u0022"),
+        ),
+        // `\"` in a string of .NET.
+        (
+            r"{\\\u0022token\\\u0022:\\\u0022riverstone\\\u0022}",
+            format!(r"{{\\\u0022token\\\u0022:\\\u0022{a}\\\u0022}}"),
+        ),
+        // A quote and a `\` of the value's own.
+        (
+            r"{\u0022token\u0022:\u0022river\\u0022stone\u0022}",
+            format!(r"{{\u0022token\u0022:\u0022{a}\u0022}}"),
+        ),
+        (
+            r"{\u0022token\u0022:\u0022river\\\u0022stone\u0022}",
+            format!(r"{{\u0022token\u0022:\u0022{a}\u0022}}"),
+        ),
+        (
+            r"{\u0022token\u0022:\u0022riverstone\\\\\u0022,\u0022a\u0022:\u0022b\u0022}",
+            format!(r"{{\u0022token\u0022:\u0022{a}\u0022,\u0022a\u0022:\u0022b\u0022}}"),
+        ),
+        (
+            r#"{"token":"river\u0022stone","a":"b"}"#,
+            format!(r#"{{"token":"{a}","a":"b"}}"#),
+        ),
+        // Out of quotes, the string around it ends it.
+        (
+            r"{\u0022cmd\u0022:\u0022x token=hunter22\u0022}",
+            format!(r"{{\u0022cmd\u0022:\u0022x token={a}\u0022}}"),
+        ),
+        // Left open, and with characters of many bytes around.
+        (
+            r#"{"açúcar":"{\u0022token\u0022:\u0022pão de ló"} é"#,
+            format!(r#"{{"açúcar":"{{\u0022token\u0022:\u0022{a}"}} é"#),
+        ),
+        // Two in a text, and mixed with `\"`.
+        (
+            r#"\u0022token\u0022:\u0022riverstone\u0022 \"token\":\"riverstone\" token=hunter22"#,
+            format!(r#"\u0022token\u0022:\u0022{a}\u0022 \"token\":\"{a}\" token={a}"#),
+        ),
+    ] {
+        assert_eq!(mask(text), want, "{text}");
+        assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+        assert!(refuse("the body", text).is_err(), "{text}");
+    }
+    for text in [
+        r"{\u0022token\u0022:\u0022\u0022}",
+        r"{\u0022token\u0022:\u0022$TOKEN\u0022}",
+        r"{\u0022token\u0022:null,\u0022next_token\u0022:\u0022riverstone\u0022}",
+        r"{\u0022token\u0022:{\u0022type\u0022:\u0022string\u0022}}",
+        r"the password: \u0022Required\u0022 field",
+        r"\u0022",
+        r"\u002",
+        // No escape without its backslash.
+        "u0022token u0022:u0022riverstone u0022",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
 /// #874: after a line break written in two characters, a name starts a line
 /// as after a real one, and a value of letters in quotes is a literal.
 #[test]
@@ -703,6 +787,8 @@ fn many_escaped_quotes_take_linear_time() {
         r#"\"token\":\"$x\\\""#,
         r#"token=\""#,
         r#"token=\\\" "#,
+        r"\u0022token\u0022:\u0022riverstone\u0022,",
+        r"\\\\u0022",
         r"\ntoken: 'x' ",
         r"\n\r",
         r"\\\\",

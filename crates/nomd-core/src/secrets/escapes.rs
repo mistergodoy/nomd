@@ -112,6 +112,78 @@ pub(super) fn opening_quote(t: &str) -> Option<(usize, char)> {
     matches!(quote, '"' | '\'').then_some((slashes, quote))
 }
 
+/// A text whose quotes written by their code (`\u0022`, `\u0027`, as .NET's
+/// JSON has them) are read as those written `\"` and `\'` ([`quotes_by_code`]).
+pub(super) struct QuotesByCode {
+    /// The text with them written `\"` and `\'`.
+    pub(super) text: String,
+    quotes: Vec<QuoteByCode>,
+}
+
+/// One quote of [`QuotesByCode`]: where its escape, its own backslashes
+/// included, starts and ends in the text read and in the original.
+struct QuoteByCode {
+    read: (usize, usize),
+    written: (usize, usize),
+}
+
+impl QuotesByCode {
+    /// The byte of the original text that byte `at` of the text read is. One
+    /// inside the escape of a quote is where that escape starts, so what ends
+    /// there leaves it whole.
+    pub(super) fn written_at(&self, at: usize) -> usize {
+        let before = self.quotes.partition_point(|quote| quote.read.0 < at);
+        let Some(quote) = before.checked_sub(1).map(|i| &self.quotes[i]) else {
+            return at;
+        };
+        if at < quote.read.1 {
+            quote.written.0
+        } else {
+            quote.written.1 + (at - quote.read.1)
+        }
+    }
+}
+
+/// `text` with each quote written by its code as the `\"` or `\'` of the same
+/// depth (#877: `{\u0022token\u0022:\u0022…\u0022}`), if it has any.
+///
+/// Each string around it doubles the backslash of `\u0022` (`\\u0022`), but
+/// also escapes the quote of `\"` (`\\\"`). So after `n` backslashes, of which
+/// the greatest power of two that divides `n` are the escape's own (the others
+/// write a `\` of the text before it), the same quote written `\"` has twice
+/// that power less one of its own: after 1, 2, 3 and 4 backslashes, it is after
+/// 1, 3, 3 and 7.
+pub(super) fn quotes_by_code(text: &str) -> Option<QuotesByCode> {
+    let mut out = String::new();
+    let mut quotes = Vec::new();
+    let mut from = 0;
+    for (code, _) in text.match_indices("\\u002") {
+        let quote = match text.as_bytes().get(code + 5) {
+            Some(b'2') => '"',
+            Some(b'7') => '\'',
+            _ => continue,
+        };
+        // Up to the last backslash, which is the one matched.
+        let slashes = code + 1 - text[from..=code].trim_end_matches('\\').len() - from;
+        let own = 1 << slashes.trailing_zeros();
+        let written = (code + 1 - own, code + 6);
+        out.push_str(&text[from..written.0]);
+        let start = out.len();
+        out.extend(std::iter::repeat_n('\\', 2 * own - 1));
+        out.push(quote);
+        quotes.push(QuoteByCode {
+            read: (start, out.len()),
+            written,
+        });
+        from = written.1;
+    }
+    if quotes.is_empty() {
+        return None;
+    }
+    out.push_str(&text[from..]);
+    Some(QuotesByCode { text: out, quotes })
+}
+
 /// The word `tok`, which `after` follows in its text, without the backslashes
 /// at its end that escape a quote right after it (#874: the `token\` of
 /// `\"token\"`).

@@ -66,6 +66,7 @@ pub(crate) use masking::mask_opt;
 pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with};
 
 use assign::{Pair, assignments, named_pairs};
+use escapes::quotes_by_code;
 use formats::{
     INNER_SEPS, LONG_RANDOM, between_escapes, inside, known, private_keys, random_key,
     url_passwords,
@@ -80,9 +81,18 @@ pub struct Secret {
     pub kind: &'static str,
 }
 
-/// Every secret in `text`, in order, without overlaps.
+/// Every secret in `text`, in order, without overlaps. A quote written by its
+/// code (`\u0022`) is read as one written `\"` (#877, `quotes_by_code`).
 pub fn scan(text: &str) -> Vec<Secret> {
-    scan_with(text, &Nesting::new(text))
+    let Some(read) = quotes_by_code(text) else {
+        return scan_with(text, &Nesting::new(text));
+    };
+    let mut found = scan_with(&read.text, &Nesting::new(&read.text));
+    for secret in &mut found {
+        secret.start = read.written_at(secret.start);
+        secret.end = read.written_at(secret.end);
+    }
+    found
 }
 
 /// [`scan`] with what is open around each byte of `text` in `nesting`, which
