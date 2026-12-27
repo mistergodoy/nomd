@@ -57,15 +57,19 @@ pub(super) fn base_branch_of(conn: &Connection) -> Result<Option<String>> {
 
 impl Writer<'_> {
     /// Sets `key` of `meta`, a setting of the project (`None` takes it out),
-    /// and records the change from `old` under `target`, the setting's name
-    /// in the history.
-    pub(super) fn set_project(
-        &self,
-        target: &str,
-        key: &str,
-        old: Option<&str>,
-        new: Option<&str>,
-    ) -> Result<()> {
+    /// and records the change under `target`, the setting's name in the
+    /// history. Returns `false`, nothing written, when it is `new` already.
+    ///
+    /// The value before is read here, under the write lock, never given:
+    /// another connection may have written it since the caller read it, and
+    /// the event says what this write changed (#676, #857: two first writes
+    /// are a create and an update, not two creates).
+    pub(super) fn set_project(&self, target: &str, key: &str, new: Option<&str>) -> Result<bool> {
+        let old = db::meta(self.conn, key)?;
+        let old = old.as_deref();
+        if old == new {
+            return Ok(false);
+        }
         db::set_meta(self.conn, key, new)?;
         let action = match (old, new) {
             (None, _) => "create",
@@ -73,7 +77,8 @@ impl Writer<'_> {
             (Some(_), None) if key != BRIEF => "delete",
             _ => "update",
         };
-        self.event("project", target, action, Some(key), old, new)
+        self.event("project", target, action, Some(key), old, new)?;
+        Ok(true)
     }
 }
 
@@ -211,14 +216,9 @@ impl Store {
             return Ok(false);
         }
         self.write(|w| {
-            // Read again under the lock: another connection may have
-            // written it since, and the event says what this write changed
-            // (two first writes are a create and an update, not two creates).
-            let old = db::meta(w.conn, key)?;
-            if old.as_deref() == new {
+            if !w.set_project(key, key, new)? {
                 return Ok(false);
             }
-            w.set_project(key, key, old.as_deref(), new)?;
             if new.is_some() {
                 w.within_start_budget(&what, None)?;
             }

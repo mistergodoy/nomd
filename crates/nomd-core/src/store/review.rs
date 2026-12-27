@@ -431,7 +431,6 @@ impl Store {
             .into_iter()
             .filter(|k| kinds.contains(k))
             .collect();
-        let old = db::meta(&self.conn, REVIEW_KINDS)?;
         let new = (!kinds.is_empty()).then(|| {
             kinds
                 .iter()
@@ -439,8 +438,8 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(",")
         });
-        if old != new {
-            self.write(|w| w.set_project("review", REVIEW_KINDS, old.as_deref(), new.as_deref()))?;
+        if db::meta(&self.conn, REVIEW_KINDS)? != new {
+            self.write(|w| w.set_project("review", REVIEW_KINDS, new.as_deref()))?;
         }
         Ok(kinds)
     }

@@ -54,10 +54,9 @@ impl Store {
             }
         }
         let key = focus_key(self.actor.worktree.as_deref());
-        let old = db::meta(&self.conn, &key)?;
         let new = (!names.is_empty()).then(|| names.join(","));
-        if old != new {
-            self.write(|w| w.set_project("focus", &key, old.as_deref(), new.as_deref()))?;
+        if db::meta(&self.conn, &key)? != new {
+            self.write(|w| w.set_project("focus", &key, new.as_deref()))?;
         }
         Ok(names)
     }
@@ -84,23 +83,13 @@ impl Store {
             let Some(value) = db::meta(w.conn, &old_key)? else {
                 return Ok(());
             };
-            w.set_project("focus", &old_key, Some(&value), None)?;
+            w.set_project("focus", &old_key, None)?;
             if let Some(to) = to {
                 let new_key = focus_key(Some(to));
                 // Not in place of a focus the worktree already has.
-                w.conn.execute(
-                    "INSERT INTO meta(key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO NOTHING",
-                    [&new_key, &value],
-                )?;
-                w.event(
-                    "project",
-                    "focus",
-                    "create",
-                    Some(&new_key),
-                    None,
-                    Some(&value),
-                )?;
+                if db::meta(w.conn, &new_key)?.is_none() {
+                    w.set_project("focus", &new_key, Some(&value))?;
+                }
             }
             Ok(())
         })
@@ -136,4 +125,103 @@ fn focus_key(worktree: Option<&str>) -> String {
 pub(super) fn focus_of(conn: &Connection, worktree: Option<&str>) -> Result<Vec<String>> {
     let value = db::meta(conn, &focus_key(worktree))?;
     Ok(focus_topics(conn, value.as_deref().unwrap_or("")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Kind;
+    use crate::store::Actor;
+
+    /// The changes of the settings recorded in the history, oldest first:
+    /// action, key, value before and after.
+    fn changes(s: &Store) -> Vec<String> {
+        db::rows(
+            &s.conn,
+            "SELECT action || ' ' || field || ': ' || coalesce(old_value, 'NULL') || ' -> '
+                    || coalesce(new_value, 'NULL')
+               FROM events WHERE target_type = 'project' AND target_id IN ('focus', 'review')
+              ORDER BY id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Another connection writes a setting between the read that finds it
+    /// different and the write (#857): the event has the value the write
+    /// changed, not the one read before it, and a value the other one
+    /// already wrote is no change.
+    #[test]
+    fn a_setting_written_meanwhile_is_what_the_next_write_changes() {
+        let set = |key: &str, before: &'static str, run: fn(&mut Store)| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            let mut s = Store::open(&path, Actor::default()).unwrap();
+            s.conn
+                .execute_batch(
+                    "INSERT INTO topics(name, description)
+                     VALUES ('parser', 'Parser and syntax errors of the input'),
+                            ('cli', 'Command line flags and terminal output')",
+                )
+                .unwrap();
+            let other = key.to_owned();
+            let ((), wrote) = s.run_with_meanwhile(
+                "SELECT value FROM meta",
+                move || {
+                    let conn = Connection::open(&path).unwrap();
+                    db::set_meta(&conn, &other, Some(before)).unwrap();
+                },
+                run,
+            );
+            assert!(wrote.is_some(), "{key}: nothing was written meanwhile");
+            (db::meta(&s.conn, key).unwrap(), changes(&s))
+        };
+        let focus: fn(&mut Store) = |s| {
+            s.set_focus(&["cli".into()]).unwrap();
+        };
+        let review: fn(&mut Store) = |s| {
+            s.set_review_kinds(&[Kind::Task]).unwrap();
+        };
+        for (key, before, now, run) in [
+            ("focus:", "parser", "cli", focus),
+            ("review_kinds", "bug", "task", review),
+        ] {
+            assert_eq!(
+                set(key, before, run),
+                (
+                    Some(now.to_owned()),
+                    vec![format!("update {key}: {before} -> {now}")]
+                )
+            );
+            assert_eq!(set(key, now, run), (Some(now.to_owned()), vec![]));
+        }
+    }
+
+    /// The focus of a worktree that is gone goes to another one, and is
+    /// dropped where that one has its own, which the history does not call
+    /// created (#857).
+    #[test]
+    fn a_focus_moved_is_recorded_only_where_it_is_written() {
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        let put = |s: &Store, root: &str, value: &str| {
+            db::set_meta(&s.conn, &focus_key(Some(root)), Some(value)).unwrap();
+        };
+        put(&s, "/gone", "parser");
+        s.move_focus("/gone", Some("/new")).unwrap();
+        let mut history = vec![
+            "delete focus:/gone: parser -> NULL",
+            "create focus:/new: NULL -> parser",
+        ];
+        assert_eq!(changes(&s), history);
+
+        put(&s, "/gone", "cli");
+        s.move_focus("/gone", Some("/new")).unwrap();
+        history.push("delete focus:/gone: cli -> NULL");
+        assert_eq!(changes(&s), history);
+        assert_eq!(
+            s.focused_worktrees().unwrap(),
+            [("/new".to_owned(), "parser".to_owned())]
+        );
+    }
 }
