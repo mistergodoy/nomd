@@ -72,9 +72,7 @@ fn picked(choice: &str, key: bool) -> Result<Which, String> {
         "" | "claude" => Ok(Which::Claude),
         "jev" => Ok(Which::Jev),
         "off" => Err("turned off by NOMD_JUDGE=off".to_owned()),
-        other => Err(format!(
-            "unknown NOMD_JUDGE={other:?} (use claude, jev or off)"
-        )),
+        _ => Err(judge::unknown("NOMD_JUDGE", choice, "claude, jev or off")),
     }
 }
 
@@ -245,12 +243,26 @@ mod tests {
             (" Claude ", false, Ok(Which::Claude)),
             ("off", true, Err("turned off by NOMD_JUDGE=off".to_owned())),
             (
-                "on",
+                " On ",
                 true,
-                Err("unknown NOMD_JUDGE=\"on\" (use claude, jev or off)".to_owned()),
+                Err("unknown NOMD_JUDGE=\"On\" (use claude, jev or off)".to_owned()),
             ),
         ] {
             assert_eq!(picked(choice, key), want, "{choice:?}, key {key}");
+        }
+    }
+
+    /// #829: a key pasted in `NOMD_JUDGE` does not go into the note, as it
+    /// is or in lower case.
+    #[test]
+    fn a_key_in_the_switch_is_not_quoted() {
+        for (value, secret) in [
+            ("tsk-Riverstone-Meadowlark-Quartz-91", "riverstone"),
+            ("password=Hunter22", "hunter22"),
+        ] {
+            let said = picked(value, false).unwrap_err();
+            assert!(said.contains("NOMD_JUDGE"), "{said}");
+            assert!(!said.to_lowercase().contains(secret), "{said}");
         }
     }
 

@@ -31,22 +31,33 @@ pub enum Which {
     Claude,
 }
 
-/// How much of an unknown value of a switch is quoted.
-const VALUE_CHARS: usize = 100;
+/// The longest unknown value of a switch that is quoted: room for a judge's
+/// name mistyped. A key is longer.
+const VALUE_CHARS: usize = 20;
+
+/// What is said of an unknown `value` of the switch `var`, which takes
+/// `takes` (#390). A key pasted in the wrong variable does not go into an
+/// answer (#829): a long value is not quoted, as TypeSafe's key has no shape
+/// the detector of secrets knows, and a short one is quoted masked.
+pub(crate) fn unknown(var: &str, value: &str, takes: &str) -> String {
+    let value = value.trim();
+    let chars = value.chars().count();
+    if chars > VALUE_CHARS {
+        return format!("unknown value of {var}, {chars} characters, not shown (use {takes})");
+    }
+    let value = nomd_core::secrets::mask(value);
+    format!("unknown {var}={value:?} (use {takes})")
+}
 
 /// Who the `value` of the switch `var` picks: unset or `jev`, Jev; `claude`
 /// or `haiku`, the CLI; `off`, no one. `Err`, an unknown value, with what to
-/// say of it (#390), masked: a key pasted in the wrong variable does not go
-/// into an answer.
+/// say of it ([`unknown`]).
 pub(crate) fn picked(var: &str, value: &str) -> Result<Option<Which>, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "jev" => Ok(Some(Which::Jev)),
         "claude" | "haiku" => Ok(Some(Which::Claude)),
         "off" => Ok(None),
-        _ => {
-            let value = nomd_core::secrets::mask_cut(value.trim(), VALUE_CHARS);
-            Err(format!("unknown {var}={value:?} (use jev, claude or off)"))
-        }
+        _ => Err(unknown(var, value, "jev, claude or off")),
     }
 }
 
@@ -69,7 +80,8 @@ pub(crate) struct Unavailable(pub(crate) String);
 mod tests {
     use super::*;
 
-    /// #390: an unknown value is not `off`: it says so, a key in it masked.
+    /// #390: an unknown value is not `off`: it says so, without a key in it
+    /// (#829: one of no known shape neither).
     #[test]
     fn an_unknown_value_of_the_switch_is_said() {
         let picked = |value: &str| picked("NOMD_KIND_JUDGE", value);
@@ -84,8 +96,18 @@ mod tests {
             picked(" On "),
             Err("unknown NOMD_KIND_JUDGE=\"On\" (use jev, claude or off)".to_owned())
         );
-        let key = format!("ghp_{}", "aB3dE6gH9".repeat(4));
-        let said = picked(&key).unwrap_err();
-        assert!(!said.contains(&key), "{said}");
+        let github = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+        for key in [github.as_str(), "tsk-riverstone-meadowlark-quartz-91"] {
+            assert_eq!(
+                picked(key).unwrap_err(),
+                format!(
+                    "unknown value of NOMD_KIND_JUDGE, {} characters, not shown \
+                     (use jev, claude or off)",
+                    key.len()
+                )
+            );
+        }
+        let said = picked("password=hunter22").unwrap_err();
+        assert!(!said.contains("hunter22"), "{said}");
     }
 }
