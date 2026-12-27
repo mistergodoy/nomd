@@ -587,3 +587,89 @@ fn related_decisions_given_while_the_judge_reads_do_not_come_twice() {
         assert!(!c.text.contains(&format!("#{id} ")), "#{id}: {}", c.text);
     }
 }
+
+/// `n` notes about `file`, one line each, and their ids.
+fn citing(s: &mut Store, n: usize, file: &str) -> Vec<i64> {
+    (0..n)
+        .map(|i| item(s, Kind::Note, &format!("Zebra {i}"), None, &[file]))
+        .collect()
+}
+
+/// The keys of `ids`, as a judge reads them.
+fn keys(ids: &[i64]) -> Vec<String> {
+    ids.iter().map(|id| format!("#{id}")).collect()
+}
+
+/// #823: a file dozens of items cite says little about each. With no judge
+/// to decide (none, one that failed or one that declined), its points are
+/// shared among them; a judge that answers still decides on all of them.
+#[test]
+fn a_changed_file_many_items_cite_brings_none_when_no_judge_decides() {
+    let mut s = store();
+    let many = citing(&mut s, 3, "README.md");
+    let few = citing(&mut s, 2, "src/parser.rs");
+    let closed = item(&mut s, Kind::Task, "Zebra closed", None, &["src/parser.rs"]);
+    done(&mut s, closed).unwrap();
+    let changed = ["README.md".to_owned(), "src/parser.rs".to_owned()];
+    let mut ask = |judge: Option<&dyn RelevanceJudge>| {
+        s.context_prompt_with("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER, judge)
+            .unwrap()
+    };
+    let has = |text: &str, id: i64| text.contains(&format!("#{id} "));
+
+    let failing = FakeJudge::new(&[], true);
+    let declining = Declining(Default::default());
+    for judge in [
+        None,
+        Some(&failing as &dyn RelevanceJudge),
+        Some(&declining),
+    ] {
+        let ctx = ask(judge);
+        assert!(few.iter().all(|&id| has(&ctx.text, id)), "{}", ctx.text);
+        assert!(!many.iter().any(|&id| has(&ctx.text, id)), "{}", ctx.text);
+        // The closed one does not take a share.
+        assert!(!has(&ctx.text, closed), "{}", ctx.text);
+    }
+
+    let judge = FakeJudge::new(&keys(&many[..1]), false);
+    let ctx = ask(Some(&judge));
+    let mut asked = judge.asked.borrow()[0].2.clone();
+    asked.sort();
+    let mut want = keys(&[many, few].concat());
+    want.sort();
+    assert_eq!(asked, want);
+    assert_eq!(ctx.kept.len(), 1);
+}
+
+/// #823: a path the user wrote is a strong signal while few items cite it;
+/// past that the judge decides, and with none it brings none by itself.
+#[test]
+fn a_written_path_many_items_cite_goes_to_the_judge() {
+    let mut s = store();
+    let few = citing(&mut s, 4, "src/parser.rs");
+    let many = citing(&mut s, 5, "README.md");
+    // A rule scoped to the file stays strong, however many cite it.
+    s.create_rule("**/README.md", "Keep both languages", false)
+        .unwrap();
+    let ask = "look at src/parser.rs and README.md";
+    let judge = FakeJudge::new(&keys(&many[..1]), false);
+    let ctx = s
+        .context_prompt_with(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
+        .unwrap();
+    let mut asked = judge.asked.borrow()[0].2.clone();
+    asked.sort();
+    assert_eq!(asked, keys(&many));
+    assert_eq!(ctx.injected, 6, "{}", ctx.text);
+    assert!(ctx.text.contains("Keep both"), "{}", ctx.text);
+    assert!(ctx.text.contains(&format!("#{} ", many[0])), "{}", ctx.text);
+
+    let ctx = s
+        .context_prompt(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    assert_eq!(ctx.injected, 5, "{}", ctx.text);
+    assert!(
+        few.iter().all(|id| ctx.text.contains(&format!("#{id} "))),
+        "{}",
+        ctx.text
+    );
+}

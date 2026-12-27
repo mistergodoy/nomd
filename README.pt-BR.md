@@ -306,17 +306,19 @@ Palavras são um sinal fraco: "continuar" casa com todo item que diz
 "continua", e duas palavras comuns do projeto casam com metade do banco.
 Então as entradas que só a busca de texto ou o diff do git trouxeram vão para
 um **juiz de relevância**, com a mensagem e o handoff mais recente, e só as
-que ele diz que o agente precisa são injetadas. Um `#12` ou um caminho que o
-usuário escreveu nunca é julgado (veja
-[Apontando um item para o agente](#apontando-um-item-para-o-agente-escreva-12)).
+que ele diz que o agente precisa são injetadas. Um `#12`, ou um caminho que o
+usuário escreveu e que no máximo quatro itens abertos citam, nunca é julgado
+(veja [Apontando um item para o agente](#apontando-um-item-para-o-agente-escreva-12)).
 Por padrão o juiz é o Jev, da TypeSafe AI (`TYPESAFE_API_KEY`, veja
 [O juiz de relevância: Jev](#o-juiz-de-relevância-jev)), uma pergunta de sim
 ou não por entrada, aceitas a partir da probabilidade 0,6, cerca de meio
 segundo por mensagem (veja [Números até agora](#números-até-agora));
 `NOMD_RELEVANCE=claude` usa o Haiku pela CLI do Claude Code (3 a 6 segundos),
-e `off` mantém a seleção mecânica. Se o juiz falha ou estoura o tempo, nada
-fica de fora, e o agente é avisado uma vez por conversa, com o motivo, para
-repassar a você; as entradas que entraram sem filtro ficam marcadas
+e `off` mantém a seleção mecânica. Sem resposta de um juiz, os pontos de um
+arquivo são divididos entre os itens abertos que o citam, então um `README.md`
+citado por uma dúzia não traz nenhum deles sozinho. Se o juiz falha ou estoura
+o tempo, vale essa seleção, e o agente é avisado uma vez por conversa, com o
+motivo, para repassar a você; as entradas que entraram sem filtro ficam marcadas
 `judge_failed`, e o `nomd stats` conta as mensagens em que ele falhou. A
 mensagem (com uma chave que houver nela mascarada como `[secret: <tipo>]`,
 pelo hook e pelo `nomd context --prompt`), o handoff e o começo de cada
@@ -481,8 +483,8 @@ O nomd é integrado primeiro com o **Jev**, o modelo de decisão da TypeSafe AI:
 ele não escreve texto, responde perguntas de sim ou não sobre um conteúdo com
 uma probabilidade. O nomd faz uma pergunta por entrada que só a busca de texto
 ou o diff do git trouxe ("o agente precisa disto para responder a esta
-mensagem?") e aceita as entradas a partir de 0,6. Um `#12` citado e um caminho
-na mensagem nunca vão para o juiz.
+mensagem?") e aceita as entradas a partir de 0,6. Um `#12` citado nunca vai
+para o juiz, nem um caminho na mensagem que no máximo quatro itens abertos citam.
 
 Para ativar, crie uma chave de API na sua conta da TypeSafe AI
 ([typesafe.ai](https://typesafe.ai)) e ponha na variável de ambiente
@@ -1181,7 +1183,8 @@ Um número solto é só texto: em "tarefa 93" ou "trabalha no 102", o nomd vê a
 palavras, não o item, e o agente tem de buscá-lo. `#12`, `(#12)`, `#12,` e
 `[#12](...)` contam; `abc#12` e `#12a` não. Um caminho de arquivo na mensagem
 funciona do mesmo jeito para os itens abertos sobre aquele arquivo:
-`src/upload.rs` os traz sem passar pelo juiz. Se os itens citados não cabem
+`src/upload.rs` os traz sem passar pelo juiz, a não ser que mais de quatro
+itens o citem (aí o juiz escolhe). Se os itens citados não cabem
 nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
 chama `show` para eles.
 

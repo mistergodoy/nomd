@@ -153,10 +153,11 @@ impl Store {
             let Ok(Some(scope)) = scope_matcher(&r.scope) else {
                 continue;
             };
-            if let Some((points, signal)) =
+            if let Some((points, signal, _)) =
                 path_signal(&message.paths, &changed, |p| scope.is_match(p))
             {
-                scores.add(r.id, points, signal);
+                // Its scope was written for its files: never shared.
+                scores.add_path(r.id, points, signal, 1);
             }
         }
         for (id, points) in text_rules(self.connection(), message.text)? {

@@ -1,7 +1,7 @@
 //! What a message brings (`Store::context_prompt`), within `PROMPT_BUDGET`.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::Context;
@@ -9,7 +9,7 @@ use super::budget::TokenCounter;
 use super::builder::{Builder, Target, message_start};
 use super::judge::{Candidate, JUDGE_MAX, JudgeAnswer, RelevanceJudge, item_key, rule_key};
 use super::matching::{
-    Message, enters_uncited, normalize_path, path_signal, same_file, text_items,
+    Message, UNCITED_SQL, enters_uncited, normalize_path, path_signal, same_file, text_items,
 };
 use super::rules::give_rule;
 use super::signal::{BLOCKER, CITED, PARENT, Score, Scores, Signal, item_bonus};
@@ -139,6 +139,9 @@ impl Store {
             Some(judge) => self.judge_weak(judge, &message, &b, &mut brought)?,
             None => (JudgeAnswer::NotAsked, Dropped::default()),
         };
+        if judge.is_none() || answer.missed() {
+            brought.item_scores.share_paths();
+        }
         self.add_graph(&mut brought)?;
         // What the graph brought back is not left out (#303).
         let dropped = dropped
@@ -169,18 +172,36 @@ impl Store {
         for &id in &message.cited {
             scores.add(id, CITED, Signal::Cited);
         }
-        let mut stmt = self
-            .connection()
-            .prepare("SELECT item_id, value FROM refs WHERE kind = 'file'")?;
-        let refs = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut stmt = self.connection().prepare(&format!(
+            "SELECT r.item_id, r.value, {UNCITED_SQL}
+               FROM refs r JOIN items i ON i.id = r.item_id WHERE r.kind = 'file'"
+        ))?;
+        let refs = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut found = Vec::new();
+        // The items each path brings, of those that may enter uncited: its
+        // points are shared among them (#823).
+        let mut citing: HashMap<&str, HashSet<i64>> = HashMap::new();
         for r in refs {
-            let (id, value) = r?;
+            let (id, value, enters) = r?;
             let value = normalize_path(&value);
-            if let Some((points, signal)) =
+            if let Some((points, signal, path)) =
                 path_signal(&message.paths, message.changed, |p| same_file(&value, p))
             {
-                scores.add(id, points, signal);
+                found.push((id, points, signal, path));
+                if enters {
+                    citing.entry(path).or_default().insert(id);
+                }
             }
+        }
+        for (id, points, signal, path) in found {
+            let citing = citing.get(path).map_or(0, HashSet::len);
+            scores.add_path(id, points, signal, citing);
         }
         for (id, points) in text_items(self.connection(), message.text, None)? {
             scores.add(id, points, Signal::Text);

@@ -297,16 +297,19 @@ Words are a weak signal: "continuar" matches every item that says
 "continua", and two common words of the project match half the database. So
 the entries only a text match or the git diff brought go to a **relevance
 judge** with the message and the newest handoff, and only those it says the
-agent needs are injected. A `#12` or a path the user wrote is never judged
-(see [Pointing the agent at an item](#pointing-the-agent-at-an-item-write-12)).
+agent needs are injected. A `#12`, or a path the user wrote that at most four
+open items cite, is never judged (see
+[Pointing the agent at an item](#pointing-the-agent-at-an-item-write-12)).
 By default the judge is TypeSafe AI's Jev (`TYPESAFE_API_KEY`, see
 [The relevance judge: Jev](#the-relevance-judge-jev)), one yes/no
 question per entry, kept from a probability of 0.6, about half a second a
 message (see [Numbers so far](#numbers-so-far)); `NOMD_RELEVANCE=claude`
 uses Haiku through the Claude Code CLI (3 to 6 seconds), and `off` keeps the
-mechanical selection. If the judge fails or times out, nothing is left out,
-and the agent is told so once per conversation, with the reason, to pass it
-on to you; the entries that went in unfiltered are marked `judge_failed`,
+mechanical selection. Without an answer from a judge, a file's points are
+shared among the open items that cite it, so a `README.md` that a dozen cite
+brings none of them by itself. If the judge fails or times out, that
+selection goes in, and the agent is told so once per conversation, with the
+reason, to pass it on to you; the entries that went in unfiltered are marked `judge_failed`,
 and `nomd stats` counts the messages it failed on. The message (a key in it
 masked as `[secret: <kind>]`, from the hook and from `nomd context --prompt`
 alike), the handoff and the start of each candidate go to that provider.
@@ -462,8 +465,8 @@ nomd is integrated first with **Jev**, TypeSafe AI's decision model: it
 does not write text, it answers yes/no questions about a content with a
 probability. nomd asks it one question per entry that only a text match or
 the git diff brought ("does the agent need this to answer this message?")
-and keeps the entries from 0.6. A cited `#12` and a path in the message
-never go to the judge.
+and keeps the entries from 0.6. A cited `#12` never goes to the judge, nor
+does a path in the message that at most four open items cite.
 
 To turn it on, create an API key in your TypeSafe AI account
 ([typesafe.ai](https://typesafe.ai)) and put it in the `TYPESAFE_API_KEY`
@@ -1155,7 +1158,8 @@ A bare number is just text: in "task 93" or "work on 102", nomd sees the
 words, not the item, and the agent has to look it up. `#12`, `(#12)`,
 `#12,` and `[#12](...)` count; `abc#12` and `#12a` don't. A file path in the
 message works the same way for the open items about that file:
-`src/upload.rs` brings them without the judge. If the cited items don't fit
+`src/upload.rs` brings them without the judge, unless more than four items
+cite it (then the judge picks). If the cited items don't fit
 in the message's 2,000 tokens, the rest come as title lines and the agent
 calls `show` for them.
 

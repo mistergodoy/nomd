@@ -4,8 +4,9 @@
 //! **Relevance judge** (`Store::context_prompt_with`, [`RelevanceJudge`]).
 //! Words are a weak signal: a one-word message like "continuar" matches every
 //! item that says "continua", and two common words of the project match half
-//! the database. Entries brought only by a text match or a changed file
-//! (`Score::weak`), that would enter and the session was not given yet, go to
+//! the database. Entries brought only by a text match, a changed file or a
+//! path the user wrote that many items cite (`Score::weak`, #823), that would enter
+//! and the session was not given yet, go to
 //! a judge with the message and the newest handoff (up to `JUDGE_MAX` items
 //! and as many rules, strongest first). The message is masked first
 //! ([`crate::secrets::mask`], #389), whoever calls: a key in it goes to the
@@ -20,8 +21,10 @@
 //! blocker or parent either, even when there is nothing else to judge and the
 //! judge is not called (#312). What it keeps goes in with the `judged` signal
 //! too, so the metrics split the judge's hits and noise from entries that went
-//! in without one. A `#N` or a path the user wrote is never judged. If the
-//! judge fails, the mechanical selection stands (`Context::judge_error`), and
+//! in without one. A `#N`, or a path the user wrote that few items
+//! cite, is never judged. If the judge fails, the mechanical selection stands
+//! (`Context::judge_error`), each path counting only its share
+//! ([`signal`](super::signal)), and
 //! the weak entries it was to decide on go in with the `judge_failed` signal:
 //! the metrics tell them from entries no judge was asked about (#291). The
 //! binary picks the judge (`relevance.rs` in the `nomd` crate), and the

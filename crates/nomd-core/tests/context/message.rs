@@ -474,7 +474,8 @@ fn the_bonuses_order_what_reached_the_threshold() {
     let (later, urgent) = (t.find("Later P3").unwrap(), t.find("Urgent P0").unwrap());
     assert!(urgent < later, "{t}");
     for id in ids {
-        assert_eq!(score_and_signals(&s, id), (4.0, "path_changed".to_owned()));
+        // The file's points, shared by the two that cite it (#823).
+        assert_eq!(score_and_signals(&s, id), (2.0, "path_changed".to_owned()));
     }
 }
 

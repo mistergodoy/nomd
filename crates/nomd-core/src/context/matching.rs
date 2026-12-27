@@ -110,19 +110,20 @@ pub(super) fn same_file(a: &str, b: &str) -> bool {
         || b.strip_suffix(a).is_some_and(|p| p.ends_with('/'))
 }
 
-/// What the first path that `matches` gives, and its points: one the
-/// message writes (`written`), else one changed in the worktree.
-pub(super) fn path_signal(
-    written: &[String],
-    changed: &[String],
+/// What the first path that `matches` gives, its points and the path: one
+/// the message writes (`written`), else one changed in the worktree.
+pub(super) fn path_signal<'a>(
+    written: &'a [String],
+    changed: &'a [String],
     matches: impl Fn(&str) -> bool,
-) -> Option<(f64, Signal)> {
-    if written.iter().any(|p| matches(p)) {
-        Some((PATH_IN_PROMPT, Signal::PathInPrompt))
-    } else if changed.iter().any(|p| matches(&normalize_path(p))) {
-        Some((PATH_CHANGED, Signal::PathChanged))
+) -> Option<(f64, Signal, &'a str)> {
+    if let Some(p) = written.iter().find(|p| matches(p)) {
+        Some((PATH_IN_PROMPT, Signal::PathInPrompt, p))
     } else {
-        None
+        changed
+            .iter()
+            .find(|p| matches(&normalize_path(p)))
+            .map(|p| (PATH_CHANGED, Signal::PathChanged, p.as_str()))
     }
 }
 
@@ -140,7 +141,7 @@ pub(super) fn enters_uncited(item: &Item) -> bool {
 /// neither takes the `TEXT_CANDIDATES` places nor sets the best score that
 /// `TEXT_MIN_RATIO` is measured against. Closed work never leaves the
 /// index and only grows.
-const UNCITED_SQL: &str = "NOT i.archived AND i.status <> 'discarded'
+pub(super) const UNCITED_SQL: &str = "NOT i.archived AND i.status <> 'discarded'
                     AND NOT (i.status = 'done' AND i.kind IN ('task', 'debt', 'bug'))";
 
 /// The items whose text matches `text`, with their points, among those that

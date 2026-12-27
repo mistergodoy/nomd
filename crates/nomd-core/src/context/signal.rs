@@ -23,6 +23,15 @@
 //! match by suffix (`store.rs` matches `crates/nomd-core/src/store.rs`;
 //! `file.rs:42` and `file.rs:42:7`, line and column, count as `file.rs`).
 //!
+//! A file many items cite says little about each of them (#823): the points
+//! of a path divided by how many items that may enter uncited it brings are
+//! its *share*. A path the message writes is a strong signal only while the
+//! shares of the written ones reach `THRESHOLD` (up to four items on one
+//! file); past that, the judge decides on the item as on a changed file. And
+//! where no judge answered, a path counts only its share, so the `README.md`
+//! or the big module that dozens of items cite brings none of them by itself.
+//! A rule's scope is written for its files: its points are never shared.
+//!
 //! Priority and in-progress bonuses only reorder; they are not signals
 //! (#250). The signals' points alone decide what reaches `THRESHOLD`:
 //! what goes to the judge, which items bring their blockers and parent,
@@ -133,6 +142,11 @@ impl Signal {
 pub(super) struct Score {
     pub(super) points: f64,
     pub(super) signals: BTreeSet<Signal>,
+    /// What of `points` a path gives past its share: other items cite the
+    /// same file (#823).
+    unshared: f64,
+    /// The shares of the paths the message writes.
+    written: f64,
 }
 
 impl Score {
@@ -141,15 +155,19 @@ impl Score {
         Self {
             points,
             signals: BTreeSet::from([signal]),
+            ..Self::default()
         }
     }
 
-    /// Brought only by signals a judge may overrule: a text match or a file
-    /// changed in the worktree (not a `#N` or a path the user wrote).
+    /// Brought only by signals a judge may overrule: a text match, a file
+    /// changed in the worktree or a path the user wrote that many items cite
+    /// (not a `#N` or a path few items cite).
     pub(super) fn weak(&self) -> bool {
-        self.signals
-            .iter()
-            .all(|s| matches!(s, Signal::Text | Signal::PathChanged))
+        self.signals.iter().all(|s| match s {
+            Signal::Text | Signal::PathChanged => true,
+            Signal::PathInPrompt => self.written < THRESHOLD,
+            _ => false,
+        })
     }
 }
 
@@ -163,6 +181,24 @@ impl Scores {
         let score = self.0.entry(id).or_default();
         score.points += points;
         score.signals.insert(signal);
+    }
+
+    /// A path brings item `id`, and `citing` items in all, with its points.
+    pub(super) fn add_path(&mut self, id: i64, points: f64, signal: Signal, citing: usize) {
+        self.add(id, points, signal);
+        let share = points / citing.max(1) as f64;
+        let score = self.0.entry(id).or_default();
+        score.unshared += points - share;
+        if signal == Signal::PathInPrompt {
+            score.written += share;
+        }
+    }
+
+    /// No judge decided: each path counts only its share (#823).
+    pub(super) fn share_paths(&mut self) {
+        for score in self.0.values_mut() {
+            score.points -= std::mem::take(&mut score.unshared);
+        }
     }
 
     /// Notes `signal` in entry `id`, with no points: what became of it at
