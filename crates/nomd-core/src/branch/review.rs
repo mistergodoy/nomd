@@ -56,6 +56,17 @@
 //!   start, it is gone and verify asks: a branch deleted with nothing
 //!   known after its start may have been abandoned, and only a person can
 //!   tell.
+//! - A deleted branch may also have been merged by its name (`git merge
+//!   <branch>`), which the base's reflog keeps with the tip merged
+//!   (`git::merged_tips`, #821): the work of subagents in worktrees since
+//!   removed, whose commits no session that started on the branch and no
+//!   departure of this worktree's HEAD saw. It is merged if that tip is
+//!   still in the base and contains all else known of the branch; a commit
+//!   outside it (work after the merge, or rewritten) leaves the question to
+//!   the rules above. The merge is itself the proof, so the tip may be the
+//!   branch's start: one first written on after its last commit. A merge
+//!   made after conflicts with a message of one's own names no branch in
+//!   the reflog, and verify still asks.
 //! - All of it goes by the name, and a name can be used again (#413): a
 //!   branch merged and deleted, a new one of the same name created later.
 //!   What was seen under the name counts only from when this branch began
@@ -256,7 +267,14 @@ impl Store {
         // what was last seen of it (`last_reached`).
         let last: Vec<String> = match tip {
             Some(t) => vec![t],
-            None => self.last_reached(dir, b, since.as_ref())?,
+            None => {
+                let last = self.last_reached(dir, b, since.as_ref())?;
+                let since_at = since.as_ref().and_then(|(_, at)| *at);
+                if let Some(commit) = base.merged_by_name(dir, b, since_at, &last) {
+                    return Ok(Verdict::Merged { commit });
+                }
+                last
+            }
         };
         // A branch holding no commit of its own is inside the base
         // after the base is merged into it (#185) or after a rebase
@@ -399,6 +417,34 @@ impl Base<'_> {
         self.commits
             .iter()
             .any(|base| git::is_ancestor(dir, c, base))
+    }
+
+    /// The tip of branch `b`, gone from the repository, that was merged
+    /// into the base by its name since the branch began (`since`), by the
+    /// base's reflog (#821), if it is still in the base and holds every
+    /// commit of `known`, the last ones seen of the branch: one outside it
+    /// may be work done after the merge. A tip before the branch's start is
+    /// an older branch's of that name (#413). One at the start counts if
+    /// merged in a later second than the first write: in the same one, it
+    /// may be an older branch's too, the new one created from its merge.
+    fn merged_by_name(
+        &self,
+        dir: &Path,
+        b: &BranchInfo,
+        since: Option<i64>,
+        known: &[String],
+    ) -> Option<String> {
+        let since = since?;
+        let start = b.start_commit.as_deref();
+        let (tip, at) = git::merged_tips(dir, self.name, &b.name)
+            .into_iter()
+            .next()?;
+        let of_this_branch =
+            at > since && start == Some(tip.as_str()) || at >= since && went_past(dir, &tip, start);
+        (of_this_branch
+            && self.holds(dir, &tip)
+            && known.iter().all(|c| git::is_ancestor(dir, c, &tip)))
+        .then_some(tip)
     }
 
     /// The commit of its history that holds, by content, the work of a branch

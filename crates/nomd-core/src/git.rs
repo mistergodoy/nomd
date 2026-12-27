@@ -57,7 +57,7 @@ pub use branches::{
     BranchRename, Worktree, amended_from, branch_exists, branch_renames, default_branch,
     left_commits, local_branches, worktree_list, worktrees,
 };
-pub(crate) use branches::{branch_tip, former_names, origin_head, upstream_of};
+pub(crate) use branches::{branch_tip, former_names, merged_tips, origin_head, upstream_of};
 pub(crate) use files::grep;
 pub use files::{changed_files, file_moved_to, ignored, list_files, unpushed_files};
 pub(crate) use landed::has_own_commits;

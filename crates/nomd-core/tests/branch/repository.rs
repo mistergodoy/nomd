@@ -413,6 +413,141 @@ fn what_a_name_did_before_the_branch_was_written_on_does_not_count() {
     }
 }
 
+/// #821: branches worked on by subagents, in a worktree since removed: no
+/// session started on them and this worktree's HEAD never left them. The
+/// base's reflog says which tip `git merge` took from each: by a merge
+/// commit with any message, a fast-forward, or one concluded after a
+/// conflict. Written on first after its last commit, too. Not merged: a
+/// branch with a commit seen after its merge, one merged before the name
+/// was written on, one never merged, and a merge the base no longer has.
+#[test]
+fn a_merge_in_the_bases_reflog_merges_a_branch_no_session_saw() {
+    common::out_of_git_env!();
+    let _limit = time_limit(LIMIT);
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut s, first) = repository(&tmp);
+    let repo = &repo;
+    let main = repo.display().to_string();
+    // After every write here, whatever the clock's second.
+    let later = "4000000000 +0000";
+    let other = tmp.path().join("other");
+    let wt = other.display().to_string();
+    let head = |dir: &Path| nomd_core::git::head_commit(dir).unwrap();
+
+    // Writes on `name`, then commits `file` on it; or the other way round.
+    let work = |s: &mut Store, name: &str, file: &str, commit_first: bool| {
+        git(repo, &["worktree", "add", "-q", "-b", name, &wt, "main"]);
+        if commit_first {
+            commit(&other, file);
+        }
+        s.set_location(Some(name.into()), Some(wt.clone()));
+        s.create_item(NewItem::new(Kind::Task, format!("Work on {name}")))
+            .unwrap();
+        s.set_location(Some("main".into()), Some(main.clone()));
+        if !commit_first {
+            commit(&other, file);
+        }
+        head(&other)
+    };
+    let remove = |name: &str| {
+        git(repo, &["worktree", "remove", "--force", &wt]);
+        git(repo, &["branch", "-q", "-D", name]);
+    };
+    let merged = |s: &Store, name: &str, tip: String| {
+        assert_eq!(
+            verdict(s, repo, name),
+            Verdict::Merged { commit: tip },
+            "{name}"
+        );
+    };
+
+    let tip = work(&mut s, "wt/ff", "ff", false);
+    git_at(repo, later, &["merge", "-q", "--ff-only", "wt/ff"]);
+    remove("wt/ff");
+    merged(&s, "wt/ff", tip);
+
+    let tip = work(&mut s, "wt/no-ff", "no-ff", false);
+    git_at(
+        repo,
+        later,
+        &["merge", "-q", "--no-ff", "-m", "Join it", "wt/no-ff"],
+    );
+    remove("wt/no-ff");
+    merged(&s, "wt/no-ff", tip);
+
+    let tip = work(&mut s, "wt/late", "late", true);
+    git_at(repo, later, &["merge", "-q", "--no-ff", "wt/late"]);
+    remove("wt/late");
+    merged(&s, "wt/late", tip);
+
+    // A conflict (both add the same file), concluded with git's message.
+    let tip = work(&mut s, "wt/conflict", "same", false);
+    std::fs::write(repo.join("same"), "other").unwrap();
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "same"]);
+    let out = common::command("git")
+        .args(["merge", "-q", "wt/conflict"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a conflict");
+    git(repo, &["add", "-A"]);
+    git_at(repo, later, &["commit", "-q", "--no-edit"]);
+    remove("wt/conflict");
+    merged(&s, "wt/conflict", tip);
+
+    // Merged, then a commit a session on it saw.
+    work(&mut s, "wt/more", "more", false);
+    git_at(repo, later, &["merge", "-q", "--no-ff", "wt/more"]);
+    commit(&other, "more2");
+    s.set_location(Some("wt/more".into()), Some(wt.clone()));
+    s.start_session(Some("more")).unwrap();
+    let last = seen(&mut s, &other);
+    s.end_session(Some(&last)).unwrap();
+    s.set_location(Some("main".into()), Some(main.clone()));
+    remove("wt/more");
+    let gone = |last_commit| Verdict::Gone { last_commit };
+    assert_eq!(verdict(&s, repo, "wt/more"), gone(Some(last)));
+
+    // The name of a branch merged years ago, from before that merge.
+    let old = "2001-01-01T00:00:00Z";
+    git(repo, &["switch", "-q", "-c", "wt/again"]);
+    commit(repo, "again");
+    git(repo, &["switch", "-q", "main"]);
+    git_at(repo, old, &["merge", "-q", "--no-ff", "wt/again"]);
+    git(repo, &["branch", "-q", "-D", "wt/again"]);
+    git(
+        repo,
+        &["worktree", "add", "-q", "-b", "wt/again", &wt, &first],
+    );
+    s.set_location(Some("wt/again".into()), Some(wt.clone()));
+    s.create_item(NewItem::new(Kind::Task, "Work on it again"))
+        .unwrap();
+    s.set_location(Some("main".into()), Some(main.clone()));
+    commit(&other, "again2");
+    remove("wt/again");
+    // HEAD left the old one before the new one's first write, but maybe
+    // in the same second.
+    s.connection()
+        .execute(
+            "UPDATE branches SET created_at = '2090-01-01T00:00:00Z' WHERE name = 'wt/again'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(verdict(&s, repo, "wt/again"), gone(None));
+
+    work(&mut s, "wt/never", "never", false);
+    remove("wt/never");
+    assert_eq!(verdict(&s, repo, "wt/never"), gone(None));
+
+    // Merged, and the base put back to before it.
+    work(&mut s, "wt/undone", "undone", false);
+    git_at(repo, later, &["merge", "-q", "--no-ff", "wt/undone"]);
+    git(repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    remove("wt/undone");
+    assert_eq!(verdict(&s, repo, "wt/undone"), gone(None));
+}
+
 /// What a branch not merged yet wrote shows marked with it everywhere an
 /// item is listed or shown (#148): another branch's agent must not take it
 /// as definitive. A merge or a discard takes the mark away.

@@ -247,6 +247,42 @@ pub fn left_commits(dir: &Path, branch: &str) -> Vec<(String, i64)> {
     out
 }
 
+/// What branch `branch` was at each time it was merged by its name into
+/// local branch `base`, and when (seconds since the epoch), newest first
+/// (#821): in the base's reflog, the entry `git merge <branch>` writes
+/// (`merge <branch>: Fast-forward`, or `merge <branch>: Merge made by …`,
+/// whatever the message of the merge commit), and the one of a merge
+/// committed after its conflicts, if it kept git's message
+/// (`commit (merge): Merge branch '<branch>'`). By the name only, as
+/// [`left_commits`].
+pub(crate) fn merged_tips(dir: &Path, base: &str, branch: &str) -> Vec<(String, i64)> {
+    let merge = format!("merge {branch}: ");
+    let concluded = format!("commit (merge): Merge branch '{branch}'");
+    reflog(dir, &format!("refs/heads/{base}"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(commit, at, subject)| {
+            let fast_forward = match subject.strip_prefix(&merge) {
+                Some(how) => how == "Fast-forward",
+                // "Merge branch 'x' of <url>" is a remote's branch.
+                None => {
+                    let rest = subject.strip_prefix(&concluded)?;
+                    if !(rest.is_empty() || rest.starts_with(" into ")) {
+                        return None;
+                    }
+                    false
+                }
+            };
+            let tip = if fast_forward {
+                commit
+            } else {
+                commit_of(dir, &format!("{commit}^2"))?
+            };
+            Some((tip, at))
+        })
+        .collect()
+}
+
 /// The commits HEAD was rewritten from by `git commit --amend`, newest
 /// first (#190): the run of `commit (amend)` entries at the top of HEAD's
 /// reflog, each one's previous commit. Empty if the last move of HEAD was
