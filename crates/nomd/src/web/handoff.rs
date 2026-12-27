@@ -119,9 +119,15 @@ pub(super) fn is_open(s: &Session) -> bool {
     s.ended_at.is_none() && s.summary.is_none()
 }
 
+/// Whether session `s` ended and left no handoff: nothing of it waits to
+/// be taken over (#843).
+fn left_none(s: &Session) -> bool {
+    s.ended_at.is_some() && s.summary.is_none()
+}
+
 /// A session: its [`card_head`], what its handoff says, and `more` (HTML).
 fn card(s: &Session, no_room: bool, more: &str) -> String {
-    let class = if s.taken_over_at.is_none() {
+    let class = if s.taken_over_at.is_none() && !left_none(s) {
         "card session pending"
     } else {
         "card session"
@@ -175,6 +181,7 @@ fn state_badge(s: &Session, no_room: bool) -> String {
     let time = |at: &str| esc(&render::time(at));
     let (class, said) = match (&s.taken_over_at, s.taken_over_by) {
         (None, _) if is_open(s) => ("open", t("open").to_owned()),
+        (None, _) if left_none(s) => ("discarded", t("no handoff").to_owned()),
         (None, _) => ("in_progress", t("pending").to_owned()),
         // To that session's own page, as the card's title does: an anchor
         // (#s-N) only works where its card is drawn on the same page, never
@@ -288,6 +295,32 @@ mod tests {
         let p = get(&s, "/handoff?limit=0");
         assert!(p.body.contains("Did the first part"), "{}", p.body);
         assert!(p.body.contains(&format!("value=\"{HANDOFF_LIMIT}\"")));
+    }
+
+    /// The page of a session that ended without a handoff says so, in both
+    /// languages, not that one is pending (#843).
+    #[test]
+    fn a_session_that_left_no_handoff_is_not_pending() {
+        let mut s = store();
+        let pending = s.handoffs(1).unwrap()[0].id;
+        let quiet = s.start_session(Some("ext-quiet")).unwrap();
+        s.end_session(None).unwrap();
+        assert!(s.get_session(quiet).unwrap().unwrap().summary.is_none());
+
+        let own = get(&s, &format!("/session/{quiet}")).body;
+        assert!(
+            own.contains("<span class=\"badge st-discarded\">no handoff</span>"),
+            "{own}"
+        );
+        assert!(!own.contains(">pending</span>"), "{own}");
+        assert!(!own.contains("card session pending"), "{own}");
+        let pt = get(&s, &format!("/pt/session/{quiet}")).body;
+        assert!(pt.contains(">sem handoff</span>"), "{pt}");
+
+        // One that waits to be taken over still says pending.
+        let own = get(&s, &format!("/session/{pending}")).body;
+        assert!(own.contains(">pending</span>"), "{own}");
+        assert!(own.contains("card session pending"), "{own}");
     }
 
     /// The text of the page's "Open sessions" section, title included.

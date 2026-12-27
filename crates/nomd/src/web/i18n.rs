@@ -335,6 +335,7 @@ fn pt(en: &str) -> Option<&'static str> {
         "Session {}" => "Sessão {}",
         "session {}" => "sessão {}",
         "pending" => "pendente",
+        "no handoff" => "sem handoff",
         "taken over by {} {}" => "assumido pela {} em {}",
         "closed {}" => "fechado em {}",
         "left out {}: no room at the start" => "deixado de fora em {}: sem espaço no início",
