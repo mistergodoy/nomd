@@ -318,6 +318,13 @@ fn answer(event: Event, harness: Harness, db: Option<PathBuf>, input: Result<Inp
     code
 }
 
+/// Whether a SessionStart of this `source` is of a session that is new, with
+/// an id no database knows: one just started (`startup`), the one a /clear
+/// opens, or a fork of another (#832).
+fn starts_new_session(source: Option<&str>) -> bool {
+    matches!(source, Some("startup" | "clear" | "fork"))
+}
+
 /// What the hook of `event` says, for the agent or the user. What waits for
 /// its output to be written goes in `pending`, for the caller to end with
 /// ([`finished`]).
@@ -385,11 +392,10 @@ fn handle(
     let compact =
         event == Event::PostCompact || event == Event::SessionStart && source == Some("compact");
     let compaction = compact.then(|| mark_compactions(&cwd, db.as_deref(), session));
-    // A session that has just started (`startup`, or the one a /clear
-    // opens) is new: no database knows it, so the nearest is its own, and
-    // asking the others would only wait on, or fail by, one that is not
+    // No database knows a session that is new, so the nearest is its own,
+    // and asking the others would only wait on, or fail by, one that is not
     // (#455).
-    let new = event == Event::SessionStart && matches!(source, Some("startup" | "clear"));
+    let new = event == Event::SessionStart && starts_new_session(source);
     let asked: &[&str] = if new { &[] } else { &[session] };
     let place = locate(&cwd, db, asked, true, Some(until))?;
     // Found only with git, none of the candidates.

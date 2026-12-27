@@ -13,7 +13,6 @@ use nomd_core::session_log::{COMMITS_MAX, CallMark, CallVia, JudgeRun, NewCall};
 use nomd_core::{Store, git, secrets};
 use serde_json::json;
 
-use super::Event;
 use super::input::Input;
 use super::notes::{
     STOP_REASON, attention, judge_failed, maintenance, owner_notice, subagent_guide,
@@ -21,6 +20,7 @@ use super::notes::{
 use super::outcome::{GIT_CUT_SHORT, context_output};
 use super::start_marks::{Decided, StartMark};
 use super::starts::{LATE_START, TOLD_START, UNDECIDED_START, gate, missed_start, wait_for_start};
+use super::{Event, starts_new_session};
 use crate::harness::Harness;
 use crate::relevance;
 use crate::summary;
@@ -160,7 +160,7 @@ impl Run<'_> {
         }
         // A session or a window that is new had no message before
         // this start's process.
-        let new_session = matches!(source, Some("startup" | "clear" | "fork"));
+        let new_session = starts_new_session(source);
         self.note(None, true)?;
         // First: it closes dead sessions, whose drafts become handoffs
         // this start then shows. What it writes is signed by no session:

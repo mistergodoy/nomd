@@ -208,12 +208,15 @@ fn a_compaction_is_marked_in_every_database_before_any_is_read() {
     let out = hook_run(&lib, "session-start", "cc-a", compact);
     fails_naming(&out, &db, 1);
     assert!(!knows("cc-a"));
-    // A new session, and its next message: the nested one's, the
-    // project's never read.
-    let startup = serde_json::json!({"source": "startup"});
-    hook_with(&lib, "session-start", "cc-new", startup);
-    hook(&lib, "prompt", "cc-new");
-    assert!(knows("cc-new"));
+    // A new session, a forked one too (#832), and its next message: the
+    // nested one's, the project's never read.
+    for source in ["startup", "clear", "fork"] {
+        let session = format!("cc-new-{source}");
+        let start = serde_json::json!({"source": source});
+        hook_with(&lib, "session-start", &session, start);
+        hook(&lib, "prompt", &session);
+        assert!(knows(&session), "{source}");
+    }
     drop(lock);
     assert_eq!((epoch(), marks()), (1, 1), "the project's waits");
     hook(d, "prompt", "cc-a");
