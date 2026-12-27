@@ -168,8 +168,8 @@ pub(crate) fn is_markdown(path: &str) -> bool {
 /// Codex, Kimi Code and OpenCode document only the plural `skills/` and
 /// `agents/` in `.agents/` and `.kimi-code/`. What an instruction file
 /// holds (`.kimi-code/AGENTS.md`, `.claude/rules/`) is memory, and is
-/// converted. Outside git only what `.claude` holds comes here: it is the
-/// one hidden folder [`listing`] goes into.
+/// converted: outside git too, the walk goes into these hidden folders
+/// ([`is_walked`]).
 const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
     (
         "Claude Code configuration",
@@ -205,6 +205,26 @@ const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
         ],
     ),
 ];
+
+/// Hidden folders with instruction files an agent reads and nothing of
+/// [`HARNESS_CONFIG`]: `.github/` (`copilot-instructions.md`,
+/// `instructions/`).
+const INSTRUCTION_FOLDERS: [&str; 1] = [".github"];
+
+/// Whether the walk outside git goes into a folder named `name`, at any
+/// depth: not `target`, `node_modules` or a hidden one, but the agents'
+/// hidden folders, whose instruction files they load in every session (#852).
+fn is_walked(name: &str) -> bool {
+    if !name.starts_with('.') {
+        return name != "target" && name != "node_modules";
+    }
+    HARNESS_CONFIG
+        .iter()
+        .flat_map(|(_, folders)| folders.iter())
+        .filter_map(|f| f.split('/').next())
+        .chain(INSTRUCTION_FOLDERS)
+        .any(|f| f.eq_ignore_ascii_case(name))
+}
 
 /// Why a file stays where it is whatever `--exclude` says: only an agent
 /// harness's own configuration ([`HARNESS_CONFIG`]). Everything else is
@@ -271,10 +291,11 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
 }
 
 /// Markdown files of the worktree at `root`: those git lists, or outside git
-/// every one under `root` but in hidden folders (`.claude` apart), `target`
-/// and `node_modules`. Only what reads as a file: a symbolic link that points
-/// nowhere is left out. Outside git a link to a folder is not followed, as git
-/// does not follow one: it may lead out of the project, or back into it. There
+/// every one under `root` but in hidden folders (the agents' own apart),
+/// `target` and `node_modules` ([`is_walked`]). Only what reads as a file: a
+/// symbolic link that points nowhere is left out. Outside git a link to a
+/// folder is not followed, as git does not follow one: it may lead out of the
+/// project, or back into it. There
 /// a folder that cannot be listed is given too, with why, and so is a file
 /// whose name is not Unicode, which no path of the inventory can name (#851).
 /// When git does not answer in a repository, an error: the walk would take the
@@ -316,10 +337,7 @@ fn listing(root: &Path) -> Result<Vec<Listed>> {
             // The type does not follow a link: a link to a folder is not a
             // folder here.
             if kind.is_dir() {
-                if !(name.starts_with('.') && name != ".claude")
-                    && name != "target"
-                    && name != "node_modules"
-                {
+                if is_walked(&name) {
                     dirs.push(path);
                 }
             } else if is_markdown(&name)

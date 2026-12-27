@@ -447,7 +447,7 @@ fn outside_git_a_folder_link_is_not_followed_and_a_dangling_link_is_left_out() {
 }
 
 /// #357: outside git nothing says what is ignored, so the walk leaves out
-/// the hidden folders but `.claude`, `target` and `node_modules`, at any
+/// the hidden folders but the agents' (#852), `target` and `node_modules`, at any
 /// depth, and gives the rest in order.
 #[test]
 fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
@@ -464,7 +464,13 @@ fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
         ".claude/CLAUDE.md",
         "pkg/.claude/rules/db.md",
         ".hidden.md",
+        ".agents/skills/x/SKILL.md",
+        ".github/copilot-instructions.md",
+        ".kimi-code/AGENTS.md",
+        "pkg/.opencode/agent/a.md",
         // Left out.
+        ".opencode/node_modules/x/README.md",
+        ".githubx/a.md",
         ".venv/a.md",
         "pkg/.cache/a.md",
         "target/doc/a.md",
@@ -481,13 +487,27 @@ fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
     assert_eq!(
         paths,
         [
+            ".agents/skills/x/SKILL.md",
             ".claude/CLAUDE.md",
+            ".github/copilot-instructions.md",
             ".hidden.md",
+            ".kimi-code/AGENTS.md",
             "TODO.md",
             "docs/api/ação.md",
             "docs/targets/a.md",
             "pkg/.claude/rules/db.md",
+            "pkg/.opencode/agent/a.md",
         ]
+    );
+    // The agents' configuration stays, as in a repository; the instructions go.
+    let kept: Vec<&str> = found
+        .iter()
+        .filter(|f| !f.to_archive())
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(
+        kept,
+        [".agents/skills/x/SKILL.md", "pkg/.opencode/agent/a.md"]
     );
 }
 
