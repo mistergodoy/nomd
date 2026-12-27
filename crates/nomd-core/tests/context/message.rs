@@ -94,11 +94,18 @@ fn changed_files_and_path_rules() {
     assert!(!c.text.contains("Docs rule"), "{}", c.text);
 }
 
-/// #302: a path with line and column, as rustc, clippy and the tests write
-/// it, is the file: the item that refers to it and the rule scoped to it
+/// #302, #856: a path with where in the file it points (line and column, as
+/// rustc, clippy and the tests write it; a range of lines; the anchor of a
+/// link) is the file: the item that refers to it and the rule scoped to it
 /// come.
 #[test]
-fn path_with_line_and_column_is_the_file() {
+fn path_with_a_position_is_the_file() {
+    for at in [":1290:27", ":120-140", "#L10", "#L10-L20"] {
+        path_with_position(at);
+    }
+}
+
+fn path_with_position(at: &str) {
     let mut s = store();
     item(
         &mut s,
@@ -114,20 +121,21 @@ fn path_with_line_and_column_is_the_file() {
     s.ensure_session().unwrap();
     let c = s
         .context_prompt(
-            "corrige o erro em crates/nomd-core/src/context.rs:1290:27",
+            &format!("corrige o erro em crates/nomd-core/src/context.rs{at}"),
             &[],
             PROMPT_BUDGET,
             &DEFAULT_COUNTER,
         )
         .unwrap();
-    assert!(c.text.contains("Signals with points"), "{}", c.text);
-    assert!(c.text.contains("need clippy"), "{}", c.text);
+    assert!(c.text.contains("Signals with points"), "{at}: {}", c.text);
+    assert!(c.text.contains("need clippy"), "{at}: {}", c.text);
     assert_eq!(
         recorded_signals(&s),
         [
             ("item".to_owned(), "path_in_prompt".to_owned()),
             ("rule".to_owned(), "path_in_prompt".to_owned())
-        ]
+        ],
+        "{at}"
     );
 }
 

@@ -70,18 +70,12 @@ pub(super) fn normalize_path(p: &str) -> String {
 }
 
 /// Things in the prompt that look like file paths: contain a slash, or end
-/// in `.ext`. The `:line` and `:line:column` suffixes (rustc, clippy and
-/// test output) are dropped before the test.
+/// in `.ext`. Where in the file they point ([`without_position`]) is dropped
+/// before the test.
 fn paths_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;".contains(c)) {
-        let mut w = raw.trim_end_matches(['.', ':', '!', '?']);
-        while let Some((p, n)) = w.rsplit_once(':')
-            && !n.is_empty()
-            && n.chars().all(|c| c.is_ascii_digit())
-        {
-            w = p;
-        }
+        let w = without_position(raw.trim_end_matches(['.', ':', '!', '?']));
         if w.contains("://") || w.is_empty() {
             continue;
         }
@@ -100,6 +94,37 @@ fn paths_in(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `path` without the place in the file at its end: `:line` and
+/// `:line:column` (rustc, clippy and test output), a range of lines
+/// (`:120-140`), or the anchor of a GitHub or VS Code link (`#L10`,
+/// `#L10-L20`, `#L10C5-L20C3`).
+fn without_position(path: &str) -> &str {
+    let number = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+    // One place, or two joined by a hyphen.
+    let place = |s: &str, one: &dyn Fn(&str) -> bool| match s.split_once('-') {
+        Some((from, to)) => one(from) && one(to),
+        None => one(s),
+    };
+    let line = |s: &str| {
+        let s = s.strip_prefix('L').unwrap_or(s);
+        s.split_once('C')
+            .map_or_else(|| number(s), |(l, c)| number(l) && number(c))
+    };
+    if let Some((p, anchor)) = path.rsplit_once('#')
+        && anchor.starts_with('L')
+        && place(anchor, &line)
+    {
+        return p;
+    }
+    let mut path = path;
+    while let Some((p, n)) = path.rsplit_once(':')
+        && place(n, &number)
+    {
+        path = p;
+    }
+    path
 }
 
 /// Same file, allowing one side to be a suffix of the other
@@ -262,6 +287,25 @@ mod tests {
         let p = paths_in("error at a.rs:1:2, src/store.rs:120:9: and store.rs:120:9.");
         assert_eq!(p, ["a.rs", "src/store.rs", "store.rs"]);
         assert_eq!(paths_in(r"see C:\x\y.rs:3:4"), ["C:/x/y.rs"]);
+        // A range of lines, and the anchor of a link (#856).
+        for at in [
+            ":120-140",
+            ":120:5-140:9",
+            "#L10",
+            "#L10-L20",
+            "#L10-20",
+            "#L10C5-L20C3",
+        ] {
+            let p = paths_in(&format!("see src/store.rs{at}, and store.rs{at}."));
+            assert_eq!(p, ["src/store.rs", "store.rs"], "{at}");
+        }
+        assert!(paths_in("https://x.y/z/store.rs#L10-L20").is_empty());
+        assert!(paths_in("from 10:30-11:45, #L10 and #L10-L20").is_empty());
+        // Not a place in the file: the name keeps it.
+        assert_eq!(
+            paths_in("docs/a-1.md docs/x#Lab docs/y:1-b"),
+            ["docs/a-1.md", "docs/x#Lab", "docs/y:1-b"]
+        );
         assert!(paths_in("at 10:30:15 and std::fs::read").is_empty());
         assert!(paths_in("version 1.2 is out. Done.").is_empty());
         assert!(same_file("crates/nomd-core/src/store.rs", "store.rs"));
