@@ -378,12 +378,16 @@ fn bullet(line: &str) -> Option<(usize, &str)> {
     None
 }
 
-/// `[ ] text` / `[x] text` → (done, text).
+/// `[ ] text` / `[x] text` → (done, text). What follows the box is set
+/// apart from it: `[x](url)` is a link (#854).
 fn checkbox(text: &str) -> Option<(bool, &str)> {
     let rest = text.strip_prefix('[')?;
     let mut chars = rest.chars();
     let mark = chars.next()?;
     let rest = chars.as_str().strip_prefix(']')?;
+    if rest.starts_with(|c: char| !c.is_whitespace()) {
+        return None;
+    }
     match mark {
         ' ' => Some((false, rest.trim())),
         'x' | 'X' => Some((true, rest.trim())),
@@ -392,21 +396,16 @@ fn checkbox(text: &str) -> Option<(bool, &str)> {
 }
 
 /// Whether heading `h` says that what is under it is done (`## Done`,
-/// `## Concluídas`). A word says it only from its start, so `Undone`,
+/// `## Concluídas`). Only a whole word says it, so `Undone`,
 /// `Unfinished` and `Abandoned` do not, and not after a word that denies
 /// it or puts it ahead (`Not done`, `Não concluído`, `To be done`, `A ser
 /// feito`), up to two words before it (`Not yet done`, `Não está pronto`):
 /// review of 508816d, where `## Not done` closed the tasks under it.
+/// `Pronto` is also "ready", so it says it only where the heading ends or
+/// has punctuation after it, not in `Pronto para desenvolver` (#854).
 pub(super) fn is_done_heading(h: &str) -> bool {
-    const DONE: [&str; 7] = [
-        "done",
-        "feito",
-        "concluíd",
-        "concluid",
-        "finished",
-        "completed",
-        "pronto",
-    ];
+    const DONE: [&str; 5] = ["done", "feito", "feitos", "finished", "completed"];
+    const READY: [&str; 2] = ["pronto", "prontos"];
     const DENIED: [&str; 10] = [
         "not", "não", "nao", "never", "nunca", "sem", "be", "being", "ser", "sendo",
     ];
@@ -415,19 +414,47 @@ pub(super) fn is_done_heading(h: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
+    // Whether another word comes after `w` with only space in between.
+    let runs_on = |w: &str| {
+        h.split(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+            .any(|run| run.split_whitespace().rev().skip(1).any(|r| r == w))
+    };
     words.iter().enumerate().any(|(i, w)| {
-        DONE.iter().any(|d| w.starts_with(d))
-            && !words[i.saturating_sub(2)..i]
-                .iter()
-                .any(|p| DENIED.contains(p))
+        let says = DONE.contains(w)
+            || w.starts_with("concluíd")
+            || w.starts_with("concluid")
+            || (READY.contains(w) && !runs_on(w));
+        says && !words[i.saturating_sub(2)..i]
+            .iter()
+            .any(|p| DENIED.contains(p))
     })
 }
 
-fn is_next_heading(h: &str) -> bool {
+/// Whether heading `h` says that what is under it is what comes next. Only
+/// whole words say it (#854): not `Metodologia`, `Independentes` or
+/// `Next.js`, where the dot joins the word.
+pub(super) fn is_next_heading(h: &str) -> bool {
+    const NEXT: [&str; 9] = [
+        "next",
+        "próximo",
+        "próximos",
+        "proximo",
+        "proximos",
+        "pendente",
+        "pendentes",
+        "todo",
+        "todos",
+    ];
     let h = h.to_lowercase();
-    ["next", "próximo", "proximo", "pendente", "a fazer", "todo"]
-        .iter()
-        .any(|w| h.contains(w))
+    let words: Vec<&str> = h
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| NEXT.contains(w))
+        || words
+            .windows(2)
+            .any(|w| matches!(w, ["a" | "para" | "pra", "fazer"]))
 }
 
 /// Long first lines become a short title, with the full text as the body.

@@ -1,4 +1,4 @@
-use super::parser::{TITLE_MAX, is_done_heading, section_title, title_and_body};
+use super::parser::{TITLE_MAX, is_done_heading, is_next_heading, section_title, title_and_body};
 use super::*;
 use crate::model::{NewItem, Status};
 use crate::{AskOwner, Store};
@@ -64,6 +64,80 @@ fn classify_takes_the_first_class_the_name_has_a_word_of() {
     ] {
         assert_eq!(classify(source), class, "{source}");
     }
+}
+
+/// #854: a word inside another one says nothing of the file.
+#[test]
+fn classify_takes_whole_words_only() {
+    let note = FileClass::Sections(Kind::Note);
+    for source in [
+        "debug.md",
+        "metodologia.md",
+        "quadro.md",
+        "padroes.md",
+        "adriano.md",
+        "debriefing.md",
+    ] {
+        assert_eq!(classify(source), note, "{source}");
+    }
+    for (source, class) in [
+        ("projectBrief.md", FileClass::Brief),
+        ("CLAUDE.local.md", FileClass::Rules),
+        ("session12.md", FileClass::Handoff),
+        ("progresso.md", FileClass::Handoff),
+        ("TechDebt.md", FileClass::List(Kind::Debt)),
+        ("known_bugs.md", FileClass::List(Kind::Bug)),
+        ("ToDo.md", FileClass::List(Kind::Task)),
+        ("lista de tarefas.md", FileClass::List(Kind::Task)),
+        ("decisões.md", FileClass::Sections(Kind::Decision)),
+        ("ADR0001.md", FileClass::Sections(Kind::Decision)),
+    ] {
+        assert_eq!(classify(source), class, "{source}");
+    }
+}
+
+/// #854: nor does a word inside another one say what a heading is of.
+#[test]
+fn a_next_heading_has_the_whole_word() {
+    for h in [
+        "Next",
+        "Next steps:",
+        "What is next?",
+        "Próximos passos",
+        "Proximo passo",
+        "Pendentes",
+        "A fazer",
+        "Para fazer",
+        "TODO.",
+        "TODOs",
+    ] {
+        assert!(is_next_heading(h), "{h}");
+    }
+    for h in [
+        "Metodologia",
+        "Next.js migration",
+        "Nextjs",
+        "Testes independentes",
+        "Nova fazer",
+        "Done",
+    ] {
+        assert!(!is_next_heading(h), "{h}");
+    }
+}
+
+/// #854: a link whose text is an `x` is no checked box.
+#[test]
+fn a_link_is_not_a_box() {
+    assert_items(
+        FileClass::List(Kind::Task),
+        "TODO.md",
+        "- [X](https://x.com/post) avisar\n- [x] Feita\n- [ ]\tAberta\n",
+        [
+            ("[X](https://x.com/post) avisar", None, false, None),
+            ("Feita", None, true, None),
+            ("Aberta", None, false, None),
+        ],
+    );
 }
 
 /// #597: the ADRs of adr-tools have no word for a decision in their
@@ -442,6 +516,10 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
         "Finished work",
         "Completed",
         "Prontos",
+        "Pronto (v1)",
+        "Pronto: parser",
+        "O que está pronto",
+        "Tarefas feitas e concluídas em 2025",
     ] {
         assert!(is_done_heading(h), "{h}");
     }
@@ -457,6 +535,9 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
         "Undone",
         "Unfinished",
         "Abandoned",
+        "Pronto para desenvolver",
+        "Itens prontos para desenvolver",
+        "Feitoria",
         "Conclusão",
         "A concluir",
         "Next",

@@ -1,17 +1,20 @@
 //! `nomd import-md`: brings the markdown files nomd replaces into the
 //! database. The file name says what a file is, by the first line of this
 //! table that has a word in it (`api-overview.md` is a brief, not notes;
-//! `rules-overview.md` too, not rules):
+//! `rules-overview.md` too, not rules). A word is a whole one, its plural
+//! included (#854): `debug.md` has no `bug` in it, nor `metodologia.md` a
+//! `todo`. What is not a letter separates words, and so does a capital
+//! after a small letter (`TechDebt.md`):
 //!
 //! | file name has | becomes |
 //! |---|---|
-//! | `brief`, `overview` | the project brief, read at the start of every session; a note when it is too long for one; one that fits is skipped when the project already has a brief |
+//! | `brief`, `projectbrief`, `overview` | the project brief, read at the start of every session; a note when it is too long for one; one that fits is skipped when the project already has a brief |
 //! | `claude`, `agents`, `rules`, `conventions`, `guidelines` | `always` rules: one per bullet or paragraph |
-//! | `handoff`, `progress`, `session`, `status` | a past session's handoff (shown by `todo` and at session start) |
+//! | `handoff`, `progress`, `progresso`, `session`, `status` | a past session's handoff (shown by `todo` and at session start) |
 //! | `debt`, `divida`, `dívida` | debts: one per bullet; `[x]`, or a "done" heading over a plain bullet, closes them |
 //! | `bug`, `issue` | bugs, the same way |
 //! | `todo`, `task`, `tarefa`, `backlog`, `roadmap` | tasks, the same way |
-//! | `decision`, `adr`, `decis` | decisions: one per section (heading + text) |
+//! | `decision`, `decisao`, `decisão`, `adr` | decisions: one per section (heading + text) |
 //! | anything else (memory, notes, context…) | notes: one per section |
 //!
 //! A folder of decision records (`adr`, `decisions`, `decisoes`…) speaks
@@ -78,6 +81,27 @@ fn in_decision_folder(source: &str) -> bool {
         })
 }
 
+/// The words of a file name, in lowercase: its runs of letters, and the
+/// parts of one written in camel case (`TechDebt`) besides the whole of it
+/// (`ToDo`).
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for run in name.split(|c: char| !c.is_alphabetic()) {
+        words.push(run.to_lowercase());
+        let mut part = String::new();
+        let mut after_small = false;
+        for c in run.chars() {
+            if c.is_uppercase() && after_small {
+                words.push(std::mem::take(&mut part));
+            }
+            after_small = c.is_lowercase();
+            part.extend(c.to_lowercase());
+        }
+        words.push(part);
+    }
+    words
+}
+
 /// What a markdown file is, from its name and, where the name does not
 /// say, the folders it is in. `source` is its path as
 /// [`source_path`](crate::file_refs::source_path) gives it.
@@ -90,20 +114,44 @@ pub fn classify(source: &str) -> FileClass {
     let about_folder = ["readme.", "index.", "template."]
         .iter()
         .any(|w| n.starts_with(w));
-    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
-    if has(&["brief", "overview"]) {
+    let words = name_words(name(source));
+    let has = |any: &[&str]| words.iter().any(|w| any.contains(&w.as_str()));
+    if has(&["brief", "briefs", "projectbrief", "overview", "overviews"]) {
         FileClass::Brief
     } else if has(&["claude", "agents", "rules", "conventions", "guidelines"]) {
         FileClass::Rules
-    } else if has(&["handoff", "progress", "session", "status"]) {
+    } else if has(&[
+        "handoff",
+        "handoffs",
+        "progress",
+        "progresso",
+        "session",
+        "sessions",
+        "status",
+    ]) {
         FileClass::Handoff
-    } else if has(&["debt", "divida", "dívida"]) {
+    } else if has(&[
+        "debt", "debts", "techdebt", "divida", "dividas", "dívida", "dívidas",
+    ]) {
         FileClass::List(Kind::Debt)
-    } else if has(&["bug", "issue"]) {
+    } else if has(&["bug", "bugs", "issue", "issues"]) {
         FileClass::List(Kind::Bug)
-    } else if has(&["todo", "task", "tarefa", "backlog", "roadmap"]) {
+    } else if has(&[
+        "todo", "todos", "todolist", "task", "tasks", "tasklist", "tarefa", "tarefas", "backlog",
+        "backlogs", "roadmap", "roadmaps",
+    ]) {
         FileClass::List(Kind::Task)
-    } else if has(&["decision", "decis", "adr"]) || (decisions && !about_folder) {
+    } else if has(&[
+        "decision",
+        "decisions",
+        "decisao",
+        "decisão",
+        "decisoes",
+        "decisões",
+        "adr",
+        "adrs",
+    ]) || (decisions && !about_folder)
+    {
         FileClass::Sections(Kind::Decision)
     } else {
         FileClass::Sections(Kind::Note)
