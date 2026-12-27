@@ -233,4 +233,27 @@ mod tests {
         assert!(help.contains("Examples:"), "{help}");
         assert!(help.contains("nomd rule add \"Run cargo test before every commit\" --always"));
     }
+
+    /// #842: the help of `nomd ls --status` missed the statuses added later.
+    #[test]
+    fn the_status_filter_names_every_status() {
+        let cmd = crate::Cli::command();
+        let help = cmd
+            .find_subcommand("ls")
+            .and_then(|ls| ls.get_arguments().find(|a| a.get_id() == "status"))
+            .and_then(|a| a.get_help())
+            .unwrap()
+            .to_string();
+        let listed: Vec<&str> = help
+            .split_once(": ")
+            .unwrap()
+            .1
+            .trim_end_matches('.')
+            .split(", ")
+            .collect();
+        for status in nomd_core::Status::ALL {
+            assert!(listed.contains(&status.as_str()), "{status}: {help}");
+        }
+        assert_eq!(listed.len(), nomd_core::Status::ALL.len(), "{help}");
+    }
 }

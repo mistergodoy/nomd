@@ -98,7 +98,8 @@ pub(super) enum Command {
     },
     /// List items (default: not closed, not archived).
     Ls {
-        /// Filter by status (repeatable): open, in_progress, blocked, done, discarded.
+        /// Filter by status (repeatable): open, in_progress, review,
+        /// awaiting_owner, blocked, done, discarded.
         #[arg(short, long)]
         status: Vec<Status>,
         /// Filter by kind (repeatable).
@@ -406,7 +407,7 @@ pub(super) enum Command {
     /// record this session's (what the MCP tool record_session does), which
     /// takes over the ones it received.
     ///
-    /// Run outside an open Claude Code session (a person at a terminal),
+    /// Run outside an agent's open session (a person at a terminal),
     /// the handoff goes into a session of its own, ended at once, for the
     /// next session to get: it never takes the place of the handoff of an
     /// agent's session open in the worktree.

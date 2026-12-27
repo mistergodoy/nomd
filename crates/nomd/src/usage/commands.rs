@@ -20,10 +20,10 @@ pub(super) const CLI: &[Entry] = &[
             ),
             ex(
                 "nomd init --harness codex",
-                "The database, and how to register the MCP server in Codex: this nomd does not \
-                 install its hooks there yet.",
-                "O banco, e como registrar o servidor MCP no Codex: este nomd ainda não instala \
-                 os hooks dele.",
+                "The database, plus the hooks and the MCP server of Codex in this worktree's \
+                 .codex/.",
+                "O banco, mais os hooks e o servidor MCP do Codex na pasta .codex/ desta \
+                 worktree.",
             ),
         ],
     },
@@ -900,10 +900,12 @@ pub(super) const CLI: &[Entry] = &[
             ),
             ex(
                 "nomd mcp --harness codex",
-                "Started by Codex: the whole guide in its instructions, since no nomd hook of \
-                 Codex's brings it.",
-                "Iniciado pelo Codex: o guia inteiro nas instruções, já que nenhum hook do nomd \
-                 no Codex o traz.",
+                "Started by Codex, as `nomd init --harness codex` registers it: its instructions \
+                 only point to the guide where nomd's start hook brings it, and give it whole \
+                 without that hook.",
+                "Iniciado pelo Codex, como `nomd init --harness codex` o registra: as instruções \
+                 só apontam para o guia quando o hook de início do nomd o traz, e o dão inteiro \
+                 sem esse hook.",
             ),
         ],
     },
@@ -1121,7 +1123,7 @@ pub(super) const CLI: &[Entry] = &[
     },
     Entry {
         name: "web",
-        pt: "Página web local sobre o banco (regras, handoff, A Fazer, itens com filtros, assuntos), em 127.0.0.1: só leitura, menos as respostas do dono em Esperando você",
+        pt: "Página web local sobre o banco (regras, handoff, A Fazer, itens com filtros, assuntos), em 127.0.0.1: só grava pelos formulários, que são as respostas do dono em Esperando você, a edição na página do item (campos, status, links, arquivar e claim) e as regras",
         examples: &[ex(
             "nomd web --port 7701",
             "Open http://127.0.0.1:7701/ (in Portuguese under /pt/).",

@@ -40,7 +40,14 @@ fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
         .unwrap()
     };
     let (own, external, ended) = by_summary("the owner's text");
-    assert!(out.starts_with(&format!("session {own} recorded, a session of its own")));
+    // #842: in no harness's name, whichever the agent's is.
+    assert_eq!(
+        out,
+        format!(
+            "session {own} recorded, a session of its own, already ended: not run by an \
+             agent's open session\n"
+        )
+    );
     assert!(own != agent && external.is_none() && ended, "{out}");
     let stop = hook(d, &db, "stop", input.clone());
     assert_eq!(
@@ -67,7 +74,7 @@ fn a_handoff_from_a_terminal_is_not_the_open_sessions() {
     );
     assert!(
         String::from_utf8_lossy(&out.stderr)
-            .contains("session cc-404 is not open in this database"),
+            .starts_with("nomd: session cc-404 is not open in this database"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

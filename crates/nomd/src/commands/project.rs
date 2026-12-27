@@ -119,14 +119,14 @@ fn record(store: &mut Store, summary: &str, next: &str) -> Result<()> {
         let id = store.record_session(summary, next)?;
         outln!("session {id} recorded");
         eprintln!(
-            "nomd: Claude Code session {ext} is not open in this database: the handoff went to \
+            "nomd: session {ext} is not open in this database: the handoff went to \
              session {id}, the newest open one in this worktree"
         );
     } else {
         let id = store.record_handoff_apart(None, summary, next)?;
         outln!(
-            "session {id} recorded, a session of its own, already ended: not run by an open \
-             Claude Code session"
+            "session {id} recorded, a session of its own, already ended: not run by an \
+             agent's open session"
         );
     }
     Ok(())
