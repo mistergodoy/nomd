@@ -12,6 +12,10 @@
 //! close the code span of markdown it is in and, out of quotes, those that
 //! open one.
 //!
+//! The quotes may be escaped, as in JSON inside a string (`\"…\"`, #874): a
+//! value in them ends where one of the same depth closes it, or the string
+//! that holds them does.
+//!
 //! With `=` any real value counts. With `:`, which prose uses too
 //! ("token: 3500", "senha: pede"), it needs letters and digits and 8
 //! characters or more; but in quotes it counts as with `=` when its name is in
@@ -28,7 +32,7 @@
 
 use std::cell::OnceCell;
 
-use super::escapes::ends_escape;
+use super::escapes::{ends_escape, opening_quote};
 use super::formats::known;
 use super::is_delim;
 use super::literal::literal_by_line;
@@ -268,13 +272,12 @@ struct Extent {
 /// followed by a string, the end of the text.
 fn extent(text: &str, after: Assignment<'_>, nesting: &Nesting<'_>) -> Option<Extent> {
     let start = value_start(text, after);
-    let first = text[start..].chars().next()?;
-    if matches!(first, '"' | '\'') {
-        let body = start + 1;
+    if let Some((slashes, quote)) = opening_quote(&text[start..]) {
+        let body = start + slashes + 1;
         return Some(Extent {
             start: body,
-            end: quoted_end(text, body, first, nesting),
-            quote: Some(first),
+            end: quoted_end(text, body, quote, slashes, nesting),
+            quote: Some(quote),
             ran_on: false,
         });
     }
@@ -307,7 +310,7 @@ fn value_start(text: &str, after: Assignment<'_>) -> usize {
             .or_else(|| rest.strip_prefix(['\n', '\r']))
             .map(|next| &next[spaces(next)..])
     };
-    next.filter(|next| next.starts_with(['"', '\'']))
+    next.filter(|next| opening_quote(next).is_some())
         .map_or(start, |next| text.len() - next.len())
 }
 
@@ -327,18 +330,48 @@ fn closes_code(nesting: &Nesting<'_>, from: usize) -> impl Fn(usize) -> bool {
 /// at the quote that closes it (one escaped with `\` does not), so a password
 /// with spaces is whole, at the end of the line, or with the code it is in
 /// ([`closes_code`]).
-fn quoted_end(text: &str, body: usize, quote: char, nesting: &Nesting<'_>) -> usize {
+///
+/// The quote may be escaped itself, by `slashes` backslashes (#874: one in
+/// JSON inside a string, three one string deeper). Each depth doubles the
+/// backslashes of the one it is in, so a quote of the value's own has
+/// `2 * slashes + 1` of them, after any number of pairs that write a `\` of
+/// the value. Any other quote closes it: its own, before whose backslashes the
+/// value ends, or that of the string around it, where a value left open ends
+/// (`"{\"token\":\"" + token`). The end of the line ends it too, which the
+/// string around it writes `\n` for a quote written `\"`, `\\n` for one
+/// written `\\\"`; a line break of the value's own has one backslash more than
+/// its quotes have (read on past the end of the line, a quote that closes a
+/// string took the code after it: `\"[secret: \";\n…`).
+fn quoted_end(
+    text: &str,
+    body: usize,
+    quote: char,
+    slashes: usize,
+    nesting: &Nesting<'_>,
+) -> usize {
     let closes = closes_code(nesting, body);
-    let mut escaped = false;
-    text[body..]
-        .char_indices()
-        .find(|&(i, c)| {
-            let ends = (!escaped && (c == quote || matches!(c, '\n' | '\r')))
-                || (c == '`' && closes(body + i));
-            escaped = !escaped && c == '\\';
-            ends
-        })
-        .map_or(text.len(), |(i, _)| body + i)
+    let depth = slashes + 1;
+    // The backslashes right before the character read.
+    let mut run = 0;
+    for (i, c) in text[body..].char_indices() {
+        let at = body + i;
+        if c == '\\' {
+            run += 1;
+            continue;
+        }
+        if c == quote && run % (2 * depth) != 2 * depth - 1 {
+            return at - run.min(slashes);
+        }
+        let line_end = slashes > 0 && 2 * run == depth && matches!(c, 'n' | 'r');
+        if line_end {
+            return at - run;
+        }
+        if (matches!(c, '\n' | '\r') && run % 2 == 0) || (c == '`' && closes(at)) {
+            return at;
+        }
+        run = 0;
+    }
+    text.len()
 }
 
 /// Where the value out of quotes from byte `start` on ends, and whether it ran

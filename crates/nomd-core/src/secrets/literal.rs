@@ -4,13 +4,15 @@
 //! It is one when it ends the entry of a key: the line of a name that starts
 //! it (`password: "…"`, YAML, a comment after it included, `#1 …` too; on the
 //! next line, indented deeper; also after the place grep prints,
-//! `app.yml:12:`, #772), or an entry in braces left open, after the `{` or a
+//! `app.yml:12:`, #772, and after a line break written in two characters,
+//! `user: bob\ntoken: '…'`, #874), or an entry in braces left open, after the `{` or a
 //! `,` or starting a line in them, opened on its line or one before
 //! (`nesting`: `{user: bob, password: "…"}`, `{user: bob,\n password: "…",
 //! port: 5432}`). A word in quotes after a label in a sentence is prose, and
 //! so is a label of a form after a name written as a sentence starts
 //! (`Password: "Required"`).
 
+use super::escapes::{before_written_line, opening_quote};
 use super::nesting::Nesting;
 use super::value::Assignment;
 
@@ -24,6 +26,10 @@ enum Place {
     /// spaces, tabs and a list's `-` or `*`, and the place grep prints
     /// ([`grep_prefix`]); not in braces left open.
     Block,
+    /// Starting a line of the text a string holds, after a line break written
+    /// in two characters (#874: `"user: bob\ntoken: '…'"`): a key as in
+    /// [`Place::Block`], whose entry the end of that string ends too.
+    Written,
     /// In braces left open ([`Nesting`]), right after the `{` or a `,`: a
     /// YAML mapping in flow, an object of JS or Ruby (`{user: bob,
     /// password: "…"}`), also one opened on a line before; or starting a
@@ -46,8 +52,22 @@ enum Place {
 /// The place grep prints before a line (`app.yml:12:`, [`grep_prefix`]) is
 /// not part of it: a name right after it, or after the indentation grep
 /// keeps, starts the line (#772).
+///
+/// After a line break written in two characters, the braces open may be those
+/// of the JSON that holds the string (`{"text":"…\nPassword: 'Required'"}`):
+/// the name is an entry of them only if the line before ends with a `{` or a
+/// `,`.
 fn place_at(text: &str, at: usize, nesting: &Nesting<'_>) -> Place {
     let lead = text[..at].trim_end_matches([' ', '\t']);
+    let list = lead.trim_end_matches([' ', '\t', '-', '*']);
+    if let Some(before) = before_written_line(list) {
+        let entry = before.trim_end_matches([' ', '\t']).ends_with(['{', ',']);
+        return if entry && nesting.open_at(at) {
+            Place::Flow
+        } else {
+            Place::Written
+        };
+    }
     let starts_line = starts_line(lead) || grep_prefix(lead);
     if (starts_line || lead.ends_with(['{', ','])) && nesting.open_at(at) {
         Place::Flow
@@ -111,7 +131,9 @@ fn indent(text: &str, at: usize) -> usize {
 /// at `place`: the line, as a YAML value does (after it, only spaces, tabs,
 /// `,` and `}`, then the end of the line or a comment after a space, `// …`
 /// or `# …`); in braces, a `,` or a `}` too, before another entry (the
-/// review of 2a26637: both went to Jev as they were).
+/// review of 2a26637: both went to Jev as they were). A line break written in
+/// two characters ends the line as well, and so does, after a name on a line
+/// written so, the quote that closes the string they are in (#874).
 ///
 /// A `#` after a space starts a comment whatever follows it, as YAML reads
 /// it (the review of e8c3a09: `password: "riverstone" #1 main` went as it
@@ -121,14 +143,22 @@ fn indent(text: &str, at: usize) -> usize {
 /// would go to Jev.
 fn ends_entry(text: &str, end: usize, quote: char, place: Place) -> bool {
     let rest = &text[end..];
-    let rest = rest.strip_prefix(quote).unwrap_or(rest);
+    let rest = match opening_quote(rest) {
+        Some((slashes, closing)) if closing == quote => &rest[slashes + 1..],
+        _ => rest,
+    };
     if place == Place::Flow && rest.trim_start_matches([' ', '\t']).starts_with([',', '}']) {
         return true;
     }
     let tail = rest.trim_start_matches([' ', '\t', ',', '}']);
     let spaced = rest[..rest.len() - tail.len()].ends_with([' ', '\t']);
     let comment = tail.starts_with("//") || tail.starts_with('#');
-    tail.is_empty() || tail.starts_with(['\n', '\r']) || (spaced && comment)
+    let slashes = tail.len() - tail.trim_start_matches('\\').len();
+    tail.is_empty()
+        || tail.starts_with(['\n', '\r'])
+        || (slashes > 0 && tail[slashes..].starts_with(['n', 'r']))
+        || (place == Place::Written && opening_quote(tail).is_some())
+        || (spaced && comment)
 }
 
 /// Whether `name` is written as the first word of a sentence: a capital,
@@ -180,7 +210,7 @@ pub(super) fn literal_by_line(
     {
         return false;
     }
-    !(place == Place::Block && capitalized(after.name) && form_label(v))
+    !(matches!(place, Place::Block | Place::Written) && capitalized(after.name) && form_label(v))
 }
 
 #[cfg(test)]

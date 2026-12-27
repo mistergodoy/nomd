@@ -13,19 +13,24 @@
 //! - after a break written in two characters, as JSON or a log pasted has it
 //!   (`done\ntoken=…`, #872).
 //!
+//! The quotes of a name and of its value may be escaped, as in JSON inside a
+//! string (`{\"token\":\"…\"}`, #874).
+//!
 //! After any of these also with spaces around the separator
 //! (`config.py:12:password = …`, what grep prints, #739). A path is no name
 //! (`token::decode`, #283).
 
-use super::escapes::{after_breaks, ends_escape};
+use super::escapes::{after_breaks, ends_escape, opening_quote, without_quote_escape};
 use super::names::{last_name, secret_name};
 use super::nesting::Nesting;
 use super::value::{Assignment, value_span};
 
-/// Only spaces and quotes between a name and its separator: anything else
-/// (a comma, a closing backtick, a new line) means it is not an assignment.
+/// Only spaces and quotes between a name and its separator, with the
+/// backslashes that escape a quote: anything else (a comma, a closing backtick, a new line) means it is not an assignment.
 fn adjacent(gap: &str) -> bool {
-    gap.chars().all(|c| matches!(c, ' ' | '\t' | '"' | '\''))
+    gap.trim_start_matches('\\')
+        .chars()
+        .all(|c| matches!(c, ' ' | '\t' | '"' | '\''))
 }
 
 /// The values of `name=value` or `name: value` starting at token `i`
@@ -71,9 +76,10 @@ pub(super) fn assignments(
 /// Whether the place of the name at byte `at` of the word `tok` is read
 /// (`literal`): it starts the word, or comes after a `:` in it, which may be
 /// that of the place grep prints before a line (`app.yml:12:password: …`,
-/// #772).
+/// #772), or after an escape, which may be a line break written in two
+/// characters (`user: bob\ntoken: …`, #874).
 fn name_place(tok: &str, at: usize) -> bool {
-    at == 0 || tok[..at].ends_with(':')
+    at == 0 || tok[..at].ends_with(':') || ends_escape(&tok[..at])
 }
 
 /// The value of `name = value` or `name : value` starting at token `i`, if
@@ -88,6 +94,7 @@ fn assignment_spaced(
     assigning: &[(usize, usize)],
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
+    let tok = without_quote_escape(tok, &text[pos + tok.len()..]);
     // The word itself, when all of it names a secret (`#db_password`, #750):
     // read as a prefix, what comes before its last name hid where it stands.
     let at = if !tok.contains(['=', ':']) && secret_name(tok) {
@@ -98,6 +105,8 @@ fn assignment_spaced(
     let name = &tok[at..];
     if secret_name(name) {
         let (spos, s) = *toks.get(i + 1)?;
+        // The quote that opens the value may be escaped (`:\"…\"`).
+        let s = without_quote_escape(s, &text[spos + s.len()..]);
         let before = &text[pos + tok.len()..spos];
         // `:=` gives a value as `=` does. A `=` may have the value glued to
         // it (`password =hunter22`, #750), but is not part of another
@@ -127,7 +136,7 @@ fn assignment_spaced(
                 spaced: before.contains([' ', '\t'])
                     && (s.len() > sep_len || rest.starts_with([' ', '\t'])),
                 // The quote that closes the name: `"password":`.
-                quoted_name: before.starts_with(['"', '\'']),
+                quoted_name: opening_quote(before).is_some(),
                 name,
                 name_at: name_place(tok, at).then_some(pos + at),
                 assigning,

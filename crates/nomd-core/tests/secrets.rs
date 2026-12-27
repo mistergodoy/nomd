@@ -123,7 +123,8 @@ fn what_is_written_on_purpose_is_refused() {
 
 /// #825: a token glued to an escape written in two characters, as in any JSON
 /// or log pasted, is refused, masked and reported as one apart is; and so is
-/// a secret after its name, or in a URL, with the escapes next to them (#872).
+/// a secret after its name, or in a URL, with the escapes next to them (#872)
+/// or its quotes escaped (#874).
 #[test]
 fn a_token_glued_to_a_written_escape_is_seen_everywhere() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
@@ -140,6 +141,11 @@ fn a_token_glued_to_a_written_escape_is_seen_everywhere() {
             r"https:\/\/bob:hunter22@db.example.com\/x".to_owned(),
             r"https:\/\/bob:[secret: a password in a URL]@db.example.com\/x".to_owned(),
             "a password in a URL",
+        ),
+        (
+            r#"{\"token\":\"riverstone\"}"#.to_owned(),
+            format!(r#"{{\"token\":\"{assigned}\"}}"#),
+            "assigned to a name",
         ),
     ];
     let keys = [r"\n", r"\r", r"\t", r#"\""#, r"\/"].iter().flat_map(|e| {

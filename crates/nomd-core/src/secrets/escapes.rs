@@ -103,6 +103,40 @@ pub(super) fn written_break(t: &str) -> Option<usize> {
     }
 }
 
+/// The quote `t` starts with, after the backslashes that escape it, if any
+/// (#874: `\"`, as JSON inside a string has it): how many they are, and which
+/// quote it is.
+pub(super) fn opening_quote(t: &str) -> Option<(usize, char)> {
+    let slashes = t.len() - t.trim_start_matches('\\').len();
+    let quote = t[slashes..].chars().next()?;
+    matches!(quote, '"' | '\'').then_some((slashes, quote))
+}
+
+/// The word `tok`, which `after` follows in its text, without the backslashes
+/// at its end that escape a quote right after it (#874: the `token\` of
+/// `\"token\"`).
+pub(super) fn without_quote_escape<'a>(tok: &'a str, after: &str) -> &'a str {
+    if after.starts_with(['"', '\'']) {
+        tok.trim_end_matches('\\')
+    } else {
+        tok
+    }
+}
+
+/// `before` without the line break written in two characters it ends with
+/// (`\n`, `\r`, or more of them: `\r\n`), if it ends with one: what comes
+/// after it starts a line of the text that a string holds.
+pub(super) fn before_written_line(before: &str) -> Option<&str> {
+    let mut text = before;
+    while let Some(line) = text
+        .strip_suffix(['n', 'r'])
+        .filter(|line| line.ends_with('\\'))
+    {
+        text = line.trim_end_matches('\\');
+    }
+    (text.len() < before.len()).then_some(text)
+}
+
 /// Where what follows each [`written_break`] of `t` starts, or the last of
 /// those with nothing between them (`\r\n`): between the two, the `\n` would
 /// be read as part of what follows (`\nnext_token`).

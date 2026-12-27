@@ -558,3 +558,158 @@ fn a_name_after_a_written_break_that_assigns_no_secret() {
         assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
     }
 }
+
+/// #874: a name and a value in escaped quotes, as in JSON inside a string,
+/// read as in quotes of their own: the value whole, and nothing around it.
+#[test]
+fn a_name_and_a_value_in_escaped_quotes() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            r#"{\"token\":\"hunter22\"}"#,
+            format!(r#"{{\"token\":\"{a}\"}}"#),
+        ),
+        // Letters only count too: the name is in quotes.
+        (
+            r#"{\"token\": \"riverstone\", \"page\": 2}"#,
+            format!(r#"{{\"token\": \"{a}\", \"page\": 2}}"#),
+        ),
+        (
+            r#"{\"user\":\"bob\",\"dbPassword\" : \"river stone\"}"#,
+            format!(r#"{{\"user\":\"bob\",\"dbPassword\" : \"{a}\"}}"#),
+        ),
+        // One string deeper, and another.
+        (
+            r#"{\\\"token\\\":\\\"riverstone\\\",\\\"a\\\":1}"#,
+            format!(r#"{{\\\"token\\\":\\\"{a}\\\",\\\"a\\\":1}}"#),
+        ),
+        (
+            r#"\\\\\\\"token\\\\\\\":\\\\\\\"riverstone\\\\\\\""#,
+            format!(r#"\\\\\\\"token\\\\\\\":\\\\\\\"{a}\\\\\\\""#),
+        ),
+        // Glued to a prefix or to a break.
+        (
+            r#"{\n  \"token\": \"riverstone\"\n}"#,
+            format!(r#"{{\n  \"token\": \"{a}\"\n}}"#),
+        ),
+        // Only the value in them.
+        (
+            r#""psql \"password=\"river stone\" host=db\"""#,
+            format!(r#""psql \"password=\"{a}\" host=db\"""#),
+        ),
+        (
+            r#"say token = \"riverstone\" and go"#,
+            format!(r#"say token = \"{a}\" and go"#),
+        ),
+        (
+            r"{\'token\': \'riverstone\'}",
+            format!(r"{{\'token\': \'{a}\'}}"),
+        ),
+        // A quote and a `\` of the value's own.
+        (
+            r#"{\"token\":\"river\\\"stone\",\"a\":\"b\"}"#,
+            format!(r#"{{\"token\":\"{a}\",\"a\":\"b\"}}"#),
+        ),
+        (
+            r#"{\"token\":\"riverstone\\\\\",\"a\":\"b\"}"#,
+            format!(r#"{{\"token\":\"{a}\",\"a\":\"b\"}}"#),
+        ),
+        // A line break of its own is in it, that of the text is not.
+        (
+            r#"{\"token\":\"river\\nstone\"}"#,
+            format!(r#"{{\"token\":\"{a}\"}}"#),
+        ),
+        (
+            r#"token = \"riverstone\n next = \"b\""#,
+            format!(r#"token = \"{a}\n next = \"b\""#),
+        ),
+        (
+            r#"token = \\\"riverstone\\n next = \\\"b\\\""#,
+            format!(r#"token = \\\"{a}\\n next = \\\"b\\\""#),
+        ),
+        // Left open: the string around it ends it.
+        (
+            r#"{"body":"{\"token\":\"riverstone"} and more"#,
+            format!(r#"{{"body":"{{\"token\":\"{a}"}} and more"#),
+        ),
+    ] {
+        assert_eq!(mask(text), want, "{text}");
+        assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+        assert!(refuse("the body", text).is_err(), "{text}");
+    }
+    for text in [
+        r#"{\"token\":\"\"}"#,
+        r#"{\"token\":\"$TOKEN\"}"#,
+        r#"{\"token\":\"<token>\",\"user\":\"bob\"}"#,
+        r#"{\"token\":null,\"next_token\":\"riverstone\"}"#,
+        r#"{\"token\":{\"type\":\"string\"}}"#,
+        r#"let body = "{\"token\":\"" + token + "\"}";"#,
+        r#"format!("{{\"token\":\"{token}\"}}")"#,
+        // A label in a sentence, as out of a string.
+        r#"the password: \"Required\" field"#,
+        r#"folder C:\token\ "riverstone""#,
+        // The quote after the name closes a string.
+        r#"const START: &str = \"[secret: \";\nlet other = \"b\";"#,
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
+/// #874: after a line break written in two characters, a name starts a line
+/// as after a real one, and a value of letters in quotes is a literal.
+#[test]
+fn a_literal_on_a_line_written_in_a_string() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            r"user: bob\ntoken: 'riverstone'",
+            format!(r"user: bob\ntoken: '{a}'"),
+        ),
+        (
+            r"user: bob\r\n  - token: 'riverstone'\r\nport: 1",
+            format!(r"user: bob\r\n  - token: '{a}'\r\nport: 1"),
+        ),
+        (
+            r#"{"text":"user: bob\ntoken: \"riverstone\""}"#,
+            format!(r#"{{"text":"user: bob\ntoken: \"{a}\""}}"#),
+        ),
+        (
+            r"token: 'riverstone'\nport: 1",
+            format!(r"token: '{a}'\nport: 1"),
+        ),
+        (
+            r"{user: bob,\n password: 'riverstone', port: 1}",
+            format!(r"{{user: bob,\n password: '{a}', port: 1}}"),
+        ),
+    ] {
+        assert_eq!(mask(text), want, "{text}");
+        assert!(refuse("the body", text).is_err(), "{text}");
+    }
+    for text in [
+        r"the form:\nPassword: 'Required'\nUser: 'Required'",
+        r#"{"text":"the form:\nPassword: 'Required', then go"}"#,
+        r"the form:\nthe password: 'required'\n",
+        r"the form:\npassword: 'required' field",
+        r"a\ttoken: 'riverstone' b",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
+#[test]
+fn many_escaped_quotes_take_linear_time() {
+    for unit in [
+        r#"\"token\":\"riverstone\","#,
+        r#"\"token\":\"$x\\\""#,
+        r#"token=\""#,
+        r#"token=\\\" "#,
+        r"\ntoken: 'x' ",
+        r"\n\r",
+        r"\\\\",
+    ] {
+        assert_linear(unit, 20_000, |times| {
+            let text = format!("token: \\\"{}", unit.repeat(times));
+            timed(|| scan(&text)).1
+        });
+    }
+}
