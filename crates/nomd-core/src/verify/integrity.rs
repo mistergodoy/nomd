@@ -53,7 +53,9 @@ impl Store {
         }))
     }
 
-    /// What is wrong with the search index, if anything.
+    /// What is wrong with the search index, if anything. FTS5's check is a
+    /// write: what kept it from running (another process holding the lock, a
+    /// read-only database) says nothing of the index, and is an error (#831).
     pub(super) fn search_problem(&self) -> Result<Option<SearchProblem>> {
         let mut broken = Vec::new();
         for table in ["items_fts", "rules_fts"] {
@@ -61,8 +63,10 @@ impl Store {
                 &format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"),
                 [],
             );
-            if r.is_err() {
-                broken.push(table);
+            match r {
+                Ok(_) => {}
+                Err(e) if index_broken(&e) => broken.push(table),
+                Err(e) => return Err(e.into()),
             }
         }
         let stale = self.stale_search_rows()?;
@@ -97,6 +101,17 @@ impl Store {
         }
         Ok(stale)
     }
+}
+
+/// Whether `e`, from FTS5's `integrity-check`, is about the index itself:
+/// corruption (`SQLITE_CORRUPT_VTAB` where it does not match its table), or
+/// FTS5's own plain `SQLITE_ERROR` (an index format it does not read, a table
+/// of the index gone).
+fn index_broken(e: &rusqlite::Error) -> bool {
+    e.sqlite_error().is_some_and(|f| {
+        f.code == rusqlite::ErrorCode::DatabaseCorrupt
+            || f.extended_code == rusqlite::ffi::SQLITE_ERROR
+    })
 }
 
 /// What [`Store::search_problem`] found.

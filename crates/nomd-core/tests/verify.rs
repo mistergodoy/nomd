@@ -1,6 +1,6 @@
 mod common;
 
-use common::{open, store};
+use common::{new_db, open, store};
 use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::verify::{Finding, Severity, VerifyOptions};
 use nomd_core::{Kept, Kind, NewItem, Status, Store};
@@ -63,6 +63,53 @@ fn search_index_problems_are_found_and_fixed() {
     );
     assert_eq!(s.verify(None, CHECK).unwrap(), []);
     assert_eq!(s.search("sessão", 5).unwrap().len(), 1);
+}
+
+/// #831: the check of the index is a write. Another process holding the
+/// write lock is an error of `verify`, not a broken index to rebuild, and a
+/// note the last slow checks left about the index stands meanwhile.
+#[test]
+fn a_locked_database_is_not_a_broken_search_index() {
+    let (_dir, db) = new_db();
+    let mut s = open(&db);
+    s.create_item(NewItem::new(Kind::Task, "a")).unwrap();
+    sql(
+        &s,
+        "INSERT INTO meta(key, value) VALUES ('upkeep_notes', 'search index		as noted')",
+    );
+    s.connection()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let other = open(&db);
+    sql(&other, "BEGIN IMMEDIATE");
+    for opts in [CHECK, FIX] {
+        let e = s.verify(None, opts).unwrap_err();
+        assert!(e.to_string().contains("database is locked"), "{e}");
+    }
+    assert_eq!(s.upkeep_notes().unwrap(), ["as noted"]);
+
+    sql(&other, "ROLLBACK");
+    assert_eq!(s.verify(None, CHECK).unwrap(), []);
+    assert_eq!(s.upkeep_notes().unwrap(), Vec::<String>::new());
+}
+
+/// #831: an index in a format FTS5 does not read fails its check with a plain
+/// `SQLITE_ERROR`, not as corruption: still a broken index.
+#[test]
+fn an_index_fts5_cannot_read_is_a_broken_one() {
+    let (_dir, db) = new_db();
+    sql(
+        &open(&db),
+        "INSERT INTO meta(key, value) VALUES ('upkeep_notes', 'search index\t\tas noted');
+         UPDATE items_fts_config SET v = 99 WHERE k = 'version'",
+    );
+    // Looked at again by the note: in `verify`, `PRAGMA integrity_check`
+    // fails on it first.
+    let notes = open(&db).upkeep_notes().unwrap();
+    assert!(
+        notes.len() == 1 && notes[0].contains("items_fts out of sync"),
+        "{notes:?}"
+    );
 }
 
 /// #288: the resolution is part of what `search_body` holds; a row

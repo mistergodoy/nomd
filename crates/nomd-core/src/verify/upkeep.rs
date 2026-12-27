@@ -280,7 +280,15 @@ impl Store {
                 BACKUP if db::backed_up_today(conn)? => None,
                 INTEGRITY => self.integrity("quick_check")?,
                 FOREIGN_KEYS => self.foreign_keys()?,
-                SEARCH_INDEX => self.search_problem()?.map(|p| p.finding(Repair::None)),
+                SEARCH_INDEX => match self.search_problem() {
+                    Ok(problem) => problem.map(|p| p.finding(Repair::None)),
+                    // Its check is a write, which another process may hold
+                    // up: not looked at again, the note stands (#831).
+                    Err(_) => {
+                        out.push(n.text);
+                        continue;
+                    }
+                },
                 SECRETS if n.text.ends_with(FIX_MASKS) => self.secrets_to_mask(false)?,
                 SECRETS => self.secrets_to_rewrite()?,
                 _ => {
