@@ -173,27 +173,27 @@ impl Store {
 
     /// The secrets in [`WRITTEN`], if any.
     pub(super) fn secrets_to_rewrite(&self) -> Result<Option<Finding>> {
-        let what = "rewrite it without the value";
-        self.secrets_written(WRITTEN, what, || Repair::None)
+        self.secrets_written(WRITTEN, || ("rewrite it without the value", Repair::None))
     }
 
-    /// The secrets in [`UNWRITABLE`], if any: masked, with `fix`.
+    /// The secrets in [`UNWRITABLE`], if any: masked, with `fix`, and said to
+    /// be only once they are (#830).
     pub(super) fn secrets_to_mask(&self, fix: bool) -> Result<Option<Finding>> {
-        let what = if fix { "masked" } else { FIX_MASKS };
-        self.secrets_written(UNWRITABLE, what, || {
-            Repair::run(fix, || self.mask_unwritable())
+        self.secrets_written(UNWRITABLE, || {
+            let repair = Repair::run(fix, || self.mask_unwritable());
+            let what = if repair.made() { "masked" } else { FIX_MASKS };
+            (what, repair)
         })
     }
 
     /// Where the text written on purpose, in `texts`, holds a secret, if
-    /// anywhere: `item #12 body (a GitHub token)`, never the value. With
-    /// `what` to do about it, or was done by `repair`, which comes after it is
-    /// read.
+    /// anywhere: `item #12 body (a GitHub token)`, never the value. `repair`,
+    /// which comes after it is read, gives what to do about it, or what it
+    /// did.
     fn secrets_written(
         &self,
         texts: &[TextColumns],
-        what: &str,
-        repair: impl FnOnce() -> Repair,
+        repair: impl FnOnce() -> (&'static str, Repair),
     ) -> Result<Option<Finding>> {
         let mut found = Vec::new();
         for of in texts {
@@ -217,11 +217,12 @@ impl Store {
             }
         }
         Ok((!found.is_empty()).then(|| {
+            let (what, repair) = repair();
             let message = format!(
                 "possible key, token or password in {}: {what}",
                 found.join(", ")
             );
-            Finding::new(Severity::Warning, SECRETS, message, repair())
+            Finding::new(Severity::Warning, SECRETS, message, repair)
         }))
     }
 

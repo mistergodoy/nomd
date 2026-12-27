@@ -611,6 +611,37 @@ fn verify_masks_what_no_command_writes_again() {
     );
 }
 
+/// #830: a secret whose masking failed is not said to be masked.
+#[test]
+fn verify_does_not_say_masked_when_masking_failed() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    s.connection()
+        .execute_batch(&format!(
+            "UPDATE items SET resolution = 'finished with {GH}';
+             CREATE TRIGGER refuse BEFORE UPDATE OF resolution ON items
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+    let opts = VerifyOptions {
+        full: true,
+        fix: true,
+    };
+    let found = s
+        .verify(None, opts)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.check == "secrets")
+        .expect("reported");
+    assert!(found.fixable && !found.fixed, "{found:?}");
+    let why = found.repair_error.as_deref().unwrap_or_default();
+    assert!(why.contains("refused"), "{found:?}");
+    assert!(
+        found.message.ends_with(": nomd verify --fix masks it"),
+        "{found:?}"
+    );
+}
+
 /// #733: no command writes a review round's texts again, so the full run
 /// masks them, as it does what was captured; and the name of a batch, which
 /// is made of the units (#749).
