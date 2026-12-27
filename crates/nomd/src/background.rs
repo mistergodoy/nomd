@@ -36,8 +36,7 @@ pub(crate) fn whole(path: &Path) -> PathBuf {
 }
 
 /// Starts `cmd` so that it outlives the hook or the MCP server that starts it,
-/// and the harness, if it is exiting. On Windows only: elsewhere it is a child
-/// like any other.
+/// and the harness, if it is exiting.
 #[cfg(windows)]
 pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
@@ -58,7 +57,72 @@ pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Starts `cmd` so that it outlives the hook or the MCP server that starts it,
+/// and the harness, if it is exiting: in a process group of its own, which
+/// neither a Ctrl-C in the terminal nor the terminal closing signals. A thread
+/// waits for it, or the MCP server, which lives as long as the session, would
+/// keep a zombie of each (#835); a hook that exits first leaves it to init.
 #[cfg(not(windows))]
 pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
-    cmd.spawn().map(|_| ())
+    use std::os::unix::process::CommandExt;
+    let mut child = cmd.process_group(0).spawn()?;
+    // Without the thread the process still runs: only its zombie would stay.
+    let _ = std::thread::Builder::new()
+        .name("nomd-reaper".to_owned())
+        .spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Whether `target` (a process, or a group when negative) is there for a
+    /// signal: a zombie is, until it is waited for.
+    fn signalable(target: &str) -> bool {
+        nomd_core::process::command("sh")
+            .args(["-c", "kill -s 0 -- \"$1\"", "sh", target])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn until(what: &str, mut met: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !met() {
+            assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_detached_process_leads_its_group_and_leaves_no_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pid, go) = (dir.path().join("pid"), dir.path().join("go"));
+        let mut cmd = nomd_core::process::command("sh");
+        cmd.args([
+            "-c",
+            "echo $$ > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done",
+            "sh",
+        ])
+        .arg(&pid)
+        .arg(&go)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        detach(&mut cmd).unwrap();
+
+        let mut id = String::new();
+        until("the process wrote its id", || {
+            id = std::fs::read_to_string(&pid).unwrap_or_default();
+            id.ends_with('\n')
+        });
+        let id = id.trim();
+        let leads = signalable(&format!("-{id}"));
+        std::fs::write(&go, "").unwrap();
+        assert!(leads, "no process group {id}");
+        until("the process was waited for", || !signalable(id));
+    }
 }
