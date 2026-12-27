@@ -473,43 +473,37 @@ fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
 }
 
 /// Whether `before`, what comes before a `:`, ends in the letter of a drive:
-/// one that stands alone (`C`, `file:///C`) or after a written break (`\nC`).
+/// one that stands alone (`C`, `file:///C`; not `key_a` nor `1.a`) or after a
+/// written break (`\nC`).
 fn ends_in_drive(before: &str) -> bool {
     let mut chars = before.chars().rev();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && (!chars.next().is_some_and(char::is_alphanumeric)
+        && (!chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
             || ends_escape(&before[..before.len() - 1]))
 }
 
-/// The passwords of the URLs in the word `t`, as byte ranges of it: that of
-/// the first one ([`url_password`]) and, of a word with escapes written in
-/// it, that of the first one between each two (#872).
-pub(super) fn url_passwords(t: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::from_iter(url_password(t));
-    if t.contains('\\') {
-        out.extend(pieces(t, &[]).iter().filter_map(|piece| {
-            url_password(piece.text).map(|(start, end)| (piece.at + start, piece.at + end))
-        }));
-    }
-    out
-}
-
-/// The password of `scheme://user:password@host`, as a byte range of `t`,
-/// also with its `/` written `\/`, as some JSON has them (#872).
-fn url_password(t: &str) -> Option<(usize, usize)> {
+/// The password of each `scheme://user:password@host` in the word `t`, as
+/// byte ranges of it, also with its `/` written `\/`, as some JSON has them
+/// (#872). A word may hold many: one in the query of another, one on each
+/// line that written breaks set apart, the two sides of a `sed`. What is read
+/// for each ends at the next `/`, so before the next one's host: a word of
+/// many is read once.
+pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let slash = |at: usize| {
         let after = t[at..].trim_start_matches('\\');
         after.starts_with('/').then(|| t.len() - after.len() + 1)
     };
-    let scheme_end = t
-        .match_indices(':')
-        .find_map(|(i, _)| slash(i + 1).and_then(slash))?;
-    let rest = &t[scheme_end..];
-    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
-    let at = authority.rfind('@')?;
-    let colon = authority[..at].find(':')?;
-    let pass = &authority[colon + 1..at];
-    (!pass.is_empty() && !placeholder(pass)).then_some((scheme_end + colon + 1, scheme_end + at))
+    t.match_indices(':').filter_map(move |(i, _)| {
+        let host = slash(i + 1).and_then(slash)?;
+        let rest = &t[host..];
+        let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+        let at = authority.rfind('@')?;
+        let colon = authority[..at].find(':')?;
+        let pass = &authority[colon + 1..at];
+        (!pass.is_empty() && !placeholder(pass)).then_some((host + colon + 1, host + at))
+    })
 }
 
 /// Whether `t` looks like a key of no known format: 40 characters or more of

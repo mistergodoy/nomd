@@ -103,7 +103,9 @@ pub(super) fn written_break(t: &str) -> Option<usize> {
     }
 }
 
-/// Where what follows each [`written_break`] of `t` starts.
+/// Where what follows each [`written_break`] of `t` starts, or the last of
+/// those with nothing between them (`\r\n`): between the two, the `\n` would
+/// be read as part of what follows (`\nnext_token`).
 pub(super) fn after_breaks(t: &str) -> impl Iterator<Item = usize> + '_ {
     let mut from = 0;
     std::iter::from_fn(move || {
@@ -112,7 +114,10 @@ pub(super) fn after_breaks(t: &str) -> impl Iterator<Item = usize> + '_ {
             let rest = &t[at..];
             if let Some(len) = written_break(rest) {
                 from = at + len;
-                return Some(from);
+                if written_break(&t[from..]).is_none() {
+                    return Some(from);
+                }
+                continue;
             }
             from = t.len() - rest.trim_start_matches('\\').len();
         }

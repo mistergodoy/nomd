@@ -904,6 +904,8 @@ fn written_escapes_around_keys_in_real_shapes() {
             format!(r"C:\app\run.log:\n{RANDOM}"),
             format!(r"C:\app\run.log:\n{rnd}"),
         ),
+        // A name that ends in one letter is no drive.
+        (format!(r"key_a:\n{RANDOM}\n"), format!(r"key_a:\n{rnd}\n")),
         // With letters of more than one byte around.
         (format!(r"não\n{GH}\té"), format!(r"não\n{gh}\té")),
     ] {
@@ -1030,6 +1032,23 @@ fn passwords_in_urls_next_to_written_escapes() {
             r"https://a:hunter21@a.example\nhttps://bob:hunter22@b.example".to_owned(),
             format!(r"https://a:{pw}@a.example\nhttps://bob:{pw}@b.example"),
         ),
+        // After a URL with no password, whichever way each is written.
+        (
+            r"s#https:\/\/a.example#https://bob:hunter22@a.example#g".to_owned(),
+            format!(r"s#https:\/\/a.example#https://bob:{pw}@a.example#g"),
+        ),
+        (
+            r"s/https:\/\/a.example/https:\/\/bob:hunter22@a.example/g".to_owned(),
+            format!(r"s/https:\/\/a.example/https:\/\/bob:{pw}@a.example/g"),
+        ),
+        (
+            r"https:\/\/a.example\/login?next=https://bob:hunter22@b.example\/x".to_owned(),
+            format!(r"https:\/\/a.example\/login?next=https://bob:{pw}@b.example\/x"),
+        ),
+        (
+            "https://a.example/login?next=https://bob:hunter22@b.example/x".to_owned(),
+            format!("https://a.example/login?next=https://bob:{pw}@b.example/x"),
+        ),
         // One with an escape in it is whole, as it was.
         (
             r"https://bob:hun\nter22@b.example".to_owned(),
@@ -1042,6 +1061,7 @@ fn passwords_in_urls_next_to_written_escapes() {
         r"https:\/\/db.example.com:5432\/x",
         r"https:\/\/bob:password@localhost\/x",
         r"C:\/x:y@z",
+        r"https:\/\/a.example?next=https://b.example:80/x@y",
     ] {
         assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
     }
@@ -1058,6 +1078,8 @@ fn many_written_escapes_take_linear_time() {
         r"\\nas\n",
         r":\/",
         r"https:\/\/a\n",
+        "x://a:",
+        r"\r\n",
         r"C:\new\x",
         r"\\\\",
         r"\/",

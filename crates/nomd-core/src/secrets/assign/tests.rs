@@ -128,6 +128,7 @@ fn many_pairs_in_one_word_take_linear_time() {
         r"\ntoken=hunter22",
         r"\ntoken=$x",
         r"\ntoken",
+        r"\r\n",
         r"a\n",
     ] {
         assert_linear(unit, 20_000, |times| {
@@ -547,6 +548,11 @@ fn a_name_after_a_written_break_that_assigns_no_secret() {
         r"use a;\ntoken::decode22()",
         r"done\nPASS: TestLogin2",
         r"done\ntokens=riverstone22",
+        // The token of a page, also after two breaks in a row.
+        r"utf-8;a=b\nnext_token=abc12345",
+        r"utf-8;a=b\r\n\r\nnext_token=abc12345",
+        r"a=b\r\npage_token=abc12345&size=2",
+        r"a=b\\r\\nnext_token = abc12345",
         r"done\n=riverstone22",
     ] {
         assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
