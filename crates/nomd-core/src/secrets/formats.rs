@@ -515,7 +515,8 @@ fn ends_in_drive(before: &str) -> bool {
 /// (#872). A word may hold many: one in the query of another, one on each
 /// line that written breaks set apart, the two sides of a `sed`. What is read
 /// for each ends at the next `/`, so before the next one's host: a word of
-/// many is read once.
+/// many is read once. A port or a `mailto:` before the `@` of an email is no
+/// password ([`port_then_more`], [`ends_in_mailto`]).
 pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let slash = |at: usize| {
         let after = t[at..].trim_start_matches('\\');
@@ -527,8 +528,50 @@ pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '
         let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
         let at = authority.rfind('@')?;
         let colon = authority[..at].find(':')?;
-        let pass = &authority[colon + 1..at];
-        (!pass.is_empty() && !placeholder(pass)).then_some((host + colon + 1, host + at))
+        let (user, pass) = (&authority[..colon], &authority[colon + 1..at]);
+        (!pass.is_empty()
+            && !placeholder(pass)
+            && !port_then_more(user, pass)
+            && !ends_in_mailto(user))
+        .then_some((host + colon + 1, host + at))
+    })
+}
+
+/// Whether `user:pass`, read before an `@`, is a host and its port, with no
+/// `/` after them, and then a parameter or a written break (#875:
+/// `localhost:3000&login_hint=` and an email, `localhost:3000\n@scope/pkg`).
+/// A `?`, `&` or `#` counts only before a `name=`: a password may start with
+/// digits and have one of them (`2024#abc`).
+fn port_then_more(user: &str, pass: &str) -> bool {
+    let rest = pass.trim_start_matches(|c: char| c.is_ascii_digit());
+    let host = !user.is_empty()
+        && user
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'));
+    let parameter = || {
+        rest.strip_prefix(['?', '&', '#'])
+            .and_then(|query| query.split_once('='))
+            .is_some_and(|(name, _)| {
+                // `;` is there for the `&amp;` of HTML.
+                !name.is_empty()
+                    && name.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | ';')
+                    })
+            })
+    };
+    host && pass[..pass.len() - rest.len()].parse::<u16>().is_ok()
+        && (parameter() || written_break(rest).is_some())
+}
+
+/// Whether `user`, read before the `:` of a URL's password, ends in the
+/// scheme of an email address that follows the URL (#875: `&to=mailto`), and
+/// is not just a user of that name.
+fn ends_in_mailto(user: &str) -> bool {
+    user.strip_suffix("mailto").is_some_and(|before| {
+        ends_escape(before)
+            || before.ends_with(|c: char| {
+                !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_' | '%' | '+')
+            })
     })
 }
 

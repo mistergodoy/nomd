@@ -1092,6 +1092,53 @@ fn passwords_in_urls_next_to_written_escapes() {
     }
 }
 
+#[test]
+fn a_port_or_a_mailto_before_an_email_is_no_password_in_a_url() {
+    // #875: with no `/` after the host, what comes next is read with it.
+    for text in [
+        "http://localhost:3000&login_hint=bob@x.example",
+        "https://login.example/auth?redirect_uri=http://localhost:3000&login_hint=bob@x.example",
+        "http://localhost:3000?a=1&email=bob@x.example",
+        "http://127.0.0.1:8080#email=bob@x.example",
+        "http://localhost:3000&amp;login_hint=bob@x.example",
+        r"http://localhost:3000\u0026login_hint=bob@x.example",
+        r"http://localhost:3000\n@scope/pkg",
+        r"http:\/\/localhost:3000\r\nbob@x.example",
+        "https://a.example&to=mailto:bob@x.example",
+        "https://a.example/share?u=https://b.example&to=mailto:bob@x.example",
+        "http://localhost:3000&to=mailto:bob@x.example",
+        r"https://a.example\nmailto:bob@x.example",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+    // What only looks like it is still a password.
+    let pw = "[secret: a password in a URL]";
+    for (user, pass) in [
+        ("bob", "2024#abc"),
+        ("bob", "12&34xyz"),
+        ("bob", "3000?hunter"),
+        ("bob", r"12\xyz99"),
+        ("bob", "73519"),
+        ("bob", "99999&a=b"),
+        ("bob", "hunter22&a=b"),
+        ("", "3000&a=b"),
+        ("app_user", "3000&a=b"),
+        ("mailto", "hunter22"),
+        ("svc-mailto", "hunter22"),
+    ] {
+        assert_eq!(
+            mask(&format!("redis://{user}:{pass}@db.example")),
+            format!("redis://{user}:{pw}@db.example"),
+            "{user}:{pass}"
+        );
+    }
+    // Nor does the port of one URL hide the password of the next.
+    assert_eq!(
+        mask("http://localhost:3000&next=https://bob:hunter22@b.example/x"),
+        format!("http://localhost:3000&next=https://bob:{pw}@b.example/x")
+    );
+}
+
 /// #825: a word of many escapes, or of many `\`, is read once.
 #[test]
 fn many_written_escapes_take_linear_time() {
@@ -1104,6 +1151,8 @@ fn many_written_escapes_take_linear_time() {
         r":\/",
         r"https:\/\/a\n",
         "x://a:",
+        "x://a:1&b=",
+        "x://a=mailto:",
         r"\r\n",
         r"C:\new\x",
         r"\\\\",
