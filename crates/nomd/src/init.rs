@@ -40,11 +40,8 @@ pub(super) fn run(
     let explicit = db.is_some();
     let path = match db {
         Some(db) => db,
-        None => location::default_path(cwd)?,
+        None => the_one_database(cwd, location::default_path(cwd)?, !asked.is_empty())?,
     };
-    if !explicit {
-        refuse_second_database(cwd, &path)?;
-    }
     guard_migration(&path, explicit, None)?;
     let actor = actor_in(cwd)?;
     let setups = Setups::read(&asked, cwd)?;
@@ -115,8 +112,14 @@ impl Setups {
 
 /// `nomd init` never makes a second database beside the one every command
 /// run in `cwd` finds ([`location::find`]): it would split the memory in
-/// two. `path` is where it would make one. Given with `--db`, the database
-/// is the caller's choice, and this is not asked.
+/// two. `path` is where it would make one; what comes back is the database
+/// to open or make. Given with `--db`, the database is the caller's choice,
+/// and this is not asked.
+///
+/// In a repository whose database was made before `git init`
+/// (`.nomd/state.db`), it is that one when a harness's setup is asked for
+/// (`for_harness`): the hooks go over the database already in use (#824).
+/// With nothing to set up, `init` could only make a second one, and says so.
 ///
 /// Nor does it take for this folder's a database the commands here do not
 /// use (#455): it comes to what they come to first. `path` is in the
@@ -125,14 +128,14 @@ impl Setups {
 /// database of its own) fails them, naming it, and fails `init` the same,
 /// even with a database at `path`, which `init` would open and call
 /// initialized.
-fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
+fn the_one_database(cwd: &Path, path: PathBuf, for_harness: bool) -> Result<PathBuf> {
     // A place on the way that cannot be read is its own error: nothing
     // tells whether the database is there (#455).
     let found = location::find(cwd)?;
-    if found.as_ref().is_some_and(|f| hook::same_file(f, path)) {
-        return Ok(());
+    if found.as_ref().is_some_and(|f| hook::same_file(f, &path)) {
+        return Ok(path);
     }
-    if location::is_file(path)? {
+    if location::is_file(&path)? {
         // Git's word on the repository against the `.git` entries below
         // its root, read as git reads them (git sent elsewhere, by
         // `GIT_DIR` and `GIT_WORK_TREE`, say).
@@ -144,7 +147,7 @@ fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
         );
     }
     let Some(found) = found else {
-        return Ok(());
+        return Ok(path);
     };
     let folder = |p: &Path| {
         p.parent()
@@ -156,15 +159,18 @@ fn refuse_second_database(cwd: &Path, path: &Path) -> Result<()> {
         // of one in the git directory (#194). In a repository, `find` gives
         // only one of its own, never the `.nomd` of a folder above it
         // (#290).
+        if for_harness {
+            return Ok(found);
+        }
         bail!(
             "this project already has a database at {}, made before it was a git \
              repository, and every nomd command still uses it. To move it where git \
              projects keep it, stop the MCP server, move the folder {} to {}, and run \
-             `nomd init` again; or keep it with --db {}",
+             `nomd init` again. To keep it where it is, there is nothing to initialize: \
+             `nomd init --hooks` (or --harness) installs the hooks over it",
             found.display(),
             folder(&found).display(),
-            folder(path).display(),
-            found.display()
+            folder(&path).display()
         );
     }
     // Outside git, `find` gives the `.nomd` of the nearest folder above

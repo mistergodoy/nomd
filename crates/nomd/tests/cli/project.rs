@@ -165,7 +165,8 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
 }
 
 /// #194: `git init` in a project that used `.nomd/state.db`: `nomd init`
-/// does not make a second database in the git directory.
+/// does not make a second database in the git directory; `--hooks` and
+/// `--harness` install over the one there is (#824).
 #[test]
 fn init_after_git_init_keeps_the_one_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -199,6 +200,24 @@ fn init_after_git_init_keeps_the_one_database() {
     );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("already has a database"), "{err}");
+    assert!(err.contains("nomd init --hooks"), "{err}");
+    assert!(!d.join(".git").join("nomd").exists());
+    // #824: a harness's setup goes over the database in use.
+    for (args, file) in [
+        (&["init", "--hooks"][..], ".claude/settings.local.json"),
+        (&["init", "--harness", "codex"], ".codex/hooks.json"),
+    ] {
+        let out = run(args);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(said.contains("already initialized"), "{said}");
+        assert!(said.contains("state.db"), "{said}");
+        assert!(d.join(file).is_file(), "{file}");
+    }
     assert!(!d.join(".git").join("nomd").exists());
     // Every command still finds it.
     let ls = run(&["ls"]);
