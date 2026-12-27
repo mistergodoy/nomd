@@ -16,8 +16,32 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Rust of fmt, clippy and rustdoc: the version the same checks use
+  # before a commit (`rustc --version` there). With `stable`, a lint of a new
+  # version failed a push that had nothing to do with it (#864). Raise it
+  # when that Rust is updated, in a commit of its own with what the new lints
+  # ask for. The tests stay on stable, which release.yml builds with.
+  LINT_TOOLCHAIN: "1.99.1"
 
 jobs:
+  # On each system: clippy only reads the code built for the one it runs on.
+  lint:
+    name: lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -30,10 +54,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   # The release targets the test job does not build: the release publishes
@@ -76,7 +97,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: stable
+          toolchain: ${{ env.LINT_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Private items too: the modules' //! hold the technical reference.
       - run: cargo doc --workspace --no-deps --document-private-items --locked

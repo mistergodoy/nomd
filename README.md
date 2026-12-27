@@ -1534,7 +1534,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-it
 
 The CI runs the same four. Without `--document-private-items`, `cargo doc`
 does not see a broken link in the documentation of a private item of
-`nomd-core`, and the CI fails on it.
+`nomd-core`, and the CI fails on it. It runs the tests on the stable Rust of
+the day, and the other three on the version in `LINT_TOOLCHAIN`
+(`.github/workflows/ci.yml`): a newer clippy may ask for more.
 
 Rust 1.89 or newer. `crates/nomd-core` is the library (schema, migrations,
 operations, search, context, branches); `crates/nomd` is the binary (CLI, MCP
