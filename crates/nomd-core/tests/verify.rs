@@ -148,10 +148,7 @@ fn an_index_fts5_cannot_read_is_found_and_made_anew() {
                 let f = s.verify(None, VerifyOptions { full, fix: false }).unwrap();
                 let idx = find(&f, "search index").unwrap();
                 assert!(idx.fixable && idx.message.contains("items_fts"), "{f:?}");
-                // Data that is gone is corruption to SQLite's own check too.
-                if !broken.contains("items_fts_data") {
-                    assert_eq!(f.len(), 1, "{broken}: {f:?}");
-                }
+                assert_eq!(f.len(), 1, "{broken}: {f:?}");
             }
             if by_reindex {
                 s.reindex().unwrap();
@@ -192,6 +189,63 @@ fn an_unreadable_index_hides_no_other_problem() {
         "{f:?}"
     );
     assert!(find(&f, "search index").is_some(), "{f:?}");
+}
+
+/// #890: SQLite's own check speaks of a corrupt index too. That is no reason
+/// to restore a backup, and hides nothing it says of the rest.
+#[test]
+fn a_corrupt_index_is_not_an_integrity_error() {
+    let breaks = [
+        "DELETE FROM items_fts_data",
+        "DELETE FROM items_fts_data WHERE id > 10",
+        "UPDATE items_fts_data SET block = x'00' WHERE id > 10",
+        "UPDATE items_fts_data SET block = x'00000000000100' WHERE id = 10",
+        "DELETE FROM rules_fts_data WHERE id > 10",
+    ];
+    let mut said = Vec::new();
+    for broken in breaks {
+        let (_dir, db) = new_db();
+        {
+            let mut s = open(&db);
+            s.create_item(NewItem::new(Kind::Task, "Sessões")).unwrap();
+            s.create_rule("project", "Regra", false).unwrap();
+            sql(&s, broken);
+        }
+        let mut s = open(&db);
+        let line: String = s
+            .connection()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(line, "ok", "{broken}");
+        said.push(line);
+        for full in [true, false] {
+            let f = s.verify(None, VerifyOptions { full, fix: false }).unwrap();
+            assert_eq!(f.len(), 1, "{broken}: {f:?}");
+            assert_eq!(f[0].check, "search index", "{broken}: {f:?}");
+        }
+
+        sql(
+            &s,
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE items SET priority = 77;
+             PRAGMA ignore_check_constraints = OFF;",
+        );
+        let f = s.verify(None, CHECK).unwrap();
+        let message = &find(&f, "integrity").unwrap().message;
+        assert!(
+            message.contains("items") && !message.contains("_fts"),
+            "{broken}: {message}"
+        );
+        sql(&s, "UPDATE items SET priority = 2");
+
+        let f = s.verify(None, FIX).unwrap();
+        assert!(f.len() == 1 && f[0].fixed, "{broken}: {f:?}");
+        assert_eq!(s.verify(None, CHECK).unwrap(), [], "{broken}");
+    }
+    // More than one way FTS5 words it was seen.
+    for way in ["fts5: corruption found", "fts5: corrupt structure"] {
+        assert!(said.iter().any(|l| l.starts_with(way)), "{way}: {said:?}");
+    }
 }
 
 /// #288: the resolution is part of what `search_body` holds; a row
