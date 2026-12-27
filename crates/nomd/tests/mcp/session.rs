@@ -155,6 +155,32 @@ fn instructions_point_to_the_guide_when_the_start_hook_brings_it() {
     }
 }
 
+/// #833: a SessionStart hook of nomd's for some sources alone (`startup`)
+/// leaves a resumed session with no start context: the instructions bring
+/// the guide themselves, until the settings files between them cover every
+/// source.
+#[test]
+fn instructions_bring_the_guide_when_the_start_hook_is_partial() {
+    let (dir, db) = common::new_db();
+    let folder = dir.path().join(".claude");
+    std::fs::create_dir_all(&folder).unwrap();
+    let hook = json!({"type": "command", "command": "nomd", "args": ["hook", "session-start"]});
+    for (file, matcher, whole) in [
+        ("settings.local.json", "startup", false),
+        ("settings.json", "resume|clear|compact|fork", true),
+    ] {
+        let settings =
+            json!({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [hook.clone()]}]}});
+        std::fs::write(folder.join(file), settings.to_string()).unwrap();
+        let mut c = Client::start(&db, None, &[]);
+        let init = c.initialize();
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert_eq!(text.contains("opens every session"), whole, "{init}");
+        assert_eq!(text.contains("record_session"), !whole, "{init}");
+        c.close();
+    }
+}
+
 /// `todo` right after the start context (#80): the guide, the brief and
 /// the handoffs the hook injected are not sent again, and are not recorded
 /// as read.

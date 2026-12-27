@@ -44,6 +44,12 @@ const DIR: &str = ".claude";
 /// where nomd writes.
 const LOCAL_SETTINGS: &str = "settings.local.json";
 
+/// Every source Claude Code runs SessionStart for, what a group's matcher is
+/// matched against (its hooks reference, 2.1.337): a group of nomd's under
+/// some of them alone leaves the sessions of the others with no context
+/// (#833).
+const START_SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"];
+
 /// How a hook entry (one of a group's `hooks`) runs nomd's hook for an
 /// event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,9 +107,9 @@ fn to_exec(hook: &mut Value, event: Event) {
     *hook = Value::Object(exec);
 }
 
-/// Whether Claude Code runs a group of `matcher` for the tool `name`, or
-/// it is `name` itself (nomd's own `mcp__nomd__.*`): every tool with none,
-/// blank or `*`; the names of a list split by `|` or `,` (`Bash|Monitor`);
+/// Whether Claude Code runs a group of `matcher` for `name` (a tool, or a
+/// source of SessionStart), or it is `name` itself (nomd's own
+/// `mcp__nomd__.*`): every one with none, blank or `*`; the names of a list split by `|` or `,` (`Bash|Monitor`);
 /// a regular expression otherwise. One the regex crate cannot read (JavaScript's
 /// lookahead) takes in none (#796): the group nomd then adds beside it is
 /// added once and runs the hook twice at worst, while taking it as covering
@@ -125,7 +131,8 @@ fn covers(matcher: Option<&str>, name: &str) -> bool {
 /// Whether a group of a hook group list (`hooks.<Event>`) runs nomd's hook
 /// for `event`, in either form; with `matcher`, a group of that matcher
 /// (the PreToolUse hook has several, #202) or of one that takes in what it
-/// names ([`covers`]).
+/// names ([`covers`]). SessionStart is asked about one source at a time
+/// ([`starts_left`]).
 fn has_command(groups: &[Value], event: Event, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
         matcher.is_none_or(|m| covers(g["matcher"].as_str(), m))
@@ -151,12 +158,43 @@ fn matchers(event: Event) -> Vec<Option<&'static str>> {
     }
 }
 
+/// The sources of SessionStart ([`START_SOURCES`]) no group of `groups` runs
+/// nomd's hook for, the groups taken together: two, each for some sources,
+/// may cover them all.
+fn starts_left(groups: &[Value]) -> Vec<&'static str> {
+    START_SOURCES
+        .into_iter()
+        .filter(|s| !has_command(groups, Event::SessionStart, Some(s)))
+        .collect()
+}
+
+/// The matcher of each group `groups` lacks for nomd's hook of `event`
+/// (`None`: a group with no matcher). A SessionStart that runs for some
+/// sources gets one for the others alone (#833): with no matcher, it would
+/// run twice for those.
+fn missing(groups: &[Value], event: Event) -> Vec<Option<String>> {
+    if event == Event::SessionStart {
+        let left = starts_left(groups);
+        return match left.len() {
+            0 => vec![],
+            n if n == START_SOURCES.len() => vec![None],
+            _ => vec![Some(left.join("|"))],
+        };
+    }
+    matchers(event)
+        .into_iter()
+        .filter(|&m| !has_command(groups, event, m))
+        .map(|m| m.map(str::to_owned))
+        .collect()
+}
+
 /// Whether Claude Code runs nomd's SessionStart hook for the worktree at
-/// `root`: in its `.claude/settings.local.json` or `.claude/settings.json`
-/// (where `init --hooks` writes), or in the user's `~/.claude/settings.json`.
+/// `root`, for each of its sources, by its `.claude/settings.local.json`
+/// (where `init --hooks` writes), its `.claude/settings.json` and the user's
+/// `~/.claude/settings.json` together.
 /// The MCP server then leaves the guide to the start context (#82).
 pub fn start_hook_installed(root: &Path) -> bool {
-    hook_installed(root, Event::SessionStart, None)
+    starts_left(&installed_groups(root, Event::SessionStart)).is_empty()
 }
 
 /// Whether nomd's PreToolUse hook on shell commands is installed for the
@@ -189,25 +227,34 @@ pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
 }
 
 fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
+    has_command(&installed_groups(root, event), event, matcher)
+}
+
+/// The hook groups of `event` in every settings file Claude Code reads for
+/// the worktree at `root`: it runs those of all of them.
+fn installed_groups(root: &Path, event: Event) -> Vec<Value> {
     let files = [
         Some(root.join(DIR).join(LOCAL_SETTINGS)),
         Some(root.join(DIR).join("settings.json")),
         harness::home().map(|h| h.join(DIR).join("settings.json")),
     ];
-    files.into_iter().flatten().any(|f| {
-        std::fs::read_to_string(&f)
-            .ok()
-            .and_then(|raw| config_file::parse(&raw).ok())
-            .and_then(|v| v["hooks"][event.name()].as_array().cloned())
-            .is_some_and(|groups| has_command(&groups, event, matcher))
-    })
+    files
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let raw = std::fs::read_to_string(&f).ok()?;
+            let settings = config_file::parse(&raw).ok()?;
+            settings["hooks"][event.name()].as_array().cloned()
+        })
+        .flatten()
+        .collect()
 }
 
 /// What [`install_hooks`] changed in the settings.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Installed {
-    /// Hook groups added: an event, or a PreToolUse matcher, that had no
-    /// nomd hook.
+    /// Hook groups added: an event, a PreToolUse matcher or sources of
+    /// SessionStart that had no nomd hook ([`missing`]).
     added: usize,
     /// nomd hooks moved from shell form to exec form (#519).
     converted: usize,
@@ -269,11 +316,8 @@ fn install_hooks(settings: &mut Value) -> Result<Installed> {
                 done.converted += 1;
             }
         }
-        for matcher in matchers(event) {
-            if has_command(groups, event, matcher) {
-                continue;
-            }
-            groups.push(group(event, matcher));
+        for matcher in missing(groups, event) {
+            groups.push(group(event, matcher.as_deref()));
             done.added += 1;
         }
     }
@@ -469,4 +513,55 @@ const AUTOMATIC: [&str; 5] = [
 pub(crate) fn automatic(prompt: &str) -> bool {
     let p = prompt.trim_start();
     AUTOMATIC.iter().any(|a| p.starts_with(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(matcher: Option<&str>) -> Value {
+        group(Event::SessionStart, matcher)
+    }
+
+    /// #833: nomd's SessionStart under some sources alone is completed with
+    /// the others, once; one that runs for all of them is left as it is.
+    #[test]
+    fn a_partial_session_start_is_completed() {
+        let every = "startup|resume|clear|compact|fork";
+        let other = json!({"hooks": [{"type": "command", "command": "echo hi"}]});
+        // The groups there, and the matcher of the one added (none: none is).
+        let cases: [(Vec<Value>, Option<Option<&str>>); 10] = [
+            (vec![], Some(None)),
+            (vec![other], Some(None)),
+            (vec![start(None)], None),
+            (vec![start(Some(""))], None),
+            (vec![start(Some("*"))], None),
+            (vec![start(Some(".*"))], None),
+            (vec![start(Some(every))], None),
+            (
+                vec![start(Some("startup"))],
+                Some(Some("resume|clear|compact|fork")),
+            ),
+            (
+                vec![start(Some("startup, resume")), start(Some("^c"))],
+                Some(Some("fork")),
+            ),
+            (
+                vec![
+                    start(Some("startup|resume")),
+                    start(Some("clear|compact|fork")),
+                ],
+                None,
+            ),
+        ];
+        for (before, added) in cases {
+            let mut settings = json!({"hooks": {"SessionStart": before.clone()}});
+            install_hooks(&mut settings).unwrap();
+            let mut expected = before;
+            expected.extend(added.map(start));
+            assert_eq!(settings["hooks"]["SessionStart"], json!(expected));
+            assert!(starts_left(&expected).is_empty());
+            assert_eq!(install_hooks(&mut settings).unwrap(), Installed::default());
+        }
+    }
 }
