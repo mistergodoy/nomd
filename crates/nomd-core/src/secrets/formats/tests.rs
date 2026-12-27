@@ -1049,6 +1049,15 @@ fn passwords_in_urls_next_to_written_escapes() {
             "https://a.example/login?next=https://bob:hunter22@b.example/x".to_owned(),
             format!("https://a.example/login?next=https://bob:{pw}@b.example/x"),
         ),
+        // After the address of a download mirror, with a password or not (#827).
+        (
+            "git clone https://proxy.example/https://bob:hunter22@b.example/o/r.git".to_owned(),
+            format!("git clone https://proxy.example/https://bob:{pw}@b.example/o/r.git"),
+        ),
+        (
+            "https://a:hunter21@proxy.example/https://bob:hunter22@b.example/x".to_owned(),
+            format!("https://a:{pw}@proxy.example/https://bob:{pw}@b.example/x"),
+        ),
         // One with an escape in it is whole, as it was.
         (
             r"https://bob:hun\nter22@b.example".to_owned(),
