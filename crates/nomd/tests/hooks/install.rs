@@ -48,6 +48,42 @@ fn install_merges_into_existing_settings() {
     assert!(v["hooks"]["Stop"][1].get("matcher").is_none());
 }
 
+/// #885: nomd's SubagentStart under some agent types is completed with a
+/// group for the others; its SubagentStop under a regular expression is left
+/// as it is, and `init --hooks` says so each time.
+#[test]
+fn install_completes_a_partial_subagent_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let settings = d.join(".claude").join("settings.local.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let under = |matcher: &str, arg: &str| {
+        json!([{"matcher": matcher, "hooks": [
+            {"type": "command", "command": "nomd", "args": ["hook", arg]}
+        ]}])
+    };
+    let stop = under("Exp.*", "subagent-stop");
+    let before = json!({"hooks": {
+        "SubagentStart": under("Explore", "subagent-start"),
+        "SubagentStop": stop.clone(),
+    }});
+    std::fs::write(&settings, before.to_string()).unwrap();
+
+    for said in ["hooks installed", "hooks already installed"] {
+        let out = ok(d, &db, &["init", "--hooks"]);
+        assert!(out.contains(said), "{out}");
+        assert!(out.contains("note: nomd's SubagentStop hook"), "{out}");
+        assert!(!out.contains("nomd's SubagentStart hook"), "{out}");
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let start = v["hooks"]["SubagentStart"].as_array().unwrap();
+    assert_eq!(start.len(), 2, "{start:?}");
+    assert_eq!(start[0]["matcher"], "Explore");
+    assert_eq!(start[1]["matcher"], "^(?!(?:Explore)$)");
+    assert_eq!(v["hooks"]["SubagentStop"], stop);
+}
+
 /// #375: a settings file with a byte order mark (what `Set-Content
 /// -Encoding UTF8` writes in PowerShell 5.1), empty or only whitespace
 /// takes the hooks, read as Claude Code reads it, and keeps its mark. One

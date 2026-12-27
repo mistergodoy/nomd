@@ -50,6 +50,14 @@ const LOCAL_SETTINGS: &str = "settings.local.json";
 /// (#833).
 const START_SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"];
 
+/// What starts a compaction, matched as [`START_SOURCES`] are for PreCompact
+/// (the same reference; #885).
+const COMPACT_TRIGGERS: [&str; 2] = ["manual", "auto"];
+
+/// Why a session ends, matched as [`START_SOURCES`] are for SessionEnd (the
+/// same reference; #885).
+const END_REASONS: [&str; 5] = ["clear", "resume", "logout", "prompt_input_exit", "other"];
+
 /// How a hook entry (one of a group's `hooks`) runs nomd's hook for an
 /// event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,8 +139,8 @@ fn covers(matcher: Option<&str>, name: &str) -> bool {
 /// Whether a group of a hook group list (`hooks.<Event>`) runs nomd's hook
 /// for `event`, in either form; with `matcher`, a group of that matcher
 /// (the PreToolUse hook has several, #202) or of one that takes in what it
-/// names ([`covers`]). SessionStart is asked about one source at a time
-/// ([`starts_left`]).
+/// names ([`covers`]). An event with a list of values is asked about one at
+/// a time ([`values_left`]).
 fn has_command(groups: &[Value], event: Event, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
         matcher.is_none_or(|m| covers(g["matcher"].as_str(), m))
@@ -142,50 +150,173 @@ fn has_command(groups: &[Value], event: Event, matcher: Option<&str>) -> bool {
     })
 }
 
-/// The tools Claude Code runs nomd's hook of `event` for, one settings group
-/// each (the `matcher`); `[None]`: the event has no matcher. PreToolUse also
-/// runs before every shell command, whatever the rules (#688: the nomd a
-/// subagent runs there is told apart only by it, #525), one group per tool
-/// that runs one ([`Harness::shell_tools`]): an install from before #264, with
-/// only `Bash`, gets the others.
-fn matchers(event: Event) -> Vec<Option<&'static str>> {
-    match event {
-        Event::PreToolUse => std::iter::once(NOMD_TOOLS)
-            .chain(Harness::ClaudeCode.shell_tools().iter().copied())
-            .map(Some)
-            .collect(),
-        _ => vec![None],
-    }
+/// The tools Claude Code runs nomd's PreToolUse hook for, one settings group
+/// each (the `matcher`): nomd's own, and every one that runs a shell command,
+/// whatever the rules (#688: the nomd a subagent runs there is told apart
+/// only by it, #525), one group per tool ([`Harness::shell_tools`]): an
+/// install from before #264, with only `Bash`, gets the others.
+fn tool_matchers() -> impl Iterator<Item = &'static str> {
+    std::iter::once(NOMD_TOOLS).chain(Harness::ClaudeCode.shell_tools().iter().copied())
 }
 
-/// The sources of SessionStart ([`START_SOURCES`]) no group of `groups` runs
-/// nomd's hook for, the groups taken together: two, each for some sources,
-/// may cover them all.
-fn starts_left(groups: &[Value]) -> Vec<&'static str> {
-    START_SOURCES
-        .into_iter()
-        .filter(|s| !has_command(groups, Event::SessionStart, Some(s)))
+/// The `values` of `event` no group of `groups` runs nomd's hook for, the
+/// groups taken together: two, each for some values, may cover them all.
+fn values_left(groups: &[Value], event: Event, values: &[&'static str]) -> Vec<&'static str> {
+    values
+        .iter()
+        .copied()
+        .filter(|v| !has_command(groups, event, Some(v)))
         .collect()
 }
 
-/// The matcher of each group `groups` lacks for nomd's hook of `event`
-/// (`None`: a group with no matcher). A SessionStart that runs for some
-/// sources gets one for the others alone (#833): with no matcher, it would
-/// run twice for those.
-fn missing(groups: &[Value], event: Event) -> Vec<Option<String>> {
-    if event == Event::SessionStart {
-        let left = starts_left(groups);
-        return match left.len() {
-            0 => vec![],
-            n if n == START_SOURCES.len() => vec![None],
-            _ => vec![Some(left.join("|"))],
-        };
+/// What a list of groups lacks for nomd's hook of an event ([`missing`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Missing {
+    /// The matcher of each group to add (`None`: a group with no matcher);
+    /// empty: nothing is missing.
+    Groups(Vec<Option<String>>),
+    /// Some subagent types, which nomd can neither tell nor list: its hook
+    /// is under a regular expression ([`subagents_missing`]).
+    Unknown,
+}
+
+/// What `groups` lacks for nomd's hook of `event`. One that runs for some of
+/// the event's values gets a group for the others alone (#833, #885): with no
+/// matcher, it would run twice for those.
+fn missing(groups: &[Value], event: Event) -> Missing {
+    let values: &[&'static str] = match event {
+        Event::SessionStart => &START_SOURCES,
+        Event::PreCompact => &COMPACT_TRIGGERS,
+        Event::SessionEnd => &END_REASONS,
+        Event::SubagentStart | Event::SubagentStop => return subagents_missing(groups, event),
+        Event::PreToolUse => {
+            return Missing::Groups(
+                tool_matchers()
+                    .filter(|m| !has_command(groups, event, Some(m)))
+                    .map(|m| Some(m.to_owned()))
+                    .collect(),
+            );
+        }
+        // Claude Code reads no matcher of theirs.
+        Event::Prompt | Event::Stop | Event::PostCompact => {
+            let there = has_command(groups, event, None);
+            return Missing::Groups(if there { vec![] } else { vec![None] });
+        }
+    };
+    let left = values_left(groups, event, values);
+    Missing::Groups(match left.len() {
+        0 => vec![],
+        n if n == values.len() => vec![None],
+        _ => vec![Some(left.join("|"))],
+    })
+}
+
+/// [`missing`] of SubagentStart and SubagentStop, whose matcher is matched
+/// against the subagent's type: an open set (the user defines agents), so no
+/// types tried show that a matcher covers it (#885). Under names alone
+/// (`Explore`), the group added is for every type but those ([`all_but`]).
+/// With such a group there, it is for the types that one leaves out and no
+/// other runs for. Under any other regular expression, what is left out can
+/// be neither told nor listed, and a group for the others would run nomd's
+/// hook twice for some.
+fn subagents_missing(groups: &[Value], event: Event) -> Missing {
+    let nomds: Vec<Option<&str>> = groups
+        .iter()
+        .filter(|g| has_command(std::slice::from_ref(g), event, None))
+        .map(|g| g["matcher"].as_str())
+        .collect();
+    // An agent's name has no line break: these take in every one.
+    let every = |m: &Option<&str>| {
+        matches!(
+            m,
+            None | Some("" | "*" | ".*" | "^.*" | ".*$" | "^.*$" | "^(.*)$")
+        )
+    };
+    if nomds.iter().any(every) {
+        return Missing::Groups(vec![]);
     }
-    matchers(event)
-        .into_iter()
-        .filter(|&m| !has_command(groups, event, m))
-        .map(|m| m.map(str::to_owned))
-        .collect()
+    let nomds: Vec<&str> = nomds.into_iter().flatten().collect();
+    let but: Vec<Vec<&str>> = nomds.iter().filter_map(|m| left_out(m)).collect();
+    if let Some(first) = but.first() {
+        let left: Vec<&str> = first
+            .iter()
+            .copied()
+            .filter(|n| {
+                !but.iter().any(|out| !out.contains(n)) && !nomds.iter().any(|m| covers(Some(m), n))
+            })
+            .collect();
+        return Missing::Groups(if left.is_empty() {
+            vec![]
+        } else {
+            vec![Some(format!("^(?:{})$", left.join("|")))]
+        });
+    }
+    match nomds
+        .iter()
+        .map(|m| type_names(m))
+        .collect::<Option<Vec<_>>>()
+    {
+        None => Missing::Unknown,
+        Some(names) => {
+            let names = names.concat();
+            Missing::Groups(vec![(!names.is_empty()).then(|| all_but(&names))])
+        }
+    }
+}
+
+/// Whether `c` may be in a name that a matcher takes whole with no regular
+/// expression ([`covers`]).
+fn plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')
+}
+
+/// The names in `list`, split by `|`, each of them [`plain`] or with a `:`
+/// (a plugin's agent, `my-plugin:reviewer`): none of them needs an escape in
+/// a regular expression.
+fn typed(list: &str) -> Option<Vec<&str>> {
+    let names: Vec<&str> = list.split('|').collect();
+    names
+        .iter()
+        .all(|n| !n.is_empty() && n.chars().all(|c| plain(c) || c == ':'))
+        .then_some(names)
+}
+
+/// The subagent types the matcher `m` names, when it only names them: a list
+/// (`Explore|Plan`), or an expression that matches names whole, as Claude
+/// Code's reference writes a plugin's agent (`^my-plugin:reviewer$`,
+/// `^(?:a|b)$`). `None`: another regular expression.
+fn type_names(m: &str) -> Option<Vec<&str>> {
+    if m.chars().all(|c| plain(c) || matches!(c, ',' | '|')) {
+        return Some(
+            m.split(['|', ','])
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .collect(),
+        );
+    }
+    let whole = m.strip_prefix('^')?.strip_suffix('$')?;
+    match whole.strip_prefix('(').and_then(|w| w.strip_suffix(')')) {
+        Some(list) => typed(list.strip_prefix("?:").unwrap_or(list)),
+        None => typed(whole).filter(|names| names.len() == 1),
+    }
+}
+
+/// What [`all_but`] writes before and after the names.
+const ALL_BUT: (&str, &str) = ("^(?!(?:", ")$)");
+
+/// A matcher Claude Code reads as every subagent type but `names`: a
+/// JavaScript regular expression, which has the lookahead the regex crate
+/// lacks ([`left_out`] reads it back).
+fn all_but(names: &[&str]) -> String {
+    let mut names = names.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    format!("{}{}{}", ALL_BUT.0, names.join("|"), ALL_BUT.1)
+}
+
+/// The names the matcher `m` leaves out, when it is one of [`all_but`].
+fn left_out(m: &str) -> Option<Vec<&str>> {
+    typed(m.strip_prefix(ALL_BUT.0)?.strip_suffix(ALL_BUT.1)?)
 }
 
 /// Whether Claude Code runs nomd's SessionStart hook for the worktree at
@@ -194,7 +325,8 @@ fn missing(groups: &[Value], event: Event) -> Vec<Option<String>> {
 /// `settings.json` ([`config_dir`]) together.
 /// The MCP server then leaves the guide to the start context (#82).
 pub fn start_hook_installed(root: &Path) -> bool {
-    starts_left(&installed_groups(root, Event::SessionStart)).is_empty()
+    let event = Event::SessionStart;
+    values_left(&installed_groups(root, event), event, &START_SOURCES).is_empty()
 }
 
 /// Whether nomd's PreToolUse hook on shell commands is installed for the
@@ -252,13 +384,16 @@ fn installed_groups(root: &Path, event: Event) -> Vec<Value> {
 }
 
 /// What [`install_hooks`] changed in the settings.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Installed {
-    /// Hook groups added: an event, a PreToolUse matcher or sources of
-    /// SessionStart that had no nomd hook ([`missing`]).
+    /// Hook groups added: an event, a PreToolUse matcher or some of an
+    /// event's values that had no nomd hook ([`missing`]).
     added: usize,
     /// nomd hooks moved from shell form to exec form (#519).
     converted: usize,
+    /// The events whose nomd hook may leave subagent types out, left as they
+    /// are ([`Missing::Unknown`]).
+    partial: Vec<&'static str>,
 }
 
 /// The `hooks` object of the settings, made if missing.
@@ -317,9 +452,14 @@ fn install_hooks(settings: &mut Value) -> Result<Installed> {
                 done.converted += 1;
             }
         }
-        for matcher in missing(groups, event) {
-            groups.push(group(event, matcher.as_deref()));
-            done.added += 1;
+        match missing(groups, event) {
+            Missing::Groups(matchers) => {
+                for matcher in matchers {
+                    groups.push(group(event, matcher.as_deref()));
+                    done.added += 1;
+                }
+            }
+            Missing::Unknown => done.partial.push(event.name()),
         }
     }
     Ok(done)
@@ -401,7 +541,11 @@ impl Setup {
 /// Writes the hooks `settings` lacks and, with `no_auto_memory`, turns the
 /// auto memory off in it; says what it did.
 fn update(mut settings: Settings, no_auto_memory: bool) -> Result<()> {
-    let Installed { added, converted } = install_hooks(&mut settings.value)
+    let Installed {
+        added,
+        converted,
+        partial,
+    } = install_hooks(&mut settings.value)
         .with_context(|| format!("updating {}", settings.path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
     // database. An explicit value already in the file is respected.
@@ -413,6 +557,14 @@ fn update(mut settings: Settings, no_auto_memory: bool) -> Result<()> {
             .map(|o| o.insert("autoMemoryEnabled".into(), false.into()))
             .is_some();
     let path = settings.path.display();
+    for event in partial {
+        outln!(
+            "note: nomd's {event} hook in {path} runs under a regular expression that nomd cannot \
+             tell matches every subagent type, and it was left as it is: a group for the others \
+             would run nomd's hook twice for some. For nomd in every subagent, give that group no \
+             matcher, or one of names (Explore|Plan), which init completes"
+        );
+    }
     if added == 0 && converted == 0 && !memory_off {
         outln!("hooks already installed: {path}");
         return Ok(());
@@ -520,6 +672,9 @@ pub(crate) fn automatic(prompt: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A group's matcher (`None`: it has none).
+    type M<'a> = Option<&'a str>;
+
     fn start(matcher: Option<&str>) -> Value {
         group(Event::SessionStart, matcher)
     }
@@ -561,8 +716,81 @@ mod tests {
             let mut expected = before;
             expected.extend(added.map(start));
             assert_eq!(settings["hooks"]["SessionStart"], json!(expected));
-            assert!(starts_left(&expected).is_empty());
+            assert!(values_left(&expected, Event::SessionStart, &START_SOURCES).is_empty());
             assert_eq!(install_hooks(&mut settings).unwrap(), Installed::default());
         }
+    }
+
+    /// #885: PreCompact and SessionEnd under some values alone are completed
+    /// with the others.
+    #[test]
+    fn a_partial_compaction_or_end_is_completed() {
+        for (event, there, added) in [
+            (Event::PreCompact, "auto", Some("manual")),
+            (Event::PreCompact, "manual|auto", None),
+            (
+                Event::SessionEnd,
+                "clear, other",
+                Some("resume|logout|prompt_input_exit"),
+            ),
+            (Event::SessionEnd, ".*", None),
+        ] {
+            let groups = [group(event, Some(there))];
+            let added = added.map(|m| Some(m.to_owned())).into_iter().collect();
+            assert_eq!(missing(&groups, event), Missing::Groups(added), "{there}");
+        }
+    }
+
+    /// #885: nomd's hook under some subagent types alone is completed with
+    /// one for every other type, once; a regular expression nomd cannot read
+    /// as names is left as it is, and told.
+    #[test]
+    fn a_partial_subagent_hook_is_completed() {
+        // The matchers there, and the one of the group added.
+        let cases: [(&[M], Option<M>); 12] = [
+            (&[], Some(None)),
+            (&[None], None),
+            (&[Some("Explore"), Some("*")], None),
+            (&[Some(".*")], None),
+            (&[Some("|")], Some(None)),
+            (&[Some("Explore")], Some(Some("^(?!(?:Explore)$)"))),
+            (
+                &[Some("Plan, code-reviewer"), Some("Explore|Plan")],
+                Some(Some("^(?!(?:Explore|Plan|code-reviewer)$)")),
+            ),
+            (
+                &[Some("^my-plugin:reviewer$"), Some("^(a|b)$")],
+                Some(Some("^(?!(?:a|b|my-plugin:reviewer)$)")),
+            ),
+            // The group nomd added, and the user's since taken out or changed.
+            (&[Some("^(?!(?:Explore)$)")], Some(Some("^(?:Explore)$"))),
+            (
+                &[Some("Plan"), Some("^(?!(?:Explore|Plan)$)")],
+                Some(Some("^(?:Explore)$")),
+            ),
+            (&[Some("^Exp"), Some("^(?!(?:Explore)$)")], None),
+            (&[Some("^(?!(?:Plan)$)"), Some("^(?!(?:Explore)$)")], None),
+        ];
+        for event in [Event::SubagentStart, Event::SubagentStop] {
+            for (there, added) in &cases {
+                let mut expected: Vec<Value> = there.iter().map(|m| group(event, *m)).collect();
+                let mut settings = json!({"hooks": {event.name(): expected.clone()}});
+                install_hooks(&mut settings).unwrap();
+                expected.extend(added.map(|m| group(event, m)));
+                assert_eq!(settings["hooks"][event.name()], json!(expected));
+                assert_eq!(install_hooks(&mut settings).unwrap(), Installed::default());
+            }
+            for unknown in ["Exp.*", "^Explore|Plan$", "^a.b$", "^(?!Explore)", "(bad"] {
+                let groups = [group(event, Some("Plan")), group(event, Some(unknown))];
+                assert_eq!(missing(&groups, event), Missing::Unknown, "{unknown}");
+            }
+        }
+        let mut settings = json!({"hooks": {
+            "SubagentStop": [group(Event::SubagentStop, Some("Exp.*"))],
+        }});
+        assert_eq!(
+            install_hooks(&mut settings).unwrap().partial,
+            ["SubagentStop"]
+        );
     }
 }
