@@ -63,7 +63,7 @@ use nomd_core::session_log::{CallVia, NewCall};
 use nomd_core::{Actor, Store, git, render};
 
 use cli::{Cli, Command, parse, refused};
-use commands::{command_line, dispatch};
+use commands::{command_line, dispatch, words};
 
 /// Stack for the command's thread. The main thread of Windows has 1 MiB, which
 /// the frames of a debug build, with every command and its arguments in them,
@@ -329,11 +329,7 @@ fn join_session(store: &mut Store, db: &Path, sessions: &[String]) -> Result<()>
     // cannot delete (a lock, or Codex's sandbox, where the database is
     // read-only, #663) still says whose it is; a failure to read it leaves the
     // command to the main conversation, not without its work.
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    match store.take_shell_call(&args) {
+    match store.take_shell_call(&words()) {
         Ok(Some(call)) => {
             store.set_agent(call.agent);
             // It may be another's, waiting to run the same words (#720): items

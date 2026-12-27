@@ -758,6 +758,50 @@ fn start_in_a_session_brings_only_what_changed_since_a_show() {
     assert!(ok(d, &db, &["start", "2"]).contains("the docs body"));
 }
 
+/// #836: a path that is not Unicode does not stop the command in a session,
+/// whose log keeps the command line: it did its work and then panicked. The
+/// file is made only where the system takes such a name (not on macOS).
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_path_that_is_not_unicode_goes_into_the_sessions_log() {
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt as _;
+        // A surrogate without its pair.
+        std::ffi::OsString::from_wide(&[u16::from(b'a'), 0xD800, u16::from(b'b')])
+    };
+    #[cfg(target_os = "linux")]
+    let name = {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec(b"a\xFFb".to_vec())
+    };
+    let (dir, db) = new_project();
+    let d = dir.path();
+    std::fs::write(d.join(&name), "the body of the file").unwrap();
+    let mut s = common::open(&db);
+    s.start_session(Some("cc-836")).unwrap();
+    drop(s);
+    let out = common::command(env!("CARGO_BIN_EXE_nomd"))
+        .env("CLAUDE_CODE_SESSION_ID", "cc-836")
+        .env("NOMD_STATE_DIR", d.join("nomd-state"))
+        .env("NOMD_KIND_JUDGE", "off")
+        .env("NOMD_RELEVANCE", "off")
+        .env("NOMD_DB", &db)
+        .args(["add", "Found", "-k", "note", "--body-file"])
+        .arg(&name)
+        .current_dir(d)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}, stderr: {stderr}", out.status);
+    assert!(ok(d, &db, &["show", "1"]).contains("the body of the file"));
+    let logged: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT args FROM calls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(logged, "add Found -k note --body-file a\u{FFFD}b");
+}
+
 /// #376: a reader that closes the pipe before the end (`nomd export | head`,
 /// a pager quit with `q`) stops the output: no panic message on stderr, and
 /// exit code 0, which `set -o pipefail` does not take for a failure of

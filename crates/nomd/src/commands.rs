@@ -54,10 +54,20 @@ pub(crate) fn text_file(path: &Path) -> Result<String> {
     Ok(text.replace("\r\n", "\n"))
 }
 
+/// The words of the command line after `nomd`. One that is not Unicode, which
+/// a path may be, comes with U+FFFD in place of what is not: `std::env::args`
+/// would panic on it (#836).
+pub(super) fn words() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// The command line after `nomd`, as the session's log keeps it.
 pub(super) fn command_line() -> String {
-    std::env::args()
-        .skip(1)
+    words()
+        .into_iter()
         .map(|a| {
             if a.is_empty() || a.contains(char::is_whitespace) {
                 format!("\"{a}\"")
