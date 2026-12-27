@@ -165,6 +165,32 @@ fn the_handoffs_left_out_of_the_start_are_named() {
     assert!(!ok(d, &["handoff"]).contains(said));
 }
 
+/// Only an active branch has pending events: on one already merged or
+/// discarded, `branch ls` counts them without the word (#850).
+#[test]
+fn branch_ls_says_pending_only_of_an_active_branch() {
+    let tmp = repo();
+    let d = tmp.path();
+    for name in ["joined", "dropped", "going"] {
+        git(d, &["checkout", "-q", "-b", name, "main"]);
+        ok(d, &["add", &format!("On {name}")]);
+    }
+    git(d, &["checkout", "-q", "main"]);
+    ok(d, &["branch", "merged", "joined"]);
+    ok(d, &["branch", "discard", "dropped", "--yes"]);
+
+    let ls = ok(d, &["branch", "ls"]);
+    for (name, state, pending) in [
+        ("joined", "merged", false),
+        ("dropped", "discarded", false),
+        ("going", "active", true),
+    ] {
+        let line = ls.lines().find(|l| l.starts_with(name)).expect(name);
+        assert!(line.contains(state) && line.contains("event(s)"), "{ls}");
+        assert_eq!(line.contains("pending"), pending, "{ls}");
+    }
+}
+
 #[test]
 fn verify_backup_export() {
     let tmp = repo();

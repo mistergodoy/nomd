@@ -64,8 +64,10 @@ fn list(store: &Store, dir: &Path) -> Result<()> {
             .as_deref()
             .map(|r| format!(" {}", render::time(r)))
             .unwrap_or_default();
+        // Nothing is pending on a branch already merged or discarded (#850).
+        let pending = if b.state == "active" { "pending " } else { "" };
         outln!(
-            "{:<24} {:<9}{when}  {} pending event(s){verdict}",
+            "{:<24} {:<9}{when}  {} {pending}event(s){verdict}",
             b.name,
             b.state,
             b.events
