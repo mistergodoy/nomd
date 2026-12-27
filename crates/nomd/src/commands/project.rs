@@ -2,27 +2,24 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use nomd_core::text::strip_bom;
+use anyhow::Result;
 use nomd_core::{Store, objective_version, render};
 
-use super::recorded;
+use super::{recorded, text_file};
 use crate::harness;
 use crate::output::{out, outln};
 
 /// The text `--set`, `--file` or `--clear` gives what they replace; `None`
-/// when none is given, to show it.
+/// when none is given, to show it. A file with no text is refused, not
+/// taken as `--clear` (#841).
 fn given_text(set: Option<String>, file: Option<PathBuf>, clear: bool) -> Result<Option<String>> {
     if let Some(text) = set {
         return Ok(Some(text));
     }
-    let Some(file) = file else {
-        return Ok(clear.then(String::new));
-    };
-    let text =
-        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-    // Not whitespace to the trim of what it becomes (#475).
-    Ok(Some(strip_bom(&text).to_owned()))
+    match file {
+        Some(file) => text_file(&file).map(Some),
+        None => Ok(clear.then(String::new)),
+    }
 }
 
 /// Says what setting `what` to `text` did.

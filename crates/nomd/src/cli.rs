@@ -428,7 +428,8 @@ pub(super) enum Command {
         /// The new brief.
         #[arg(long, conflicts_with_all = ["file", "clear"])]
         set: Option<String>,
-        /// Read the new brief from this file.
+        /// Read the new brief from this file: UTF-8, or UTF-16 with its
+        /// byte order mark.
         #[arg(long, conflicts_with = "clear")]
         file: Option<PathBuf>,
         /// Remove the brief.
@@ -443,7 +444,8 @@ pub(super) enum Command {
         /// The new objective.
         #[arg(long, conflicts_with_all = ["file", "clear"])]
         set: Option<String>,
-        /// Read the new objective from this file.
+        /// Read the new objective from this file: UTF-8, or UTF-16 with
+        /// its byte order mark.
         #[arg(long, conflicts_with = "clear")]
         file: Option<PathBuf>,
         /// Remove the objective.

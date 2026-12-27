@@ -43,7 +43,7 @@ pub(crate) fn read_whole(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// The text of a file given for a body (`--body-file`), read whole
+/// The text of a file given to be recorded (`--body-file`, `brief --file`), read whole
 /// ([`read_whole`]) and CRLF as LF, as a body typed in would come. One with no
 /// text is refused.
 pub(crate) fn text_file(path: &Path) -> Result<String> {

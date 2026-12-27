@@ -49,6 +49,7 @@ use nomd_core::metrics::InjectedText;
 use nomd_core::secrets::{mask, mask_cut_with};
 use serde_json::{Value, json};
 
+use crate::commands::read_whole;
 use crate::http_client;
 use crate::output::outln;
 
@@ -194,8 +195,7 @@ fn suggested(measures: &[(Group, Measure)]) -> Option<f64> {
 fn gathered(store: &Store, per_group: usize, files: &[PathBuf]) -> Result<Samples> {
     let mut out = samples(&store.injected_texts()?, per_group);
     for f in files {
-        let text =
-            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        let text = read_whole(f)?;
         if text.trim().is_empty() {
             bail!("{} is empty", f.display());
         }

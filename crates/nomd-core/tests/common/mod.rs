@@ -95,6 +95,15 @@ pub fn source_of(name: &str) -> String {
         .collect()
 }
 
+/// `text` as the `>` of Windows PowerShell 5.1 writes it: UTF-16, little
+/// endian, with its byte order mark.
+pub fn utf16(text: &str) -> Vec<u8> {
+    std::iter::once(0xFEFF)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// Writes `input` to the piped stdin of `child` and closes it. A command
 /// that does not read it (a line it refuses) may be gone already, and the
 /// write fails with `BrokenPipe` (#801): what the command did is for the

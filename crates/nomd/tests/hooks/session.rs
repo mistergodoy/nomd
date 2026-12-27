@@ -937,6 +937,16 @@ fn stats_puts_each_number_under_its_name() {
     let total = format!("baseline: ~{} tokens loaded every session", a + b);
     assert!(lines.last().unwrap().starts_with(&total), "{out}");
 
+    // The same text in UTF-16 weighs the same (#841).
+    std::fs::write(
+        d.join("a.md"),
+        common::utf16("one two three four five six\n"),
+    )
+    .unwrap();
+    let again = ok(d, &db, &["stats", "--baseline", "a.md"]);
+    let line = format!("baseline a.md: ~{a} tokens");
+    assert!(again.lines().any(|l| l == line), "{line}\n{again}");
+
     let missing = nomd(d, &db, &["stats", "--baseline", "none.md"], "");
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("reading none.md"));

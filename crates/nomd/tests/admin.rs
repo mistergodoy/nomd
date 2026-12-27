@@ -522,10 +522,7 @@ fn import_md_reads_utf16_and_refuses_what_is_not_utf8() {
     let d = tmp.path();
     let docs = d.join("docs");
     std::fs::create_dir(&docs).unwrap();
-    let todo: Vec<u8> = std::iter::once(0xFEFF)
-        .chain("# TODO\r\n\r\n- [ ] Revisar a ação\r\n".encode_utf16())
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let todo = common::utf16("# TODO\r\n\r\n- [ ] Revisar a ação\r\n");
     std::fs::write(docs.join("TODO.md"), todo).unwrap();
     let applied = ok(d, &["import-md", "docs/TODO.md", "--apply"]);
     assert!(applied.contains("1 item(s)"), "{applied}");
@@ -883,7 +880,15 @@ fn calibrate_shows_the_samples_and_sends_them_only_when_told() {
     let out = calibrate(&url, &["--send"], " ");
     assert!(!out.status.success());
     assert!(err(out).contains("ANTHROPIC_API_KEY is not set"));
-    // Neither called the endpoint.
+    // A file in UTF-16 is read too (#841).
+    std::fs::write(d.join("read.md"), common::utf16("Versão")).unwrap();
+    let out = calibrate(&url, &["--file", "read.md"], "");
+    let shown = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(out.status.success(), "{shown}{}", err(out));
+    let row = shown.lines().find(|l| l.starts_with("read.md"));
+    let chars = row.and_then(|l| l.split_whitespace().nth(2));
+    assert_eq!(chars, Some("6"), "{shown}");
+    // None of them called the endpoint.
     unasked.set_nonblocking(true).unwrap();
     assert!(unasked.accept().is_err(), "sent without --send or a key");
 

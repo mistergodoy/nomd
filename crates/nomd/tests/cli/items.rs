@@ -1020,15 +1020,7 @@ fn add_reads_the_body_from_a_file() {
     let d = dir.path();
     // UTF-16 with its byte order mark: the `>` of Windows PowerShell 5.1.
     let file = d.join("found.md");
-    let utf16: Vec<u8> = [0xFF, 0xFE]
-        .into_iter()
-        .chain(
-            "Ação \"rápida\"\r\n"
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes),
-        )
-        .collect();
-    std::fs::write(&file, utf16).unwrap();
+    std::fs::write(&file, common::utf16("Ação \"rápida\"\r\n")).unwrap();
     let path = file.to_str().unwrap();
     assert!(
         ok(d, &db, &["add", "Found", "-k", "note", "--body-file", path]).starts_with("created #1")
@@ -1163,6 +1155,20 @@ fn one_line_commands_say_what_they_did_or_fail() {
     std::fs::write(d.join("brief.md"), "\u{feff}\r\n\r\nA parser.\r\n").unwrap();
     let file = ["brief", "--file", "brief.md"];
     assert_eq!(ok(d, &db, &file), "brief unchanged\n");
+    // UTF-16, as `>` writes in Windows PowerShell 5.1, is read; a file that is
+    // not text, or has none, is refused and leaves what was there (#841).
+    ok(d, &db, &["objective", "--set", "Parse it all."]);
+    for (what, was) in [("brief", "A parser."), ("objective", "Parse it all.")] {
+        let file = [what, "--file", "given.md"];
+        std::fs::write(d.join("given.md"), "\u{feff}\r\n").unwrap();
+        refused(&file, "given.md has no text");
+        std::fs::write(d.join("given.md"), b"Vers\xe3o").unwrap();
+        refused(&file, "save it as UTF-8");
+        assert!(ok(d, &db, &[what]).starts_with(was), "{what}");
+        std::fs::write(d.join("given.md"), common::utf16("Versão nova.\r\n")).unwrap();
+        assert_eq!(ok(d, &db, &file), format!("{what} updated\n"));
+        assert!(ok(d, &db, &[what]).starts_with("Versão nova.\n"), "{what}");
+    }
     assert_eq!(ok(d, &db, &["brief", "--clear"]), "brief cleared\n");
     assert!(ok(d, &db, &["brief"]).contains("(no brief yet"));
 

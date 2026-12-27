@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use nomd_core::context::{DEFAULT_COUNTER, TokenCounter};
 use nomd_core::metrics::{JudgeStats, SessionStats, SignalCounts};
 use nomd_core::session_log::JudgeOutcome;
 use nomd_core::{Store, render};
 
+use super::read_whole;
 use crate::output::outln;
 
 /// `nomd stats`: what the last `limit` sessions were given and what became of
@@ -192,8 +193,7 @@ fn say_signals(sessions: &[SessionStats]) {
 fn say_baseline(baseline: &[PathBuf]) -> Result<()> {
     let mut total = 0;
     for f in baseline {
-        let text =
-            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        let text = read_whole(f)?;
         let t = DEFAULT_COUNTER.tokens(&text);
         outln!("baseline {}: ~{t} tokens", f.display());
         total += t;
