@@ -222,6 +222,51 @@ fn review_and_the_owners_answer_from_the_cli() {
     assert!(ok(d, &db, &["review", "off"]).contains("review: off"));
 }
 
+/// The day written in the owner's answer, in the wait it leaves and in the
+/// go-ahead is the local one of who answers (#848), not UTC's: 26 hours
+/// apart, two time zones are never on the same day.
+#[test]
+fn the_owners_answer_is_dated_with_the_local_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, db) = (dir.path(), dir.path().join("state.db"));
+    ok(d, &db, &["init"]);
+    let days = |id: &str, tz: &str| -> [String; 3] {
+        ok(d, &db, &["add", &format!("Publish {id}")]);
+        let ask = ["status", id, "awaiting_owner", "--reason", "Now?"];
+        let choices = ["--choice", "go", "--choice", "later", "--wait", "b"];
+        ok(d, &db, &[&ask[..], &choices].concat());
+        for args in [&["answer", id, "b"][..], &["answer", id, "--release"]] {
+            let out = common::command(env!("CARGO_BIN_EXE_nomd"))
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env("NOMD_DB", &db)
+                .env("TZ", tz)
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {err}");
+        }
+        let shown = ok(d, &db, &["show", id]);
+        [
+            "Owner's answer (",
+            "the owner chose to wait (",
+            "Released by the owner (",
+        ]
+        .map(|head| {
+            let (_, rest) = shown
+                .split_once(head)
+                .unwrap_or_else(|| panic!("{head}: {shown}"));
+            rest[..10].to_owned()
+        })
+    };
+    // POSIX signs: `-14` is 14 hours ahead of UTC.
+    let (ahead, behind) = (days("1", "AAA-14"), days("2", "BBB+12"));
+    for (a, b) in ahead.iter().zip(&behind) {
+        assert!(a > b, "{ahead:?} {behind:?}");
+    }
+}
+
 /// #625 from the command line, from review: work returned that waits on
 /// another item says so, and what keeps it out of the list, not that
 /// start takes it. The list reads it now: the blocker unlinked, still

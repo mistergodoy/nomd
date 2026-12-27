@@ -225,9 +225,11 @@ impl Store {
         self.write(|w| {
             let cur = get_item(w.conn, id)?;
             check_answer(&cur, answer)?;
+            // The local day (#848): it is written into a sentence for people,
+            // which nothing converts when it is shown.
             let today: String = w
                 .conn
-                .query_row("SELECT strftime('%Y-%m-%d','now')", [], |r| r.get(0))?;
+                .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?;
             let (section, wait) = owner_said(&cur, answer, &today, via)?;
             let body = match cur.body.as_deref().map(str::trim_end) {
                 Some(b) if !b.is_empty() => format!("{b}\n\n{section}"),
