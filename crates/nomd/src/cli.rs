@@ -296,25 +296,26 @@ pub(super) enum Command {
     /// The owner's answer to an item waiting on them: the alternative
     /// picked, or something else; or their go-ahead on one they told to
     /// wait (--release). Without an answer, shows what waits on the owner.
+    #[command(group(clap::ArgGroup::new("owner_answer").multiple(true)))]
     Answer {
         /// The item; without it, every item waiting on the owner, and every
         /// one they told to wait.
         id: Option<i64>,
         /// The letter of the alternative picked (a, b, ...).
-        #[arg(conflicts_with = "release")]
+        #[arg(conflicts_with = "release", group = "owner_answer")]
         choice: Option<String>,
         /// What the owner adds to the alternative or the release; alone,
         /// what they want instead of the alternatives (the proposal is made
         /// again).
-        #[arg(long)]
+        #[arg(long, requires = "id", group = "owner_answer")]
         text: Option<String>,
         /// The owner's go-ahead on an item they told to wait (an
         /// alternative that keeps it waiting): it goes back to work.
-        #[arg(long, requires = "id")]
+        #[arg(long, requires = "id", group = "owner_answer")]
         release: bool,
-        /// Take the work in progress for this conversation; otherwise it
-        /// goes back to the to-do list.
-        #[arg(long)]
+        /// With an answer: take the work in progress for this conversation;
+        /// otherwise it goes back to the to-do list.
+        #[arg(long, requires = "owner_answer")]
         start: bool,
     },
     /// Review before done (#553): which kinds need it in this project, and

@@ -47,7 +47,8 @@ pub(super) fn start(
 
 /// `nomd answer`: the owner's answer to an item waiting on them (#554),
 /// or their go-ahead on one they told to wait (#664); without one, what
-/// waits on them.
+/// waits on them. An answer given blank is refused: showing the question
+/// instead would look like it was recorded (#837).
 pub(super) fn answer(
     store: &mut Store,
     id: Option<i64>,
@@ -56,6 +57,7 @@ pub(super) fn answer(
     release: bool,
     start: bool,
 ) -> Result<()> {
+    let answered = choice.is_some() || text.is_some();
     let (choice, text) = (given(choice), given(text));
     let Some(id) = id else {
         let waiting = store.awaiting_owner()?;
@@ -69,6 +71,9 @@ pub(super) fn answer(
         return Ok(());
     };
     if !release && choice.is_none() && text.is_none() {
+        if answered {
+            anyhow::bail!("the answer is empty: nothing was recorded on #{id}");
+        }
         out!("{}", owner_question(&store.get_item(id)?));
         return Ok(());
     }

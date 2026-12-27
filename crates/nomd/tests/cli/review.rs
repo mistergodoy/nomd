@@ -129,6 +129,23 @@ fn review_and_the_owners_answer_from_the_cli() {
         asked.contains("    b) wait: not for now [keeps it waiting]\n"),
         "{asked}"
     );
+    // An answer that would be dropped is refused, not taken for a question
+    // (#837): words with no item, --start with no answer, a blank one.
+    for (args, says) in [
+        (&["answer", "--text", "not now"][..], "<ID>"),
+        (&["answer", "--start"], "--text <TEXT>"),
+        (&["answer", "3", "--start"], "--text <TEXT>"),
+        (&["answer", "3", "--text", " "], "the answer is empty"),
+        (&["answer", "3", "", "--start"], "the answer is empty"),
+    ] {
+        let out = nomd(d, &db, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(says),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(ok(d, &db, &["answer", "3"]), asked);
     let r = ok(d, &db, &["answer", "3", "b", "--start"]);
     assert!(
         r.contains("#3 -> blocked: the owner chose b, to wait"),
