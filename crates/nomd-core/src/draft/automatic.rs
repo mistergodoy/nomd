@@ -270,34 +270,55 @@ impl Store {
     /// at the start (#286), and which no one took over since: the start
     /// never showed it. A handoff closed by hand is not one (#489).
     pub fn handoffs_without_room(&self) -> Result<BTreeSet<i64>> {
-        Ok(db::rows(
-            self.connection(),
-            "SELECT s.id FROM sessions s
-              WHERE s.taken_over_at IS NOT NULL AND s.taken_over_by IS NULL
-                AND (SELECT e.new_value FROM events e
-                      WHERE e.target_type = 'session' AND e.target_id = CAST(s.id AS TEXT)
-                        AND e.field = 'taken_over'
-                      ORDER BY e.id DESC LIMIT 1) = ?1",
-            [NO_ROOM],
-            |r| r.get(0),
-        )?
-        .into_iter()
-        .collect())
+        Ok(self.left_without_room_since(0)?.into_iter().collect())
     }
 
-    /// Those of [`Store::handoffs_without_room`] whose session opened after
-    /// that of the oldest handoff still pending, oldest first: the pending
-    /// ones took the room. With these closed or taken over it is of the past,
-    /// and there is none (#489).
+    /// Those of [`Store::handoffs_without_room`] left out after event
+    /// `since`, in the order they were.
+    fn left_without_room_since(&self, since: i64) -> Result<Vec<i64>> {
+        db::rows(
+            self.connection(),
+            "SELECT s.id FROM sessions s
+               JOIN events e ON e.id = (
+                    SELECT max(t.id) FROM events t
+                     WHERE t.target_type = 'session' AND t.target_id = CAST(s.id AS TEXT)
+                       AND t.field = 'taken_over')
+              WHERE s.taken_over_at IS NOT NULL AND s.taken_over_by IS NULL
+                AND e.new_value = ?1 AND e.id > ?2
+              ORDER BY e.id",
+            params![NO_ROOM, since],
+            |r| r.get(0),
+        )
+    }
+
+    /// Those of [`Store::handoffs_without_room`] left out since the oldest of
+    /// the handoffs still pending became so, in that order: the pending ones
+    /// took the room. With these closed or taken over it is of the past, and
+    /// there is none (#489).
+    ///
+    /// The events give the order, not the ids: a session may open before
+    /// another and end after it (#855). Nor `handoff_event`, which moves on
+    /// when a handoff still pending is recorded again.
     pub fn handoffs_crowded_out(&self) -> Result<Vec<i64>> {
-        let Some(oldest) = self.pending_handoffs()?.last().map(|s| s.id) else {
-            return Ok(Vec::new());
-        };
-        Ok(self
-            .handoffs_without_room()?
-            .range(oldest..)
-            .copied()
-            .collect())
+        // Pending since the first event on its handoff after it was last
+        // taken over or closed, if it ever was.
+        let since: Option<i64> = self.connection().query_row(
+            "SELECT min(coalesce(
+                    (SELECT min(e.id) FROM events e
+                      WHERE e.target_type = 'session' AND e.target_id = CAST(s.id AS TEXT)
+                        AND e.field IN ('summary', 'next_step', 'taken_over')
+                        AND e.id > coalesce(
+                            (SELECT max(t.id) FROM events t
+                              WHERE t.target_type = 'session'
+                                AND t.target_id = CAST(s.id AS TEXT)
+                                AND t.field = 'taken_over' AND t.new_value <> 'pending'), 0)),
+                    s.handoff_event, 0))
+               FROM sessions s
+              WHERE s.summary IS NOT NULL AND s.taken_over_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        since.map_or_else(|| Ok(Vec::new()), |e| self.left_without_room_since(e))
     }
 
     /// Ended sessions whose handoff came from the draft and was never

@@ -146,7 +146,7 @@ fn show_pending(store: &mut Store) -> Result<()> {
         }
         out!("{}", render::handoff(s));
     }
-    // Those whose session opened after the oldest pending one's, with no room
+    // Those recorded since the oldest pending one, with no room
     // left at the start by them (#489): the start only names them.
     let left: Vec<String> = store
         .handoffs_crowded_out()?

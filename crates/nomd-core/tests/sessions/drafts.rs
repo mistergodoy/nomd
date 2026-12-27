@@ -330,6 +330,12 @@ fn an_automatic_handoff_is_cut_to_the_room_left() {
 /// without a handoff: its draft becomes one.
 fn ends_without_a_handoff(s: &mut Store, n: usize) -> i64 {
     let sid = s.start_session(Some(&format!("claude-{n}"))).unwrap();
+    works_and_ends(s, n);
+    sid
+}
+
+/// The rest of [`ends_without_a_handoff`], for the session already open.
+fn works_and_ends(s: &mut Store, n: usize) {
     saw(s, &[]);
     let prompt = format!(
         "Session {n}: {}",
@@ -344,7 +350,6 @@ fn ends_without_a_handoff(s: &mut Store, n: usize) -> i64 {
     })
     .unwrap();
     s.end_session(None).unwrap();
-    sid
 }
 
 /// #286: sessions ending in a row without a handoff, with the start's
@@ -442,6 +447,47 @@ fn automatic_handoffs_never_take_the_start_past_its_budget() {
     let text = start(&mut s, "c");
     assert!(text.contains(&format!("session {next} (")), "{text}");
     assert!(!text.contains(said), "{text}");
+}
+
+/// #855: what was left out is told by when each handoff was recorded, not by
+/// the order the sessions opened in.
+#[test]
+fn a_session_opened_before_the_pending_one_is_named_when_left_out() {
+    let mut s = store();
+    let early = s.start_session(Some("claude-early")).unwrap();
+    let past = s.start_session(Some("claude-past")).unwrap();
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(110);
+
+    // Left out by a handoff closed since: of the past.
+    start(&mut s, "full");
+    let full = s.record_session(&long, "Go on with the parser").unwrap();
+    s.set_session(Some(past));
+    works_and_ends(&mut s, 1);
+    assert_eq!(s.handoffs_crowded_out().unwrap(), [past]);
+    s.close_handoff(full).unwrap();
+    assert!(s.handoffs_crowded_out().unwrap().is_empty());
+
+    // Opened before the pending one, ended after it.
+    start(&mut s, "a");
+    let a = s.record_session(&long, "Go on with the parser").unwrap();
+    assert!(a > early);
+    assert!(s.handoffs_crowded_out().unwrap().is_empty());
+    s.set_session(Some(early));
+    works_and_ends(&mut s, 2);
+    assert!(s.handoffs_without_room().unwrap().contains(&early));
+    assert_eq!(s.handoffs_crowded_out().unwrap(), [early]);
+
+    // Recorded again while pending, it still took the room before.
+    s.set_session(Some(a));
+    s.record_session(&long, "Go on with the lexer").unwrap();
+    assert_eq!(s.handoffs_crowded_out().unwrap(), [early]);
+    let text = start(&mut s, "b");
+    assert!(
+        text.contains(&format!(
+            "No room for the automatic handoff of session(s) {early}: "
+        )),
+        "{text}"
+    );
 }
 
 /// #286: the model's summary takes the place of the draft it rewrites. A
