@@ -440,30 +440,30 @@ fn bare_end(
 /// An unquoted value without what ends the sentence or the code around it:
 /// `,`, `.` and `;` at its end, and closing brackets it does not open
 /// (`(senha=abc123)`, `f(token=self.token)`).
-fn trim_value(mut v: &str) -> &str {
-    loop {
-        let t = v.trim_end_matches([',', '.', ';']);
-        let t = match t.chars().next_back() {
-            Some(c @ (')' | ']' | '}' | '>')) => {
-                let open = match c {
-                    ')' => '(',
-                    ']' => '[',
-                    '}' => '{',
-                    _ => '<',
-                };
-                if t.matches(c).count() > t.matches(open).count() {
-                    &t[..t.len() - 1]
-                } else {
-                    t
-                }
-            }
-            _ => t,
-        };
-        if t.len() == v.len() {
-            return v;
-        }
-        v = t;
+///
+/// The brackets are counted once and discounted as they go: counting them
+/// again at each one took time quadratic in the closing ones (#828).
+fn trim_value(v: &str) -> &str {
+    const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+    let mut v = v.trim_end_matches([',', '.', ';']);
+    if !v.ends_with(PAIRS.map(|(_, close)| close)) {
+        return v;
     }
+    // How many closing brackets of each pair are left over. Only closing
+    // ones come off, so the opening ones stay as counted.
+    let mut extra = PAIRS.map(|(open, close)| {
+        v.matches(close)
+            .count()
+            .saturating_sub(v.matches(open).count())
+    });
+    while let Some(i) = PAIRS.iter().position(|&(_, close)| v.ends_with(close)) {
+        if extra[i] == 0 {
+            break;
+        }
+        extra[i] -= 1;
+        v = v[..v.len() - 1].trim_end_matches([',', '.', ';']);
+    }
+    v
 }
 
 /// Words that start an expression, not a value: `token = await fetch(…)`.

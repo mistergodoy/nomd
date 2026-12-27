@@ -1,6 +1,7 @@
 use crate::secrets::json::mask_json;
 use crate::secrets::masking::{head, mask, mask_cut};
 use crate::secrets::tests::{GH, assert_linear, kind, timed};
+use crate::secrets::value::trim_value;
 use crate::secrets::{refuse, scan};
 
 #[test]
@@ -313,6 +314,41 @@ fn many_values_before_backticks_and_a_word_that_assigns_take_linear_time() {
         assert_eq!(found.len(), times + 1);
         took
     });
+}
+
+#[test]
+fn only_the_closing_brackets_a_value_does_not_open_come_off_its_end() {
+    for (raw, want) in [
+        ("abc123", "abc123"),
+        ("abc123).", "abc123"),
+        ("ab(c1)23)", "ab(c1)23"),
+        ("abc(123)", "abc(123)"),
+        ("abc(123));", "abc(123)"),
+        ("a[b(c123)])},", "a[b(c123)]"),
+        ("a(b1.),;)]", "a(b1.)"),
+        ("a<b{1>.}.>;}", "a<b{1>.}"),
+        ("a)b(123)", "a)b(123"),
+        ("é123>}", "é123"),
+        (")].,", ""),
+        ("", ""),
+    ] {
+        assert_eq!(trim_value(raw), want, "{raw}");
+    }
+}
+
+/// #828: at each closing bracket taken off the end of a value, those of the
+/// whole value were counted again: many of them cost the square of their
+/// number.
+#[test]
+fn many_closing_brackets_after_a_value_take_linear_time() {
+    for unit in [")", "]", "}", ">", ").", ")]}>,"] {
+        assert_linear(unit, 80_000, |times| {
+            let text = format!("password=hunter22{}", unit.repeat(times));
+            let (found, took) = timed(|| scan(&text));
+            assert_eq!(found.len(), 1, "{unit}");
+            took
+        });
+    }
 }
 
 #[test]
