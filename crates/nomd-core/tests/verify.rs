@@ -103,13 +103,95 @@ fn an_index_fts5_cannot_read_is_a_broken_one() {
         "INSERT INTO meta(key, value) VALUES ('upkeep_notes', 'search index\t\tas noted');
          UPDATE items_fts_config SET v = 99 WHERE k = 'version'",
     );
-    // Looked at again by the note: in `verify`, `PRAGMA integrity_check`
-    // fails on it first.
+    // Looked at again by the note.
     let notes = open(&db).upkeep_notes().unwrap();
     assert!(
         notes.len() == 1 && notes[0].contains("items_fts out of sync"),
         "{notes:?}"
     );
+}
+
+/// #884: such an index fails `PRAGMA integrity_check` too. `verify` still
+/// gives every finding, and `--fix` and `reindex` make the index anew.
+#[test]
+fn an_index_fts5_cannot_read_is_found_and_made_anew() {
+    let breaks = [
+        "UPDATE items_fts_config SET v = 99 WHERE k = 'version';
+         UPDATE rules_fts_config SET v = 99 WHERE k = 'version';",
+        "DROP TABLE items_fts_config",
+        "DROP TABLE items_fts_data",
+    ];
+    for broken in breaks {
+        for by_reindex in [false, true] {
+            let (_dir, db) = new_db();
+            {
+                let mut s = open(&db);
+                s.create_item(NewItem::new(Kind::Task, "Sessões")).unwrap();
+                s.create_rule("project", "Regra", false).unwrap();
+                // Outdated too: its repair writes through the triggers.
+                sql(&s, "UPDATE items SET search_title = 'velho'");
+                sql(&s, broken);
+            }
+            let schema = |s: &Store| -> Vec<String> {
+                let mut q = s
+                    .connection()
+                    .prepare(
+                        "SELECT sql FROM sqlite_schema
+                          WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY sql",
+                    )
+                    .unwrap();
+                let rows = q.query_map([], |r| r.get(0)).unwrap();
+                rows.map(Result::unwrap).collect()
+            };
+            let mut s = open(&db);
+            for full in [true, false] {
+                let f = s.verify(None, VerifyOptions { full, fix: false }).unwrap();
+                let idx = find(&f, "search index").unwrap();
+                assert!(idx.fixable && idx.message.contains("items_fts"), "{f:?}");
+                // Data that is gone is corruption to SQLite's own check too.
+                if !broken.contains("items_fts_data") {
+                    assert_eq!(f.len(), 1, "{broken}: {f:?}");
+                }
+            }
+            if by_reindex {
+                s.reindex().unwrap();
+            } else {
+                let f = s.verify(None, FIX).unwrap();
+                assert!(find(&f, "search index").unwrap().fixed, "{broken}: {f:?}");
+            }
+            assert_eq!(s.verify(None, CHECK).unwrap(), [], "{broken}");
+            assert_eq!(schema(&s), schema(&store()), "{broken}");
+            drop(s);
+            let mut s = open(&db);
+            assert_eq!(s.search("sessão", 5).unwrap().len(), 1);
+            s.create_item(NewItem::new(Kind::Task, "Outra sessão"))
+                .unwrap();
+            assert_eq!(s.search("sessão", 5).unwrap().len(), 2);
+        }
+    }
+}
+
+/// #884: what is wrong elsewhere in the database is not hidden by an index
+/// that cannot be read.
+#[test]
+fn an_unreadable_index_hides_no_other_problem() {
+    let (_dir, db) = new_db();
+    {
+        let mut s = open(&db);
+        s.create_item(NewItem::new(Kind::Task, "a")).unwrap();
+        sql(
+            &s,
+            "UPDATE items_fts_config SET v = 99 WHERE k = 'version';
+             PRAGMA ignore_check_constraints = ON;
+             UPDATE items SET priority = 77;",
+        );
+    }
+    let f = open(&db).verify(None, CHECK).unwrap();
+    assert!(
+        find(&f, "integrity").unwrap().message.contains("items"),
+        "{f:?}"
+    );
+    assert!(find(&f, "search index").is_some(), "{f:?}");
 }
 
 /// #288: the resolution is part of what `search_body` holds; a row

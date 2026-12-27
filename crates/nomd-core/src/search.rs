@@ -19,7 +19,7 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_stemmers::{Algorithm, Stemmer};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -377,6 +377,7 @@ pub(crate) fn ensure_index(conn: &mut Connection) -> Result<bool> {
 /// Derived data: no events are recorded.
 pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    remake_unreadable(&tx)?;
     {
         let rows: Vec<(i64, String, Option<String>, Option<String>)> = db::rows(
             &tx,
@@ -408,12 +409,80 @@ pub(crate) fn reindex(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// The FTS indexes.
+pub(crate) const FTS_TABLES: [&str; 2] = ["items_fts", "rules_fts"];
+
 /// Makes the FTS indexes anew from the `search_*` columns.
 fn rebuild_fts(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
-         INSERT INTO rules_fts(rules_fts) VALUES ('rebuild');",
+    for table in FTS_TABLES {
+        rebuild_one(conn, table)?;
+    }
+    Ok(())
+}
+
+fn rebuild_one(conn: &Connection, table: &str) -> Result<()> {
+    conn.execute(
+        &format!("INSERT INTO {table}({table}) VALUES ('rebuild')"),
+        [],
     )?;
+    Ok(())
+}
+
+/// Whether `e`, from a use of an FTS index, is about the index itself:
+/// corruption (`SQLITE_CORRUPT_VTAB` where it does not match its table), or
+/// FTS5's own plain `SQLITE_ERROR` (an index format it does not read, a table
+/// of the index gone).
+pub(crate) fn index_broken(e: &rusqlite::Error) -> bool {
+    e.sqlite_error().is_some_and(|f| {
+        f.code == rusqlite::ErrorCode::DatabaseCorrupt
+            || f.extended_code == rusqlite::ffi::SQLITE_ERROR
+    })
+}
+
+/// Whether FTS5 cannot even search the index `table` (#884): one that only
+/// does not match its table is readable.
+pub(crate) fn unreadable(conn: &Connection, table: &str) -> Result<bool> {
+    let looked = conn
+        .prepare(&format!(
+            "SELECT rowid FROM {table} WHERE {table} MATCH 'a' LIMIT 1"
+        ))
+        .and_then(|mut s| s.exists([]));
+    match looked {
+        Ok(_) => Ok(false),
+        Err(e) if index_broken(&e) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Drops and creates again, as the schema has them, the FTS indexes that
+/// cannot be read (#884), and fills them from the `search_*` columns as they
+/// are. FTS5 refuses everything on such an index, `'rebuild'` and the writes
+/// of the triggers included, so this comes before any change to the rows.
+fn remake_unreadable(conn: &Connection) -> Result<()> {
+    for table in FTS_TABLES {
+        if !unreadable(conn, table)? {
+            continue;
+        }
+        let sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // Not there at all: `rebuild_fts` says so.
+        let Some(sql) = sql else { continue };
+        // `DROP TABLE` opens the index first, and FTS5 opens none without a
+        // format it reads in its configuration: any does, as all of it goes.
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table}_config(k PRIMARY KEY, v) WITHOUT ROWID;
+             DELETE FROM {table}_config;
+             INSERT INTO {table}_config(k, v) VALUES ('version', 4);
+             DROP TABLE {table};
+             {sql};"
+        ))?;
+        rebuild_one(conn, table)?;
+    }
     Ok(())
 }
 
@@ -457,6 +526,9 @@ pub(crate) fn repair(conn: &mut Connection, stale: &StaleRows, rebuild: bool) ->
         .map(|(id, text)| (id, text, search_text(text)))
         .collect();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if rebuild {
+        remake_unreadable(&tx)?;
+    }
     {
         let mut up = tx.prepare(
             "UPDATE items SET search_title = ?1, search_body = ?2

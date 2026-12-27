@@ -2,7 +2,7 @@
 
 use super::checks::Run;
 use super::finding::{FOREIGN_KEYS, Finding, INTEGRITY, Repair, SEARCH_INDEX, Severity};
-use crate::search::{StaleRows, search_body, search_text};
+use crate::search::{FTS_TABLES, StaleRows, index_broken, search_body, search_text, unreadable};
 use crate::{Result, Store, db};
 
 impl Store {
@@ -27,17 +27,50 @@ impl Store {
 
     /// What SQLite's own check `pragma` found, if anything.
     pub(super) fn integrity(&self, pragma: &str) -> Result<Option<Finding>> {
-        let problems: Vec<String> =
-            db::rows(self.connection(), &format!("PRAGMA {pragma}"), [], |r| {
-                r.get(0)
-            })?;
-        Ok((problems != ["ok"]).then(|| {
+        let conn = self.connection();
+        let problems = match db::rows(conn, &format!("PRAGMA {pragma}"), [], |r| r.get(0)) {
+            Ok(problems) => problems,
+            Err(e) => {
+                let mut index = false;
+                for table in FTS_TABLES {
+                    index |= unreadable(conn, table)?;
+                }
+                if !index {
+                    return Err(e);
+                }
+                self.integrity_by_table(pragma)?
+            }
+        };
+        Ok((!problems.is_empty() && problems != ["ok"]).then(|| {
             let message = format!(
                 "{pragma}: {}; restore a backup (nomd backup --list)",
                 problems.join("; ")
             );
             Finding::new(Severity::Error, INTEGRITY, message, Repair::None)
         }))
+    }
+
+    /// What `pragma` says of each table but the virtual ones, less the "ok"s:
+    /// a search index in a format FTS5 does not read fails the check of the
+    /// whole database (#884). That index is for [`Store::search_problem`].
+    fn integrity_by_table(&self, pragma: &str) -> Result<Vec<String>> {
+        let conn = self.connection();
+        let tables: Vec<String> = db::rows(
+            conn,
+            "SELECT name FROM sqlite_schema
+              WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut problems = Vec::new();
+        for table in tables {
+            let of: Vec<String> =
+                db::rows(conn, &format!("PRAGMA {pragma}(\"{table}\")"), [], |r| {
+                    r.get(0)
+                })?;
+            problems.extend(of.into_iter().filter(|p| p != "ok"));
+        }
+        Ok(problems)
     }
 
     /// The rows that point to others that do not exist, if any.
@@ -58,7 +91,7 @@ impl Store {
     /// read-only database) says nothing of the index, and is an error (#831).
     pub(super) fn search_problem(&self) -> Result<Option<SearchProblem>> {
         let mut broken = Vec::new();
-        for table in ["items_fts", "rules_fts"] {
+        for table in FTS_TABLES {
             let r = self.connection().execute(
                 &format!("INSERT INTO {table}({table}, rank) VALUES ('integrity-check', 1)"),
                 [],
@@ -101,17 +134,6 @@ impl Store {
         }
         Ok(stale)
     }
-}
-
-/// Whether `e`, from FTS5's `integrity-check`, is about the index itself:
-/// corruption (`SQLITE_CORRUPT_VTAB` where it does not match its table), or
-/// FTS5's own plain `SQLITE_ERROR` (an index format it does not read, a table
-/// of the index gone).
-fn index_broken(e: &rusqlite::Error) -> bool {
-    e.sqlite_error().is_some_and(|f| {
-        f.code == rusqlite::ErrorCode::DatabaseCorrupt
-            || f.extended_code == rusqlite::ffi::SQLITE_ERROR
-    })
 }
 
 /// What [`Store::search_problem`] found.
