@@ -42,6 +42,62 @@ fn a_parent_put_back_that_closes_a_cycle_is_a_conflict() {
     assert_eq!(s.get_item(parent).unwrap().parent_id, Some(child));
 }
 
+/// #849: a step that only fails when applied is a conflict of the plan
+/// returned, and no longer one of the things it says were done; the steps
+/// that went through stay in it.
+#[test]
+fn what_failed_is_not_returned_as_done() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "A");
+    let b = task(&mut s, Kind::Task, "B");
+    let c = task(&mut s, Kind::Task, "C");
+    let parent = task(&mut s, Kind::Task, "Parent");
+    let child = task(&mut s, Kind::Task, "Child");
+    reparent(&mut s, child, Some(parent));
+    s.link(a, LinkKind::Blocks, b).unwrap();
+    s.link(a, LinkKind::Blocks, c).unwrap();
+
+    on(&mut s, "feat");
+    s.unlink(a, LinkKind::Blocks, b).unwrap();
+    s.unlink(a, LinkKind::Blocks, c).unwrap();
+    reparent(&mut s, child, None);
+    s.update_item(
+        a,
+        ItemPatch {
+            title: Some("Renamed on the branch".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let kept_open = task(&mut s, Kind::Task, "With an open bug");
+    let mut bug = NewItem::new(Kind::Bug, "Kept, and open");
+    bug.parent_id = Some(kept_open);
+    s.create_item(bug).unwrap();
+    let dropped = task(&mut s, Kind::Task, "Dropped");
+
+    on(&mut s, "main");
+    s.link(b, LinkKind::Blocks, a).unwrap();
+    reparent(&mut s, parent, Some(child));
+
+    let plan = s.discard_plan("feat").unwrap();
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+    assert_eq!(
+        (plan.discard.len(), plan.restore.len(), plan.links.len()),
+        (2, 2, 2),
+        "{plan:?}"
+    );
+
+    let d = s.discard_branch("feat").unwrap();
+    assert_eq!(d.conflicts.len(), 3, "{:?}", d.conflicts);
+    let discarded: Vec<_> = d.discard.iter().map(|i| i.id).collect();
+    assert_eq!(discarded, [dropped]);
+    let restored: Vec<_> = d.restore.iter().map(|c| (c.item, &*c.field)).collect();
+    assert_eq!(restored, [(a, "title")]);
+    let links: Vec<_> = d.links.iter().map(|l| (l.src, l.dst)).collect();
+    assert_eq!(links, [(a, c)]);
+    assert!(s.get_item(kept_open).unwrap().status == Status::Open);
+}
+
 fn reparent(s: &mut Store, id: i64, parent: Option<i64>) {
     s.update_item(
         id,

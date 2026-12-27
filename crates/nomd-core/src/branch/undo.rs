@@ -406,9 +406,10 @@ impl Step<'_> {
     }
 }
 
-/// Puts back what `plan` says and marks the events it reverts. Returns what
-/// could not be put back, one conflict each.
-pub(super) fn apply(w: &Writer<'_>, plan: &DiscardPlan) -> Result<Vec<String>> {
+/// Puts back what `plan` says and marks the events it reverts. What could not
+/// be put back leaves the plan's lists and becomes a conflict of it, so the
+/// plan ends up saying what was done (#849).
+pub(super) fn apply(w: &Writer<'_>, plan: &mut DiscardPlan) -> Result<()> {
     // An item is either discarded or restored, never both: the plan restores
     // nothing of an item it discards.
     let events = |id: i64| plan.item_events.get(&id).map_or(&[][..], Vec::as_slice);
@@ -433,31 +434,46 @@ pub(super) fn apply(w: &Writer<'_>, plan: &DiscardPlan) -> Result<Vec<String>> {
         w.pending_again(*id, None)?;
     }
     mark_reverted(w, &plan.handoff_events)?;
-    Ok(failed)
+
+    let mut conflicts = Vec::new();
+    let mut items = Vec::new();
+    let mut links = Vec::new();
+    for (step, e) in failed {
+        conflicts.push(step.failure(&e));
+        match step {
+            Step::Discard(item) => items.push(item.id),
+            Step::Restore(id, _) => items.push(id),
+            Step::Link(l) => links.push(l.clone()),
+        }
+    }
+    plan.discard.retain(|i| !items.contains(&i.id));
+    plan.restore.retain(|c| !items.contains(&c.item));
+    plan.links.retain(|l| !links.contains(l));
+    plan.conflicts.extend(conflicts);
+    Ok(())
 }
 
 /// Runs each step in its savepoint and marks the events it reverts once it
 /// went through. Those that failed run again, as long as a pass gets one
 /// through: a step may have to wait for one that comes after it (module docs).
-/// What still fails is returned, one conflict each.
-fn run_all(w: &Writer<'_>, mut pending: Vec<(Step<'_>, &[i64])>) -> Result<Vec<String>> {
+/// What still fails is returned, with the error of its last run.
+fn run_all<'p>(
+    w: &Writer<'_>,
+    mut pending: Vec<(Step<'p>, &'p [i64])>,
+) -> Result<Vec<(Step<'p>, Error)>> {
     loop {
         let before = pending.len();
         let mut failed = Vec::new();
-        let mut errors = Vec::new();
         for (step, events) in pending {
             match savepoint(w, || step.run(w)) {
                 Ok(()) => mark_reverted(w, events)?,
-                Err(e) => {
-                    errors.push(step.failure(&e));
-                    failed.push((step, events));
-                }
+                Err(e) => failed.push((step, events, e)),
             }
         }
         if failed.is_empty() || failed.len() == before {
-            return Ok(errors);
+            return Ok(failed.into_iter().map(|(step, _, e)| (step, e)).collect());
         }
-        pending = failed;
+        pending = failed.into_iter().map(|(step, ev, _)| (step, ev)).collect();
     }
 }
 

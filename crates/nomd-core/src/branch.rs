@@ -291,8 +291,8 @@ impl Store {
     }
 
     /// Discards the branch: reverts its work (see the module docs). Returns
-    /// the plan it applied, with each step that failed in `conflicts` too. The
-    /// handoffs it puts back are pending again even past the start's budget
+    /// what it did: the plan, with each step that failed in `conflicts` and no
+    /// longer among what was discarded or put back (#849). The handoffs it puts back are pending again even past the start's budget
     /// (#345).
     pub fn discard_branch(&mut self, name: &str) -> Result<DiscardPlan> {
         self.active_branch(name)?;
@@ -308,8 +308,7 @@ impl Store {
                 actor,
             };
             let mut plan = plan::of(w.conn, name)?;
-            let failed = undo::apply(w, &plan)?;
-            plan.conflicts.extend(failed);
+            undo::apply(w, &mut plan)?;
             resolve(w, name, "discarded")?;
             Ok(plan)
         })
