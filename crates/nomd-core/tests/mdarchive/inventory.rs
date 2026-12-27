@@ -908,3 +908,46 @@ fn outside_git_a_folder_that_cannot_be_listed_and_a_name_not_unicode_are_said() 
         "{shut:?}"
     );
 }
+
+/// #853: with the database at the root of the worktree, the archive is
+/// `archive/`, which may be a folder of the project too: only the copies
+/// nomd made in it are left out of the inventory.
+#[test]
+fn the_projects_own_archive_folder_is_in_the_inventory_with_the_database_at_the_root() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "notes.md", "# Notes\n");
+    write(root, "archive/old.md", "# Old\n");
+    write(root, "archive/2025/plan.md", "# Plan\n");
+    let mut s = open(&root.join("state.db"));
+    let archive_dir = s.md_archive_dir().unwrap();
+    assert_eq!(archive_dir, root.join("archive"));
+    let paths = |found: &[Found]| {
+        let mut p: Vec<String> = found.iter().map(|f| f.path.clone()).collect();
+        p.sort();
+        p
+    };
+
+    let keep = ["archive/**".to_owned()];
+    let found = mdarchive::scan(&s, root, &keep).unwrap();
+    let all = ["archive/2025/plan.md", "archive/old.md", "notes.md"];
+    assert_eq!(paths(&found), all);
+    mdarchive::archive(&mut s, root, &archive_dir, &found).unwrap();
+    assert!(!root.join("notes.md").exists());
+
+    // The copy of notes.md is in there now, and is not listed.
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(paths(&found), all[..2]);
+    assert!(found.iter().all(|f| f.action == Action::Archive));
+
+    // The project's go too, beside the copies.
+    mdarchive::archive(&mut s, root, &archive_dir, &found).unwrap();
+    assert!(!root.join("archive/old.md").exists());
+    assert!(mdarchive::scan(&s, root, &[]).unwrap().is_empty());
+
+    // The archive's folder as the worktree: the copies are left out too.
+    write(root, "archive/new.md", "# New\n");
+    let found = mdarchive::scan(&s, &archive_dir, &[]).unwrap();
+    assert_eq!(paths(&found), ["new.md"]);
+}

@@ -428,6 +428,13 @@ fn remove(root: &Path, f: &Found, is_link: bool) -> std::result::Result<(), Stri
     }
 }
 
+/// Whether a folder of the archive named `name` is one [`Copied::write`]
+/// makes, by the first 12 digits of a SHA-256: anything else there is not
+/// nomd's.
+pub(super) fn is_copies_folder(name: &str) -> bool {
+    name.len() == 12 && name.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 /// What `nomd verify` finds between `md_files` and the archive (#415).
 #[derive(Debug, Default)]
 pub(crate) struct ArchiveCheck {
@@ -470,9 +477,7 @@ impl Store {
             .filter_map(|e| e.ok())
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                name.len() == 12
-                    && name.bytes().all(|c| c.is_ascii_hexdigit())
-                    && e.file_type().is_ok_and(|t| t.is_dir())
+                is_copies_folder(&name) && e.file_type().is_ok_and(|t| t.is_dir())
             })
             .map(|e| e.path())
             .collect();

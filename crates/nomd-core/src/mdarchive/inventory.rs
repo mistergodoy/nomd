@@ -27,6 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::archiving::is_copies_folder;
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
 use super::rows::{first_copy, put_back_row};
 use crate::encoding::{Text, decode};
@@ -364,8 +365,10 @@ fn listing(root: &Path) -> Result<Vec<Listed>> {
 pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>> {
     let excluded = exclusions(exclude)?;
     // The archive itself, when the database lives inside the worktree
-    // (`NOMD_DB`, or `.nomd/` outside git): never scanned again.
-    let inside: Option<String> = store
+    // (`NOMD_DB`, or `.nomd/` outside git): its copies are never scanned
+    // again. Only them: with the database at the root, `archive/` may be a
+    // folder of the project too (#853).
+    let archive: Option<String> = store
         .md_archive_dir()
         .ok()
         .and_then(|a| {
@@ -373,14 +376,25 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             a.strip_prefix(&r).ok().map(Path::to_path_buf)
         })
-        .map(|p| format!("{}/", slashed(&p)));
+        .map(|p| match slashed(&p) {
+            // The worktree is the archive's folder.
+            p if p.is_empty() => p,
+            p => format!("{p}/"),
+        });
+    let is_copy = |path: &str| {
+        archive
+            .as_deref()
+            .and_then(|a| path.strip_prefix(a))
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(top, _)| is_copies_folder(top))
+    };
     let mut out: Vec<Found> = Vec::new();
     let kept_by_path = |path: &str| match kept_by_rule(path) {
         Some(why) => Some(why.to_owned()),
         None => excluded.is_match(path).then(|| "--exclude".to_owned()),
     };
     for Listed { path, unread } in listing(root)? {
-        if inside.as_deref().is_some_and(|a| path.starts_with(a)) {
+        if is_copy(&path) {
             continue;
         }
         let full = root.join(&path);
