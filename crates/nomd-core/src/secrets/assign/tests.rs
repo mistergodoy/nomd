@@ -125,6 +125,10 @@ fn many_pairs_in_one_word_take_linear_time() {
         "#a",
         "#a_token",
         "&a",
+        r"\ntoken=hunter22",
+        r"\ntoken=$x",
+        r"\ntoken",
+        r"a\n",
     ] {
         assert_linear(unit, 20_000, |times| {
             let text = format!("{}=x", unit.repeat(times));
@@ -482,4 +486,69 @@ fn many_pairs_after_a_colon_take_linear_time() {
         assert!(found.is_empty());
         took
     });
+}
+
+#[test]
+fn a_name_after_a_written_break_is_one() {
+    // #872: what comes before the break is not part of the name.
+    let a = "[secret: a password or token assigned to a name]";
+    for e in [r"\n", r"\r", r"\t", r"\r\n", r"\\n", r"\u000a"] {
+        for (text, want) in [
+            (
+                format!("done{e}token=riverstone22"),
+                format!("done{e}token={a}"),
+            ),
+            (
+                format!("done{e}senha: riverstone22 x"),
+                format!("done{e}senha: {a} x"),
+            ),
+            (
+                format!("done{e}token = riverstone22 x"),
+                format!("done{e}token = {a} x"),
+            ),
+            (
+                format!("a=b{e}secret = riverstone22 x"),
+                format!("a=b{e}secret = {a} x"),
+            ),
+            (
+                format!(r#"{{"stdout":"x?a=1{e}pass=ab&cd#12"}}"#),
+                format!(r#"{{"stdout":"x?a=1{e}pass={a}"}}"#),
+            ),
+            // The place grep prints, after the break.
+            (
+                format!("done{e}app.yml:12:token=riverstone22"),
+                format!("done{e}app.yml:12:token={a}"),
+            ),
+        ] {
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&mask(&text)).is_empty(), "{text}");
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+    }
+    // After a path the next line is one too.
+    assert_eq!(
+        mask(r"C:\app\run.log\ntoken=riverstone22"),
+        format!(r"C:\app\run.log\ntoken={a}")
+    );
+}
+
+#[test]
+fn a_name_after_a_written_break_that_assigns_no_secret() {
+    for text in [
+        // Folders and files, whose first letter is not an escape's.
+        r"C:\notas\token: riverstone22",
+        r"C:\notas\token=riverstone22",
+        r"notas\token: riverstone22",
+        r"C:\notas\senha = riverstone22",
+        // Prose, code, placeholders and the results of tests.
+        r"done\ntoken: 3500 used",
+        r"done\ntoken: $TOKEN",
+        r"{\ntoken: req.header2(x)}",
+        r"use a;\ntoken::decode22()",
+        r"done\nPASS: TestLogin2",
+        r"done\ntokens=riverstone22",
+        r"done\n=riverstone22",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
 }

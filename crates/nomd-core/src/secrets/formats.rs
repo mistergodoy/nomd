@@ -11,7 +11,8 @@
 //! its version and CRC, too), Slack, AWS access key ids, Google API keys,
 //! Stripe, npm, PyPI, SendGrid, JWTs, PEM private keys (also indented, or on
 //! one line with its breaks written as `\n`, as in a service account's JSON)
-//! and passwords in URLs (`scheme://user:password@host`). A key is found also
+//! and passwords in URLs (`scheme://user:password@host`, also with its slashes
+//! written `\/`, #872). A key is found also
 //! inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or `*`
 //! (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL, `**ghp_…**`),
 //! and next to an escape written in two characters, as JSON or a log pasted
@@ -27,7 +28,7 @@
 use std::borrow::Cow;
 
 use super::Secret;
-use super::escapes::{escape, written_break};
+use super::escapes::{ends_escape, escape, written_break};
 use super::value::placeholder;
 
 /// The kind of a PEM private key.
@@ -292,32 +293,44 @@ const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
 /// After what reads as an escape in a Windows path ([`Piece::in_path`]),
 /// which may be the start of a folder's name, a random-looking string is no
 /// key, as in the path of a URL, nor is a slug after `sk-`
-/// (`C:\work\tsk-1234-implement-login`). A key of any other format is. Nor
-/// is a string a key that reads as a path ([`path_words`]) in a word with a
-/// `\`: a log or JSON pasted is full of paths in quotes, and of 150 million
-/// characters of real ones, what these made look random was 1,400 times such
-/// a path with an id in it.
+/// ([`folder_slug`]). A key of any other format is.
 pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
-    for Piece { at, text, in_path } in pieces(t, INNER_SEPS) {
-        let text = text.trim_end_matches(['.', '!']);
-        let slug = |t: &str| t.strip_prefix("sk-").and_then(word_runs).is_some();
+    for piece in pieces(t, INNER_SEPS) {
+        let text = piece.text.trim_end_matches(['.', '!']);
         if let Some(kind) = known(text)
-            && !(in_path && slug(text))
+            && !(piece.in_path && folder_slug(text))
         {
             found.push(Secret {
-                start: pos + at,
-                end: pos + at + text.len(),
+                start: pos + piece.at,
+                end: pos + piece.at + text.len(),
                 kind,
             });
         }
     }
-    // Asked once: at each piece, a word of many cost the square of its length.
-    let escapes = t.contains('\\');
-    for Piece { at, text, in_path } in pieces(t, RANDOM_SEPS) {
-        let trimmed = after_slashes(text);
-        let at = at + text.len() - trimmed.len();
+    random_pieces(t, pos, RANDOM_SEPS, found);
+}
+
+/// The random-looking strings of the word `t` at `pos` that go from one
+/// written escape to another: base64 with a `=` in the middle, which
+/// [`inside`] cuts there, as the whole word is read when it has no escape
+/// (#873).
+pub(super) fn between_escapes(t: &str, pos: usize, found: &mut Vec<Secret>) {
+    random_pieces(t, pos, &[], found);
+}
+
+/// The random-looking strings of the word `t` at `pos` between `seps` and the
+/// escapes written in it. None after an escape in a Windows path, nor next to
+/// an escape when it reads as a path ([`path_words`]): a log or JSON pasted
+/// is full of paths in quotes, and of 150 million characters of real ones,
+/// 1,400 of the strings the escapes set apart were a path with an id in it
+/// (#825). Only next to one: what no escape touches is read as in any other
+/// word (#873).
+fn random_pieces(t: &str, pos: usize, seps: &[char], found: &mut Vec<Secret>) {
+    for piece in pieces(t, seps) {
+        let trimmed = after_slashes(piece.text);
+        let at = piece.at + piece.text.len() - trimmed.len();
         let text = trimmed.trim_end_matches(['/', '\\', '.', '!']);
-        let path = in_path || (escapes && path_words(text));
+        let path = piece.in_path || (piece.by_escape && path_words(text));
         if !path && random_looking(&plain_slashes(text)) {
             found.push(Secret {
                 start: pos + at,
@@ -328,15 +341,35 @@ pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
     }
 }
 
-/// Whether `t` reads as a path, or as the name some tools make of one
-/// (`C--Users-ana-Documents-…`): four or more of its runs between `/`, `-`
-/// and `_` are words of 4 letters or more ([`word`]). A random string has
-/// hardly one, and a key seldom has so many before its random part.
+/// Whether `t`, which starts with `sk-`, reads as the rest of a folder's
+/// name after a letter taken for an escape's (`C:\work\tsk-1234-k8s-login`):
+/// each run between `-` and `_` is a word ([`word`]) or 7 lower-case letters
+/// and digits at most (`k8s`, `https`, #873), but not the four groups of a
+/// Helicone key.
+fn folder_slug(t: &str) -> bool {
+    let short = |r: &str| {
+        r.len() <= 7
+            && r.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    t.strip_prefix("sk-").is_some_and(|tail| {
+        word_runs(tail).is_some()
+            || (!helicone(tail) && tail.split(['-', '_']).all(|r| word(r) || short(r)))
+    })
+}
+
+/// Whether `t` reads as a path, or as the name Claude Code makes of one
+/// (`C--Users-ana-Documents-…`): with three `/` or more, or that start, four
+/// or more of its runs between `/`, `-` and `_` are words of 4 letters or
+/// more ([`word`]). A random string has hardly one, and a key with as many
+/// before its random part (`prod_live_service_main_…`) has not the `/`.
 fn path_words(t: &str) -> bool {
-    t.split(['/', '\\', '-', '_'])
-        .filter(|r| r.len() >= 4 && r.bytes().all(|b| b.is_ascii_alphabetic()) && word(r))
-        .nth(3)
-        .is_some()
+    let folder = t.starts_with(|c: char| c.is_ascii_alphabetic()) && t[1..].starts_with("--");
+    (folder || t.matches('/').nth(2).is_some())
+        && t.split(['/', '\\', '-', '_'])
+            .filter(|r| r.len() >= 4 && r.bytes().all(|b| b.is_ascii_alphabetic()) && word(r))
+            .nth(3)
+            .is_some()
 }
 
 /// `t` without the `/` it starts with, written `/` or `\/`.
@@ -358,15 +391,17 @@ fn plain_slashes(t: &str) -> Cow<'_, str> {
 }
 
 /// A run of a word between separators ([`pieces`]).
-#[derive(Debug, PartialEq, Eq)]
 struct Piece<'a> {
     /// Where it starts in the word.
     at: usize,
     text: &'a str,
     /// Whether it comes after what reads as an escape in a Windows path:
-    /// after a drive (`C:\`) or a `\` that starts no escape (`..\cache\`).
-    /// `C:\cache\nightly` may be a line break and `ightly`, or a folder.
+    /// after a drive (`C:\`), the server of a network path (`\\nas\repos\`)
+    /// or a `\` that starts no escape (`..\cache\`). `C:\cache\nightly` may
+    /// be a line break and `ightly`, or a folder.
     in_path: bool,
+    /// Whether an escape touches it, at either end or as a `\/` in it.
+    by_escape: bool,
 }
 
 /// The non-empty runs of `t` between `seps` and between the escapes written
@@ -375,42 +410,55 @@ struct Piece<'a> {
 /// run.
 fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
     let mut out = Vec::new();
-    let (mut start, mut in_path) = (0, false);
+    let (mut start, mut in_path, mut by_escape) = (0, false, false);
     // Whether a Windows path is open, up to the next of `seps`.
     let mut path = false;
+    // How many `\` start the word or what follows the last of `seps`: a
+    // network path has twice as many there as between its folders.
+    let mut lead = 0;
+    let mut from = 0;
     let mut i = 0;
     while let Some(c) = t[i..].chars().next() {
         let rest = &t[i..];
+        let drive = c == ':' && rest[1..].starts_with('\\') && ends_in_drive(&t[..i]);
         let (len, escaped) = if seps.contains(&c) {
             (c.len_utf8(), false)
         } else if c != '\\' {
+            path |= drive;
             i += c.len_utf8();
             continue;
-        } else if let Some(len) = written_break(rest) {
-            (len, true)
         } else {
             let after = rest.trim_start_matches('\\');
             let run = rest.len() - after.len();
-            if !(after.is_empty() || after.starts_with(seps)) {
+            if i == from {
+                lead = run;
+            }
+            path |= lead == 2 * run;
+            if let Some(len) = written_break(rest) {
+                (len, true)
+            } else if after.is_empty() || after.starts_with(seps) {
+                (run, false)
+            } else {
+                by_escape |= after.starts_with('/');
                 path |= !after.starts_with('/');
                 i += run;
                 continue;
             }
-            (run, false)
         };
         if i > start {
             out.push(Piece {
                 at: start,
                 text: &t[start..i],
                 in_path,
+                by_escape: by_escape || c == '\\',
             });
         }
-        if !escaped {
-            let drive = t[start..i].len() == 1 && t[start..i].starts_with(char::is_alphabetic);
-            path = c == ':' && drive && rest[len..].starts_with('\\');
+        i += len;
+        if c != '\\' {
+            (path, lead, from) = (drive, 0, i);
         }
         in_path = escaped && path;
-        i += len;
+        by_escape = c == '\\';
         start = i;
     }
     if start < t.len() {
@@ -418,14 +466,44 @@ fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
             at: start,
             text: &t[start..],
             in_path,
+            by_escape,
         });
     }
     out
 }
 
-/// The password of `scheme://user:password@host`, as a byte range of `t`.
-pub(super) fn url_password(t: &str) -> Option<(usize, usize)> {
-    let scheme_end = t.find("://")? + 3;
+/// Whether `before`, what comes before a `:`, ends in the letter of a drive:
+/// one that stands alone (`C`, `file:///C`) or after a written break (`\nC`).
+fn ends_in_drive(before: &str) -> bool {
+    let mut chars = before.chars().rev();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && (!chars.next().is_some_and(char::is_alphanumeric)
+            || ends_escape(&before[..before.len() - 1]))
+}
+
+/// The passwords of the URLs in the word `t`, as byte ranges of it: that of
+/// the first one ([`url_password`]) and, of a word with escapes written in
+/// it, that of the first one between each two (#872).
+pub(super) fn url_passwords(t: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::from_iter(url_password(t));
+    if t.contains('\\') {
+        out.extend(pieces(t, &[]).iter().filter_map(|piece| {
+            url_password(piece.text).map(|(start, end)| (piece.at + start, piece.at + end))
+        }));
+    }
+    out
+}
+
+/// The password of `scheme://user:password@host`, as a byte range of `t`,
+/// also with its `/` written `\/`, as some JSON has them (#872).
+fn url_password(t: &str) -> Option<(usize, usize)> {
+    let slash = |at: usize| {
+        let after = t[at..].trim_start_matches('\\');
+        after.starts_with('/').then(|| t.len() - after.len() + 1)
+    };
+    let scheme_end = t
+        .match_indices(':')
+        .find_map(|(i, _)| slash(i + 1).and_then(slash))?;
     let rest = &t[scheme_end..];
     let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
     let at = authority.rfind('@')?;

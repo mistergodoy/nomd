@@ -1,5 +1,7 @@
 //! The names whose value is a secret (`password`, `api_key`, `clientSecret`).
 
+use super::escapes::after_breaks;
+
 /// Names whose value is a secret, compared lowercased with `-` as `_`;
 /// `x_token`, `x.token` and `xToken` count as `token` ([`secret_name`]).
 ///
@@ -110,11 +112,14 @@ pub(super) fn snake_case(name: &str) -> String {
 
 /// Where the name that a separator after the word `tok` would assign to
 /// starts in it: the word itself, or what follows its last `:`, `?`, `&` or
-/// `#` (#739: `config.py:12:password = …`, `a&password = …`). None after the
+/// `#` (#739: `config.py:12:password = …`, `a&password = …`) or its last
+/// break written in two characters (#872: `done\ntoken = …`). None after the
 /// `::` of a path, the `:` of a URL's scheme or a `=`, whose value it is.
 pub(super) fn last_name(tok: &str) -> Option<usize> {
-    let Some(sep_at) = tok.rfind(['=', ':', '?', '&', '#']) else {
-        return Some(0);
+    let line = after_breaks(tok).last();
+    let sep = tok.rfind(['=', ':', '?', '&', '#']);
+    let Some(sep_at) = sep.filter(|&at| line.is_none_or(|line| line <= at)) else {
+        return Some(line.unwrap_or(0));
     };
     let (before, rest) = tok.split_at(sep_at);
     let path = rest.starts_with(':') && (before.ends_with(':') || rest.starts_with("://"));

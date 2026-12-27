@@ -928,6 +928,13 @@ fn windows_paths_are_not_cut_into_keys() {
         // slug, or as a random string.
         r"C:\work\tsk-1234-implement-login-page\readme.md".to_owned(),
         r"..\work\nsk-bearings-2024-catalogue".to_owned(),
+        // #873: with runs that are no words, and in a network path.
+        r"C:\work\tsk-1234-k8s-deploy-login-v2\readme.md".to_owned(),
+        r"C:\work\tsk-2024-fix-https-redirect-loop".to_owned(),
+        r"\\nas\repos\tsk-1234-implement-login-page".to_owned(),
+        format!(r"\\nas\repos\t{id}"),
+        format!(r"file:///C:\new\t{id}"),
+        format!(r"C:\new\t{id}=x"),
         format!(r"C:\cache\n{id}\index.json"),
         format!(r"C:\notes\t{id}"),
         format!(r"..\cache\r{id}\t{id}"),
@@ -964,12 +971,80 @@ fn paths_next_to_written_escapes_are_not_keys() {
             assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
         }
     }
-    // A key with words before its random part is one.
+    // A key with words before its random part is one, next to an escape or
+    // not (#873).
     let rnd = "[secret: a long random-looking string]";
-    assert_eq!(
-        mask(&format!(r"done\nprod_live_service_{RANDOM}\n")),
-        format!(r"done\n{rnd}\n")
-    );
+    let key = format!("prod_live_service_main_{RANDOM}");
+    for (text, want) in [
+        (format!(r"done\n{key}\n"), format!(r"done\n{rnd}\n")),
+        (format!(r"KEY={key}\n"), format!(r"KEY={rnd}\n")),
+        (
+            format!(r#"https://h.example/cb?state={key}&x=\""#),
+            format!(r#"https://h.example/cb?state={rnd}&x=\""#),
+        ),
+    ] {
+        assert_eq!(mask(&text), want, "{text}");
+    }
+    // What no escape touches reads as in a word with none.
+    let path = format!("/c/Users/dono/AppData/Local/Temp/claude/0ce94f057bdb7500/{id}/tasks");
+    assert_eq!(mask(&format!(r"a\nX={path}&b")), format!(r"a\nX=/{rnd}&b"));
+}
+
+#[test]
+fn base64_with_an_equals_sign_between_escapes_is_found() {
+    // #873: neither side is long enough alone.
+    let rnd = "[secret: a long random-looking string]";
+    let key = format!("{}={}", &RANDOM[..25], &RANDOM[17..]);
+    for (text, want) in [
+        (key.clone(), rnd.to_owned()),
+        (format!(r"done\n{key}"), format!(r"done\n{rnd}")),
+        (format!(r"{key}\r\nnext"), format!(r"{rnd}\r\nnext")),
+        (
+            format!(r#"{{"a":"{key}\""}}"#),
+            format!(r#"{{"a":"{rnd}\""}}"#),
+        ),
+    ] {
+        assert_eq!(mask(&text), want, "{text}");
+    }
+}
+
+#[test]
+fn passwords_in_urls_next_to_written_escapes() {
+    // #872: the slashes written `\/`, as PHP writes them, and a URL on a line
+    // after another.
+    let pw = "[secret: a password in a URL]";
+    for (text, want) in [
+        (
+            r"https:\/\/bob:hunter22@db.example.com\/x".to_owned(),
+            format!(r"https:\/\/bob:{pw}@db.example.com\/x"),
+        ),
+        (
+            r"postgres:\\/\\/bob:hunter22@db".to_owned(),
+            format!(r"postgres:\\/\\/bob:{pw}@db"),
+        ),
+        (
+            r"https://a.example/x\nhttps://bob:hunter22@b.example/\n".to_owned(),
+            format!(r"https://a.example/x\nhttps://bob:{pw}@b.example/\n"),
+        ),
+        (
+            r"https://a:hunter21@a.example\nhttps://bob:hunter22@b.example".to_owned(),
+            format!(r"https://a:{pw}@a.example\nhttps://bob:{pw}@b.example"),
+        ),
+        // One with an escape in it is whole, as it was.
+        (
+            r"https://bob:hun\nter22@b.example".to_owned(),
+            format!("https://bob:{pw}@b.example"),
+        ),
+    ] {
+        assert_eq!(mask(&text), want, "{text}");
+    }
+    for text in [
+        r"https:\/\/db.example.com:5432\/x",
+        r"https:\/\/bob:password@localhost\/x",
+        r"C:\/x:y@z",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
 }
 
 /// #825: a word of many escapes, or of many `\`, is read once.
@@ -979,6 +1054,10 @@ fn many_written_escapes_take_linear_time() {
         r"\n",
         r"ab\n",
         r"k=a\n",
+        r"C:\n",
+        r"\\nas\n",
+        r":\/",
+        r"https:\/\/a\n",
         r"C:\new\x",
         r"\\\\",
         r"\/",

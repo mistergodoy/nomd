@@ -66,7 +66,10 @@ pub(crate) use masking::mask_opt;
 pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with};
 
 use assign::{Pair, assignments, named_pairs};
-use formats::{INNER_SEPS, LONG_RANDOM, inside, known, private_keys, random_looking, url_password};
+use formats::{
+    INNER_SEPS, LONG_RANDOM, between_escapes, inside, known, private_keys, random_looking,
+    url_passwords,
+};
 use nesting::Nesting;
 
 /// A secret found in a text: its byte range and what kind it looks like.
@@ -120,7 +123,7 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
             // value is dropped below as an overlap.
         }
         let t = tok.trim_end_matches(['.', ':', '!', '?']);
-        if let Some((start, end)) = url_password(t) {
+        for (start, end) in url_passwords(t) {
             found.push(Secret {
                 start: pos + start,
                 end: pos + end,
@@ -141,12 +144,16 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
         if t.contains(INNER_SEPS) || t.contains('\\') {
             inside(t, pos, &mut found);
         }
-        if found.len() == before && random_looking(t) {
-            found.push(Secret {
-                start: pos,
-                end: pos + t.len(),
-                kind: LONG_RANDOM,
-            });
+        if found.len() == before {
+            if random_looking(t) {
+                found.push(Secret {
+                    start: pos,
+                    end: pos + t.len(),
+                    kind: LONG_RANDOM,
+                });
+            } else if t.contains('\\') {
+                between_escapes(t, pos, &mut found);
+            }
         }
     }
     without_overlaps(found)

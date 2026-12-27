@@ -103,6 +103,22 @@ pub(super) fn written_break(t: &str) -> Option<usize> {
     }
 }
 
+/// Where what follows each [`written_break`] of `t` starts.
+pub(super) fn after_breaks(t: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let at = from + t[from..].find('\\')?;
+            let rest = &t[at..];
+            if let Some(len) = written_break(rest) {
+                from = at + len;
+                return Some(from);
+            }
+            from = t.len() - rest.trim_start_matches('\\').len();
+        }
+    })
+}
+
 /// Whether `text` ends with an escape of JSON written with a letter or with
 /// digits: `\n`, `\r`, `\t`, `\b`, `\f` or `\u` and four hex digits, after
 /// one or more backslashes, as [`escape`] reads them (a JSON string inside

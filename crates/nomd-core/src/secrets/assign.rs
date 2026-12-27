@@ -9,13 +9,15 @@
 //! - after a prefix with `:` in the word (`config:senha=…`,
 //!   `app.yml:12:password=…`, #690), but not after a path's `::` nor a URL's
 //!   `://`, nor as the kind of resource an AWS ARN names
-//!   (`arn:aws:secretsmanager:…:secret:…`).
+//!   (`arn:aws:secretsmanager:…:secret:…`);
+//! - after a break written in two characters, as JSON or a log pasted has it
+//!   (`done\ntoken=…`, #872).
 //!
 //! After any of these also with spaces around the separator
 //! (`config.py:12:password = …`, what grep prints, #739). A path is no name
 //! (`token::decode`, #283).
 
-use super::escapes::ends_escape;
+use super::escapes::{after_breaks, ends_escape};
 use super::names::{last_name, secret_name};
 use super::nesting::Nesting;
 use super::value::{Assignment, value_span};
@@ -159,8 +161,11 @@ pub(super) struct Pair {
 }
 
 /// The pairs of the word `tok`, at `pos` in `text`, whose name sounds secret:
-/// those of [`pairs`], then those after a prefix ([`prefixed_pairs`]). The
-/// separator is not that of a path: `token::decode` is none (#283).
+/// those of [`pairs`], those after a break written in two characters
+/// ([`after_breaks`], #872: `done\ntoken=…`), whose value runs to the end of
+/// the word as that of the first does, then those after a prefix
+/// ([`prefixed_pairs`]). The separator is not that of a path:
+/// `token::decode` is none (#283).
 ///
 /// In a word of more than [`MANY_PAIRS`] of them, the value of each ends
 /// before the next, as after a prefix: read to the end of the word at each
@@ -177,8 +182,11 @@ pub(super) fn named_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
             .copied()
             .unwrap_or(tok.len())
     };
+    let lines = after_breaks(tok).map(|at| (at, false));
     let mut out: Vec<Pair> = pairs(tok)
-        .filter_map(|at| {
+        .map(|at| (at, at > 0))
+        .chain(lines)
+        .filter_map(|(at, amp)| {
             let sep = next(&separators, at);
             // A pair further on ends at its `&`: its name is before it.
             if sep == tok.len() || (at > 0 && sep > next(&amps, at)) {
@@ -188,7 +196,7 @@ pub(super) fn named_pairs(text: &str, pos: usize, tok: &str) -> Vec<Pair> {
             (!key.is_empty() && secret_name(key) && !rest.starts_with("::")).then_some(Pair {
                 at,
                 sep_at: sep - at,
-                amp: at > 0,
+                amp,
                 until: None,
             })
         })

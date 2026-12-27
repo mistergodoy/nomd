@@ -122,43 +122,60 @@ fn what_is_written_on_purpose_is_refused() {
 }
 
 /// #825: a token glued to an escape written in two characters, as in any JSON
-/// or log pasted, is refused, masked and reported as one apart is.
+/// or log pasted, is refused, masked and reported as one apart is; and so is
+/// a secret after its name, or in a URL, with the escapes next to them (#872).
 #[test]
 fn a_token_glued_to_a_written_escape_is_seen_everywhere() {
     let mut s = Store::open_in_memory(Actor::default()).unwrap();
     s.start_session(Some("cc-1")).unwrap();
     let id = s.create_item(NewItem::new(Kind::Note, "Log")).unwrap();
-    for e in [r"\n", r"\r", r"\t", r#"\""#, r"\/"] {
-        for (text, masked) in [
+    let assigned = "[secret: a password or token assigned to a name]";
+    let texts = [
+        (
+            r"done\ntoken=hunter22".to_owned(),
+            format!(r"done\ntoken={assigned}"),
+            "assigned to a name",
+        ),
+        (
+            r"https:\/\/bob:hunter22@db.example.com\/x".to_owned(),
+            r"https:\/\/bob:[secret: a password in a URL]@db.example.com\/x".to_owned(),
+            "a password in a URL",
+        ),
+    ];
+    let keys = [r"\n", r"\r", r"\t", r#"\""#, r"\/"].iter().flat_map(|e| {
+        [
             (
                 format!(r#"{{"stdout":"{GH}{e}"}}"#),
                 format!(r#"{{"stdout":"[secret: a GitHub token]{e}"}}"#),
+                "a GitHub token",
             ),
             (
                 format!(r#"{{"stdout":"done:{e}{GH}"}}"#),
                 format!(r#"{{"stdout":"done:{e}[secret: a GitHub token]"}}"#),
+                "a GitHub token",
             ),
-        ] {
-            let mut new = NewItem::new(Kind::Note, "Output");
-            new.body = Some(text.clone());
-            refused(s.create_item(new), "the body");
-            assert_eq!(recorded(&mut s, &text), masked);
-            // As an older nomd stored it.
-            s.connection()
-                .execute("UPDATE items SET body = ?1 WHERE id = ?2", (&text, id))
-                .unwrap();
-            let opts = VerifyOptions {
-                full: false,
-                fix: false,
-            };
-            let found = s.verify(None, opts).unwrap();
-            assert!(
-                found
-                    .iter()
-                    .any(|f| f.check == "secrets" && f.message.contains("a GitHub token")),
-                "{text}: {found:?}"
-            );
-        }
+        ]
+    });
+    for (text, masked, kind) in keys.chain(texts) {
+        let mut new = NewItem::new(Kind::Note, "Output");
+        new.body = Some(text.clone());
+        refused(s.create_item(new), "the body");
+        assert_eq!(recorded(&mut s, &text), masked);
+        // As an older nomd stored it.
+        s.connection()
+            .execute("UPDATE items SET body = ?1 WHERE id = ?2", (&text, id))
+            .unwrap();
+        let opts = VerifyOptions {
+            full: false,
+            fix: false,
+        };
+        let found = s.verify(None, opts).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.check == "secrets" && f.message.contains(kind)),
+            "{text}: {found:?}"
+        );
     }
 }
 
