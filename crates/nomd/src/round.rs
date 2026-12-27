@@ -59,7 +59,7 @@ pub enum RoundCommand {
     /// item's priority, P0 to P4); `category`; `confidence` (high, medium,
     /// low); `evidence`; `scenario`; `unit` (what batches group by: a
     /// module, a file; default: the first of its files by name); `files`; `tags` (topics,
-    /// one to three); `cites` (items: linked once promoted); `related`
+    /// one to three); `cites` (items, `#12` or 12: linked once promoted); `related`
     /// (candidates of the round it bears on, `C12` or 12). A secret in any
     /// text is refused here: write it without the value.
     Add {

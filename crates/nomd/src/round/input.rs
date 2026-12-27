@@ -122,15 +122,11 @@ impl CandidateJson {
             unit: self.unit,
             files: self.files,
             tags: self.tags,
-            cites: self
-                .cites
-                .iter()
-                .map(|i| i.get("cites"))
-                .collect::<Result<_>>()?,
+            cites: self.cites.iter().map(IdJson::item).collect::<Result<_>>()?,
             related: self
                 .related
                 .iter()
-                .map(|i| i.get("related"))
+                .map(IdJson::candidate)
                 .collect::<Result<_>>()?,
         })
     }
@@ -141,7 +137,9 @@ fn trimmed(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// An id as a number, or as text (`#12`, `C12`).
+/// An id as a number, or as text, bare or with its prefix: `#12` is an
+/// item, `C12` a candidate. Each field takes one of the two and refuses the
+/// other: read by its number alone, it would name something else (#840).
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum IdJson {
@@ -150,14 +148,41 @@ enum IdJson {
 }
 
 impl IdJson {
-    fn get(&self, field: &str) -> Result<i64> {
+    /// The id of an item, for `cites`.
+    fn item(&self) -> Result<i64> {
+        if let Some(n) = self.after(&['C', 'c']) {
+            bail!("cites: C{n} is a candidate, and cites takes items (#N); give it in related");
+        }
+        self.number("cites", &['#'])
+    }
+
+    /// The id of a candidate, for `related`.
+    fn candidate(&self) -> Result<i64> {
+        if let Some(n) = self.after(&['#']) {
+            bail!("related: #{n} is an item, and related takes candidates (CN); give it in cites");
+        }
+        self.number("related", &['C', 'c'])
+    }
+
+    /// The number, when it comes as text after one of `prefixes`.
+    fn after(&self, prefixes: &[char]) -> Option<i64> {
+        match self {
+            IdJson::Number(_) => None,
+            IdJson::Text(t) => t.trim().strip_prefix(prefixes)?.parse().ok(),
+        }
+    }
+
+    /// The number, bare or after one of `prefixes`.
+    fn number(&self, field: &str, prefixes: &[char]) -> Result<i64> {
         match self {
             IdJson::Number(n) => Ok(*n),
-            IdJson::Text(t) => t
-                .trim()
-                .trim_start_matches(['#', 'C', 'c'])
-                .parse()
-                .with_context(|| format!("{field}: {t:?} is not an id")),
+            IdJson::Text(t) => {
+                let id = t.trim();
+                id.strip_prefix(prefixes)
+                    .unwrap_or(id)
+                    .parse()
+                    .with_context(|| format!("{field}: {t:?} is not an id"))
+            }
         }
     }
 }

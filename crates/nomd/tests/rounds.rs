@@ -592,6 +592,44 @@ fn two_processes_asking_at_once_get_two_batches() {
     assert_eq!(got, ["B1 ".to_owned(), "B2 ".to_owned()]);
 }
 
+/// `cites` takes items and `related` candidates: the id of the other kind
+/// is refused, naming the field it goes in, instead of read by its number
+/// as something else (#840). A bare number is of the field's kind.
+#[test]
+fn an_id_of_the_other_kind_is_refused() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Review the parser"]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    let add = ["round", "add", "1"];
+    ok_with(d, &db, &add, r#"{"title": "First finding"}"#, &[]);
+    for (json, why) in [
+        (r#""cites": ["C1"]"#, "C1 is a candidate"),
+        (r#""cites": [1, " c1 "]"#, "give it in related"),
+        (r##""related": ["#1"]"##, "#1 is an item"),
+        (r##""related": ["C1", "#1"]"##, "give it in cites"),
+        (r#""cites": ["Cx"]"#, "\"Cx\" is not an id"),
+    ] {
+        let err = failed(d, &db, &add, &format!(r#"{{"title": "Second", {json}}}"#));
+        assert!(err.contains(why), "{json}: {err}");
+    }
+    let out = ok_with(
+        d,
+        &db,
+        &add,
+        r##"[{"title": "Unclosed string hangs the parser", "cites": ["#1"], "related": ["c1"]},
+            {"title": "Wrong column in the report", "cites": ["1"], "related": [1]}]"##,
+        &[],
+    );
+    // Nothing of the refused ones was added.
+    assert!(out.starts_with("added C2, C3 to round 1"), "{out}");
+    for c in ["C2", "C3"] {
+        let shown = ok(d, &db, &["round", "show", c]);
+        assert!(shown.contains("cites: #1"), "{shown}");
+        assert!(shown.contains("bears on: C1"), "{shown}");
+    }
+}
+
 /// The JSON from a file in UTF-16, as Windows PowerShell 5.1 writes it
 /// with `>`: read whole, accents and all.
 #[test]
