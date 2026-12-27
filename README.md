@@ -340,7 +340,8 @@ so another branch's agent does not take that state as final.
 Tasks and debt created on the branch are discarded; status, claims and links
 it changed are restored; notes, decisions, bugs, rules and items marked
 `--permanent` are kept (knowledge outlives the branch); a field that someone
-changed elsewhere since then is reported as a conflict and left alone.
+changed elsewhere since then is reported as a conflict and left alone, unless
+it is already as it was before the branch.
 Handoffs from other branches that one of its sessions closed are pending
 again, every one of them, even past the start's 3,500 tokens: the budget is a
 guide held where someone chooses what to write (a brief, a handoff), and a

@@ -687,3 +687,113 @@ fn a_discard_does_not_archive_an_item_closed_anew() {
         );
     }
 }
+
+/// How many events of `branch` still wait for it to be resolved.
+fn pending(s: &Store, branch: &str) -> i64 {
+    s.connection()
+        .query_row(
+            "SELECT count(*) FROM events WHERE branch = ?1 AND reverted_at IS NULL",
+            [branch],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// #868: closed there, archived here, reopened there. The status is as it was
+/// already, and what the branch did to the archive is undone with nothing to
+/// put back: no event of it is left over.
+#[test]
+fn an_archive_undone_with_no_status_to_put_back_leaves_no_event() {
+    let mut s = store();
+    let a = task(&mut s, Kind::Task, "Closed and reopened there");
+    on(&mut s, "feat");
+    done(&mut s, a).unwrap();
+    on(&mut s, "main");
+    s.archive(a).unwrap();
+    on(&mut s, "feat");
+    s.set_status(a, Status::Open, None).unwrap();
+    on(&mut s, "main");
+    let undone = s.discard_branch("feat").unwrap();
+    assert!(undone.conflicts.is_empty(), "{:?}", undone.conflicts);
+    let i = s.get_item(a).unwrap();
+    assert_eq!((i.status, i.archived), (Status::Open, false));
+    assert_eq!(pending(&s, "feat"), 0);
+}
+
+/// #868: an archive changed elsewhere is not said to be kept when the item
+/// reopens and leaves it; one still closed stays in it, and the conflict says
+/// so.
+#[test]
+fn an_archive_that_goes_with_the_status_is_not_said_to_be_kept() {
+    let mut s = store();
+    let reopens = task(&mut s, Kind::Task, "Closed and archived there");
+    let stays = task(&mut s, Kind::Task, "Closed before");
+    done(&mut s, stays).unwrap();
+    on(&mut s, "feat");
+    done(&mut s, reopens).unwrap();
+    for id in [reopens, stays] {
+        s.archive(id).unwrap();
+    }
+    on(&mut s, "main");
+    for id in [reopens, stays] {
+        s.unarchive(id).unwrap();
+        s.archive(id).unwrap();
+    }
+    let undone = s.discard_branch("feat").unwrap();
+    assert_eq!(
+        undone.conflicts,
+        [format!(
+            "#{stays} archived: changed elsewhere after feat (now 1); kept"
+        )]
+    );
+    let now = |id: i64| {
+        let i = s.get_item(id).unwrap();
+        (i.status, i.archived)
+    };
+    assert_eq!(now(reopens), (Status::Open, false));
+    assert_eq!(now(stays), (Status::Done, true));
+    let left: Vec<String> = s
+        .connection()
+        .prepare("SELECT target_id FROM events WHERE branch = 'feat' AND reverted_at IS NULL")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(left, [stays.to_string()], "only what was kept");
+}
+
+/// #868: a field already as it was before the branch is no conflict, whether
+/// another discard or a change elsewhere put it back.
+#[test]
+fn a_field_already_as_it_was_before_the_branch_is_no_conflict() {
+    let mut s = store();
+    let archived = task(&mut s, Kind::Task, "Closed there, archived elsewhere");
+    let renamed = task(&mut s, Kind::Task, "Before");
+    let rename = |s: &mut Store, to: &str| {
+        let patch = ItemPatch {
+            title: Some(to.into()),
+            ..Default::default()
+        };
+        s.update_item(renamed, patch).unwrap();
+    };
+    on(&mut s, "feat");
+    done(&mut s, archived).unwrap();
+    on(&mut s, "other");
+    s.archive(archived).unwrap();
+    rename(&mut s, "After");
+    on(&mut s, "main");
+    rename(&mut s, "Before");
+    for branch in ["feat", "other"] {
+        let undone = s.discard_branch(branch).unwrap();
+        assert!(
+            undone.conflicts.is_empty(),
+            "{branch}: {:?}",
+            undone.conflicts
+        );
+        assert_eq!(pending(&s, branch), 0, "{branch}");
+    }
+    let i = s.get_item(archived).unwrap();
+    assert_eq!((i.status, i.archived), (Status::Open, false));
+    assert_eq!(s.get_item(renamed).unwrap().title, "Before");
+}

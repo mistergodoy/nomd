@@ -12,9 +12,10 @@
 //!   a reverted one, nor another discard's undo), or a current value different
 //!   from the last one the branch wrote (compared masked, as the history holds
 //!   values, #176). An item created on the branch and changed outside it is a
-//!   conflict too, and is not discarded. A link follows the same rule, unless
-//!   it is already as it was before the branch (one it made that was removed
-//!   elsewhere since, #803): then there is nothing to undo, and no conflict.
+//!   conflict too, and is not discarded. A link follows the same rule. What
+//!   is already as it was before the branch is no conflict, whoever changed
+//!   it since (a link it made that was removed elsewhere, #803; a field put
+//!   back elsewhere, or by another discard, #868): there is nothing to undo.
 //! - An `old_value` with a masked secret (`[secret: …]`) is a conflict
 //!   too (#344): text from before #169, or that the detector learned to
 //!   flag since, is in the history only masked, and the original is
@@ -162,10 +163,19 @@ struct Planner<'a> {
 /// What becomes of a field the branch changed.
 enum Field {
     Back(FieldChange),
-    /// Kept as it is now: a conflict.
-    Held,
+    /// Kept as it is now: a conflict, said so.
+    Held(String),
     /// Already as it was before the branch.
     Same,
+}
+
+/// A field the branch changed that is kept as it is now.
+struct Held<'a> {
+    field: &'a str,
+    /// The conflict, as the plan says it.
+    why: String,
+    /// What the branch wrote on it.
+    events: Vec<i64>,
 }
 
 impl Planner<'_> {
@@ -261,14 +271,18 @@ impl Planner<'_> {
             }
         }
         let mut changes: Vec<(FieldChange, Vec<i64>)> = Vec::new();
-        let mut held: Vec<&str> = Vec::new();
+        let mut held: Vec<Held> = Vec::new();
         for (field, evs) in fields {
             if !is_workflow(field) && !goes_with_branch(item) {
                 continue; // knowledge: kept
             }
             match self.field(item, field, &evs)? {
                 Field::Back(change) => changes.push((change, ids(&evs))),
-                Field::Held => held.push(field),
+                Field::Held(why) => held.push(Held {
+                    field,
+                    why,
+                    events: ids(&evs),
+                }),
                 Field::Same => self.plan.noop_events.extend(ids(&evs)),
             }
         }
@@ -286,7 +300,7 @@ impl Planner<'_> {
             let since = changes[mark].1[0];
             let changed = held
                 .iter()
-                .any(|f| matches!(*f, "status" | "blocked_reason"))
+                .any(|f| matches!(f.field, "status" | "blocked_reason"))
                 || self.touched_elsewhere("item", &id, Some("status"), since)?
                 || self.touched_elsewhere("item", &id, Some("blocked_reason"), since)?;
             if changed {
@@ -298,7 +312,8 @@ impl Planner<'_> {
                 ));
             }
         }
-        self.archive(item, &mut changes)?;
+        self.archive(item, &mut changes, &mut held)?;
+        self.plan.conflicts.extend(held.into_iter().map(|h| h.why));
         Ok(changes)
     }
 
@@ -306,8 +321,14 @@ impl Planner<'_> {
     /// (#867). Only what is closed is archived, and one closed anew is not
     /// archived again: an item the branch took out of the archive goes back
     /// into it only with the status as the branch left it, and one the
-    /// changes reopen leaves it, wherever it was archived.
-    fn archive(&mut self, item: &Item, changes: &mut Vec<(FieldChange, Vec<i64>)>) -> Result<()> {
+    /// changes reopen leaves it, wherever it was archived: an archive `held`
+    /// as changed elsewhere is not kept then, and is no conflict (#868).
+    fn archive(
+        &mut self,
+        item: &Item,
+        changes: &mut Vec<(FieldChange, Vec<i64>)>,
+        held: &mut Vec<Held>,
+    ) -> Result<()> {
         let id = item.id;
         let into = changes
             .iter()
@@ -333,48 +354,57 @@ impl Planner<'_> {
         let archive = changes.iter().position(|(c, _)| c.field == "archived");
         match archive {
             // It would stand open and archived: the branch's change is undone
-            // with the status, and the item stays out.
+            // with the status, and the item stays out. A status that does not
+            // change (reopened there, as it was before) leaves nothing to undo.
             Some(a) if changes[a].0.to.as_deref() == Some("1") => {
                 let events = std::mem::take(&mut changes[a].1);
-                if let Some(s) = status {
-                    changes[s].1.extend(events);
+                match status {
+                    Some(s) => changes[s].1.extend(events),
+                    None => self.plan.noop_events.extend(events),
                 }
                 changes.remove(a);
             }
-            None if item.archived => changes.push((
-                FieldChange {
-                    item: id,
-                    field: "archived".to_owned(),
-                    from: Some("1".to_owned()),
-                    to: Some("0".to_owned()),
-                },
-                Vec::new(),
-            )),
+            None if item.archived => {
+                let events = held
+                    .iter()
+                    .position(|h| h.field == "archived")
+                    .map_or_else(Vec::new, |h| held.remove(h).events);
+                changes.push((
+                    FieldChange {
+                        item: id,
+                        field: "archived".to_owned(),
+                        from: Some("1".to_owned()),
+                        to: Some("0".to_owned()),
+                    },
+                    events,
+                ));
+            }
             _ => {}
         }
         Ok(())
     }
 
     /// `field` of `item`, which the branch changed by `evs`.
-    fn field(&mut self, item: &Item, field: &str, evs: &[&Event]) -> Result<Field> {
+    fn field(&self, item: &Item, field: &str, evs: &[&Event]) -> Result<Field> {
         let (id, branch) = (item.id, self.branch);
         let first = evs[0];
         let last = evs[evs.len() - 1];
         let current = field_value(item, field);
+        // As it was before the branch already: nothing to keep or undo,
+        // whoever else changed it since (#868), as for a link.
+        if first.old_value == current {
+            return Ok(Field::Same);
+        }
         // The history holds values masked (#176): the current one is
         // compared, and shown, as the history would hold it.
         let masked = secrets::mask_opt(current.as_deref());
         if self.touched_elsewhere("item", &first.target_id, Some(field), first.id)?
             || masked.as_deref() != last.new_value.as_deref()
         {
-            self.conflict(format!(
+            return Ok(Field::Held(format!(
                 "#{id} {field}: changed elsewhere after {branch} (now {}); kept",
                 masked.as_deref().unwrap_or("-")
-            ));
-            return Ok(Field::Held);
-        }
-        if first.old_value == current {
-            return Ok(Field::Same);
+            )));
         }
         // A secret in the value before the branch (text from before #169, or
         // one the detector learned since) is in the history only masked
@@ -385,11 +415,10 @@ impl Planner<'_> {
             .as_deref()
             .is_some_and(|v| v.contains(secrets::MASK_PREFIX))
         {
-            self.conflict(format!(
+            return Ok(Field::Held(format!(
                 "#{id} {field}: its value before {branch} is in the history only with a secret \
                  masked, not as it was; kept (to put it back by hand: show --full-history)"
-            ));
-            return Ok(Field::Held);
+            )));
         }
         Ok(Field::Back(FieldChange {
             item: id,

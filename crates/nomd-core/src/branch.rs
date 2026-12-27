@@ -15,8 +15,8 @@
 //!   other fields go back on `task`/`debt` items; links are undone. What is
 //!   knowledge (notes, decisions, bugs, rules, `permanent` items) is kept
 //!   and listed for review. A field changed elsewhere after the branch
-//!   touched it is a conflict: reported, never overwritten. References and
-//!   tags are kept. A handoff from elsewhere that a session of the branch
+//!   touched it is a conflict: reported, never overwritten (unless it is
+//!   already as it was before the branch). References and tags are kept. A handoff from elsewhere that a session of the branch
 //!   closed by hand (or took over, before #149) is pending again, every
 //!   one of them, even past
 //!   [`START_BUDGET`](crate::context::START_BUDGET) (#345); the branch's
