@@ -285,8 +285,14 @@ fn inline_lines(text: &str) -> String {
 /// One line of a body: escaped, with `` `code` ``, `**bold**`,
 /// `[text](https://…)`, `![alt](name)` for an image attached to an item
 /// (`nomd attach`), and `#N` linking to the item. A link goes only to
-/// http(s) and an image only to `/files/`; anything else stays as text.
+/// http(s) and an image only to `/files/`; anything else stays as text. So
+/// does `#N` in a link's own text: HTML has no link inside a link (#845).
 fn inline(s: &str) -> String {
+    inline_in(s, false)
+}
+
+/// [`inline`], told whether `s` is inside the text of a link.
+fn inline_in(s: &str, in_link: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     let mut prev: Option<char> = None;
@@ -329,7 +335,7 @@ fn inline(s: &str) -> String {
                 out,
                 "<a href=\"{}\" rel=\"noreferrer noopener\">{}</a>",
                 esc(link.target),
-                inline(link.label)
+                inline_in(link.label, true)
             );
             rest = &rest[link.len..];
             prev = Some(')');
@@ -339,12 +345,16 @@ fn inline(s: &str) -> String {
             && let Some(end) = after.find("**")
             && end > 0
         {
-            let _ = write!(out, "<strong>{}</strong>", inline(&after[..end]));
+            let _ = write!(
+                out,
+                "<strong>{}</strong>",
+                inline_in(&after[..end], in_link)
+            );
             rest = &after[end + 2..];
             prev = Some('*');
             continue;
         }
-        if c == '#' && prev.is_none_or(|p| !p.is_alphanumeric()) {
+        if !in_link && c == '#' && prev.is_none_or(|p| !p.is_alphanumeric()) {
             let digits: String = rest[1..].chars().take_while(char::is_ascii_digit).collect();
             if !digits.is_empty() {
                 out.push_str(&item_link(&digits));
@@ -602,6 +612,22 @@ mod tests {
         assert_eq!(inline("# not a heading"), "# not a heading");
         assert_eq!(heading("#12 is a reference"), None);
         assert_eq!(heading("### Title"), Some("Title"));
+    }
+
+    /// #845: a link's text holds no other link, in bold either; `#N` around
+    /// the link still goes to the item.
+    #[test]
+    fn markdown_reference_in_link_text_stays_text() {
+        assert_eq!(
+            inline("#1 [issue #12, **see #13**](https://x) #2 **[#3](https://y) #4**"),
+            "<a href=\"/item/1\">#1</a> \
+             <a href=\"https://x\" rel=\"noreferrer noopener\">issue #12, \
+             <strong>see #13</strong></a> <a href=\"/item/2\">#2</a> \
+             <strong><a href=\"https://y\" rel=\"noreferrer noopener\">#3</a> \
+             <a href=\"/item/4\">#4</a></strong>"
+        );
+        // What is no link stays text, and its `#N` a reference.
+        assert_eq!(inline("[#5](x)"), "[<a href=\"/item/5\">#5</a>](x)");
     }
 
     /// #412 (review): a quote in a link's target or an image's alt cannot
