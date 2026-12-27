@@ -260,10 +260,7 @@ fn about_item(e: &Entry, n: i64) -> bool {
     match e {
         Entry::Context(j) => j.target_type == "item" && j.target_id == n,
         Entry::Change(c) => event_items(&c.event).contains(&n),
-        Entry::Call(c) => c
-            .args
-            .as_deref()
-            .is_some_and(|a| call_items(c.via, a).contains(&n)),
+        Entry::Call(c) => call_items(c).contains(&n),
     }
 }
 
@@ -276,22 +273,33 @@ fn event_items(e: &Event) -> Vec<i64> {
     }
 }
 
-/// Keys of a tool's arguments that hold item ids. `id` is also a rule's
-/// (`update_rule`), a session's (`close_handoff`) and a Markdown file's
-/// (`md_read`): those calls match the item of the same number.
-const ID_KEYS: &[&str] = &[
-    "id",
-    "item",
-    "item_id",
-    "src",
-    "dst",
-    "parent_id",
-    "ids",
-    "notes",
+/// Keys of a tool's arguments that hold item ids, whatever the tool.
+const ID_KEYS: &[&str] = &["item", "item_id", "src", "dst", "parent_id", "ids", "notes"];
+
+/// The tools whose `id` is an item's. In the others it is a rule's
+/// (`update_rule`), a session's (`close_handoff`) or a Markdown file's
+/// (`md_read`) (#846).
+const ITEM_TOOLS: &[&str] = &[
+    "show",
+    "start",
+    "claim",
+    "update_item",
+    "set_status",
+    "archive_item",
 ];
 
+/// Whether the bare numbers of the command `name` are items: not a rule's,
+/// a Markdown file's, a review round's or its candidate's, a session's, nor
+/// how many items `todo` lists (#846).
+fn numbers_are_items(name: &str) -> bool {
+    !matches!(
+        name.split(' ').next(),
+        Some("rule" | "md" | "round" | "todo" | "summarize-session")
+    )
+}
+
 /// The items a call's arguments name.
-fn call_items(via: CallVia, args: &str) -> Vec<i64> {
+fn call_items(call: &Call) -> Vec<i64> {
     fn number(s: &str) -> Option<i64> {
         s.trim().trim_start_matches('#').parse().ok()
     }
@@ -303,25 +311,32 @@ fn call_items(via: CallVia, args: &str) -> Vec<i64> {
             _ => {}
         }
     }
-    match via {
+    let Some(args) = call.args.as_deref() else {
+        return Vec::new();
+    };
+    match call.via {
         CallVia::Mcp => {
+            let item_tool = ITEM_TOOLS.contains(&call.name.as_str());
             let mut out = Vec::new();
             if let Ok(Value::Object(o)) = serde_json::from_str(args) {
                 for (k, v) in &o {
-                    if ID_KEYS.contains(&k.as_str()) {
+                    if ID_KEYS.contains(&k.as_str()) || (item_tool && k == "id") {
                         ids(v, &mut out);
                     }
                 }
             }
             out
         }
-        // The numbers of the command line, but an option's value.
+        // The numbers of the command line, but an option's value; where they
+        // are not items, only those written `#N`.
         CallVia::Cli => {
+            let bare = numbers_are_items(&call.name);
             let words: Vec<&str> = args.split_whitespace().collect();
             words
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i == 0 || !words[i - 1].starts_with('-'))
+                .filter(|(_, w)| bare || w.starts_with('#'))
                 .filter_map(|(_, w)| number(w))
                 .collect()
         }

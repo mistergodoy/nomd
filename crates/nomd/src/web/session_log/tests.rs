@@ -294,3 +294,54 @@ fn a_topic_merge_in_the_session_log_shows_no_event_id() {
                <span class=\"body\">parser</span></td>";
     assert!(b.contains(row), "{b}");
 }
+
+/// The filter by item takes a call's number only where it is an item's: a
+/// rule, a session, a Markdown file or a round of the same number is not it
+/// (#846).
+#[test]
+fn the_item_filter_skips_numbers_of_other_things() {
+    use nomd_core::session_log::{CallVia, NewCall};
+    let mut s = store();
+    let sid = s.actor().session_id.unwrap();
+    let calls = [
+        (CallVia::Mcp, "show", r#"{"id":12,"full":true}"#, true),
+        (CallVia::Mcp, "start", r##"{"id":"#12"}"##, true),
+        (CallVia::Mcp, "claim", r#"{"item_id":12}"#, true),
+        (CallVia::Mcp, "update_item", r#"{"id":12}"#, true),
+        (CallVia::Mcp, "set_status", r#"{"id":3,"notes":[12]}"#, true),
+        (CallVia::Mcp, "archive_item", r#"{"id":12}"#, true),
+        (CallVia::Mcp, "link", r#"{"src":3,"dst":12}"#, true),
+        (CallVia::Mcp, "create_item", r#"{"parent_id":12}"#, true),
+        (CallVia::Mcp, "update_rule", r#"{"id":12}"#, false),
+        (CallVia::Mcp, "set_rule_active", r#"{"id":12}"#, false),
+        (CallVia::Mcp, "set_rule_triggers", r#"{"id":12}"#, false),
+        (CallVia::Mcp, "close_handoff", r#"{"id":12}"#, false),
+        (CallVia::Mcp, "md_read", r#"{"id":12}"#, false),
+        (CallVia::Mcp, "md_classify", r#"{"id":12}"#, false),
+        (CallVia::Mcp, "md_done", r#"{"id":12}"#, false),
+        (CallVia::Cli, "show", "show 12", true),
+        (CallVia::Cli, "link", "link 3 blocks 12", true),
+        (CallVia::Cli, "rule edit", "rule edit 3 see #12", true),
+        (CallVia::Cli, "rule edit", "rule edit 12 text", false),
+        (CallVia::Cli, "md read", "md read 12", false),
+        (CallVia::Cli, "round status", "round status 12", false),
+        (CallVia::Cli, "todo", "todo 12", false),
+        (CallVia::Cli, "handoff", "handoff --close 12", false),
+    ];
+    for (via, name, args, _) in calls {
+        let mark = s.call_mark().unwrap();
+        let mut call = NewCall::new(via, name);
+        call.args = Some(args);
+        s.log_call(&mark, &call).unwrap();
+    }
+    let log = s.session_log(sid).unwrap();
+    let logged: Vec<&Entry> = log.iter().filter(|e| matches!(e, Entry::Call(_))).collect();
+    assert_eq!(logged.len(), calls.len());
+    for (e, (_, name, args, about)) in logged.into_iter().zip(calls) {
+        assert_eq!(about_item(e, 12), about, "{name} {args}");
+    }
+    // On the page.
+    let b = get(&s, &format!("/session/{sid}?item=12")).body;
+    assert!(b.contains("MCP show") && b.contains("nomd link 3"), "{b}");
+    assert!(!b.contains("MCP update_rule") && !b.contains("nomd md read"));
+}
