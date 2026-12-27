@@ -35,12 +35,15 @@ pub use store::{
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
 /// slow checks itself (`NOMD_UPKEEP`, #706): no process outlives the test.
-/// And no judge or summary runs ([`without_judges`]).
+/// And no judge or summary runs ([`without_judges`]). The caller's
+/// `CLAUDE_CONFIG_DIR` goes too: with it, nomd would look for hooks in their
+/// own Claude Code settings, whatever home the test gives (#834).
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = process::command(program);
     without_callers_git_env(&mut cmd);
     without_judges(&mut cmd);
-    cmd.env("NOMD_UPKEEP", "wait");
+    cmd.env("NOMD_UPKEEP", "wait")
+        .env_remove("CLAUDE_CONFIG_DIR");
     cmd
 }
 

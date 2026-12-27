@@ -31,7 +31,7 @@ use nomd_core::{Store, location};
 use serde_json::{Map, Value, json};
 
 use crate::config_file;
-use crate::harness::{self, Harness};
+use crate::harness::Harness;
 use crate::hook::{Event, NOMD_TOOLS, PROGRAM, TIMEOUT};
 use crate::output::outln;
 use crate::skill;
@@ -191,7 +191,7 @@ fn missing(groups: &[Value], event: Event) -> Vec<Option<String>> {
 /// Whether Claude Code runs nomd's SessionStart hook for the worktree at
 /// `root`, for each of its sources, by its `.claude/settings.local.json`
 /// (where `init --hooks` writes), its `.claude/settings.json` and the user's
-/// `~/.claude/settings.json` together.
+/// `settings.json` ([`config_dir`]) together.
 /// The MCP server then leaves the guide to the start context (#82).
 pub fn start_hook_installed(root: &Path) -> bool {
     starts_left(&installed_groups(root, Event::SessionStart)).is_empty()
@@ -231,12 +231,13 @@ fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
 }
 
 /// The hook groups of `event` in every settings file Claude Code reads for
-/// the worktree at `root`: it runs those of all of them.
+/// the worktree at `root`: it runs those of all of them. The user's is in
+/// [`config_dir`], which `CLAUDE_CONFIG_DIR` moves (#834).
 fn installed_groups(root: &Path, event: Event) -> Vec<Value> {
     let files = [
         Some(root.join(DIR).join(LOCAL_SETTINGS)),
         Some(root.join(DIR).join("settings.json")),
-        harness::home().map(|h| h.join(DIR).join("settings.json")),
+        config_dir().map(|d| d.join("settings.json")),
     ];
     files
         .into_iter()
@@ -457,7 +458,7 @@ fn retire_handoff_skill(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+/// Claude Code's folder in the user's: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     var("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {

@@ -181,6 +181,51 @@ fn instructions_bring_the_guide_when_the_start_hook_is_partial() {
     }
 }
 
+/// #834: the user's settings are in the folder `CLAUDE_CONFIG_DIR` names,
+/// when it is set, and only there; an empty one counts as not set.
+#[test]
+fn the_start_hook_in_the_users_settings_is_found_where_claude_code_keeps_them() {
+    let hook = json!({"type": "command", "command": "nomd", "args": ["hook", "session-start"]});
+    let settings = json!({"hooks": {"SessionStart": [{"hooks": [hook]}]}}).to_string();
+    // Where the file is (moved or not), the variable, and whether the hook
+    // is found.
+    for (in_moved, var, found) in [
+        (true, "moved", true),
+        (true, "", false),
+        (false, "moved", false),
+        (false, "", true),
+    ] {
+        // The user's folder, apart from the project's: `.claude` there is not
+        // the worktree's.
+        let user = tempfile::tempdir().unwrap();
+        let (moved, usual) = (user.path().join("moved"), user.path().join(".claude"));
+        let folder = if in_moved { &moved } else { &usual };
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("settings.json"), &settings).unwrap();
+        let home = user.path().to_str().unwrap();
+        let config = if var.is_empty() {
+            ""
+        } else {
+            moved.to_str().unwrap()
+        };
+        let (_dir, db) = common::new_db();
+        let env = [
+            ("USERPROFILE", home),
+            ("HOME", home),
+            ("CLAUDE_CONFIG_DIR", config),
+        ];
+        let mut c = Client::start(&db, None, &env);
+        let init = c.initialize();
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert_eq!(
+            text.contains("opens every session"),
+            found,
+            "in the moved folder: {in_moved}, CLAUDE_CONFIG_DIR: {var:?}: {init}"
+        );
+        c.close();
+    }
+}
+
 /// `todo` right after the start context (#80): the guide, the brief and
 /// the handoffs the hook injected are not sent again, and are not recorded
 /// as read.
