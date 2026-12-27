@@ -722,3 +722,169 @@ fn verify_compares_the_inventory_with_the_archive() {
     );
     assert!(!found.iter().any(|m| m.contains("c.md")), "{found:?}");
 }
+
+/// Makes reading `path`, a file, fail: on Windows a handle that shares
+/// nothing, on Unix no permission (`None` where that does not stop this
+/// user, as for root). Undone when the guard drops.
+struct Unreadable {
+    #[cfg(windows)]
+    _held: std::fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+impl Unreadable {
+    fn new(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap();
+            Some(Self { _held: held })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = Self {
+                path: path.to_path_buf(),
+            };
+            if std::fs::File::open(path).is_ok() {
+                eprintln!("skipped: no permission does not stop this user");
+                return None;
+            }
+            Some(guard)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn is_unread(f: &Found) -> bool {
+    f.sha256.is_empty()
+        && matches!(&f.action, Action::Keep(why) if why.starts_with("cannot read it ("))
+}
+
+/// #851: a file that cannot be read stays with the reason, and the others
+/// are inventoried and archived; before, the scan stopped with an error that
+/// did not name it. What `--exclude` names says so, readable or not.
+#[test]
+fn a_file_that_cannot_be_read_stays_and_the_others_go_on() {
+    common::out_of_git_env!();
+    for in_git in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if in_git {
+            git(root, &["init", "-q"]);
+        } else if skipped_in_git(root) {
+            continue;
+        }
+        for p in ["a.md", "docs/g.md", "z.md"] {
+            write(root, p, &format!("# {p}\n"));
+        }
+        let Some(held) = Unreadable::new(&root.join("docs/g.md")) else {
+            return;
+        };
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let found = mdarchive::scan(&s, root, &[]).unwrap();
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(is_unread(file_at(&found, "docs/g.md")), "{found:?}");
+        let excluded = mdarchive::scan(&s, root, &["docs/**".to_owned()]).unwrap();
+        assert_eq!(
+            file_at(&excluded, "docs/g.md").action,
+            Action::Keep("--exclude".into())
+        );
+
+        let rows = archive_found(&mut s, root, db.path(), &found);
+        assert_eq!(
+            rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["a.md", "z.md"]
+        );
+        drop(held);
+        // Readable again, the next scan takes it.
+        let again = mdarchive::scan(&s, root, &[]).unwrap();
+        assert_eq!(file_at(&again, "docs/g.md").action, Action::Archive);
+    }
+}
+
+/// #851: the same for a file of Claude Code's auto memory.
+#[test]
+fn a_memory_file_that_cannot_be_read_does_not_stop_the_others() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = tempfile::tempdir().unwrap();
+    let key: String = root
+        .to_string_lossy()
+        .encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => char::from(b),
+            _ => '-',
+        })
+        .collect();
+    let memory = config.path().join("projects").join(&key).join("memory");
+    write(&memory, "MEMORY.md", "# Memory\n");
+    write(&memory, "rules.md", "# Rules\n");
+    let Some(_held) = Unreadable::new(&memory.join("MEMORY.md")) else {
+        return;
+    };
+    let s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut found = Vec::new();
+    mdarchive::scan_memory(&s, config.path(), root, &[], &mut found).unwrap();
+    let at = |name: &str| file_at(&found, &format!("~/.claude/projects/{key}/memory/{name}"));
+    assert!(is_unread(at("MEMORY.md")) && at("MEMORY.md").memory.is_some());
+    assert_eq!(at("rules.md").action, Action::Archive);
+}
+
+/// #851: outside git, a folder that cannot be listed and a file whose name
+/// is not Unicode stand in the inventory with the reason.
+#[cfg(unix)]
+#[test]
+fn outside_git_a_folder_that_cannot_be_listed_and_a_name_not_unicode_are_said() {
+    use std::os::unix::ffi::OsStrExt;
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if skipped_in_git(root) {
+        return;
+    }
+    write(root, "a.md", "# A\n");
+    write(root, "shut/b.md", "# B\n");
+    let s = Store::open_in_memory(Actor::default()).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.md");
+    // Some file systems (macOS) refuse such a name.
+    if std::fs::write(root.join(name), "# C\n").is_ok() {
+        let found = mdarchive::scan(&s, root, &[]).unwrap();
+        assert_eq!(found.len(), 3, "{found:?}");
+        let odd = file_at(&found, "caf\u{fffd}.md");
+        assert!(
+            matches!(&odd.action, Action::Keep(why) if why.contains("not valid Unicode")),
+            "{odd:?}"
+        );
+    }
+    let Some(_shut) = Unreadable::new(&root.join("shut")) else {
+        return;
+    };
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(file_at(&found, "a.md").action, Action::Archive);
+    let shut = file_at(&found, "shut/");
+    assert!(
+        matches!(&shut.action, Action::Keep(why) if why.starts_with("cannot list this folder (")),
+        "{shut:?}"
+    );
+}

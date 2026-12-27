@@ -10,8 +10,10 @@
 //! monorepo included: `HARNESS_CONFIG`), what `--exclude` names, a file put
 //! back before with the same content, at the path it was put back to, and a
 //! file that does not read as text whole ([`decode`]: CP1252, say), which
-//! stays with the reason until saved as UTF-8 (#351). A README goes too, and
-//! stays archived. A file with nothing but blank space in it, or nothing at
+//! stays with the reason until saved as UTF-8 (#351). One that cannot be read
+//! at all (open in another program, no permission) stays with the reason too,
+//! and so stands a folder that cannot be listed: neither stops the inventory
+//! of the others (#851). A README goes too, and stays archived. A file with nothing but blank space in it, or nothing at
 //! all (a `TODO.md` created and never filled), is empty: there is nothing in
 //! it to read or convert (#354). Any other file whose content is still
 //! archived on a row of its own (pending, or converted, not as a duplicate) is
@@ -49,13 +51,16 @@ pub enum Action {
     Empty,
 }
 
-/// One markdown file of the worktree.
+/// One markdown file of the worktree, or a folder of it that could not be
+/// listed (#851).
 #[derive(Debug, Clone)]
 pub struct Found {
-    /// Relative to the worktree root, with forward slashes.
+    /// Relative to the worktree root, with forward slashes; a folder ends
+    /// in `/`.
     pub path: String,
     pub bytes: u64,
     pub lines: usize,
+    /// Empty for what could not be read, always kept.
     pub sha256: String,
     pub parts: usize,
     pub action: Action,
@@ -115,6 +120,21 @@ impl Found {
         })
     }
 
+    /// The file `path`, whose content could not be read, or the folder that
+    /// could not be listed: it stays, and `why` (#851).
+    pub(super) fn unread(path: String, why: String) -> Found {
+        Found {
+            path,
+            bytes: 0,
+            lines: 0,
+            sha256: String::new(),
+            parts: 0,
+            action: Action::Keep(why),
+            link: None,
+            memory: None,
+        }
+    }
+
     /// Where the file is, for the worktree at `root`.
     pub(super) fn at(&self, root: &Path) -> PathBuf {
         self.memory.clone().unwrap_or_else(|| root.join(&self.path))
@@ -149,7 +169,7 @@ pub(crate) fn is_markdown(path: &str) -> bool {
 /// `agents/` in `.agents/` and `.kimi-code/`. What an instruction file
 /// holds (`.kimi-code/AGENTS.md`, `.claude/rules/`) is memory, and is
 /// converted. Outside git only what `.claude` holds comes here: it is the
-/// one hidden folder [`markdown_files`] goes into.
+/// one hidden folder [`listing`] goes into.
 const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
     (
         "Claude Code configuration",
@@ -206,30 +226,96 @@ fn kept_by_rule(path: &str) -> Option<&'static str> {
     })
 }
 
+/// A markdown file listed, before it is read, or a folder that could not be.
+struct Listed {
+    /// Relative to the root, with forward slashes; a folder ends in `/`.
+    path: String,
+    /// Why it cannot be read, when the listing already knows (#851).
+    unread: Option<String>,
+}
+
+/// Why the folder that failed with `e` stands in the inventory (#851).
+pub(super) fn unlisted(e: &std::io::Error) -> String {
+    format!("cannot list this folder ({e}): the files in it are not in this list")
+}
+
+/// Why the file whose reading failed with `e` stays (#851).
+pub(super) fn unreadable(e: &std::io::Error) -> String {
+    format!("cannot read it ({e}); scan again once it can be read")
+}
+
+/// What is in the folder `dir`: the path of each entry and its type, a link
+/// not followed.
+pub(super) fn entries(dir: &Path) -> std::io::Result<Vec<(PathBuf, std::fs::FileType)>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.path(), entry.file_type()?))
+        })
+        .collect()
+}
+
+/// Whether `path` is a file, through a link, or may be one this user has no
+/// permission to look at: it is listed, and reading it says why not (#851).
+fn may_be_file(path: &Path) -> bool {
+    match path.metadata() {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Markdown files of the worktree at `root`, by their paths ([`listing`]).
+pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
+    let listed = listing(root)?.into_iter().map(|l| l.path);
+    Ok(listed.filter(|p| is_markdown(p)).collect())
+}
+
 /// Markdown files of the worktree at `root`: those git lists, or outside git
 /// every one under `root` but in hidden folders (`.claude` apart), `target`
 /// and `node_modules`. Only what reads as a file: a symbolic link that points
 /// nowhere is left out. Outside git a link to a folder is not followed, as git
-/// does not follow one: it may lead out of the project, or back into it. When
-/// git does not answer in a repository, an error: the walk would take the
+/// does not follow one: it may lead out of the project, or back into it. There
+/// a folder that cannot be listed is given too, with why, and so is a file
+/// whose name is not Unicode, which no path of the inventory can name (#851).
+/// When git does not answer in a repository, an error: the walk would take the
 /// files git ignores too (#341).
-pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
+fn listing(root: &Path) -> Result<Vec<Listed>> {
     if let Some(files) = git::list_files(root)? {
         return Ok(files
             .into_iter()
-            .filter(|f| is_markdown(f) && root.join(f).is_file())
+            .filter(|f| is_markdown(f) && may_be_file(&root.join(f)))
+            .map(|path| Listed { path, unread: None })
             .collect());
     }
     let mut out = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
-            // `file_type` does not follow a link: a link to a folder is
-            // not a folder here.
-            if entry.file_type()?.is_dir() {
+        let inside = match entries(&dir) {
+            Ok(inside) => inside,
+            Err(e) if dir == root => {
+                return Err(Error::invalid(format!(
+                    "cannot list the folder {}: {e}",
+                    root.display()
+                )));
+            }
+            Err(e) => {
+                if let Ok(rel) = dir.strip_prefix(root) {
+                    out.push(Listed {
+                        path: format!("{}/", slashed(rel)),
+                        unread: Some(unlisted(&e)),
+                    });
+                }
+                continue;
+            }
+        };
+        for (path, kind) in inside {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // The type does not follow a link: a link to a folder is not a
+            // folder here.
+            if kind.is_dir() {
                 if !(name.starts_with('.') && name != ".claude")
                     && name != "target"
                     && name != "node_modules"
@@ -237,20 +323,26 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<String>> {
                     dirs.push(path);
                 }
             } else if is_markdown(&name)
-                && path.is_file()
+                && may_be_file(&path)
                 && let Ok(rel) = path.strip_prefix(root)
             {
-                out.push(slashed(rel));
+                out.push(Listed {
+                    path: slashed(rel),
+                    unread: rel.to_str().is_none().then(|| {
+                        "its path is not valid Unicode; rename it and scan again".to_owned()
+                    }),
+                });
             }
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
 /// The inventory of the worktree at `root` and what to do with each file
 /// (see the module docs). `exclude`: globs of paths to keep, relative to
-/// `root` (`docs/**`). Writes nothing.
+/// `root` (`docs/**`). A file that cannot be read stays, with why, and the
+/// others go on (#851). Writes nothing.
 pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>> {
     let excluded = exclusions(exclude)?;
     // The archive itself, when the database lives inside the worktree
@@ -265,26 +357,36 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         })
         .map(|p| format!("{}/", slashed(&p)));
     let mut out: Vec<Found> = Vec::new();
-    for path in markdown_files(root)? {
+    let kept_by_path = |path: &str| match kept_by_rule(path) {
+        Some(why) => Some(why.to_owned()),
+        None => excluded.is_match(path).then(|| "--exclude".to_owned()),
+    };
+    for Listed { path, unread } in listing(root)? {
         if inside.as_deref().is_some_and(|a| path.starts_with(a)) {
             continue;
         }
         let full = root.join(&path);
         // Through a link: what it points to is what Claude Code reads.
-        let raw = std::fs::read(&full)?;
+        let raw = match unread {
+            Some(why) => Err(why),
+            None => std::fs::read(&full).map_err(|e| unreadable(&e)),
+        };
         let link = full
             .is_symlink()
             .then(|| std::fs::read_link(&full).map_or_else(|_| "?".to_owned(), |t| slashed(&t)));
-        let mut found = Found::of(store, path, &raw, &out, |path, sha256| {
-            if let Some(why) = kept_by_rule(path) {
-                return Ok(Some(why.to_owned()));
+        let mut found = match raw {
+            Ok(raw) => Found::of(store, path, &raw, &out, |path, sha256| {
+                if let Some(why) = kept_by_path(path) {
+                    return Ok(Some(why));
+                }
+                let back = put_back_row(store.connection(), sha256, path)?;
+                Ok(back.map(|id| format!("put back before (md #{id})")))
+            })?,
+            Err(why) => {
+                let why = kept_by_path(&path).unwrap_or(why);
+                Found::unread(path, why)
             }
-            if excluded.is_match(path) {
-                return Ok(Some("--exclude".to_owned()));
-            }
-            let back = put_back_row(store.connection(), sha256, path)?;
-            Ok(back.map(|id| format!("put back before (md #{id})")))
-        })?;
+        };
         found.link = link;
         out.push(found);
     }

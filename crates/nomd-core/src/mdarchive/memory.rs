@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::inventory::{Found, exclusions, is_markdown};
+use super::inventory::{Found, entries, exclusions, is_markdown, unlisted, unreadable};
 use crate::file_refs::slashed;
 use crate::{Result, Store, git};
 
@@ -57,8 +57,9 @@ fn memory_label(key: &str, name: &str) -> String {
 
 /// The files of Claude Code's auto memory of the project at `root`
 /// (#702): the label of each and where it is, sorted. `config` is Claude
-/// Code's folder (`~/.claude`). Links are not followed.
-fn memory_files(config: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// Code's folder (`~/.claude`). Links are not followed. A folder that cannot
+/// be listed is given too, its label ending in `/`, with why (#851).
+fn memory_files(config: &Path, root: &Path) -> Vec<(String, PathBuf, Option<String>)> {
     // The repository's, shared by its worktrees; and this one's own.
     let main = git::common_dir(root)
         .filter(|c| c.file_name().is_some_and(|n| n == ".git"))
@@ -81,30 +82,38 @@ fn memory_files(config: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>> {
         }
         let mut dirs = vec![top.clone()];
         while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
+            let inside = match entries(&dir) {
+                Ok(inside) => inside,
+                Err(e) => {
+                    let rel = dir.strip_prefix(&top).map(slashed).unwrap_or_default();
+                    let label = memory_label(&key, &rel);
+                    let label = format!("{}/", label.trim_end_matches('/'));
+                    out.push((label, dir, Some(unlisted(&e))));
+                    continue;
+                }
+            };
+            for (path, kind) in inside {
                 if kind.is_dir() {
                     dirs.push(path);
                 } else if kind.is_file()
-                    && is_markdown(&entry.file_name().to_string_lossy())
+                    && is_markdown(&path.to_string_lossy())
                     && let Ok(rel) = path.strip_prefix(&top)
                 {
-                    out.push((memory_label(&key, &slashed(rel)), path));
+                    out.push((memory_label(&key, &slashed(rel)), path, None));
                 }
             }
         }
     }
     out.sort();
-    Ok(out)
+    out
 }
 
 /// Adds to `found`, what [`scan`](super::inventory::scan) gave for the
 /// worktree at `root`, the files of Claude Code's auto memory of the project
 /// (#702; see the module docs), with what to do with each. `config` is Claude
 /// Code's folder (`~/.claude`); `exclude` matches the path the inventory gives
-/// them (`~/**`). Writes nothing.
+/// them (`~/**`). A file that cannot be read stays out of the archive, with
+/// why, and the others go on (#851). Writes nothing.
 pub fn scan_memory(
     store: &Store,
     config: &Path,
@@ -113,8 +122,24 @@ pub fn scan_memory(
     found: &mut Vec<Found>,
 ) -> Result<()> {
     let excluded = exclusions(exclude)?;
-    for (path, at) in memory_files(config, root)? {
-        let raw = std::fs::read(&at)?;
+    for (path, at, unread) in memory_files(config, root) {
+        let raw = match unread {
+            Some(why) => Err(why),
+            None => std::fs::read(&at).map_err(|e| unreadable(&e)),
+        };
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(why) => {
+                let why = match excluded.is_match(&path) {
+                    true => "--exclude".to_owned(),
+                    false => why,
+                };
+                let mut file = Found::unread(path, why);
+                file.memory = Some(at);
+                found.push(file);
+                continue;
+            }
+        };
         let mut file = Found::of(store, path, &raw, found, |path, sha256| {
             if excluded.is_match(path) {
                 return Ok(Some("--exclude".to_owned()));

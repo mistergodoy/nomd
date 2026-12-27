@@ -998,7 +998,9 @@ any depth, so a package's own (`packages/web/.claude/skills`) stays too.
 not read whole as text also stays, with where it fails: saved in a legacy
 encoding (CP1252, Latin-1), it needs saving as UTF-8 and scanning again.
 UTF-16 with a byte order mark, what `>` writes in Windows PowerShell 5.1,
-is read as text. To keep more where it is:
+is read as text. A file that cannot be read at all (open in another program,
+no permission) stays with the reason, and the others are listed. To keep more
+where it is:
 
 ```sh
 nomd md scan --exclude "docs/site/**"

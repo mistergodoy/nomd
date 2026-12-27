@@ -78,7 +78,9 @@ fn scan(
         outln!("(no markdown files in {})", root.display());
         return Ok(());
     }
-    say_found(&found);
+    for line in found_lines(&found) {
+        outln!("{line}");
+    }
     let to_archive = || found.iter().filter(|f| f.to_archive());
     let copying = to_archive().filter(|f| f.memory.is_some()).count();
     let moving = to_archive().count() - copying;
@@ -137,9 +139,9 @@ fn scan(
     Ok(())
 }
 
-/// The files found, one line each: its lines, its parts, its checksum and what
-/// is done with it.
-fn say_found(found: &[Found]) {
+/// The files found, one line each after the heading: its lines, its parts, its
+/// checksum and what is done with it.
+fn found_lines(found: &[Found]) -> Vec<String> {
     let shown: Vec<String> = found
         .iter()
         .map(|f| match &f.link {
@@ -148,13 +150,10 @@ fn say_found(found: &[Found]) {
         })
         .collect();
     let width = shown.iter().map(String::len).max().unwrap_or(4).max(4);
-    outln!(
+    let mut out = vec![format!(
         "{:<width$}  {:>6}  {:>5}  {:<12}  action",
-        "path",
-        "lines",
-        "parts",
-        "sha256"
-    );
+        "path", "lines", "parts", "sha256"
+    )];
     for (f, path) in found.iter().zip(&shown) {
         let action = match &f.action {
             Action::Archive => "archive, to convert".to_owned(),
@@ -167,13 +166,16 @@ fn say_found(found: &[Found]) {
         } else {
             ""
         };
-        outln!(
-            "{path:<width$}  {:>6}  {:>5}  {:<12}  {action}{copy}",
-            f.lines,
-            f.parts,
-            &f.sha256[..12]
-        );
+        // Not read (#851): nothing is known of its content.
+        let (lines, parts, sha256) = match f.sha256.get(..12) {
+            Some(sha256) => (f.lines.to_string(), f.parts.to_string(), sha256),
+            None => ("-".to_owned(), "-".to_owned(), "-"),
+        };
+        out.push(format!(
+            "{path:<width$}  {lines:>6}  {parts:>5}  {sha256:<12}  {action}{copy}"
+        ));
     }
+    out
 }
 
 /// ` and copy N` for the auto memory (#702), or nothing.
@@ -236,7 +238,7 @@ fn changed_since_scan(found: &[Found], rows: &[Archived]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::changed_since_scan;
+    use super::{changed_since_scan, found_lines};
     use nomd_core::mdarchive::{Action, Archived, EMPTY_NOTE, Found, MdFile, MdStatus};
 
     fn found(path: &str, action: Action) -> Found {
@@ -277,6 +279,26 @@ mod tests {
     /// worktree, or left there, put back as `left`.
     fn out(row: MdFile, left: Option<i64>) -> Archived {
         Archived { row, left }
+    }
+
+    /// #851: a file that could not be read has no checksum, lines or parts to
+    /// show, only the reason it stays.
+    #[test]
+    fn a_file_not_read_is_listed_with_the_reason() {
+        let unread = Found {
+            sha256: String::new(),
+            lines: 0,
+            parts: 0,
+            ..found("g.md", Action::Keep("cannot read it (in use)".into()))
+        };
+        assert_eq!(
+            found_lines(&[found("a.md", Action::Archive), unread]),
+            [
+                "path   lines  parts  sha256        action",
+                "a.md       1      1  000000000000  archive, to convert",
+                "g.md       -      -  -             keep: cannot read it (in use)",
+            ]
+        );
     }
 
     /// #474: the scan's output says which files were archived otherwise
