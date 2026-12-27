@@ -80,9 +80,6 @@ fn nomd_env(
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
     // Only Claude Code's hooks have it (#519, `nomd` alone).
     cmd.env_remove("CLAUDE_PROJECT_DIR");
-    cmd.env("NOMD_SUMMARY", "off");
-    cmd.env("NOMD_RELEVANCE", "off");
-    cmd.env("NOMD_KIND_JUDGE", "off");
     cmd.env("NOMD_DB", db);
     for (k, v) in env {
         cmd.env(k, v);
@@ -370,9 +367,6 @@ impl Compacting {
         let mut cmd = nomd_cmd();
         cmd.env_remove("CLAUDE_CODE_SESSION_ID");
         cmd.env_remove("CLAUDE_PROJECT_DIR");
-        cmd.env("NOMD_SUMMARY", "off");
-        cmd.env("NOMD_RELEVANCE", "off");
-        cmd.env("NOMD_KIND_JUDGE", "off");
         cmd.env("NOMD_DB", &self.db);
         cmd.env("USERPROFILE", cwd);
         cmd.env("HOME", cwd);
@@ -513,7 +507,6 @@ fn hook_without_database(dir: &Path, event: &str, env: &[(&str, String)]) -> Out
     let mut child = nomd_cmd()
         .env_remove("NOMD_DB")
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
         .envs(env.iter().map(|(k, v)| (k, v)))
         .args(["hook", event])
         .current_dir(dir)

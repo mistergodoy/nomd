@@ -16,8 +16,6 @@ use fake_api::{serve_always, serve_recorded};
 fn command(dir: &Path, db: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Command {
     let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
     cmd.env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
-        .env("NOMD_RELEVANCE", "off")
         .envs(env.iter().copied())
         .args(args)
         .current_dir(dir)

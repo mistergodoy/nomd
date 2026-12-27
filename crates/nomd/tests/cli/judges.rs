@@ -74,7 +74,6 @@ fn a_local_endpoint_is_called_without_the_proxy() {
         cmd.env(var, &at);
     }
     let out = cmd
-        .env("NOMD_RELEVANCE", "off")
         .env("NOMD_KIND_JUDGE", "jev")
         .env("NOMD_KIND_JUDGE_URL", &url)
         .env("TYPESAFE_API_KEY", "test-key")
@@ -252,7 +251,6 @@ fn an_unknown_judge_is_said_by_import_md_and_by_an_update_to_a_decision() {
         let run = |args: &[&str]| {
             let out = common::command(env!("CARGO_BIN_EXE_nomd"))
                 .env_remove("CLAUDE_CODE_SESSION_ID")
-                .env("NOMD_RELEVANCE", "off")
                 .env("NOMD_KIND_JUDGE", judge)
                 .env("TYPESAFE_API_KEY", "")
                 .current_dir(d)
@@ -392,4 +390,39 @@ fn add_names_what_to_link_and_the_topic_missing() {
         "{out}"
     );
     assert!(!out.contains('{'), "{out}");
+}
+
+/// #860: a judge the caller's environment picks, its model and its key
+/// reach no nomd of the tests: a child of this binary is given them all and
+/// looks at the command every test starts from.
+#[test]
+fn the_callers_judges_reach_no_test() {
+    let mut child = common::command(std::env::current_exe().unwrap());
+    for judge in common::JUDGES {
+        child
+            .env(judge, "jev")
+            .env(format!("{judge}_MODEL"), "the-callers");
+    }
+    let out = child
+        .env("TYPESAFE_API_KEY", "the-callers")
+        .args(["judges::every_judge_is_off_from_the_start", "--exact"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+#[test]
+fn every_judge_is_off_from_the_start() {
+    let cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
+    // What the command gets: its own changes over this process's.
+    let given = |name: &str| {
+        let own = cmd.get_envs().find(|(key, _)| *key == name);
+        own.map_or_else(|| std::env::var_os(name), |(_, v)| v.map(Into::into))
+    };
+    for judge in common::JUDGES {
+        assert_eq!(given(judge).as_deref(), Some("off".as_ref()), "{judge}");
+        assert_eq!(given(&format!("{judge}_MODEL")), None, "{judge}");
+    }
+    assert_eq!(given("TYPESAFE_API_KEY"), None);
 }

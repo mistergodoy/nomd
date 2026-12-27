@@ -68,9 +68,6 @@ impl Client {
         // The user's own ~/.claude settings stay out of the test.
         let home = db.parent().unwrap();
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_JUDGE", "off")
-            .env("NOMD_RELEVANCE", "off")
             .env("USERPROFILE", home)
             .env("HOME", home)
             .env("NOMD_STATE_DIR", common::state_dir());
@@ -160,7 +157,6 @@ fn pre_tool_use(db: &Path, session: &str, call: &str, agent: Option<&str>) {
     let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
         .args(["hook", "pre-tool-use"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
         .env("NOMD_DB", db)
         .env("NOMD_STATE_DIR", common::state_dir())
         .current_dir(db.parent().unwrap())
@@ -255,8 +251,6 @@ fn focus_on_the_cli(dir: &Path, db: &Path) {
     let out = common::command(env!("CARGO_BIN_EXE_nomd"))
         .args(["focus", "cli"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
-        .env("NOMD_RELEVANCE", "off")
         .env("NOMD_DB", db)
         .current_dir(dir)
         .output()

@@ -14,7 +14,6 @@ use fake_api::{listen, serve};
 fn run(dir: &Path, args: &[&str]) -> Output {
     common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
         .args(args)
         .current_dir(dir)
         .env_remove("NOMD_DB")
@@ -675,7 +674,6 @@ fn the_auto_memory_of_the_project_is_copied_into_the_archive() {
         let out = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("NOMD_DB")
-            .env("NOMD_KIND_JUDGE", "off")
             .env("CLAUDE_CONFIG_DIR", config.path())
             .args(args)
             .current_dir(at)

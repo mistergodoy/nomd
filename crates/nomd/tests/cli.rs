@@ -27,8 +27,6 @@ use fake_api::{listen, serve_always, serve_once};
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
     common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
-        .env("NOMD_RELEVANCE", "off")
         .args(args)
         .current_dir(dir)
         .env("NOMD_DB", db)
@@ -43,7 +41,6 @@ fn nomd_with_jev(dir: &Path, db: &Path, url: &str, args: &[&str]) -> Output {
         .env("NOMD_KIND_JUDGE", "jev")
         .env("NOMD_KIND_JUDGE_URL", url)
         .env("TYPESAFE_API_KEY", "test-key")
-        .env("NOMD_RELEVANCE", "off")
         .args(args)
         .current_dir(dir)
         .env("NOMD_DB", db)

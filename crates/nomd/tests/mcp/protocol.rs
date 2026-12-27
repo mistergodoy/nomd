@@ -509,7 +509,6 @@ fn missing_database_fails_loudly_before_serving() {
     let dir = tempfile::tempdir().unwrap();
     let out = common::command(env!("CARGO_BIN_EXE_nomd"))
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
         .arg("mcp")
         .env("NOMD_DB", dir.path().join("nope.db"))
         .stdin(Stdio::null())

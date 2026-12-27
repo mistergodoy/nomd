@@ -46,8 +46,6 @@ fn a_failing_relevance_judge_is_said_once_and_recorded() {
         }
         let mut child = cmd
             .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_SUMMARY", "off")
-            .env("NOMD_KIND_JUDGE", "off")
             .env("NOMD_RELEVANCE", "jev")
             .env("NOMD_RELEVANCE_URL", &url)
             .env("TYPESAFE_API_KEY", "test-key")
@@ -157,9 +155,7 @@ fn context_runs_the_judge_it_is_asked_for_or_says_why_not() {
         ] {
             c.env_remove(var);
         }
-        c.env("NOMD_SUMMARY", "off")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_DB", &db);
+        c.env("NOMD_DB", &db);
         for (k, v) in env {
             c.env(k, v);
         }
@@ -268,8 +264,6 @@ fn a_key_in_the_message_never_reaches_the_relevance_judge() {
             cmd.env_remove(var);
         }
         let mut child = cmd
-            .env("NOMD_SUMMARY", "off")
-            .env("NOMD_KIND_JUDGE", "off")
             .env("NOMD_RELEVANCE", relevance)
             .env("NOMD_JUDGE_CMD", &fake)
             .env("NOMD_RELEVANCE_URL", &url)
@@ -772,9 +766,6 @@ fn the_topic_judge_is_jev_by_default_and_claude_without_the_key() {
             cmd.env_remove(var);
         }
         let out = cmd
-            .env("NOMD_SUMMARY", "off")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_RELEVANCE", "off")
             .env("NOMD_JUDGE_CMD", &fake)
             .env("NOMD_JUDGE_URL", &url)
             .env("NOMD_DB", &db)

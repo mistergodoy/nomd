@@ -160,9 +160,6 @@ fn tools_list() -> Value {
             .arg("mcp")
             .current_dir(dir.path())
             .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_JUDGE", "off")
-            .env("NOMD_RELEVANCE", "off")
             .env("USERPROFILE", dir.path())
             .env("HOME", dir.path())
             .env("NOMD_STATE_DIR", dir.path().join("state")),

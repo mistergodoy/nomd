@@ -266,9 +266,7 @@ fn the_agents_nomd_in_codexs_sandbox_reads_and_says_where_to_write() {
             cmd.env_remove(name);
         }
         let out = cmd
-            .env("NOMD_KIND_JUDGE", "off")
             .env_remove("NOMD_DB")
-            .env("NOMD_RELEVANCE", "off")
             .env("NOMD_STATE_DIR", state)
             .envs(vars.iter().copied())
             .args(args)

@@ -121,10 +121,8 @@ fn a_development_build_does_not_migrate_the_database_it_found() {
     let found = |env: &[(&str, &str)]| {
         let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
         cmd.env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
             .env_remove("NOMD_DB")
-            .env_remove("NOMD_ALLOW_MIGRATE")
-            .env("NOMD_RELEVANCE", "off");
+            .env_remove("NOMD_ALLOW_MIGRATE");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -175,7 +173,6 @@ fn init_after_git_init_keeps_the_one_database() {
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
             .args(args)
             .current_dir(d)
             .output()
@@ -238,8 +235,6 @@ fn init_in_a_subfolder_outside_git_keeps_the_one_database() {
         common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_RELEVANCE", "off")
             .args(args)
             .current_dir(cwd)
             .output()
@@ -294,8 +289,6 @@ fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
         let mut child = common::command(env!("CARGO_BIN_EXE_nomd"))
             .env_remove("NOMD_DB")
             .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env("NOMD_KIND_JUDGE", "off")
-            .env("NOMD_RELEVANCE", "off")
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())

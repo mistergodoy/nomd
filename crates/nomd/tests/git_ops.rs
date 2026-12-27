@@ -58,9 +58,7 @@ type GitEnv<'a> = &'a [(&'a str, &'a Path)];
 fn run_env(dir: &Path, args: &[&str], session: Option<&str>, env: GitEnv<'_>) -> Output {
     let mut cmd = nomd_cmd();
     cmd.env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
-        .env("NOMD_RELEVANCE", "off")
         .envs(env.iter().copied())
         .args(args)
         .current_dir(dir);
@@ -151,10 +149,7 @@ fn hook_run_env(
     let input = input.to_string();
     let mut child = nomd_cmd()
         .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env("NOMD_KIND_JUDGE", "off")
         .env_remove("NOMD_DB")
-        .env("NOMD_RELEVANCE", "off")
-        .env("NOMD_SUMMARY", "off")
         .envs(env.iter().copied())
         .args(["hook", event])
         .current_dir(dir)
@@ -241,9 +236,6 @@ impl Client {
             nomd_cmd()
                 .arg("mcp")
                 .env("CLAUDE_CODE_SESSION_ID", session)
-                .env("NOMD_KIND_JUDGE", "off")
-                .env("NOMD_JUDGE", "off")
-                .env("NOMD_RELEVANCE", "off")
                 .env_remove("NOMD_DB")
                 .current_dir(dir),
         );

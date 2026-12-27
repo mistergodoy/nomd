@@ -35,11 +35,38 @@ pub use store::{
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
 /// slow checks itself (`NOMD_UPKEEP`, #706): no process outlives the test.
+/// And no judge or summary runs ([`without_judges`]).
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = process::command(program);
     without_callers_git_env(&mut cmd);
+    without_judges(&mut cmd);
     cmd.env("NOMD_UPKEEP", "wait");
     cmd
+}
+
+/// What picks each of nomd's judges, and the model of the summary.
+pub const JUDGES: [&str; 4] = [
+    "NOMD_JUDGE",
+    "NOMD_KIND_JUDGE",
+    "NOMD_RELEVANCE",
+    "NOMD_SUMMARY",
+];
+
+/// `cmd` with every judge off and no key (#860): left to their defaults,
+/// they are Jev where `TYPESAFE_API_KEY` is set and the `claude` installed
+/// where it is not, and a test would call a real model and pass or fail by
+/// what it says. The caller's model, address and program of each
+/// (`NOMD_JUDGE_MODEL`, `_URL`, `_CMD`...) go too. A test that wants a
+/// judge, or the default, says so after it.
+fn without_judges(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if JUDGES.iter().any(|judge| name.starts_with(judge)) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.envs(JUDGES.map(|judge| (judge, "off")))
+        .env_remove("TYPESAFE_API_KEY");
 }
 
 /// nomd's folder of the user (`NOMD_STATE_DIR`, #449), one per test (its
