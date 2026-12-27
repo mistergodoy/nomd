@@ -64,7 +64,8 @@ pub(super) fn inline_code(html: &str) -> String {
 /// Item bodies, and how an item ended, as HTML: the Markdown agents and people
 /// already write in them, a small subset, everything escaped. Paragraphs keep
 /// their line breaks; `- `, `* ` and `1. ` lists (an indented line continues
-/// the item); code fences of backticks or tildes, as CommonMark reads them
+/// the item; a numbered list starts at its first number, so one that code, a
+/// table or another list cut in two goes on counting, #844); code fences of backticks or tildes, as CommonMark reads them
 /// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a heading;
 /// GitHub-style tables ([`table_start`]); and [`inline`] inside. Anything else
 /// is plain text.
@@ -121,14 +122,16 @@ pub(super) fn markdown(src: &str) -> String {
             i += 1;
             continue;
         }
-        if let Some((ordered, first)) = list_item(line) {
+        if let Some((number, first)) = list_item(line) {
             flush(&mut para, &mut out);
             let mut entries = vec![first.to_owned()];
             i += 1;
             while i < lines.len() {
                 let next = lines[i];
                 match list_item(next) {
-                    Some((o, text)) if o == ordered => entries.push(text.to_owned()),
+                    Some((n, text)) if n.is_some() == number.is_some() => {
+                        entries.push(text.to_owned())
+                    }
                     Some(_) => break,
                     None if next.starts_with([' ', '\t']) && !next.trim().is_empty() => {
                         let last = entries.last_mut().expect("one entry at least");
@@ -139,8 +142,11 @@ pub(super) fn markdown(src: &str) -> String {
                 }
                 i += 1;
             }
-            let tag = if ordered { "ol" } else { "ul" };
-            let _ = write!(out, "<{tag}>");
+            let tag = if number.is_some() { "ol" } else { "ul" };
+            let _ = match number {
+                Some(n) if n != 1 => write!(out, "<ol start=\"{n}\">"),
+                _ => write!(out, "<{tag}>"),
+            };
             for e in entries {
                 let _ = write!(out, "<li>{}</li>", inline_lines(&e));
             }
@@ -252,14 +258,21 @@ fn heading(line: &str) -> Option<&str> {
     ((1..=3).contains(&hashes) && !rest.trim().is_empty()).then(|| rest.trim())
 }
 
-/// A list line at the margin: whether it is numbered, and its text.
-fn list_item(line: &str) -> Option<(bool, &str)> {
+/// A list line at the margin: its number, if it is numbered, and its text.
+/// A number has at most nine digits, as in CommonMark (browsers read `start`
+/// as an `i32`); a longer one is text.
+fn list_item(line: &str) -> Option<(Option<u32>, &str)> {
     if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-        return Some((false, rest));
+        return Some((None, rest));
     }
     let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let rest = line[digits..].strip_prefix(". ")?;
-    (digits > 0).then_some((true, rest))
+    if digits > 9 {
+        return None;
+    }
+    // No digits at all: not a number, so no list.
+    let number = line[..digits].parse().ok()?;
+    Some((Some(number), rest))
 }
 
 fn inline_lines(text: &str) -> String {
@@ -459,6 +472,34 @@ mod tests {
              <pre><code>let x = &quot;&lt;y&gt;&quot;;</code></pre>\
              <p>end</p>"
         );
+    }
+
+    /// #844: what comes between two numbered items closes the list, and the
+    /// next one goes on from its own number instead of starting at 1.
+    #[test]
+    fn markdown_numbered_list_keeps_its_number() {
+        assert_eq!(
+            markdown("1. a\n```\nx\n```\n2. b\n3. c\n- d\n4. e\n\n5. f"),
+            "<ol><li>a</li></ol><pre><code>x</code></pre>\
+             <ol start=\"2\"><li>b</li><li>c</li></ol><ul><li>d</li></ul>\
+             <ol start=\"4\"><li>e</li></ol><ol start=\"5\"><li>f</li></ol>"
+        );
+        assert_eq!(
+            markdown("1. a\n\nx | y\n--|--\n1 | 2\n\n2. b")
+                .rsplit_once("</div>")
+                .map(|(_, after)| after),
+            Some("<ol start=\"2\"><li>b</li></ol>")
+        );
+        // Zero is a number too, and leading zeros are not kept.
+        assert_eq!(markdown("0. a"), "<ol start=\"0\"><li>a</li></ol>");
+        assert_eq!(markdown("01. a"), "<ol><li>a</li></ol>");
+        // Ten digits, or none: text.
+        assert_eq!(
+            markdown("999999999. a"),
+            "<ol start=\"999999999\"><li>a</li></ol>"
+        );
+        assert_eq!(markdown("1234567890. a"), "<p>1234567890. a</p>");
+        assert_eq!(markdown(". a"), "<p>. a</p>");
     }
 
     /// #353: a fence of tildes, or one longer than a fence inside it,
