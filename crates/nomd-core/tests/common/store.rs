@@ -1,6 +1,7 @@
 //! What several tests ask of the store in the same words.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nomd_core::context::{DEFAULT_COUNTER, HookLimit, START_BUDGET, START_CHARS};
 use nomd_core::topics::{NewTopic, NoJudge, TopicPatch};
@@ -35,6 +36,40 @@ pub fn based(actor: Actor) -> Store {
 /// The database at `path`, with no agent nor session.
 pub fn open(path: &Path) -> Store {
     Store::open(path, Actor::default()).unwrap()
+}
+
+/// A refusal for the write lock that took this long waited a whole busy
+/// timeout (5 s) for it: just under it ([`past_the_lock`]).
+pub const BUSY_WAIT: Duration = Duration::from_secs(4);
+
+/// What `ask` answers, asked again while the write lock is what refuses it
+/// after a whole wait for it, at least `wait` ([`BUSY_WAIT`]). For tests
+/// whose connections write at the same time (#812, #861): SQLite tries for a
+/// lock, it does not queue for it, and on a loaded disk one may spend its
+/// whole wait while the others, writing in a loop, take the lock again each
+/// time. That refusal says nothing of what the test checks. One that comes
+/// before `wait` did not wait for the lock (a read that became a write): it
+/// is a failure, and comes back as any other error does, with how long that
+/// last try took. No try starts more than 120 s after the first. `ask`
+/// refused must leave nothing done that asked again it would do twice.
+pub fn past_the_lock<T, E: std::fmt::Display>(
+    wait: Duration,
+    mut ask: impl FnMut() -> std::result::Result<T, E>,
+) -> std::result::Result<T, (E, Duration)> {
+    const GIVE_UP: Duration = Duration::from_secs(120);
+    let began = Instant::now();
+    loop {
+        let asked = Instant::now();
+        let e = match ask() {
+            Ok(got) => return Ok(got),
+            Err(e) => e,
+        };
+        let waited = asked.elapsed();
+        let whole = waited >= wait && e.to_string().contains("database is locked");
+        if !whole || began.elapsed() >= GIVE_UP {
+            return Err((e, waited));
+        }
+    }
 }
 
 /// A folder with a new database in it, and the database's path.

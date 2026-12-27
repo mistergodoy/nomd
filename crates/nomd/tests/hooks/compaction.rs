@@ -160,16 +160,38 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
     gates.open("start-decides");
     gates.open("start-ends");
     let state_env = [("NOMD_STATE_DIR", state.to_str().unwrap()), gates.env()];
+    // That limit is spent too on a loaded disk (#861): a message or a tool
+    // call refused by the lock after all of it runs again. What it gives is
+    // recorded in its last write that can fail it, so a refused one gave
+    // nothing. Not the start: run again, it would be another compaction.
+    let whole = std::time::Duration::from_secs(29);
+    let run_hook = |event: &str, extra: &Value| -> String {
+        let run = || {
+            let out = p.run_on_env(&p.db, "s", event, extra, &state_env);
+            if out.status.success() {
+                Ok(context_of(&out))
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).into_owned())
+            }
+        };
+        let wait = if event == "session-start" {
+            std::time::Duration::MAX
+        } else {
+            whole
+        };
+        common::past_the_lock(wait, run)
+            .unwrap_or_else(|(e, waited)| panic!("{event}, after {waited:?}: {e}"))
+    };
     let all = |events: &[(&str, Value)]| -> Vec<String> {
         let p = &p;
-        let state_env = &state_env;
+        let run_hook = &run_hook;
         let lock = rusqlite::Connection::open(&p.db).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         std::thread::scope(|s| {
             let runs: Vec<_> = events
                 .iter()
                 .map(|(event, extra)| {
-                    let run = s.spawn(move || p.run_on_env(&p.db, "s", event, extra, state_env));
+                    let run = s.spawn(move || run_hook(event, extra));
                     // The others run once the start has marked that it runs
                     // and its compaction: a message that looked before
                     // would find no start to wait for, and could tell the
@@ -185,18 +207,7 @@ fn hooks_at_the_same_time_open_a_compactions_window_once() {
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             lock.execute_batch("ROLLBACK").unwrap();
-            runs.into_iter()
-                .zip(events)
-                .map(|(run, (event, _))| {
-                    let out = run.join().unwrap();
-                    assert!(
-                        out.status.success(),
-                        "{event}: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    context_of(&out)
-                })
-                .collect()
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
         })
     };
 

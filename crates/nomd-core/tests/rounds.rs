@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{invalid, open, topic};
+use common::{BUSY_WAIT, invalid, open, past_the_lock, topic};
 use nomd_core::context::DEFAULT_COUNTER;
 use nomd_core::rounds::{Candidate, NewCandidate, Next, Promoted, Severity, Verdict, VerdictGiven};
 use nomd_core::{Actor, Error, Kind, LinkKind, NewItem, RefKind, Store};
@@ -356,7 +356,9 @@ fn batches_go_by_unit_and_next_takes_one_back_after_a_cut() {
 }
 
 /// Two reviewers asking at once, each from its own connection (its own
-/// process, in a round): every batch goes to one of them.
+/// process, in a round): every batch goes to one of them. On a loaded disk,
+/// one refused after its whole busy timeout asks again (#861,
+/// [`past_the_lock`]).
 #[test]
 fn two_reviewers_asking_at_once_never_get_the_same_batch() {
     let dir = tempfile::tempdir().unwrap();
@@ -376,16 +378,19 @@ fn two_reviewers_asking_at_once_never_get_the_same_batch() {
                 let mut s = open(&path);
                 let mut got = Vec::new();
                 for _ in 0..3 {
-                    let Next::Taken { batch, pending, .. } =
-                        s.next_batch(round, &format!("checker-{n}"), None).unwrap()
-                    else {
+                    let next = past_the_lock(BUSY_WAIT, || {
+                        s.next_batch(round, &format!("checker-{n}"), None)
+                    });
+                    let Next::Taken { batch, pending, .. } = next.unwrap() else {
                         break;
                     };
                     got.push(batch.id);
                     // Checked, so the next call takes another.
                     for c in pending {
-                        s.give_verdict(c.id, &VerdictGiven::new(Verdict::Refuted, "x"))
-                            .unwrap();
+                        past_the_lock(BUSY_WAIT, || {
+                            s.give_verdict(c.id, &VerdictGiven::new(Verdict::Refuted, "x"))
+                        })
+                        .unwrap();
                     }
                 }
                 got
@@ -401,6 +406,35 @@ fn two_reviewers_asking_at_once_never_get_the_same_batch() {
     taken.dedup();
     assert_eq!(before, 12, "every batch taken");
     assert_eq!(taken.len(), 12, "none twice");
+}
+
+/// What the tests with connections writing at once ask again (#861): only
+/// what the lock refused after a whole wait for it. A refusal by the lock
+/// that did not wait, and any other error however late, fail the test.
+#[test]
+fn only_a_whole_wait_for_the_lock_is_asked_again() {
+    use std::time::Duration;
+
+    const LOCKED: &str = "database error: database is locked";
+    const TAKES: Duration = Duration::from_millis(20);
+    // Refused twice with `error`, each after `TAKES`, then answered: how
+    // many times it was asked, a whole wait being `wait`, and what came of
+    // it.
+    let asked = |error: &'static str, wait: Duration| {
+        let mut times = 0;
+        let got = past_the_lock(wait, || {
+            times += 1;
+            if times > 2 {
+                return Ok("answered");
+            }
+            std::thread::sleep(TAKES);
+            Err(error)
+        });
+        (times, got.map_err(|(e, _)| e))
+    };
+    assert_eq!(asked(LOCKED, TAKES), (3, Ok("answered")));
+    assert_eq!(asked(LOCKED, Duration::from_secs(60)), (1, Err(LOCKED)));
+    assert_eq!(asked("not found", TAKES), (1, Err("not found")));
 }
 
 /// A verdict is one write; what it may say is checked: a duplicate names

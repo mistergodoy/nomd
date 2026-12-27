@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::open;
+use common::{BUSY_WAIT, open, past_the_lock};
 use nomd_core::mdarchive::{MdCategory, MdStatus};
 use nomd_core::verify::VerifyOptions;
 use nomd_core::{ItemPatch, Kind, SessionBy, SessionKey, Status, Store, db};
@@ -321,7 +321,9 @@ fn said(opened: &[(nomd_core::Result<()>, Duration)]) -> String {
 /// "database is locked" after a millisecond or two. They wait for it now
 /// (with the lock held by another connection, which failed every time:
 /// the unit test `a_new_file_goes_to_wal_once_the_connection_holding_it_lets_go`
-/// in db/tests.rs).
+/// in db/tests.rs). On a loaded disk the other's creation may take longer
+/// than the whole wait: an open refused after it tries again (#861,
+/// [`past_the_lock`]), and one refused before it fails the test.
 #[test]
 fn two_connections_creating_a_new_file_both_open_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -334,7 +336,11 @@ fn two_connections_creating_a_new_file_both_open_it() {
                 std::thread::spawn(move || {
                     together.wait();
                     let started = Instant::now();
-                    (db::open(&path).map(drop), started.elapsed())
+                    match past_the_lock(BUSY_WAIT, || db::open(&path).map(drop)) {
+                        Ok(()) => (Ok(()), started.elapsed()),
+                        // How long the try that failed took.
+                        Err((e, waited)) => (Err(e), waited),
+                    }
                 })
             })
             .collect();

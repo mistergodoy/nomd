@@ -29,8 +29,8 @@ pub use repo::{
     IndexWatch, add_worktree, git, git_cmd, new_repo, repo_of_one_commit, stat_changed,
 };
 pub use store::{
-    add_tag, based, compact, done, invalid, new_db, nothing, on_main, open, parser_and_cli, pull,
-    remove_file, remove_tag, resume, store, task, topic,
+    BUSY_WAIT, add_tag, based, compact, done, invalid, new_db, nothing, on_main, open,
+    parser_and_cli, past_the_lock, pull, remove_file, remove_tag, resume, store, task, topic,
 };
 
 /// `program` (git, or the nomd binary) out of both. nomd runs a start's
