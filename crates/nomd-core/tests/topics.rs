@@ -357,6 +357,64 @@ fn close_topics_need_a_reason_for_each() {
     assert!(kept.unwrap().starts_with("busca: busca é o índice"));
 }
 
+/// #858: the reasons a new description replaces stay in the history, as the
+/// ones given at creation do; the same reasons again add no event.
+#[test]
+fn replaced_reasons_are_in_the_history() {
+    let mut s = seeded();
+    let first = "busca é o índice de texto; isto é a escolha do que injetar";
+    let second = "busca acha itens; isto decide o que vai em cada mensagem";
+    let reason = |r: &str| vec![("busca".to_string(), r.to_string())];
+    create(
+        &mut s,
+        NewTopic {
+            distinct_from: reason(first),
+            ..topic(
+                "busca-contexto",
+                "Seleção do que entra no contexto de cada mensagem",
+            )
+        },
+    )
+    .unwrap();
+    let judge = Fake(vec![]);
+    for (description, why) in [
+        ("O que entra no contexto de cada mensagem do dono", second),
+        ("O que entra no contexto de cada mensagem enviada", second),
+    ] {
+        let patch = TopicPatch {
+            description: Some(description.into()),
+            distinct_from: reason(why),
+            seen_version: Some(version(&s)),
+            ..Default::default()
+        };
+        assert!(
+            s.update_topic("busca-contexto", patch, &judge)
+                .unwrap()
+                .value
+        );
+    }
+
+    let mut stmt = s
+        .connection()
+        .prepare(
+            "SELECT old_value, new_value FROM events
+              WHERE target_type = 'topic' AND target_id = 'busca-contexto'
+                AND field = 'distinctions' ORDER BY id",
+        )
+        .unwrap();
+    let events: Vec<(Option<String>, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let kept = |r: &str| Some(format!("busca: {r}"));
+    assert_eq!(
+        events,
+        [(None, kept(first)), (kept(first), kept(second))],
+        "the same reasons again are no change"
+    );
+}
+
 #[test]
 fn unrelated_topics_pass() {
     let mut s = seeded();

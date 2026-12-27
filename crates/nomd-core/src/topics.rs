@@ -198,8 +198,14 @@ impl Writer<'_> {
     }
 
     /// Gives `topic` the description `new`; its distinctions stay where
-    /// `distinctions` has none.
+    /// `distinctions` has none. Replaced, the ones before are kept in their
+    /// own event (#858).
     fn describe_topic(&self, topic: &Known, new: &str, distinctions: Option<&str>) -> Result<()> {
+        let before: Option<String> = self.conn.query_row(
+            "SELECT distinctions FROM topics WHERE name = ?1",
+            [&topic.name],
+            |r| r.get(0),
+        )?;
         self.conn.execute(
             "UPDATE topics SET description = ?1,
                     distinctions = coalesce(?2, distinctions),
@@ -213,7 +219,17 @@ impl Writer<'_> {
             "description",
             Some(&topic.description),
             Some(new),
-        )
+        )?;
+        if distinctions.is_some() && distinctions != before.as_deref() {
+            self.changed(
+                "topic",
+                &topic.name,
+                "distinctions",
+                before.as_deref(),
+                distinctions,
+            )?;
+        }
+        Ok(())
     }
 }
 
