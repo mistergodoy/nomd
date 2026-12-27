@@ -1111,7 +1111,7 @@ fn work_kind(s: &str) -> Result<Kind, String> {
 
 /// A count of 1 or more (#380), with a message clap's open range would
 /// write as `1..18446744073709551615`.
-fn at_least_one(s: &str) -> Result<usize, String> {
+pub(crate) fn at_least_one(s: &str) -> Result<usize, String> {
     match s.parse() {
         Ok(0) => Err("give 1 or more".to_owned()),
         Ok(n) => Ok(n),

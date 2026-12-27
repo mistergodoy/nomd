@@ -18,6 +18,7 @@ use nomd_core::rounds::{Batch, Candidate, Next, Round, Severity, Verdict, Verdic
 use nomd_core::text::ids;
 use nomd_core::{Kind, Store};
 
+use crate::cli::at_least_one;
 use crate::output::{out, outln};
 
 mod input;
@@ -143,7 +144,7 @@ pub enum RoundCommand {
         #[arg(value_parser = candidate_id)]
         candidate: i64,
         /// At most this many.
-        #[arg(long, default_value_t = SIMILAR_MAX)]
+        #[arg(long, default_value_t = SIMILAR_MAX, value_parser = at_least_one)]
         limit: usize,
     },
     /// Where a round stands: candidates by verdict, what is promoted, the

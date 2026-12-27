@@ -154,6 +154,10 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
     assert!(shown.contains("Evidence:\nlexer.rs:40"), "{shown}");
     let close = ok(&["round", "similar", "C3"]);
     assert!(close.starts_with("C1 high bug: Lexer drops"), "{close}");
+    // 0 would hide C1 and answer that nothing is close (#839).
+    let err = failed(d, &db, &["round", "similar", "C3", "--limit", "0"], "");
+    assert!(err.contains("give 1 or more"), "{err}");
+    assert_eq!(ok(&["round", "similar", "C3", "--limit", "1"]), close);
     ok(&[
         "round",
         "verdict",
