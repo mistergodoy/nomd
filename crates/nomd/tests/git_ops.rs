@@ -37,6 +37,8 @@ use mcp_client::{Client, answered};
 fn nomd_cmd() -> Command {
     let mut cmd = common::command(env!("CARGO_BIN_EXE_nomd"));
     cmd.env("NOMD_STATE_DIR", common::state_dir());
+    // Not the developer's own settings, where `init` looks for hooks (#886).
+    cmd.env("CLAUDE_CONFIG_DIR", common::state_dir());
     cmd
 }
 

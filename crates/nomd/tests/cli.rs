@@ -26,6 +26,8 @@ use fake_api::{listen, serve_always, serve_once};
 
 fn nomd(dir: &Path, db: &Path, args: &[&str]) -> Output {
     common::command(env!("CARGO_BIN_EXE_nomd"))
+        // Not the developer's own settings, where `init` looks for hooks (#886).
+        .env("CLAUDE_CONFIG_DIR", common::state_dir())
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .args(args)
         .current_dir(dir)

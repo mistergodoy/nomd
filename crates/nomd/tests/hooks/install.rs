@@ -220,6 +220,68 @@ fn an_install_in_shell_form_moves_to_exec_form() {
     assert!(ok(d, &db, &["init", "--hooks"]).contains("hooks already installed"));
 }
 
+/// #886: nomd's hooks in the project's `settings.json` or in the user's run
+/// from there, and `init --hooks` adds only what no file has. In shell form
+/// there, they are told, and the same one here is not moved to exec form:
+/// they would be two commands, and Claude Code would run both.
+#[test]
+fn hooks_in_another_settings_file_are_not_added_again() {
+    let read = |path: &Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    for (in_users, shell_form) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("in the user's: {in_users}, shell form: {shell_form}");
+        let (dir, user) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let d = dir.path();
+        let db = d.join("state.db");
+        let claude = d.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let local = claude.join("settings.local.json");
+        let config = [("CLAUDE_CONFIG_DIR", user.path().to_str().unwrap())];
+        let init = || {
+            let out = nomd_env(d, &db, &["init", "--hooks"], "", None, &config);
+            assert!(out.status.success(), "{case}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        // What nomd writes with no other file, moved to the other one, but
+        // for the Stop hook.
+        assert!(init().contains("hooks installed"), "{case}");
+        let mut whole = read(&local);
+        let stop = whole["hooks"].as_object_mut().unwrap().remove("Stop");
+        if shell_form {
+            for (event, arg) in EVENTS.into_iter().filter(|(e, _)| *e != "Stop") {
+                for group in whole["hooks"][event].as_array_mut().unwrap() {
+                    group["hooks"] =
+                        json!([{"type": "command", "command": format!("nomd hook {arg}")}]);
+                }
+            }
+        }
+        let folder = if in_users { user.path() } else { &claude };
+        let other = folder.join("settings.json");
+        let text = whole.to_string();
+        std::fs::write(&other, &text).unwrap();
+        std::fs::remove_file(&local).unwrap();
+
+        let out = init();
+        assert!(out.contains("hooks installed"), "{case}: {out}");
+        assert_eq!(out.contains("in shell form"), shell_form, "{case}: {out}");
+        assert_eq!(read(&local)["hooks"], json!({"Stop": stop}), "{case}");
+        let out = init();
+        assert!(out.contains("hooks already installed"), "{case}: {out}");
+        assert!(out.contains(other.to_str().unwrap()), "{case}: {out}");
+
+        // The same hooks here too: one command, which stays one.
+        std::fs::write(&local, &text).unwrap();
+        let out = init();
+        assert!(!out.contains("moved to exec form"), "{case}: {out}");
+        let mut both = whole["hooks"].clone();
+        both["Stop"] = json!(stop);
+        assert_eq!(read(&local)["hooks"], both, "{case}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), text, "{case}");
+    }
+}
+
 /// #519: a Claude Code older than 2.1.139 does not know `args`, and would
 /// run an exec-form hook's `command` alone, `nomd`, through the shell.
 /// From a hook (`CLAUDE_PROJECT_DIR`, the event's JSON on stdin) that is

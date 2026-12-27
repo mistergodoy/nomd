@@ -21,7 +21,9 @@
 //!
 //! Whether nomd's hooks run for a worktree is looked for in that file, in the
 //! worktree's `.claude/settings.json` and in the user's
-//! ([`start_hook_installed`]).
+//! ([`start_hook_installed`]). Claude Code runs the hooks of all of them, so
+//! `init` adds only what none has (#886), and writes in the first alone: a
+//! hook in shell form in another is told ([`shell_form_note`]).
 
 use std::path::{Path, PathBuf};
 
@@ -366,21 +368,74 @@ fn hook_installed(root: &Path, event: Event, matcher: Option<&str>) -> bool {
 /// the worktree at `root`: it runs those of all of them. The user's is in
 /// [`config_dir`], which `CLAUDE_CONFIG_DIR` moves (#834).
 fn installed_groups(root: &Path, event: Event) -> Vec<Value> {
-    let files = [
-        Some(root.join(DIR).join(LOCAL_SETTINGS)),
-        Some(root.join(DIR).join("settings.json")),
-        config_dir().map(|d| d.join("settings.json")),
-    ];
-    files
+    let mut files: Vec<_> = read_settings(root.join(DIR).join(LOCAL_SETTINGS))
         .into_iter()
+        .collect();
+    files.extend(other_settings(root));
+    groups_in(&files, event)
+}
+
+/// A settings file and what is in it.
+type SettingsFile = (PathBuf, Value);
+
+/// The settings file at `path`; `None` when it is missing or not JSON.
+fn read_settings(path: PathBuf) -> Option<SettingsFile> {
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let value = config_file::parse(&raw).ok()?;
+    Some((path, value))
+}
+
+/// The settings files Claude Code reads for the worktree at `root` besides
+/// the one nomd writes in ([`LOCAL_SETTINGS`]): the worktree's
+/// `settings.json` and the user's.
+fn other_settings(root: &Path) -> Vec<SettingsFile> {
+    let mut paths = vec![root.join(DIR).join("settings.json")];
+    paths.extend(config_dir().map(|d| d.join("settings.json")));
+    // The same file, for a project in the user's folder.
+    paths.dedup();
+    paths.into_iter().filter_map(read_settings).collect()
+}
+
+/// The hook groups of `event` in `files`.
+fn groups_in(files: &[SettingsFile], event: Event) -> Vec<Value> {
+    files
+        .iter()
+        .filter_map(|(_, settings)| settings["hooks"][event.name()].as_array())
         .flatten()
-        .filter_map(|f| {
-            let raw = std::fs::read_to_string(&f).ok()?;
-            let settings = config_file::parse(&raw).ok()?;
-            settings["hooks"][event.name()].as_array().cloned()
-        })
-        .flatten()
+        .cloned()
         .collect()
+}
+
+/// Whether a group of `groups` runs nomd's hook for `event` in `wanted`.
+fn has_form(groups: &[Value], event: Event, wanted: Form) -> bool {
+    groups
+        .iter()
+        .filter_map(|g| g["hooks"].as_array())
+        .flatten()
+        .any(|h| form(h, event) == Some(wanted))
+}
+
+/// What to say of the hooks of nomd's in shell form in `file`, one of
+/// [`other_settings`], which `init` does not write in (#886): `None` with
+/// none there.
+fn shell_form_note(file: &SettingsFile) -> Option<String> {
+    let events: Vec<&str> = Harness::ClaudeCode
+        .events()
+        .into_iter()
+        .filter(|&e| has_form(&groups_in(std::slice::from_ref(file), e), e, Form::Shell))
+        .map(Event::name)
+        .collect();
+    (!events.is_empty()).then(|| {
+        format!(
+            "note: {} has nomd's hooks in shell form (\"command\": \"nomd hook <event>\"), for {}: \
+             they start through a shell, and run twice where another settings file has them in \
+             exec form. init does not change that file: take them out of it and run `nomd init \
+             --hooks` again, or write each there as \"command\": \"nomd\", \"args\": [\"hook\", \
+             \"<event>\"]",
+            file.0.display(),
+            events.join(", ")
+        )
+    })
 }
 
 /// What [`install_hooks`] changed in the settings.
@@ -431,15 +486,25 @@ fn group(event: Event, matcher: Option<&str>) -> Value {
 /// form in place, not beside it: the two forms are two commands, and
 /// Claude Code would run both. Other hooks are kept.
 ///
+/// `others` are the other settings files Claude Code reads
+/// ([`other_settings`]): a hook of nomd's that runs from one of them is not
+/// added here (#886). The same hook in two files runs once: Claude Code
+/// (2.1.337) compares `type`, `command`, `args`, `shell` and `if`. So one in
+/// shell form here stays in it while another file has the event's in that
+/// form too: moved, it would be another command, and both would run.
+///
 /// The PreToolUse hook on shell commands ([`Harness::shell_tools`]) is one
 /// of them whether or not a rule has a command trigger (#202): it also says
 /// which conversation runs each nomd (#525). The owner chose that over its
 /// cost, about 21 ms per command (#688). The events are Claude Code's
 /// ([`Harness::events`]): all of them.
-fn install_hooks(settings: &mut Value) -> Result<Installed> {
+fn install_hooks(settings: &mut Value, others: &[SettingsFile]) -> Result<Installed> {
     let hooks = settings_hooks(settings)?;
     let mut done = Installed::default();
     for event in Harness::ClaudeCode.events() {
+        let elsewhere = groups_in(others, event);
+        let keep_shell = has_form(&elsewhere, event, Form::Shell);
+        let new = !hooks.contains_key(event.name());
         let groups = event_groups(hooks, event)?;
         // Every group's, also of a matcher this install does not add.
         for hook in groups
@@ -447,12 +512,13 @@ fn install_hooks(settings: &mut Value) -> Result<Installed> {
             .filter_map(|g| g.get_mut("hooks").and_then(|h| h.as_array_mut()))
             .flatten()
         {
-            if form(hook, event) == Some(Form::Shell) {
+            if !keep_shell && form(hook, event) == Some(Form::Shell) {
                 to_exec(hook, event);
                 done.converted += 1;
             }
         }
-        match missing(groups, event) {
+        let all = [groups.as_slice(), &elsewhere].concat();
+        match missing(&all, event) {
             Missing::Groups(matchers) => {
                 for matcher in matchers {
                     groups.push(group(event, matcher.as_deref()));
@@ -460,6 +526,9 @@ fn install_hooks(settings: &mut Value) -> Result<Installed> {
                 }
             }
             Missing::Unknown => done.partial.push(event.name()),
+        }
+        if new && groups.is_empty() {
+            hooks.remove(event.name());
         }
     }
     Ok(done)
@@ -514,7 +583,7 @@ impl Setup {
         let refused = "the hooks were not installed, and nothing was changed";
         let root = location::root(cwd, None);
         let settings = Settings::read(&root).context(refused)?;
-        install_hooks(&mut settings.value.clone())
+        install_hooks(&mut settings.value.clone(), &other_settings(&root))
             .with_context(|| settings.path.display().to_string())
             .context(refused)?;
         Ok(Setup { root, settings })
@@ -529,7 +598,11 @@ impl Setup {
         let memory_off =
             !keep_auto_memory && self.settings.value.get("autoMemoryEnabled") != Some(&true.into());
         retire_handoff_skill(&self.root)?;
-        update(self.settings, !keep_auto_memory)?;
+        update(
+            self.settings,
+            &other_settings(&self.root),
+            !keep_auto_memory,
+        )?;
         // A note only: the hooks are in, whatever it finds.
         if memory_off && let Ok(Some(note)) = memory_note(&Store::open_read_only(db)?, &self.root) {
             outln!("{note}");
@@ -538,14 +611,15 @@ impl Setup {
     }
 }
 
-/// Writes the hooks `settings` lacks and, with `no_auto_memory`, turns the
-/// auto memory off in it; says what it did.
-fn update(mut settings: Settings, no_auto_memory: bool) -> Result<()> {
+/// Writes the hooks neither `settings` nor `others` ([`other_settings`]) has
+/// and, with `no_auto_memory`, turns the auto memory off in it; says what it
+/// did.
+fn update(mut settings: Settings, others: &[SettingsFile], no_auto_memory: bool) -> Result<()> {
     let Installed {
         added,
         converted,
         partial,
-    } = install_hooks(&mut settings.value)
+    } = install_hooks(&mut settings.value, others)
         .with_context(|| format!("updating {}", settings.path.display()))?;
     // Claude Code's auto memory would be a second memory beside the
     // database. An explicit value already in the file is respected.
@@ -557,19 +631,40 @@ fn update(mut settings: Settings, no_auto_memory: bool) -> Result<()> {
             .map(|o| o.insert("autoMemoryEnabled".into(), false.into()))
             .is_some();
     let path = settings.path.display();
+    // The files with nomd's hooks, as this leaves them.
+    let has_nomds = |file: &SettingsFile| {
+        Harness::ClaudeCode
+            .events()
+            .into_iter()
+            .any(|e| has_command(&groups_in(std::slice::from_ref(file), e), e, None))
+    };
+    let local = (settings.path.clone(), settings.value.clone());
+    let files = std::iter::once(&local)
+        .chain(others)
+        .filter(|f| has_nomds(f))
+        .map(|f| f.0.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    for note in others.iter().filter_map(shell_form_note) {
+        outln!("{note}");
+    }
     for event in partial {
         outln!(
-            "note: nomd's {event} hook in {path} runs under a regular expression that nomd cannot \
+            "note: nomd's {event} hook in Claude Code's settings ({files}) runs under a regular \
+             expression that nomd cannot \
              tell matches every subagent type, and it was left as it is: a group for the others \
              would run nomd's hook twice for some. For nomd in every subagent, give that group no \
              matcher, or one of names (Explore|Plan), which init completes"
         );
     }
     if added == 0 && converted == 0 && !memory_off {
-        outln!("hooks already installed: {path}");
+        outln!("hooks already installed: {files}");
         return Ok(());
     }
     settings.write()?;
+    if added == 0 && converted == 0 {
+        outln!("hooks already installed: {files}");
+    }
     if added > 0 {
         outln!("hooks installed: {path}");
     }
@@ -712,12 +807,15 @@ mod tests {
         ];
         for (before, added) in cases {
             let mut settings = json!({"hooks": {"SessionStart": before.clone()}});
-            install_hooks(&mut settings).unwrap();
+            install_hooks(&mut settings, &[]).unwrap();
             let mut expected = before;
             expected.extend(added.map(start));
             assert_eq!(settings["hooks"]["SessionStart"], json!(expected));
             assert!(values_left(&expected, Event::SessionStart, &START_SOURCES).is_empty());
-            assert_eq!(install_hooks(&mut settings).unwrap(), Installed::default());
+            assert_eq!(
+                install_hooks(&mut settings, &[]).unwrap(),
+                Installed::default()
+            );
         }
     }
 
@@ -775,10 +873,13 @@ mod tests {
             for (there, added) in &cases {
                 let mut expected: Vec<Value> = there.iter().map(|m| group(event, *m)).collect();
                 let mut settings = json!({"hooks": {event.name(): expected.clone()}});
-                install_hooks(&mut settings).unwrap();
+                install_hooks(&mut settings, &[]).unwrap();
                 expected.extend(added.map(|m| group(event, m)));
                 assert_eq!(settings["hooks"][event.name()], json!(expected));
-                assert_eq!(install_hooks(&mut settings).unwrap(), Installed::default());
+                assert_eq!(
+                    install_hooks(&mut settings, &[]).unwrap(),
+                    Installed::default()
+                );
             }
             for unknown in ["Exp.*", "^Explore|Plan$", "^a.b$", "^(?!Explore)", "(bad"] {
                 let groups = [group(event, Some("Plan")), group(event, Some(unknown))];
@@ -789,7 +890,7 @@ mod tests {
             "SubagentStop": [group(Event::SubagentStop, Some("Exp.*"))],
         }});
         assert_eq!(
-            install_hooks(&mut settings).unwrap().partial,
+            install_hooks(&mut settings, &[]).unwrap().partial,
             ["SubagentStop"]
         );
     }

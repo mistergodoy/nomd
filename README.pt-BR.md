@@ -688,7 +688,10 @@ Os hooks são gravados na forma exec (`"command": "nomd", "args": ["hook",
 "<evento>"]`), que o Claude Code 2.1.139 ou mais novo inicia sem shell no
 meio: no Windows, cerca de 50 ms a menos por hook do que pelo Git Bash. Os
 hooks que um `init --hooks` anterior gravou como `"command": "nomd hook
-<evento>"` passam para essa forma, sem duplicar. Se um Claude Code mais
+<evento>"` passam para essa forma, sem duplicar. Um hook do nomd que já
+está no `.claude/settings.json` do projeto ou no seu
+`~/.claude/settings.json` não é acrescentado de novo: o Claude Code roda os
+hooks de todos os arquivos de configuração. Se um Claude Code mais
 antigo ignorar o `args` e rodar só `nomd`, o nomd tira o evento da entrada
 do hook, e os hooks seguem funcionando. Depois de atualizar o nomd, rode
 `init --hooks` de novo em cada projeto: ele acrescenta os hooks que uma
