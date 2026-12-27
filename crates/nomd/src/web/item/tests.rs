@@ -97,6 +97,37 @@ fn the_resolution_heading_follows_the_status() {
     );
 }
 
+/// #847: an image the body or the resolution shows is not repeated under
+/// Images; one they only link to, or name in code, is there.
+#[test]
+fn an_image_shown_in_the_text_is_not_repeated() {
+    let mut s = store();
+    let holder = s.actor().holder();
+    let name = |n: u8| format!("00ff00ff00ff00f{n}-tela.png");
+    let mut new = NewItem::new(Kind::Bug, "Broken page");
+    new.body = Some(format!(
+        "![before]({}) and [the page]({}) and `![x]({})`",
+        name(0),
+        name(2),
+        name(3)
+    ));
+    let id = s.create_item(new).unwrap();
+    for n in 0..5 {
+        s.add_ref(id, RefKind::Image, &name(n)).unwrap();
+    }
+    s.start_item(id, &holder).unwrap();
+    let kept = Kept::Nothing("nothing to keep".into());
+    s.finish_item(id, Some(&format!("![after]({})", name(1))), Some(&kept))
+        .unwrap();
+    let p = get(&s, &format!("/item/{id}")).body;
+    for n in 0..5 {
+        let img = format!("<img src=\"/files/{}\"", name(n));
+        assert_eq!(p.matches(&img).count(), 1, "{n}: {p}");
+        let figure = format!("<figcaption><code>{}</code>", name(n));
+        assert_eq!(p.contains(&figure), n >= 2, "{n}: {p}");
+    }
+}
+
 /// A linked item reads `#N Kind: title` (#543), in the links and as
 /// the parent, the kind translated in Portuguese.
 #[test]

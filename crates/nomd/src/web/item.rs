@@ -53,17 +53,20 @@ use super::query::{Params, encode};
 pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>) -> Res {
     let d = store.show(id)?;
     let i = &d.item;
+    let body = match &i.body {
+        Some(b) => format!("<div class=\"md\">{}</div>", markdown(b)),
+        None => empty(t("No body.")),
+    };
+    let ended = resolution(i);
+    let images = loose_images(&d.refs, &[&body, &ended]);
     let c = [
         said(i, q, refused),
         badges(&d),
         facts(store, i),
         change_section(store, &d, refused)?,
-        match &i.body {
-            Some(b) => format!("<div class=\"md\">{}</div>", markdown(b)),
-            None => empty(t("No body.")),
-        },
-        resolution(i),
-        loose_images(&d),
+        body,
+        ended,
+        images,
         references(&d.refs),
         links(&d),
         children(store, &d.children)?,
@@ -247,17 +250,19 @@ fn resolution(i: &Item) -> String {
     )
 }
 
-/// The images its body does not show inline; one whose name has a secret
-/// only among the [`references`], masked (#498).
-fn loose_images(d: &ItemDetail) -> String {
-    let body = d.item.body.as_deref().unwrap_or("");
-    let loose: Vec<&String> = d
-        .refs
+/// The attached images that `shown`, the HTML of its body and of its
+/// resolution, does not have inline (#847: a link to one, or its Markdown in
+/// code, does not show it); one whose name has a secret only among the
+/// [`references`], masked (#498).
+fn loose_images(refs: &[(RefKind, String)], shown: &[&str]) -> String {
+    let inline = |name: &str| {
+        let img = format!("<img src=\"/files/{}\"", esc(name));
+        shown.iter().any(|html| html.contains(&img))
+    };
+    let loose: Vec<&String> = refs
         .iter()
         .filter(|(k, v)| {
-            *k == RefKind::Image
-                && !body.contains(&format!("]({v})"))
-                && matches!(secrets::mask(v), Cow::Borrowed(_))
+            *k == RefKind::Image && !inline(v) && matches!(secrets::mask(v), Cow::Borrowed(_))
         })
         .map(|(_, v)| v)
         .collect();
