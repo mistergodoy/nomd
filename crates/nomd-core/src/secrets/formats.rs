@@ -22,8 +22,9 @@
 //! upper case, lower case and digits, and a high Shannon entropy; inside a
 //! word too, cut at the same characters and escapes but `/` (base64 uses it,
 //! and a long id in a URL path is not a key), nor after an escape in a
-//! Windows path, whose folders may start with its letter (`C:\cache\n…`), nor
-//! next to one when it reads as a path (`\"/c/Users/…\"`).
+//! Windows path, whose folders may start with its letter (`C:\cache\n…`). A
+//! long path with an id in it (`/c/Users/…/<uuid>/tasks`) is none (#871), but
+//! for one with a key among its folders.
 
 use std::borrow::Cow;
 
@@ -46,7 +47,7 @@ const SK: &str = "an API key (sk-)";
 /// The kind of a Helicone key that is not an `sk-` one (`pk-helicone-`).
 const HELICONE: &str = "a Helicone key";
 
-/// The kind of a long string that looks random ([`random_looking`]).
+/// The kind of a long string that looks random ([`random_key`]).
 pub(super) const LONG_RANDOM: &str = "a long random-looking string";
 
 /// Names written right after `sk-` that are no key (#483): scikit-learn's
@@ -319,19 +320,13 @@ pub(super) fn between_escapes(t: &str, pos: usize, found: &mut Vec<Secret>) {
 }
 
 /// The random-looking strings of the word `t` at `pos` between `seps` and the
-/// escapes written in it. None after an escape in a Windows path, nor next to
-/// an escape when it reads as a path ([`path_words`]): a log or JSON pasted
-/// is full of paths in quotes, and of 150 million characters of real ones,
-/// 1,400 of the strings the escapes set apart were a path with an id in it
-/// (#825). Only next to one: what no escape touches is read as in any other
-/// word (#873).
+/// escapes written in it. None after an escape in a Windows path.
 fn random_pieces(t: &str, pos: usize, seps: &[char], found: &mut Vec<Secret>) {
     for piece in pieces(t, seps) {
         let trimmed = after_slashes(piece.text);
         let at = piece.at + piece.text.len() - trimmed.len();
         let text = trimmed.trim_end_matches(['/', '\\', '.', '!']);
-        let path = piece.in_path || (piece.by_escape && path_words(text));
-        if !path && random_looking(&plain_slashes(text)) {
+        if !piece.in_path && random_key(&plain_slashes(text)) {
             found.push(Secret {
                 start: pos + at,
                 end: pos + at + text.len(),
@@ -358,18 +353,55 @@ fn folder_slug(t: &str) -> bool {
     })
 }
 
+/// Whether `t` looks like a key of no known format: it is [`random_looking`],
+/// and no path with an id in it, which has the letters, the digits and the
+/// entropy of one (#825, #871).
+pub(super) fn random_key(t: &str) -> bool {
+    random_looking(t) && !(path_words(t) && !key_in_path(t))
+}
+
 /// Whether `t` reads as a path, or as the name Claude Code makes of one
-/// (`C--Users-ana-Documents-…`): with three `/` or more, or that start, four
-/// or more of its runs between `/`, `-` and `_` are words of 4 letters or
-/// more ([`word`]). A random string has hardly one, and a key with as many
-/// before its random part (`prod_live_service_main_…`) has not the `/`.
+/// ([`path_name`]): with three `/` or more, or that start, four or more of its
+/// runs between `/`, `-` and `_` are words of 4 letters or more ([`word`]). A
+/// random string has hardly one, and a key with as many before its random
+/// part (`prod_live_service_main_…`) has not the `/`.
 fn path_words(t: &str) -> bool {
-    let folder = t.starts_with(|c: char| c.is_ascii_alphabetic()) && t[1..].starts_with("--");
-    (folder || t.matches('/').nth(2).is_some())
-        && t.split(['/', '\\', '-', '_'])
+    (path_name(t) || t.matches('/').nth(2).is_some())
+        && t.split(['/', '-', '_'])
             .filter(|r| r.len() >= 4 && r.bytes().all(|b| b.is_ascii_alphabetic()) && word(r))
             .nth(3)
             .is_some()
+}
+
+/// Whether `t` starts as the name Claude Code gives the folder of a project,
+/// made of its path (`C--Users-ana-Documents-…`), also after the name of what
+/// it is assigned to (`DIR=C--Users-…`).
+fn path_name(t: &str) -> bool {
+    let t = t.rsplit('=').next().unwrap_or(t);
+    t.starts_with(|c: char| c.is_ascii_alphabetic()) && t[1..].starts_with("--")
+}
+
+/// Whether the path `t` has a key in it: folders in a row, as base64 may have
+/// a `/`, that are random-looking without the ones around them that read as
+/// words, are hex ids or UUIDs, or are named after a path ([`path_name`]).
+fn key_in_path(t: &str) -> bool {
+    let plain = |folder: &str| {
+        word_runs(folder).is_some()
+            || folder.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            || (path_name(folder) && path_words(folder))
+    };
+    let (mut start, mut at) = (0, 0);
+    for folder in t.split('/') {
+        let end = at + folder.len();
+        if plain(folder) {
+            if random_looking(t[start..at].trim_matches('/')) {
+                return true;
+            }
+            start = end;
+        }
+        at = (end + 1).min(t.len());
+    }
+    random_looking(t[start..].trim_matches('/'))
 }
 
 /// `t` without the `/` it starts with, written `/` or `\/`.
@@ -400,8 +432,6 @@ struct Piece<'a> {
     /// or a `\` that starts no escape (`..\cache\`). `C:\cache\nightly` may
     /// be a line break and `ightly`, or a folder.
     in_path: bool,
-    /// Whether an escape touches it, at either end or as a `\/` in it.
-    by_escape: bool,
 }
 
 /// The non-empty runs of `t` between `seps` and between the escapes written
@@ -410,7 +440,7 @@ struct Piece<'a> {
 /// run.
 fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
     let mut out = Vec::new();
-    let (mut start, mut in_path, mut by_escape) = (0, false, false);
+    let (mut start, mut in_path) = (0, false);
     // Whether a Windows path is open, up to the next of `seps`.
     let mut path = false;
     // How many `\` start the word or what follows the last of `seps`: a
@@ -439,7 +469,6 @@ fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
             } else if after.is_empty() || after.starts_with(seps) {
                 (run, false)
             } else {
-                by_escape |= after.starts_with('/');
                 path |= !after.starts_with('/');
                 i += run;
                 continue;
@@ -450,7 +479,6 @@ fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
                 at: start,
                 text: &t[start..i],
                 in_path,
-                by_escape: by_escape || c == '\\',
             });
         }
         i += len;
@@ -458,7 +486,6 @@ fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
             (path, lead, from) = (drive, 0, i);
         }
         in_path = escaped && path;
-        by_escape = c == '\\';
         start = i;
     }
     if start < t.len() {
@@ -466,7 +493,6 @@ fn pieces<'a>(t: &'a str, seps: &[char]) -> Vec<Piece<'a>> {
             at: start,
             text: &t[start..],
             in_path,
-            by_escape,
         });
     }
     out
@@ -506,11 +532,11 @@ pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '
     })
 }
 
-/// Whether `t` looks like a key of no known format: 40 characters or more of
-/// base64, of either alphabet, with upper case, lower case and digits and a
-/// high [`entropy`], but no hash, no UUID and no id known to be no secret
+/// Whether `t` looks random: 40 characters or more of base64, of either
+/// alphabet, with upper case, lower case and digits and a high [`entropy`],
+/// but no hash, no UUID and no id known to be no secret
 /// ([`NOT_SECRET_PREFIXES`]).
-pub(super) fn random_looking(t: &str) -> bool {
+fn random_looking(t: &str) -> bool {
     if t.len() < 40
         || NOT_SECRET_PREFIXES.iter().any(|p| t.starts_with(p))
         || !t

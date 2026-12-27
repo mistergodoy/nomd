@@ -67,7 +67,7 @@ pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with};
 
 use assign::{Pair, assignments, named_pairs};
 use formats::{
-    INNER_SEPS, LONG_RANDOM, between_escapes, inside, known, private_keys, random_looking,
+    INNER_SEPS, LONG_RANDOM, between_escapes, inside, known, private_keys, random_key,
     url_passwords,
 };
 use nesting::Nesting;
@@ -145,7 +145,7 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
             inside(t, pos, &mut found);
         }
         if found.len() == before {
-            if random_looking(t) {
+            if random_key(t) {
                 found.push(Secret {
                     start: pos,
                     end: pos + t.len(),

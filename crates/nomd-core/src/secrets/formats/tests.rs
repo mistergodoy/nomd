@@ -955,17 +955,23 @@ fn windows_paths_are_not_cut_into_keys() {
 }
 
 #[test]
-fn paths_next_to_written_escapes_are_not_keys() {
+fn long_paths_with_an_id_are_not_keys() {
     // #825: with an id in it, a long path has the letters, the digits and the
-    // entropy of a random string.
+    // entropy of a random string, next to a written escape or not (#871).
     let id = uuid(7);
     for path in [
         format!("/c/Users/dono/AppData/Local/Temp/claude/0ce94f057bdb7500/{id}/tasks"),
         format!("C:/Users/dono/AppData/Local/Claude-Data/side-session-notes/local_{id}"),
         format!("C--Users-dono-AppData-Local-Claude-Data-scratch-workspaces-{id}"),
+        format!("/c/Users/dono/claude/projects/C--Users-dono-Documents-Work-Notes/{id}/tasks"),
     ] {
         assert!(random_looking(path.trim_start_matches("C:/")), "{path}");
         for text in [
+            path.clone(),
+            format!("the output is in {path}."),
+            format!(r#"cp "{path}" x"#),
+            format!("DIR={path}"),
+            format!("--dir={path}&b"),
             format!(r#"{{"command":"cp \"{path}\" x"}}"#),
             format!(r"done\n{path}\nnext"),
             format!(r"done\n{}\n", path.replace('/', r"\/")),
@@ -987,9 +993,19 @@ fn paths_next_to_written_escapes_are_not_keys() {
     ] {
         assert_eq!(mask(&text), want, "{text}");
     }
-    // What no escape touches reads as in a word with none.
-    let path = format!("/c/Users/dono/AppData/Local/Temp/claude/0ce94f057bdb7500/{id}/tasks");
-    assert_eq!(mask(&format!(r"a\nX={path}&b")), format!(r"a\nX=/{rnd}&b"));
+    // A key among the folders of a path is one, with a `/` in it too.
+    let slashed = format!("{}/{}/{}", &RANDOM[..14], &RANDOM[14..28], &RANDOM[28..]);
+    for key in [RANDOM, &slashed] {
+        for path in [
+            format!("/srv/hooks/live/service/incoming/{key}"),
+            format!("/srv/hooks/live/service/incoming/{key}/tasks"),
+            format!("{key}/hooks/live/service/incoming"),
+        ] {
+            for text in [path.clone(), format!("DIR={path}"), format!(r"a\n{path}\n")] {
+                assert_eq!(kind(&text), Some(LONG_RANDOM), "{text}");
+            }
+        }
+    }
 }
 
 #[test]
