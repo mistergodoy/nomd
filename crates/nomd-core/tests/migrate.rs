@@ -56,7 +56,8 @@ fn pre_migration_backups(path: &Path) -> Vec<std::path::PathBuf> {
 /// the start of a session. Both read the old version, then take turns at
 /// the write lock: each step reads the version again under it, so every
 /// migration runs once, the database ends at this binary's version with
-/// the schema of one migrated alone, and only one copy is taken.
+/// the schema of one migrated alone, and only one copy is taken, an open
+/// that had to be asked again ([`open_past_the_lock`]) included.
 #[test]
 fn two_connections_opening_an_old_database_migrate_it_once() {
     let tmp = tempfile::tempdir().unwrap();
@@ -74,15 +75,14 @@ fn two_connections_opening_an_old_database_migrate_it_once() {
     let opens: Vec<_> = (0..2)
         .map(|_| {
             let path = path.clone();
-            std::thread::spawn(move || db::open(&path).map(drop))
+            std::thread::spawn(move || open_past_the_lock(&path))
         })
         .collect();
     std::thread::sleep(Duration::from_millis(500));
     blocker.execute_batch("ROLLBACK").unwrap();
     drop(blocker);
-    for open in opens {
-        open.join().unwrap().unwrap();
-    }
+    let opened: Vec<_> = opens.into_iter().map(|o| o.join().unwrap()).collect();
+    assert!(opened.iter().all(|(r, _)| r.is_ok()), "{}", said(&opened));
 
     assert_eq!(version(&path), db::schema_version());
     assert_eq!(schema(&path), schema(&reference));
@@ -190,10 +190,7 @@ fn two_connections_creating_a_database_migrate_it_once() {
     let opens: Vec<_> = (0..2)
         .map(|_| {
             let path = path.clone();
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                (db::open(&path).map(drop), started.elapsed())
-            })
+            std::thread::spawn(move || open_past_the_lock(&path))
         })
         .collect();
     std::thread::sleep(Duration::from_millis(500));
@@ -301,6 +298,20 @@ fn a_creation_stopped_midway_has_nothing_to_copy() {
     }
 }
 
+/// Opens the database at `path` while another connection opens it too, and
+/// how long that took (of an open that failed, its last try). An open waits
+/// as long as the other's migration moves, but one step of it, or its
+/// reindex, may take longer than the whole wait on a loaded disk: refused
+/// after that, it tries again (#861, #892, [`past_the_lock`]); refused
+/// before it, it failed.
+fn open_past_the_lock(path: &Path) -> (nomd_core::Result<()>, Duration) {
+    let started = Instant::now();
+    match past_the_lock(BUSY_WAIT, || db::open(path).map(drop)) {
+        Ok(()) => (Ok(()), started.elapsed()),
+        Err((e, waited)) => (Err(e), waited),
+    }
+}
+
 /// What each open did and how long it took, for a failure's message.
 fn said(opened: &[(nomd_core::Result<()>, Duration)]) -> String {
     opened
@@ -321,9 +332,8 @@ fn said(opened: &[(nomd_core::Result<()>, Duration)]) -> String {
 /// "database is locked" after a millisecond or two. They wait for it now
 /// (with the lock held by another connection, which failed every time:
 /// the unit test `a_new_file_goes_to_wal_once_the_connection_holding_it_lets_go`
-/// in db/tests.rs). On a loaded disk the other's creation may take longer
-/// than the whole wait: an open refused after it tries again (#861,
-/// [`past_the_lock`]), and one refused before it fails the test.
+/// in db/tests.rs). An open refused before a whole wait fails the test
+/// ([`open_past_the_lock`]).
 #[test]
 fn two_connections_creating_a_new_file_both_open_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -335,12 +345,7 @@ fn two_connections_creating_a_new_file_both_open_it() {
                 let (path, together) = (path.clone(), together.clone());
                 std::thread::spawn(move || {
                     together.wait();
-                    let started = Instant::now();
-                    match past_the_lock(BUSY_WAIT, || db::open(&path).map(drop)) {
-                        Ok(()) => (Ok(()), started.elapsed()),
-                        // How long the try that failed took.
-                        Err((e, waited)) => (Err(e), waited),
-                    }
+                    open_past_the_lock(&path)
                 })
             })
             .collect();
