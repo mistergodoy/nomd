@@ -857,6 +857,11 @@ fn a_value_after_a_break_written_before_the_separator() {
                     (r"{\u0022token\u0022@\u0022riverstone\u0022}", "riverstone"),
                     // In a string of the other quote.
                     (r#"'{"token"@"riverstone"}'"#, "riverstone"),
+                    (r#""{'token'@'riverstone'}""#, "riverstone"),
+                    // The name in the other quote, the value in the string's.
+                    (r#""{'token'@\"riverstone\"}""#, "riverstone"),
+                    (r#"'{"token"@\'riverstone\'}'"#, "riverstone"),
+                    (r#""{\"token\"@\'riverstone\'}""#, "riverstone"),
                 ] {
                     let gap = format!("{before}{sep}{after}");
                     let text = name.replace('@', &gap);
@@ -892,6 +897,12 @@ fn a_value_after_a_break_written_before_the_separator() {
         r#"print("the token\t: " + hunter22 + "x")"#,
         r#"print("password\t=" + hunter22 + "x")"#,
         r#"print("{\"token\"\t:" + hunter22 + "x")"#,
+        // The name in the other quote (the review of 8b848c3).
+        r#"print("'token'\t:" + hunter22 + "x")"#,
+        r#"print("{'token' \t = " + hunter22 + "x")"#,
+        r#"print("'token'\n:\t" + hunter22 + "x")"#,
+        r#"print('"token"\t:' + hunter22 + 'x')"#,
+        r#"print("{'token'\t:\"" + hunter22 + "\"}")"#,
         // No value, or none that is real.
         r#"{\"token\"\t:\"\"}"#,
         r#"{\"token\"\t:\"$TOKEN\"}"#,

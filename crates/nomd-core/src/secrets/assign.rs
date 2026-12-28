@@ -211,8 +211,9 @@ fn assignments_past_breaks(
 /// [`assignments_past_breaks`]. Only one in quotes, and of the string the
 /// breaks are in, as after the separator (`value::value_start`): `\t` comes
 /// with `\"`, `\\t` with `\\\"`. A quote with no backslash is that of the
-/// string (`"token\t:" + x`), unless the name is in such quotes too
-/// (`'{"token"\t:"…"}'`).
+/// string (`"token\t:" + x`), unless the name is in the same one too
+/// (`'{"token"\t:"…"}'`, not `"'token'\t:" + x`). A name in the other quote
+/// needs no backslash (`"{'token'\t:\"…\"}"`).
 fn past_breaks(
     text: &str,
     pos: usize,
@@ -262,11 +263,16 @@ fn past_breaks(
         name_at: name_place(tok, at).then_some(pos + at),
         assigning,
     };
-    let (slashes, _) = opening_quote(&text[value_start(text, after)..])?;
-    let in_string = 2 * depth == slashes + 1;
-    let same_quotes = name_quote.is_none_or(|(of_name, _)| of_name == slashes);
-    let in_other_quotes = slashes == 0 && name_quote.is_some();
-    if !same_quotes || !(in_string || in_other_quotes) {
+    let (slashes, quote) = opening_quote(&text[value_start(text, after)..])?;
+    let of_value = if slashes == 0 {
+        name_quote == Some((0, quote))
+    } else {
+        2 * depth == slashes + 1
+            && name_quote.is_none_or(|(of_name, name_quote)| {
+                of_name == slashes || (of_name == 0 && name_quote != quote)
+            })
+    };
+    if !of_value {
         return None;
     }
     value_span(text, after, nesting)
