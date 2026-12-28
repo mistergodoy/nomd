@@ -64,9 +64,10 @@ pub(super) fn inline_code(html: &str) -> String {
 /// Item bodies, and how an item ended, as HTML: the Markdown agents and people
 /// already write in them, a small subset, everything escaped. Paragraphs keep
 /// their line breaks; `- `, `* ` and `1. ` lists (an indented line continues
-/// the item, and a code fence indented or right after the marker is a block
-/// inside it; a numbered list starts at its first number, so one that code at
-/// the margin, a table or another list cut in two goes on counting, #844);
+/// the item, after blank lines too, and a code fence indented or right after
+/// the marker is a block inside it, as an indented table is; a numbered list
+/// starts at its first number, so one that code at the margin, a table or
+/// another list cut in two goes on counting, #844);
 /// code fences of backticks or tildes, as CommonMark reads them
 /// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a heading;
 /// GitHub-style tables ([`table_start`]); and [`inline`] inside. Anything else
@@ -101,16 +102,10 @@ pub(super) fn markdown(src: &str) -> String {
             continue;
         }
         if fenced[i] == Fenced::Outside
-            && let Some(aligns) = lines.get(i + 1).and_then(|next| table_start(line, next))
+            && let Some(table) = table_block(&lines, &mut i, false)
         {
             flush(&mut para, &mut out);
-            let mut rows = vec![table_cells(line)];
-            i += 2;
-            while i < lines.len() && !lines[i].trim().is_empty() && lines[i].contains('|') {
-                rows.push(table_cells(lines[i]));
-                i += 1;
-            }
-            out.push_str(&table_html(&rows, &aligns));
+            out.push_str(&table);
             continue;
         }
         if let Some(h) = heading(line) {
@@ -126,6 +121,8 @@ pub(super) fn markdown(src: &str) -> String {
                 Some(n) if n != 1 => write!(out, "<ol start=\"{n}\">"),
                 _ => write!(out, "<{tag}>"),
             };
+            // The number the page shows on the next item.
+            let mut count = number.unwrap_or(0);
             while let Some((n, first)) = lines.get(i).and_then(|l| list_item(l))
                 && n.is_some() == number.is_some()
             {
@@ -134,6 +131,11 @@ pub(super) fn markdown(src: &str) -> String {
                     "<li>{}</li>",
                     list_entry(first, &lines, &fenced, &mut i)
                 );
+                count += 1;
+                let next = after_blanks(&lines, i);
+                if next > i && list_goes_on(&lines, next, n, count) {
+                    i = next;
+                }
             }
             let _ = write!(out, "</{tag}>");
             continue;
@@ -158,17 +160,53 @@ fn code_block(lines: &[&str], fenced: &[Fenced], i: &mut usize) -> String {
         code.push(&line[blanks.min(indent)..]);
         *i += 1;
     }
-    *i += 1;
+    *i = (*i + 1).min(lines.len());
     format!("<pre><code>{}</code></pre>", esc(&code.join("\n")))
 }
 
+/// The first line from `i` on that is not blank (past the end if none).
+fn after_blanks(lines: &[&str], i: usize) -> usize {
+    let blanks = lines[i..].iter().take_while(|l| l.trim().is_empty());
+    i + blanks.count()
+}
+
+/// Whether line `at`, blank lines after an item, is the next item of the same
+/// list (#844): one of the same kind and, in a numbered list, written with the
+/// number the page would show (`count`) or with the one the item before has
+/// (`last`: every item written `1.`). Another number starts a list of its own,
+/// which shows it as written.
+fn list_goes_on(lines: &[&str], at: usize, last: Option<u32>, count: u32) -> bool {
+    let Some((n, _)) = lines.get(at).and_then(|l| list_item(l)) else {
+        return false;
+    };
+    let table = lines
+        .get(at + 1)
+        .is_some_and(|next| table_start(lines[at], next).is_some());
+    !table && (n == last || (last.is_some() && n == Some(count)))
+}
+
 /// What a list item holds: `first`, its text on line `i`, and the indented
-/// lines under it, with the code fenced in them as blocks: a line of code is
-/// neither the next item nor the end of the list, wherever it starts (#844).
-/// `i` is left past the item.
+/// lines under it, blank lines before them or not, with the code fenced in
+/// them and the tables as blocks: a line of code is neither the next item nor
+/// the end of the list, wherever it starts (#844). Text after a blank line is
+/// a paragraph. `i` is left past the item, before the blank lines that end it.
 fn list_entry(first: &str, lines: &[&str], fenced: &[Fenced], i: &mut usize) -> String {
     let mut out = String::new();
     let mut text: Vec<&str> = Vec::new();
+    // Whether `text` comes after a blank line.
+    let mut apart = false;
+    let flush = |text: &mut Vec<&str>, apart: bool, out: &mut String| {
+        if !text.is_empty() {
+            let html = inline_lines(&text.join("\n"));
+            let _ = if apart {
+                write!(out, "<p>{html}</p>")
+            } else {
+                write!(out, "{html}")
+            };
+            text.clear();
+        }
+    };
+    let start = *i;
     let mut line = first;
     loop {
         if fenced[*i] == Fenced::Open {
@@ -177,24 +215,52 @@ fn list_entry(first: &str, lines: &[&str], fenced: &[Fenced], i: &mut usize) -> 
             if !before.is_empty() {
                 text.push(before);
             }
-            if !text.is_empty() {
-                out.push_str(&inline_lines(&text.join("\n")));
-                text.clear();
-            }
+            flush(&mut text, apart, &mut out);
+            apart = false;
             out.push_str(&code_block(lines, fenced, i));
+        } else if *i > start
+            && let Some(table) = table_block(lines, i, true)
+        {
+            flush(&mut text, apart, &mut out);
+            apart = false;
+            out.push_str(&table);
         } else {
             text.push(line);
             *i += 1;
         }
-        match lines.get(*i) {
-            Some(next) if next.starts_with([' ', '\t']) && !next.trim().is_empty() => {
-                line = next.trim();
-            }
+        if *i >= lines.len() {
+            break;
+        }
+        let next = after_blanks(lines, *i);
+        match lines.get(next) {
+            Some(l) if l.starts_with([' ', '\t']) => line = l.trim(),
             _ => break,
         }
+        if next > *i {
+            flush(&mut text, apart, &mut out);
+            apart = true;
+            *i = next;
+        }
     }
-    out.push_str(&inline_lines(&text.join("\n")));
+    flush(&mut text, apart, &mut out);
     out
+}
+
+/// The table that starts at line `i`, if one does ([`table_start`]); `i` is
+/// then left past it. In a list item (`in_item`), a line at the margin is not
+/// a row of it.
+fn table_block(lines: &[&str], i: &mut usize, in_item: bool) -> Option<String> {
+    let aligns = table_start(lines[*i], lines.get(*i + 1)?)?;
+    let mut rows = vec![table_cells(lines[*i])];
+    *i += 2;
+    while let Some(line) = lines.get(*i)
+        && line.contains('|')
+        && (!in_item || line.starts_with([' ', '\t']))
+    {
+        rows.push(table_cells(line));
+        *i += 1;
+    }
+    Some(table_html(&rows, &aligns))
 }
 
 /// Column alignment of a table, from its delimiter row.
@@ -529,7 +595,7 @@ mod tests {
             markdown("1. a\n```\nx\n```\n2. b\n3. c\n- d\n4. e\n\n5. f"),
             "<ol><li>a</li></ol><pre><code>x</code></pre>\
              <ol start=\"2\"><li>b</li><li>c</li></ol><ul><li>d</li></ul>\
-             <ol start=\"4\"><li>e</li></ol><ol start=\"5\"><li>f</li></ol>"
+             <ol start=\"4\"><li>e</li><li>f</li></ol>"
         );
         assert_eq!(
             markdown("1. a\n\nx | y\n--|--\n1 | 2\n\n2. b")
@@ -580,6 +646,66 @@ mod tests {
         assert_eq!(
             markdown("1. a\n   ```\n2. b"),
             "<ol><li>a<pre><code>2. b</code></pre></li></ol>"
+        );
+    }
+
+    /// #844 (second review): blank lines before or after what an item holds
+    /// neither take it out of the item nor start the list again.
+    #[test]
+    fn markdown_blank_lines_in_a_list_item_keep_the_list() {
+        // Any number of blank lines, with spaces in them or not, on either
+        // side of the fence, of backticks or tildes; items all written `1.`.
+        for fence in ["```", "~~~"] {
+            for before in ["", "\n", "\n\n\n", "   \n\t\n"] {
+                for after in ["", "\n", "\n\n\n", "   \n\t\n"] {
+                    for (b, c) in [(1, 1), (2, 3)] {
+                        let src = format!(
+                            "1. a\n{before}   {fence}sh\n   9. x\n\n   y\n   {fence}\n\
+                             {after}{b}. b\n{after}{c}. c"
+                        );
+                        assert_eq!(
+                            markdown(&src),
+                            "<ol><li>a<pre><code>9. x\n\ny</code></pre></li>\
+                             <li>b</li><li>c</li></ol>",
+                            "{src:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Indented paragraphs, before and after the code.
+        assert_eq!(
+            markdown("1. a\n\n   p #1\n   q\n\n   ```\n   x\n   ```\n\n   r\n\n1. b\n\nend"),
+            "<ol><li>a<p>p <a href=\"/item/1\">#1</a><br>q</p>\
+             <pre><code>x</code></pre><p>r</p></li><li>b</li></ol><p>end</p>"
+        );
+        assert_eq!(
+            markdown("- a\n\n  p\n\n- b\n\n1. c"),
+            "<ul><li>a<p>p</p></li><li>b</li></ul><ol><li>c</li></ol>"
+        );
+        // An indented table is the item's; the next item is not its row.
+        let html = markdown("1. a\n\n   x | y\n   --|--\n   1 | 2\n1. b | c");
+        assert!(
+            html.starts_with("<ol><li>a<div class=\"md-table\">"),
+            "{html}"
+        );
+        assert!(html.ends_with("</div></li><li>b | c</li></ol>"), "{html}");
+        // At the margin, code and text still end the list.
+        assert_eq!(
+            markdown("1. a\n\n```\nx\n```\n\n2. b\n\ntext\n\n3. c"),
+            "<ol><li>a</li></ol><pre><code>x</code></pre>\
+             <ol start=\"2\"><li>b</li></ol><p>text</p><ol start=\"3\"><li>c</li></ol>"
+        );
+        // Another number after a blank line is shown as written.
+        assert_eq!(
+            markdown("1. a\n2. b\n\n1. c\n\n5. d\n\n"),
+            "<ol><li>a</li><li>b</li></ol><ol><li>c</li></ol>\
+             <ol start=\"5\"><li>d</li></ol>"
+        );
+        // A fence never closed, and blank lines at the end.
+        assert_eq!(
+            markdown("1. a\n\n   ```\n1. b\n"),
+            "<ol><li>a<pre><code>1. b</code></pre></li></ol>"
         );
     }
 
