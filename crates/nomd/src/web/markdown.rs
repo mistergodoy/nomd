@@ -102,7 +102,7 @@ pub(super) fn markdown(src: &str) -> String {
             continue;
         }
         if fenced[i] == Fenced::Outside
-            && let Some(table) = table_block(&lines, &mut i, false)
+            && let Some(table) = table_block(&lines, &fenced, &mut i, false)
         {
             flush(&mut para, &mut out);
             out.push_str(&table);
@@ -219,7 +219,7 @@ fn list_entry(first: &str, lines: &[&str], fenced: &[Fenced], i: &mut usize) -> 
             apart = false;
             out.push_str(&code_block(lines, fenced, i));
         } else if *i > start
-            && let Some(table) = table_block(lines, i, true)
+            && let Some(table) = table_block(lines, fenced, i, true)
         {
             flush(&mut text, apart, &mut out);
             apart = false;
@@ -248,13 +248,15 @@ fn list_entry(first: &str, lines: &[&str], fenced: &[Fenced], i: &mut usize) -> 
 
 /// The table that starts at line `i`, if one does ([`table_start`]); `i` is
 /// then left past it. In a list item (`in_item`), a line at the margin is not
-/// a row of it.
-fn table_block(lines: &[&str], i: &mut usize, in_item: bool) -> Option<String> {
+/// a row of it. Nor is the opening of a code fence anywhere, with a `|` after
+/// its marker or not (`~~~sh a|b`, #844).
+fn table_block(lines: &[&str], fenced: &[Fenced], i: &mut usize, in_item: bool) -> Option<String> {
     let aligns = table_start(lines[*i], lines.get(*i + 1)?)?;
     let mut rows = vec![table_cells(lines[*i])];
     *i += 2;
     while let Some(line) = lines.get(*i)
         && line.contains('|')
+        && fenced[*i] == Fenced::Outside
         && (!in_item || line.starts_with([' ', '\t']))
     {
         rows.push(table_cells(line));
@@ -706,6 +708,28 @@ mod tests {
         assert_eq!(
             markdown("1. a\n\n   ```\n1. b\n"),
             "<ol><li>a<pre><code>1. b</code></pre></li></ol>"
+        );
+    }
+
+    /// #844 (third review): a fence right under a table ends it, even with a
+    /// `|` in its opening line, in a list item and at the margin.
+    #[test]
+    fn markdown_fence_with_a_bar_ends_the_table_above() {
+        let xy = markdown("x | y\n--|--\n1 | 2");
+        assert_eq!(
+            markdown(
+                "1. a\n\n   x | y\n   --|--\n   1 | 2\n   ~~~sh a|b\n   9. x | z\n   ~~~\n2. b"
+            ),
+            format!("<ol><li>a{xy}<pre><code>9. x | z</code></pre></li><li>b</li></ol>")
+        );
+        assert_eq!(
+            markdown("x | y\n--|--\n1 | 2\n~~~sh a|b\n9. x | z\n~~~\nend"),
+            format!("{xy}<pre><code>9. x | z</code></pre><p>end</p>")
+        );
+        // After a list marker, the fence is the item's.
+        assert_eq!(
+            markdown("x | y\n--|--\n1 | 2\n- ~~~sh a|b\n  9. x\n  ~~~\n- b"),
+            format!("{xy}<ul><li><pre><code>9. x</code></pre></li><li>b</li></ul>")
         );
     }
 
