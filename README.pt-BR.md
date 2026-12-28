@@ -401,7 +401,9 @@ branch base main` a troca à mão.
   binários mais antigos passam a recusá-lo. Por isso os hooks avisam, em vez
   de bloquear as suas mensagens, quando o banco é mais novo que eles, e um
   servidor MCP em execução recusa as chamadas até você reiniciá-lo (`/mcp`)
-  com o binário novo.
+  com o binário novo. Quando o esquema é o mesmo, um servidor MCP mais antigo
+  continua funcionando e avisa uma vez por sessão que um nomd mais novo já
+  abriu o banco, para você reconectá-lo.
 - `nomd web`: uma página em `http://127.0.0.1:7700/`, organizada
   como os arquivos que o nomd substitui (regras, handoff, TODO, decisões,
   dívidas, notas, assuntos), com filtros por tipo, status, assunto,

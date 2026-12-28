@@ -26,7 +26,8 @@
 //!   leaves to the next;
 //! - `project`: the name, the brief, the objective and the base branch;
 //! - `rules`: the project's rules;
-//! - `upkeep`: what nomd writes by itself, for no session.
+//! - `upkeep`: what nomd writes by itself, for no session;
+//! - `versions`: the newest nomd that opened the database.
 
 use std::fmt::Display;
 use std::path::Path;
@@ -51,6 +52,7 @@ mod search;
 mod sessions;
 mod status;
 mod upkeep;
+mod versions;
 mod workflows;
 
 pub use atomic::Interrupt;

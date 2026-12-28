@@ -388,7 +388,9 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   older binaries then refuse it. So the hooks warn instead of blocking your
   messages when the database is newer than they are, and a running MCP
   server refuses its calls until you restart it (`/mcp`) with the new
-  binary.
+  binary. When the schema is the same, an older MCP server keeps working and
+  says once a session that a newer nomd has opened the database, so that you
+  reconnect it.
 - `nomd web`: a page on `http://127.0.0.1:7700/` laid out like the
   files nomd replaces (rules, handoff, TODO, decisions, debts, notes, topics),
   with filters by kind, status, topic, priority, branch and text. The browser

@@ -39,6 +39,12 @@
 //! `todo` or when it calls again (the owner's answer on #314: left so).
 //! `create_item` writes after its judges: what is left is the few
 //! milliseconds of the write and the reads after it.
+//!
+//! A server goes on running the nomd it started from after another is
+//! installed. When a newer one has opened the database, the answer of a call
+//! says so, once a session, and asks to reconnect (#909). The call is
+//! served all the same: refusing would stop work under way at every release,
+//! and only a newer schema calls for it ([`State::ready`]).
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -50,7 +56,7 @@ use nomd_core::session_log::{CallMark, CallVia, NewCall};
 use nomd_core::{Interrupt, Store};
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::{IntoCallToolResult, ToolCallContext};
-use rmcp::model::CallToolResponse;
+use rmcp::model::{CallToolResponse, ContentBlock};
 
 use super::items::misplaced;
 use super::session::{Own, Way};
@@ -144,6 +150,24 @@ impl State {
         // it wrote would be in what this call reads, shows and records as
         // read, and the next write would undo it.
         self.store.settle().map_err(said)
+    }
+
+    /// What to tell the conversation of the call `started` when a newer nomd
+    /// than this server's opened the database (#909): once a session, in its
+    /// main conversation, which has the user to ask. A failure to read it is
+    /// left to the next call.
+    fn outdated(&mut self, started: &CallStart) -> Option<String> {
+        if started.agent.is_some() || self.told_outdated.contains(&started.session) {
+            return None;
+        }
+        let newer = self.store.newer_nomd(crate::VERSION).ok()??;
+        self.told_outdated.insert(started.session);
+        Some(format!(
+            "Note: this MCP server runs nomd {}, and nomd {newer} has already opened this \
+             database. The tools go on working; ask the user to reconnect nomd (Reconnect in \
+             /mcp, or a restart of the server) to run the newer one.",
+            crate::VERSION
+        ))
     }
 
     /// Enters the conversation `call` comes from, and says its session, and
@@ -404,7 +428,7 @@ impl Nomd {
         let args = request.arguments.as_ref().map(call_args);
         // The tools are blocking functions: their futures end at the first
         // poll, which happens here, on this thread.
-        let answer = match misplaced(&tool, request.arguments.as_ref()) {
+        let mut answer = match misplaced(&tool, request.arguments.as_ref()) {
             Some(why) => tool_error(why),
             None => {
                 let tools = Self::tool_router();
@@ -419,6 +443,13 @@ impl Nomd {
             .take();
         if let Some(started) = started.or_else(|| self.refused_call(&call)) {
             let cancelled = (call.cancelled)();
+            // A cancelled call's answer is not sent.
+            if !cancelled
+                && let Ok(CallToolResponse::Complete(result)) = &mut answer
+                && let Some(note) = self.state().outdated(&started)
+            {
+                result.content.push(ContentBlock::text(note));
+            }
             self.log_call(started, &tool, args.as_deref(), &answer, cancelled);
         }
         answer

@@ -674,6 +674,53 @@ fn a_database_migrated_under_the_server_is_refused() {
     c.close();
 }
 
+/// #909: a newer nomd opened the database, its schema the same. The server
+/// answers as before, and says so once a session, in the main conversation.
+#[test]
+fn a_server_older_than_the_nomd_installed_says_so_once_a_session() {
+    let (_dir, db) = common::new_db();
+    let mut c = Client::spawn_as(&db, "cc-909");
+    let notes = |c: &mut Client, id: &str| {
+        let resp = c.request(
+            "tools/call",
+            json!({
+                "name": "todo",
+                "arguments": {},
+                "_meta": {"claudecode/toolUseId": id}
+            }),
+        );
+        assert!(!answered(&resp).0, "{resp}");
+        let blocks = resp["result"]["content"].as_array().unwrap();
+        blocks[1..]
+            .iter()
+            .map(|b| b["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut s = common::open(&db);
+    for session in ["cc-909", "cc-other"] {
+        s.start_session(Some(session)).unwrap();
+    }
+    pre_tool_use(&db, "cc-909", "tu-0", None);
+    assert!(notes(&mut c, "tu-0").is_empty());
+    // Development builds, as these, do not record themselves.
+    assert_eq!(s.newer_nomd("0.0.0").unwrap(), None);
+
+    s.record_nomd("999.0.0").unwrap();
+    pre_tool_use(&db, "cc-909", "tu-1", Some("agent-a"));
+    assert!(notes(&mut c, "tu-1").is_empty(), "a subagent has no user");
+    pre_tool_use(&db, "cc-909", "tu-2", None);
+    let told = notes(&mut c, "tu-2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("nomd 999.0.0"), "{told:?}");
+    assert!(told[0].contains("Reconnect in /mcp"), "{told:?}");
+    pre_tool_use(&db, "cc-909", "tu-3", None);
+    assert!(notes(&mut c, "tu-3").is_empty());
+    // Another session on the same server (after a /clear) is told too.
+    pre_tool_use(&db, "cc-other", "tu-4", None);
+    assert_eq!(notes(&mut c, "tu-4").len(), 1);
+    c.close();
+}
+
 /// #661: every tool says what it may do. Codex asks for approval before
 /// each call of one that neither only reads nor says it destroys nothing
 /// and stays in the project; only a merge of topics, which nothing undoes,

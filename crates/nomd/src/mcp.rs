@@ -28,7 +28,7 @@
 //! Besides the tools, it serves the handoff skill (`skill.rs`, #521) and the
 //! project's workflows as prompts (`prompts`, #906).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -103,6 +103,9 @@ struct State {
     opened: bool,
     /// What that maintenance found and cannot repair, for the next `todo`.
     attention: String,
+    /// The sessions told that this server is older than the nomd installed
+    /// ([`State::outdated`], #909).
+    told_outdated: BTreeSet<i64>,
 }
 
 type ToolResult = Result<String, String>;
@@ -143,6 +146,7 @@ impl Nomd {
                 external_id: None,
                 opened: false,
                 attention: String::new(),
+                told_outdated: BTreeSet::new(),
             })),
             instructions,
             root,
@@ -418,10 +422,7 @@ impl ServerHandler for Nomd {
                 .enable_skills()
                 .build(),
         )
-        .with_server_info(rmcp::model::Implementation::new(
-            "nomd",
-            env!("CARGO_PKG_VERSION"),
-        ))
+        .with_server_info(rmcp::model::Implementation::new("nomd", crate::VERSION))
         .with_instructions(self.instructions.to_string())
     }
 }

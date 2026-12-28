@@ -205,6 +205,7 @@ fn create_database(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     }
     let mut store =
         Store::open(path, actor).with_context(|| format!("opening {}", path.display()))?;
+    crate::record_version(&mut store);
     if store.base_branch().is_none()
         && let Some(base) = git::default_branch(cwd)
     {

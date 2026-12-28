@@ -14,7 +14,9 @@
 //!   through instead of blocking the conversation;
 //! - a long-running MCP server checks the version before every call
 //!   ([`check_version`]): a newer binary may have migrated the database
-//!   under it, and it must not write into a schema it does not know.
+//!   under it, and it must not write into a schema it does not know. With the
+//!   schema the same, it only tells the conversation that a newer nomd opened
+//!   the database ([`crate::Store::newer_nomd`], #909).
 //!
 //! How an open waits for other connections is in `wait`, the steps of a
 //! migration in `migration`, the backups in `copies`. For the other modules,

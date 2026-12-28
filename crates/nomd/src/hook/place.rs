@@ -306,6 +306,7 @@ pub(super) fn open(
         Store::open_until(&db, actor, until)
     };
     let mut store = store.with_context(|| format!("opening {}", db.display()))?;
+    crate::record_version(&mut store);
     take_compactions(&db, &mut store, Some(session))?;
     Ok(Opened { store, db, dir })
 }

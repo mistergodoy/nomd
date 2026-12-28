@@ -9,7 +9,8 @@
 //! and writes is its conversation's (#61, #525), and the command in its log
 //! (#499); how times are shown ([`local_time`]); and the refusal of a
 //! development build to migrate a database it found by itself
-//! ([`guard_migration`]).
+//! ([`guard_migration`]); and the version that opened the database, for an older
+//! MCP server still running to tell ([`record_version`], #909).
 
 // A command writes its output with `out!`/`outln!` (#376, see `output`).
 #![warn(clippy::print_stdout)]
@@ -159,6 +160,19 @@ pub(crate) fn guard_migration(
     )
 }
 
+/// This nomd's version.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Notes in the database that this nomd opened it, so that an MCP server of
+/// an older one, still running, tells its conversations (#909). Not a
+/// development build, which is not the nomd installed (#165). A failure (a
+/// lock, Codex's sandbox) is left to the next open.
+pub(crate) fn record_version(store: &mut Store) {
+    if dev_build().is_none() {
+        let _ = store.record_nomd(VERSION);
+    }
+}
+
 /// The running executable, if it is a development build: compiled with
 /// debug assertions, or run from a cargo `target/` directory.
 fn dev_build() -> Option<PathBuf> {
@@ -273,6 +287,7 @@ fn run(cli: Cli, name: &str) -> Result<()> {
     guard_migration(&place.db, place.explicit, None)?;
     let mut store =
         Store::open(&place.db, actor).with_context(|| format!("opening {}", place.db.display()))?;
+    record_version(&mut store);
     // `context` only previews and records nothing; the MCP server joins per
     // call.
     let joins = !matches!(
