@@ -1297,6 +1297,35 @@ fn a_port_or_a_mailto_before_an_email_is_no_password_in_a_url() {
     );
 }
 
+/// #827: the `:` and the `@` of a query right after the host are no password,
+/// in the first URL of a word or in the next; a password beside it still is.
+#[test]
+fn a_query_right_after_the_host_is_no_password() {
+    for text in [
+        "https://b.example?at=10:30&email=bob@c.example",
+        "https://proxy.example/https://b.example?at=10:30&email=bob@c.example",
+        "https://a.example/login?next=https://b.example?ref=x:y@z",
+        "https://proxy.example/https://b.example#at=10:30&email=bob@c.example",
+        r"https:\/\/proxy.example\/https:\/\/b.example?at=10:30&email=bob@c.example",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+    let pw = "[secret: a password in a URL]";
+    for (before, after) in [
+        ("https://proxy.example/https://bob:", "@b.example?at=10:30"),
+        ("https://a.example?next=https://bob:", "@b.example/x"),
+        ("https://b.example?at=10:30&next=https://bob:", "@c.example"),
+        // With no `name=`, it may be a user.
+        ("redis://bob?x:", "@db.example"),
+        ("redis://bob#1:", "@db.example"),
+    ] {
+        assert_eq!(
+            mask(&format!("{before}hunter22{after}")),
+            format!("{before}{pw}{after}")
+        );
+    }
+}
+
 /// #825: a word of many escapes, or of many `\`, is read once.
 #[test]
 fn many_written_escapes_take_linear_time() {
@@ -1311,6 +1340,7 @@ fn many_written_escapes_take_linear_time() {
         "x://a:",
         "x://a:1&b=",
         "x://a=mailto:",
+        "x://a?b=c:",
         r"\r\n",
         r"C:\new\x",
         r"\\\\",

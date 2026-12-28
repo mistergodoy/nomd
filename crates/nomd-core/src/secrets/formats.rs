@@ -527,7 +527,8 @@ fn ends_in_drive(before: &str) -> bool {
 /// line that written breaks set apart, the two sides of a `sed`. What is read
 /// for each ends at the next `/`, so before the next one's host: a word of
 /// many is read once. A port or a `mailto:` before the `@` of an email is no
-/// password ([`port_then_more`], [`ends_in_mailto`]), nor is what comes after
+/// password ([`port_then_more`], [`ends_in_mailto`]), nor is what a query with
+/// no `/` before it holds ([`host_then_query`]), nor what comes after
 /// the quotes, written by their code, of a URL without one
 /// ([`ends_in_quotes_by_code`]).
 pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -544,6 +545,7 @@ pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '
         let (user, pass) = (&authority[..colon], &authority[colon + 1..at]);
         (!pass.is_empty()
             && !placeholder(pass)
+            && !host_then_query(user)
             && !port_then_more(user, pass)
             && !ends_in_mailto(user)
             && !ends_in_quotes_by_code(&t[..i], authority))
@@ -561,19 +563,36 @@ pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '
 fn port_then_more(user: &str, pass: &str) -> bool {
     let rest = pass.trim_start_matches(|c: char| c.is_ascii_digit());
     let host = user.eq_ignore_ascii_case("localhost") || user.parse::<std::net::Ipv4Addr>().is_ok();
-    let parameter = || {
-        rest.strip_prefix(['?', '&', '#'])
-            .and_then(|query| query.split_once('='))
-            .is_some_and(|(name, _)| {
-                // `;` is there for the `&amp;` of HTML.
-                !name.is_empty()
-                    && name.chars().all(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | ';')
-                    })
-            })
-    };
     host && pass[..pass.len() - rest.len()].parse::<u16>().is_ok()
-        && (parameter() || written_break(rest).is_some())
+        && (starts_parameter(rest) || written_break(rest).is_some())
+}
+
+/// Whether `user`, read before the `:` of a URL's password, is a host and the
+/// start of its query or fragment, with no `/` between them (#827:
+/// `b.example?at=10:30&email=` and an email): the `:` and the `@` are of a
+/// parameter. As in [`port_then_more`], only before a `name=`.
+fn host_then_query(user: &str) -> bool {
+    user.find(['?', '#']).is_some_and(|end| {
+        let (host, query) = user.split_at(end);
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && starts_parameter(query)
+    })
+}
+
+/// Whether `t` starts with a `?`, `&` or `#` and a `name=`.
+fn starts_parameter(t: &str) -> bool {
+    t.strip_prefix(['?', '&', '#'])
+        .and_then(|query| query.split_once('='))
+        .is_some_and(|(name, _)| {
+            // `;` is there for the `&amp;` of HTML.
+            !name.is_empty()
+                && name.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | ';')
+                })
+        })
 }
 
 /// Whether the URL whose scheme ends `before`, and whose host starts
