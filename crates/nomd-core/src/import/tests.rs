@@ -114,6 +114,16 @@ fn a_next_heading_has_the_whole_word() {
         "Pendentes",
         "A fazer",
         "Para fazer",
+        "Pra fazer:",
+        "Para fazer hoje",
+        "A fazer: migração",
+        "A fazer o deploy",
+        "3. A fazer",
+        "Coisas a fazer",
+        "Tarefas a fazer antes do release",
+        "O que falta para fazer",
+        "O que há para fazer na migração",
+        "Migração (para fazer)",
         "TODO.",
         "TODOs",
     ] {
@@ -125,10 +135,28 @@ fn a_next_heading_has_the_whole_word() {
         "Nextjs",
         "Testes independentes",
         "Nova fazer",
+        "Ferramentas usadas para fazer a migração",
+        "Ferramentas usadas para fazer deploy",
+        "Para fazer o deploy",
+        "Script pra fazer backup",
+        "Como começar a fazer testes",
         "Done",
     ] {
         assert!(!is_next_heading(h), "{h}");
     }
+}
+
+/// #854: what a tool was used for stays in the summary of the handoff.
+#[test]
+fn a_purpose_is_not_the_next_step() {
+    let md = "## Ferramentas usadas para fazer a migração\n\nsqlx\n\n## A fazer\n\nPublicar\n";
+    assert_eq!(
+        parse(FileClass::Handoff, "handoff", md),
+        [Entry::Handoff {
+            summary: "## Ferramentas usadas para fazer a migração\n\nsqlx".into(),
+            next_step: "## A fazer\n\nPublicar".into(),
+        }]
+    );
 }
 
 /// #854: a link whose text is an `x` is no checked box.

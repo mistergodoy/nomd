@@ -474,6 +474,12 @@ pub(super) fn is_done_heading(h: &str) -> bool {
 /// Whether heading `h` says that what is under it is what comes next. Only
 /// whole words say it (#854): not `Metodologia`, `Independentes` or
 /// `Next.js`, where the dot joins the word.
+///
+/// `Para fazer` is also "in order to do", so it says it only where nothing
+/// comes after it or what does tells when or where (`O que falta para fazer
+/// hoje`), not what is done (`Ferramentas usadas para fazer a migração`). So
+/// does `a fazer`, but where it opens the heading what follows is the work
+/// itself (`A fazer o deploy`).
 pub(super) fn is_next_heading(h: &str) -> bool {
     const NEXT: [&str; 9] = [
         "next",
@@ -486,16 +492,51 @@ pub(super) fn is_next_heading(h: &str) -> bool {
         "todo",
         "todos",
     ];
+    // What may come after `a fazer` without being what is done.
+    const WHEN: [&str; 26] = [
+        "hoje",
+        "amanhã",
+        "amanha",
+        "agora",
+        "ainda",
+        "já",
+        "logo",
+        "antes",
+        "depois",
+        "até",
+        "ate",
+        "em",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "neste",
+        "nesta",
+        "nesse",
+        "nessa",
+        "e",
+        "ou",
+        "primeiro",
+        "futuramente",
+        "quando",
+        "se",
+    ];
     let h = h.to_lowercase();
-    let words: Vec<&str> = h
-        .split(|c: char| !c.is_alphanumeric() && c != '.')
-        .map(|w| w.trim_matches('.'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    words.iter().any(|w| NEXT.contains(w))
-        || words
-            .windows(2)
-            .any(|w| matches!(w, ["a" | "para" | "pra", "fazer"]))
+    if h.split(|c: char| !c.is_alphanumeric() && c != '.')
+        .any(|w| NEXT.contains(&w.trim_matches('.')))
+    {
+        return true;
+    }
+    // The words between two punctuation marks, together.
+    h.split(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .any(|run| {
+            let run: Vec<&str> = run.split_whitespace().collect();
+            run.windows(2).enumerate().any(|(i, w)| {
+                matches!(w, ["a" | "para" | "pra", "fazer"])
+                    && ((i == 0 && w[0] == "a")
+                        || run.get(i + 2).is_none_or(|after| WHEN.contains(after)))
+            })
+        })
 }
 
 /// Long first lines become a short title, with the full text as the body.
