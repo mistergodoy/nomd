@@ -77,6 +77,8 @@ fn classify_takes_whole_words_only() {
         "padroes.md",
         "adriano.md",
         "debriefing.md",
+        "APIDebug.md",
+        "DEBUG.md",
     ] {
         assert_eq!(classify(source), note, "{source}");
     }
@@ -87,6 +89,10 @@ fn classify_takes_whole_words_only() {
         ("progresso.md", FileClass::Handoff),
         ("TechDebt.md", FileClass::List(Kind::Debt)),
         ("known_bugs.md", FileClass::List(Kind::Bug)),
+        ("APIBugs.md", FileClass::List(Kind::Bug)),
+        ("knownBUGList.md", FileClass::List(Kind::Bug)),
+        ("MyTODOs.md", FileClass::List(Kind::Task)),
+        ("projectADRs.md", FileClass::Sections(Kind::Decision)),
         ("ToDo.md", FileClass::List(Kind::Task)),
         ("lista de tarefas.md", FileClass::List(Kind::Task)),
         ("decisões.md", FileClass::Sections(Kind::Decision)),
@@ -518,6 +524,8 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
         "Prontos",
         "Pronto (v1)",
         "Pronto: parser",
+        "Pronto para desenvolver? Pronto.",
+        "Pronto, e pronto para publicar",
         "O que está pronto",
         "Tarefas feitas e concluídas em 2025",
     ] {
@@ -537,6 +545,7 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
         "Abandoned",
         "Pronto para desenvolver",
         "Itens prontos para desenvolver",
+        "Pronto para desenvolver? Não pronto.",
         "Feitoria",
         "Conclusão",
         "A concluir",

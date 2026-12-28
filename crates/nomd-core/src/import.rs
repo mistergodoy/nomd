@@ -83,21 +83,31 @@ fn in_decision_folder(source: &str) -> bool {
 
 /// The words of a file name, in lowercase: its runs of letters, and the
 /// parts of one written in camel case (`TechDebt`) besides the whole of it
-/// (`ToDo`).
+/// (`ToDo`). An acronym ends where the next word starts (`APIBugs`), and
+/// the part it is in counts whole too (`TODOs` in `MyTODOs`).
 fn name_words(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     for run in name.split(|c: char| !c.is_alphabetic()) {
         words.push(run.to_lowercase());
-        let mut part = String::new();
-        let mut after_small = false;
-        for c in run.chars() {
-            if c.is_uppercase() && after_small {
-                words.push(std::mem::take(&mut part));
+        let chars: Vec<char> = run.chars().collect();
+        // Where the part, and the word in it, being read start.
+        let (mut part, mut word) = (0, 0);
+        for i in 1..=chars.len() {
+            let end = i == chars.len();
+            let new_part = end || (chars[i].is_uppercase() && chars[i - 1].is_lowercase());
+            let after_acronym = !end
+                && chars[i - 1].is_uppercase()
+                && chars[i].is_uppercase()
+                && chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+            if new_part || after_acronym {
+                words.push(chars[word..i].iter().collect::<String>().to_lowercase());
+                if new_part {
+                    words.push(chars[part..i].iter().collect::<String>().to_lowercase());
+                    part = i;
+                }
+                word = i;
             }
-            after_small = c.is_lowercase();
-            part.extend(c.to_lowercase());
         }
-        words.push(part);
     }
     words
 }

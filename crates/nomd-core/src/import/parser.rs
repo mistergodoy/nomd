@@ -402,7 +402,8 @@ fn checkbox(text: &str) -> Option<(bool, &str)> {
 /// feito`), up to two words before it (`Not yet done`, `Não está pronto`):
 /// review of 508816d, where `## Not done` closed the tasks under it.
 /// `Pronto` is also "ready", so it says it only where the heading ends or
-/// has punctuation after it, not in `Pronto para desenvolver` (#854).
+/// has punctuation after it, not in `Pronto para desenvolver` (#854). Each
+/// one is read by what follows it: `Pronto para desenvolver? Pronto.` says it.
 pub(super) fn is_done_heading(h: &str) -> bool {
     const DONE: [&str; 5] = ["done", "feito", "feitos", "finished", "completed"];
     const READY: [&str; 2] = ["pronto", "prontos"];
@@ -410,23 +411,23 @@ pub(super) fn is_done_heading(h: &str) -> bool {
         "not", "não", "nao", "never", "nunca", "sem", "be", "being", "ser", "sendo",
     ];
     let h = h.to_lowercase();
-    let words: Vec<&str> = h
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+    // Each word, and whether another one comes after it with only space in
+    // between.
+    let words: Vec<(&str, bool)> = h
+        .split(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .flat_map(|run| {
+            let mut run = run.split_whitespace().peekable();
+            std::iter::from_fn(move || run.next().map(|w| (w, run.peek().is_some())))
+        })
         .collect();
-    // Whether another word comes after `w` with only space in between.
-    let runs_on = |w: &str| {
-        h.split(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
-            .any(|run| run.split_whitespace().rev().skip(1).any(|r| r == w))
-    };
-    words.iter().enumerate().any(|(i, w)| {
+    words.iter().enumerate().any(|(i, (w, runs_on))| {
         let says = DONE.contains(w)
             || w.starts_with("concluíd")
             || w.starts_with("concluid")
-            || (READY.contains(w) && !runs_on(w));
+            || (READY.contains(w) && !runs_on);
         says && !words[i.saturating_sub(2)..i]
             .iter()
-            .any(|p| DENIED.contains(p))
+            .any(|(p, _)| DENIED.contains(p))
     })
 }
 
