@@ -139,6 +139,35 @@ fn path_with_position(at: &str) {
     );
 }
 
+/// #856: a file whose name ends as a line anchor does is found by its name:
+/// the item that refers to it and the rule scoped to it come.
+#[test]
+fn file_named_like_a_line_anchor_is_found() {
+    let mut s = store();
+    item(
+        &mut s,
+        Kind::Decision,
+        "Signals with points and a threshold",
+        None,
+        &["docs/notes#L10"],
+    );
+    s.create_rule("docs/*#L10", "Anchored names need care", false)
+        .unwrap();
+
+    // Created before the session: not by it.
+    s.ensure_session().unwrap();
+    let t = prompt(&mut s, "corrige o erro em docs/notes#L10");
+    assert!(t.contains("Signals with points"), "{t}");
+    assert!(t.contains("Anchored names"), "{t}");
+    assert_eq!(
+        recorded_signals(&s),
+        [
+            ("item".to_owned(), "path_in_prompt".to_owned()),
+            ("rule".to_owned(), "path_in_prompt".to_owned())
+        ]
+    );
+}
+
 #[test]
 fn blockers_and_parent_come_along() {
     let mut s = store();

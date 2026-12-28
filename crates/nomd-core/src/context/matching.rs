@@ -71,11 +71,13 @@ pub(super) fn normalize_path(p: &str) -> String {
 
 /// Things in the prompt that look like file paths: contain a slash, or end
 /// in `.ext`. Where in the file they point ([`without_position`]) is dropped
-/// before the test.
+/// before the test. A `#` may belong to a file's name, so a path with a line
+/// anchor gives the whole name too, before the one without it (#856).
 fn paths_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;".contains(c)) {
-        let w = without_position(raw.trim_end_matches(['.', ':', '!', '?']));
+        let whole = raw.trim_end_matches(['.', ':', '!', '?']);
+        let w = without_position(whole);
         if w.contains("://") || w.is_empty() {
             continue;
         }
@@ -87,9 +89,11 @@ fn paths_in(text: &str) -> Vec<String> {
                 && ext.chars().any(|c| c.is_ascii_alphabetic())
         });
         if has_slash || has_ext {
-            let p = normalize_path(w);
-            if !out.contains(&p) {
-                out.push(p);
+            let anchored = whole[w.len()..].starts_with('#').then_some(whole);
+            for p in anchored.into_iter().chain([w]).map(normalize_path) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
     }
@@ -288,17 +292,22 @@ mod tests {
         assert_eq!(p, ["a.rs", "src/store.rs", "store.rs"]);
         assert_eq!(paths_in(r"see C:\x\y.rs:3:4"), ["C:/x/y.rs"]);
         // A range of lines, and the anchor of a link (#856).
-        for at in [
-            ":120-140",
-            ":120:5-140:9",
-            "#L10",
-            "#L10-L20",
-            "#L10-20",
-            "#L10C5-L20C3",
-        ] {
+        for at in [":120-140", ":120:5-140:9"] {
             let p = paths_in(&format!("see src/store.rs{at}, and store.rs{at}."));
             assert_eq!(p, ["src/store.rs", "store.rs"], "{at}");
         }
+        // The anchor may be part of the file's name: both are tried.
+        for at in ["#L10", "#L10-L20", "#L10-20", "#L10C5-L20C3"] {
+            let p = paths_in(&format!("see src/store.rs{at}, and store.rs{at}."));
+            let whole = [format!("src/store.rs{at}"), format!("store.rs{at}")];
+            assert_eq!(
+                p,
+                [whole[0].as_str(), "src/store.rs", &whole[1], "store.rs"],
+                "{at}"
+            );
+        }
+        // A line of a file so named: only the line is dropped.
+        assert_eq!(paths_in("docs/notes#L10:5"), ["docs/notes#L10"]);
         assert!(paths_in("https://x.y/z/store.rs#L10-L20").is_empty());
         assert!(paths_in("from 10:30-11:45, #L10 and #L10-L20").is_empty());
         // Not a place in the file: the name keeps it.
