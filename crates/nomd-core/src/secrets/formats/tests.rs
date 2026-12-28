@@ -1334,6 +1334,11 @@ fn a_query_right_after_the_host_is_no_password() {
         "https://a.example/login?next=https://b.example?ref=x:y@z",
         "https://proxy.example/https://b.example#at=10:30&email=bob@c.example",
         r"https:\/\/proxy.example\/https:\/\/b.example?at=10:30&email=bob@c.example",
+        // A name with characters written by their code.
+        "https://b.example?at%5B%5D=10:30&email=bob@c.example",
+        "https://b.example#%5bat%5d=10:30&email=bob@c.example",
+        "https://proxy.example/https://b.example?in%C3%ADcio=10:30&email=bob@c.example",
+        "http://localhost:3000?to%5B%5D=bob@c.example",
     ] {
         assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
     }
@@ -1345,6 +1350,18 @@ fn a_query_right_after_the_host_is_no_password() {
         // With no `name=`, it may be a user.
         ("redis://bob?x:", "@db.example"),
         ("redis://bob#1:", "@db.example"),
+        ("redis://bob?x%5B%5D:", "@db.example"),
+        // Nor with a `%` that writes no character.
+        ("redis://bob?x%=:", "@db.example"),
+        ("redis://bob?x%5=:", "@db.example"),
+        ("redis://bob?x%zz=:", "@db.example"),
+        // Beside a name written so, and in a user written so.
+        (
+            "https://b.example?at%5B%5D=10:30&next=https://bob:",
+            "@c.example",
+        ),
+        ("https://bob:", "@b.example?at%5B%5D=10:30"),
+        ("https://bob%5B%5D=:", "@b.example"),
     ] {
         assert_eq!(
             mask(&format!("{before}hunter22{after}")),
@@ -1368,6 +1385,8 @@ fn many_written_escapes_take_linear_time() {
         "x://a:1&b=",
         "x://a=mailto:",
         "x://a?b=c:",
+        "x://a?b%5B%5D=c:",
+        "x://a?%5B",
         r"\r\n",
         r"C:\new\x",
         r"\\\\",

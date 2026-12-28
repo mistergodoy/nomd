@@ -596,7 +596,8 @@ fn host_then_query(user: &str) -> bool {
     })
 }
 
-/// Whether `t` starts with a `?`, `&` or `#` and a `name=`.
+/// Whether `t` starts with a `?`, `&` or `#` and a `name=`, which may have
+/// characters written by their code (`at%5B%5D=`), but no other `%`.
 fn starts_parameter(t: &str) -> bool {
     t.strip_prefix(['?', '&', '#'])
         .and_then(|query| query.split_once('='))
@@ -604,7 +605,12 @@ fn starts_parameter(t: &str) -> bool {
             // `;` is there for the `&amp;` of HTML.
             !name.is_empty()
                 && name.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | ';')
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '_' | '-' | '.' | '[' | ']' | ';' | '%')
+                })
+                && name.split('%').skip(1).all(|after| {
+                    let code = after.as_bytes().get(..2);
+                    code.is_some_and(|code| code.iter().all(u8::is_ascii_hexdigit))
                 })
         })
 }
