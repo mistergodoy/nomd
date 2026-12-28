@@ -62,14 +62,27 @@ pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
 /// neither a Ctrl-C in the terminal nor the terminal closing signals. A thread
 /// waits for it, or the MCP server, which lives as long as the session, would
 /// keep a zombie of each (#835); a hook that exits first leaves it to init.
+/// The thread comes first: if it cannot be created (the limit of processes),
+/// nothing is started, and the caller gets the error.
 #[cfg(not(windows))]
 pub(crate) fn detach(cmd: &mut Command) -> std::io::Result<()> {
+    detach_with(cmd, std::thread::Builder::new())
+}
+
+/// [`detach`], with the thread that waits for the process made by `reaper`.
+#[cfg(not(windows))]
+fn detach_with(cmd: &mut Command, reaper: std::thread::Builder) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    let mut child = cmd.process_group(0).spawn()?;
-    // Without the thread the process still runs: only its zombie would stay.
-    let _ = std::thread::Builder::new()
-        .name("nomd-reaper".to_owned())
-        .spawn(move || child.wait());
+    let (started, child) = std::sync::mpsc::channel::<std::process::Child>();
+    reaper.name("nomd-reaper".to_owned()).spawn(move || {
+        // No child comes when it could not be started: `started` is dropped.
+        if let Ok(mut child) = child.recv() {
+            let _ = child.wait();
+        }
+    })?;
+    let child = cmd.process_group(0).spawn()?;
+    // The thread only ends after it receives the child.
+    let _ = started.send(child);
     Ok(())
 }
 
@@ -124,5 +137,25 @@ mod tests {
         std::fs::write(&go, "").unwrap();
         assert!(leads, "no process group {id}");
         until("the process was waited for", || !signalable(id));
+    }
+
+    #[test]
+    fn without_a_thread_to_wait_for_it_no_process_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = nomd_core::process::command("sh");
+        cmd.args(["-c", "echo ran > ran"])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // A stack larger than the address space: the thread is not created.
+        let reaper = std::thread::Builder::new().stack_size(1 << 60);
+        detach_with(&mut cmd, reaper).unwrap_err();
+        // Time for it to run, had it been started.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!dir.path().join("ran").exists(), "the process started");
+
+        detach(&mut cmd).unwrap();
+        until("the process ran", || dir.path().join("ran").exists());
     }
 }
