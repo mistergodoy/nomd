@@ -25,6 +25,11 @@
 //! `My\ Docs/a.md`) is told from the words before it by the folders the
 //! project's markdown files are in.
 //!
+//! A `\` in a mention is a separator, as Windows writes it, and on Unix it
+//! may also be part of a name (#851): `cat 'a\b.md'` reads the file `a\b.md`.
+//! The line does not tell which, so with both `a/b.md` and `a\b.md` there,
+//! it names both (`named_by`). A mention with `/` names only the first.
+//!
 //! **Read or cited** ([`Mention::code`]): a name in a file that is not prose,
 //! out of a comment, may be what the code opens, and is listed apart, first.
 //! It is a guess by the line alone, with no parser: a docstring or a block
@@ -94,14 +99,8 @@ fn references(
         return Some(out);
     }
     let known: BTreeSet<String> = targets.iter().cloned().chain(others).collect();
-    let names: HashSet<String> = known.iter().map(|p| fold(base(p))).collect();
+    let (names, folders) = names_and_folders(&known);
     let by_name = Known::new(&known);
-    let folders: HashSet<String> = known
-        .iter()
-        .flat_map(|p| dir(p).split('/'))
-        .filter(|d| !d.is_empty())
-        .map(fold)
-        .collect();
     for (from, line, text) in git::grep(root, &[".md", ".markdown"])? {
         // It leaves with them.
         if targets.contains(&from) {
@@ -111,7 +110,7 @@ fn references(
         let text = text.replace("%20", " ").replace("\\ ", " ");
         for (at, token) in tokens(&text, &names, &folders) {
             let code = !is_prose(&from) && !in_comment(&from, &text, at);
-            for path in resolve(&from, &token, &by_name) {
+            for path in named_by(&from, &token, &by_name) {
                 if !targets.contains(path) {
                     continue;
                 }
@@ -131,6 +130,20 @@ fn references(
         of.sort();
     }
     Some(out)
+}
+
+/// The file names and the folder names of `known`, folded, as [`tokens`]
+/// looks for them: a `\` in a path parts them too, since `tokens` goes back
+/// over it as over a `/`.
+fn names_and_folders(known: &BTreeSet<String>) -> (HashSet<String>, HashSet<String>) {
+    let mut names = HashSet::new();
+    let mut folders = HashSet::new();
+    for path in known {
+        let mut parts = path.split(['/', '\\']).filter(|p| !p.is_empty());
+        names.extend(parts.next_back().map(fold));
+        folders.extend(parts.map(fold));
+    }
+    (names, folders)
 }
 
 fn base(path: &str) -> &str {
@@ -161,7 +174,7 @@ fn in_name(c: char) -> bool {
 }
 
 /// The mentions of a file of `names` in `line`: where each starts, and the
-/// path written, with forward slashes. A name may have spaces, and so may
+/// path as written, its `\` kept. A name may have spaces, and so may
 /// the folders before it that are of `folders` (both folded).
 fn tokens(line: &str, names: &HashSet<String>, folders: &HashSet<String>) -> Vec<(usize, String)> {
     let lower = fold(line);
@@ -183,7 +196,7 @@ fn tokens(line: &str, names: &HashSet<String>, folders: &HashSet<String>) -> Vec
                 let head = &lower[..start - 1];
                 start = head.len() - folder_len(head, folders);
             }
-            out.push((start, line[start..end].replace('\\', "/")));
+            out.push((start, line[start..end].to_owned()));
         }
     }
     out
@@ -243,7 +256,24 @@ impl<'a> Known<'a> {
     }
 }
 
-/// The files of `known` that `token`, written in the file `from`, names.
+/// The files of `known` that `written`, a path as the file `from` has it,
+/// names: with its `\` as separators, and those with a `\` in their own path
+/// (only on Unix) that it names with its `\` as they are, or escaped (`\\`).
+fn named_by<'a>(from: &str, written: &str, known: &Known<'a>) -> Vec<&'a str> {
+    let mut out = resolve(from, &written.replace('\\', "/"), known);
+    if written.contains('\\') {
+        for literal in [written.to_owned(), written.replace(r"\\", r"\")] {
+            for path in resolve(from, &literal, known) {
+                if path.contains('\\') && !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The files of `known` that `token`, with `/` as separator, written in the file `from`, names.
 fn resolve<'a>(from: &str, token: &str, known: &Known<'a>) -> Vec<&'a str> {
     let is = |path: &str| -> Vec<&'a str> {
         let path = fold(path);
@@ -493,6 +523,37 @@ mod tests {
         assert!(r("a.js", "other/README.md").is_empty());
     }
 
+    /// #851: on Unix a `\` may be part of a name, and the line does not tell
+    /// it from a separator.
+    #[test]
+    fn a_backslash_in_a_mention_is_a_separator_or_part_of_a_name() {
+        let named = |paths: &[&str], from: &str, line: &str| -> Vec<String> {
+            let k = known(paths);
+            let (names, folders) = names_and_folders(&k);
+            let by_name = Known::new(&k);
+            let mut out: Vec<String> = tokens(line, &names, &folders)
+                .iter()
+                .flat_map(|(_, t)| named_by(from, t, &by_name))
+                .map(str::to_owned)
+                .collect();
+            out.sort();
+            out
+        };
+        let both = ["a/b.md", r"a\b.md"];
+        assert_eq!(named(&both, "run.sh", r"cat 'a\b.md'"), both);
+        assert_eq!(named(&both, "run.py", r#"open("a\\b.md")"#), both);
+        assert_eq!(named(&both, "x/run.sh", r"cat '../a\b.md'"), both);
+        // With `/` there is no doubt, nor with one of them alone.
+        assert_eq!(named(&both, "run.sh", "cat a/b.md"), ["a/b.md"]);
+        assert_eq!(named(&both[..1], "run.ps1", r"type a\b.md"), ["a/b.md"]);
+        assert_eq!(named(&both[1..], "run.sh", r"cat 'a\b.md'"), [r"a\b.md"]);
+        assert!(named(&both[1..], "run.sh", "cat a/b.md").is_empty());
+        // In the name of a folder, spaces included.
+        let folder = [r"my x\y z/b.md"];
+        assert_eq!(named(&folder, "t.sh", r"cat 'my x\y z/b.md'"), folder);
+        assert_eq!(named(&folder, r"my x\y z/t.sh", "cat b.md"), folder);
+    }
+
     /// #726: the known paths are folded once, and a mention looks only at
     /// the files of its name: 20 000 mentions with 5000 files folded every
     /// path again each time, 100 million of them, some minutes.
@@ -523,7 +584,7 @@ mod tests {
         let t = |line: &str| -> Vec<String> {
             tokens(line, &names, &folders)
                 .into_iter()
-                .map(|(_, t)| t)
+                .map(|(_, t)| t.replace('\\', "/"))
                 .collect()
         };
         assert_eq!(t(r#"open("docs/SCOPE.md")"#), ["docs/SCOPE.md"]);

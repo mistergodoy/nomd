@@ -1009,6 +1009,7 @@ fn a_backslash_in_a_name_is_not_a_folder() {
         write(root, "a/b.md", "# In the folder\n");
         write(root, r"a\b.md", "# Backslash\n");
         write(root, r"c\d.md", "# Alone\n");
+        write(root, "run.sh", "cat 'a\\b.md'\ncat a/b.md\n");
         if in_git {
             git(root, &["add", "-A"]);
         }
@@ -1024,6 +1025,18 @@ fn a_backslash_in_a_name_is_not_a_folder() {
             let file = file_at(&found, path);
             assert_eq!(file.action, Action::Archive, "{file:?}");
             assert_eq!(file.sha256, sha256_hex(text.as_bytes()), "{file:?}");
+        }
+        // The script that reads it is listed with it, and with `a/b.md`,
+        // which the same text names where `\` is a separator.
+        if in_git {
+            let refs = nomd_core::mdrefs::of_scan(root, &found).unwrap();
+            let lines = |path: &str| -> Vec<usize> {
+                refs.get(path)
+                    .map(|of| of.iter().map(|m| m.line).collect())
+                    .unwrap_or_default()
+            };
+            assert_eq!(lines(r"a\b.md"), [1], "{refs:?}");
+            assert_eq!(lines("a/b.md"), [1, 2], "{refs:?}");
         }
         let rows = archive_found(&mut s, root, db.path(), &found);
         assert_eq!(rows.len(), 3, "{rows:?}");
