@@ -10,7 +10,7 @@ use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 
 use super::{Nomd, ToolResult, flex, parse};
-use crate::changes::{self, file_refs, given, period};
+use crate::changes::{self, PlanInput, file_refs, given, period};
 use crate::similar::AgentReading;
 use crate::via::Via;
 
@@ -456,6 +456,19 @@ impl Nomd {
         Ok(format!("created #{id}\n{notes}{rounds}")
             .trim_end()
             .to_owned())
+    }
+
+    #[tool(
+        description = "Record a plan before carrying it out, once it is approved: a task with the plan's text in its body and each step a task under it, blocked by the steps it waits on (by default the one before it), all in one write, or nothing if any is refused. Work already recorded is not a new step: search first, then put it under the plan (update_item with parent_id). Afterwards they are items as any other: start takes the next step that waits on nothing, update_item corrects the text, create_item with parent_id adds a step, set_status discarded drops one; the plan itself comes into the to-do list when no step is left. No judge reads them.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn create_plan(&self, Parameters(p): Parameters<PlanInput>) -> ToolResult {
+        let file = |s: &Store, f: &str| file_ref(&self.root_for(s), None, f);
+        changes::create_plan(self, p, file, Via::Mcp)
     }
 
     #[tool(

@@ -65,6 +65,22 @@ pub(super) enum Command {
     },
     /// Create an item.
     Add(AddArgs),
+    /// Record a plan before it is carried out, from JSON: a task with the
+    /// plan's text and each step a task under it, all or nothing (#905).
+    ///
+    /// Fields: `title` and `body` (the plan's text), required; `steps`, a
+    /// list, each with a `title` and, if given, `body`, `after` (the steps
+    /// it waits on, by their place, the first is 1; default: the one
+    /// before it; `[]`: none), `files` and `tags` (default: the plan's);
+    /// `priority` (0 to 4, the steps' too; default 2); `parent_id`;
+    /// `files`; `tags` (topics, one to three). The steps are then items as
+    /// any other: `nomd start` takes the next, `nomd update` corrects one.
+    Plan {
+        /// The JSON from this file (UTF-8, or UTF-16 with its byte order
+        /// mark); default: the standard input.
+        #[arg(long, value_name = "PATH")]
+        input: Option<PathBuf>,
+    },
     /// The live items whose text (title, body, resolution) cites `#N` with
     /// no link, each with what it cites (#240): to review what was written
     /// before the creation pointed it out. Lists only; link the ones that

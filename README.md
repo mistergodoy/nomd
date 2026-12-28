@@ -1136,6 +1136,7 @@ From the CLI:
 
 ```sh
 nomd add "Retry the upload on 503" -k bug -p 1 --file src/upload.rs
+nomd plan --input plan.json          # a plan and its steps, recorded at once before the work
 nomd link 3 blocks 5
 nomd update 12 --append --body-file found.md   # complement an item: the text goes at the end of its body
 nomd archive 12                      # a closed item, out of the lists (--undo brings it back)
@@ -1156,6 +1157,28 @@ nomd brief --set "..."               # the project brief read by every session
 nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
 nomd handoff --summary "..." --next "..."   # record this session's (from a plain terminal: one of its own)
 ```
+
+### A plan, recorded before the work
+
+A long plan that lives only in the conversation is lost with it. Once it is
+approved, the agent records it whole with `create_plan` (`nomd plan`, the same
+JSON): a task with the plan's text, and a task under it for each step, blocked
+by the steps it waits on (the one before it, unless `after` says otherwise).
+It is one write: if a step is refused, nothing is recorded. The guide that opens
+every session asks for it.
+
+```json
+{"title": "Move the uploads to a queue", "body": "Why, how, what was ruled out.",
+ "steps": [{"title": "Create the queue"}, {"title": "Send the uploads through it"},
+           {"title": "Document it", "after": [1]}]}
+```
+
+From then on they are items like any other: `start` takes the next step, the
+text is corrected with `update_item`, a step is added under the plan or
+discarded, and the plan's own task comes into the to-do list when no step is
+left. `nomd web` shows how far it is ("3 of 8 done") on the item's page, in the
+list of items and in what waits on the to-do page. The judges do not read a plan: search
+before recording one.
 
 ### Pointing the agent at an item: write `#12`
 
@@ -1181,9 +1204,9 @@ cite it (then the judge picks). If the cited items don't fit
 in the message's 2,000 tokens, the rest come as title lines and the agent
 calls `show` for them.
 
-The agent gets 27 MCP tools:
+The agent gets 28 MCP tools:
 
-- items: `create_item`, `update_item`, `set_status`, `archive_item`, `link`,
+- items: `create_item`, `create_plan`, `update_item`, `set_status`, `archive_item`, `link`,
   `claim`, `start`, `todo`, `list_items`, `search`, `show`;
 - sessions, the brief and the objective: `record_session`,
   `close_handoff`, `set_brief`, `set_objective`;

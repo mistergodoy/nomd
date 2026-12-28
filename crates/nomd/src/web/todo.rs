@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use nomd_core::{Item, Status, Store, Waiting};
+use nomd_core::{Item, Progress, Status, Store, Waiting};
 
 use super::i18n::{t, tf};
-use super::items::{item_table, item_table_noted};
+use super::items::{item_table, item_table_noted, progress_text};
 use super::layout::layout;
 use super::owner::release_links;
 use super::pieces::{item_links, note};
@@ -78,7 +78,7 @@ pub(super) fn todo(store: &Store) -> Res {
             ),
             &waiting.iter().map(|w| &w.item).collect::<Vec<_>>(),
             &tags,
-            &waiting_notes(&waiting),
+            &waiting_notes(&waiting, &store.progress_by_item()?),
         ),
         // What would be here but waits on something outside the project
         // (#199, status blocked, #15): each row says what, from its reason.
@@ -128,8 +128,8 @@ fn section(
 }
 
 /// What holds each item that waits on another, by its id: its open blockers
-/// and its open children.
-fn waiting_notes(waiting: &[Waiting]) -> BTreeMap<i64, String> {
+/// and its open children, with how many are done of all (`progress`).
+fn waiting_notes(waiting: &[Waiting], progress: &BTreeMap<i64, Progress>) -> BTreeMap<i64, String> {
     waiting
         .iter()
         .map(|w| {
@@ -139,6 +139,7 @@ fn waiting_notes(waiting: &[Waiting]) -> BTreeMap<i64, String> {
             }
             if !w.children.is_empty() {
                 parts.push(tf("open children: {}", &[&item_links(&w.children)]));
+                parts.extend(progress.get(&w.item.id).map(|p| progress_text(*p)));
             }
             (w.item.id, parts.join(" · "))
         })
@@ -175,6 +176,30 @@ mod tests {
         // In Portuguese too.
         let pt = get(&s, "/pt/todo").body;
         assert!(pt.contains("Esperando outro item"), "{pt}");
+    }
+
+    #[test]
+    fn a_plan_shows_how_many_of_its_steps_are_done() {
+        // #905.
+        let mut s = store();
+        let step = |title: &str| nomd_core::PlanStep {
+            item: NewItem::new(Kind::Task, title),
+            after: None,
+        };
+        let steps = ["One", "Two", "Three"].map(step).to_vec();
+        let plan = s
+            .create_plan(NewItem::new(Kind::Task, "The plan"), steps)
+            .unwrap();
+        let holder = s.actor().holder();
+        s.start_item(plan.steps[0], &holder).unwrap();
+        let kept = nomd_core::Kept::Nothing("a test".into());
+        s.finish_item(plan.steps[0], Some("Did it"), Some(&kept))
+            .unwrap();
+        for page in ["/todo", "/items", &format!("/item/{}", plan.id)] {
+            assert!(get(&s, page).body.contains("1 of 3 done"), "{page}");
+            let pt = get(&s, &format!("/pt{page}")).body;
+            assert!(pt.contains("1 de 3 concluídos"), "{page}");
+        }
     }
 
     #[test]

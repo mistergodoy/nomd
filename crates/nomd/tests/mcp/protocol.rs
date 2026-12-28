@@ -113,6 +113,7 @@ fn full_agent_flow_over_stdio() {
             "claim",
             "close_handoff",
             "create_item",
+            "create_plan",
             "create_rule",
             "create_topic",
             "link",

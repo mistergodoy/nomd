@@ -396,6 +396,7 @@ fn a_tools_argument_is_an_item_only_where_the_tool_takes_one() {
         "update_item" => OWN.contains(&name) || name == "parent_id",
         "set_status" => OWN.contains(&name) || ["notes", "note", "note_ids"].contains(&name),
         "create_item" => ["parent_id", "not_same_as"].contains(&name),
+        "create_plan" => name == "parent_id",
         "link" => ["src", "dst"].contains(&name),
         _ => false,
     };
@@ -407,6 +408,7 @@ fn a_tools_argument_is_an_item_only_where_the_tool_takes_one() {
         "update_item",
         "set_status",
         "create_item",
+        "create_plan",
         "link",
         "todo",
         "list_items",

@@ -30,6 +30,25 @@ pub(super) const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "plan",
+        pt: "Grava um plano antes da execução, em JSON: uma task com o texto do plano e cada passo \
+             uma task filha, tudo ou nada",
+        examples: &[
+            ex(
+                "nomd plan --input plan.json",
+                "From a file: {\"title\": ..., \"body\": ..., \"steps\": [{\"title\": ...}, \
+                 {\"title\": ..., \"after\": [1]}]}.",
+                "De um arquivo: {\"title\": ..., \"body\": ..., \"steps\": [{\"title\": ...}, \
+                 {\"title\": ..., \"after\": [1]}]}.",
+            ),
+            ex(
+                "nomd plan",
+                "The same JSON from the standard input.",
+                "O mesmo JSON pela entrada padrão.",
+            ),
+        ],
+    },
+    Entry {
         name: "add",
         pt: "Cria um item",
         examples: &[

@@ -39,7 +39,7 @@ use super::history::event_table;
 use super::i18n::{t, tf};
 use super::item_edit::{edit_form, edit_patch};
 use super::item_status::{as_seen, status_change, status_forms};
-use super::items::item_table;
+use super::items::{item_table, progress_text};
 use super::layout::layout;
 use super::markdown::markdown;
 use super::owner::{owner_link, release_link};
@@ -69,7 +69,7 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
         images,
         references(&d.refs),
         links(&d),
-        children(store, &d.children)?,
+        children(store, &d)?,
         section_head(t("History"), d.events.len()),
         event_table(&d.events, i.id, &d.returns),
         "</section>".to_owned(),
@@ -378,14 +378,19 @@ const RELATIONS: &[(&str, LinkKind, bool)] = &[
     ("duplicated_by", LinkKind::Duplicates, false),
 ];
 
-fn children(store: &Store, children: &[Item]) -> Res {
-    if children.is_empty() {
+/// The items under it, and how many of them are done (#905).
+fn children(store: &Store, d: &ItemDetail) -> Res {
+    if d.children.is_empty() {
         return Ok(String::new());
     }
+    let done = d
+        .progress()
+        .map(|p| format!(" <span class=\"muted\">{}</span>", progress_text(p)))
+        .unwrap_or_default();
     let tags = store.tags_by_item()?;
-    let children: Vec<&Item> = children.iter().collect();
+    let children: Vec<&Item> = d.children.iter().collect();
     Ok(format!(
-        "<section><h2>{}</h2>{}</section>",
+        "<section><h2>{}{done}</h2>{}</section>",
         t("Children"),
         item_table(&children, &tags, false)
     ))

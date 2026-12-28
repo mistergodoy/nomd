@@ -11,6 +11,8 @@ mod dates;
 mod items;
 #[path = "store/links.rs"]
 mod links;
+#[path = "store/plans.rs"]
+mod plans;
 #[path = "store/search.rs"]
 mod search;
 #[path = "store/work.rs"]

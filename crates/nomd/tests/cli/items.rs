@@ -1250,3 +1250,27 @@ fn archive_takes_a_closed_item_out_of_the_lists() {
     );
     assert!(ok(d, &db, &list).contains("Retry uploads"));
 }
+
+/// #905: `nomd plan` records what create_plan does, from a file.
+#[test]
+fn a_plan_comes_from_json() {
+    let (dir, db) = common::new_db();
+    let d = dir.path();
+    let file = d.join("plan.json");
+    let write = |text: &str| std::fs::write(&file, text).unwrap();
+    let args = ["plan", "--input", file.to_str().unwrap()];
+
+    write("\u{feff}{\"title\": \"P\", \"body\": \"Why\", \"step\": []}");
+    let out = nomd(d, &db, &args);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("unknown field `step`"), "{err}");
+
+    write(r#"{"title": "P", "body": "Why", "steps": [{"title": "One"}, {"title": "Two"}]}"#);
+    assert_eq!(
+        ok(d, &db, &args).trim_end(),
+        "created #1, the plan, and its steps:\n#2 One\n#3 Two"
+    );
+    let todo = ok(d, &db, &["todo"]);
+    assert!(todo.contains("One") && !todo.contains("Two"), "{todo}");
+}

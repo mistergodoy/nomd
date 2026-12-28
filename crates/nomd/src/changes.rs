@@ -2,7 +2,7 @@
 //! and say of it: the same steps and the same answer, each naming its own
 //! calls ([`Via`](crate::via::Via)).
 //!
-//! `create` makes an item, `update` changes its fields, and `status` moves it
+//! `create` makes an item, `plan` a plan with its steps, `update` changes its fields, and `status` moves it
 //! from one status to another, closing its work, returning it from review and
 //! recording the owner's answer included; `archive` puts a closed one in the
 //! archive, and takes it out.
@@ -16,11 +16,13 @@ use nomd_core::{RefKind, RuleTrigger, Store, render};
 
 mod archive;
 mod create;
+mod plan;
 mod status;
 mod update;
 
 pub use archive::archive_item;
 pub use create::create_item;
+pub use plan::{PlanInput, create_plan};
 pub use status::{
     answer, choice_from_line, close, kept, moved, owner_answer, return_of, review_taken_line,
     started_line,

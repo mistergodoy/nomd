@@ -1158,6 +1158,7 @@ Pela CLI:
 
 ```sh
 nomd add "Repetir o upload no 503" -k bug -p 1 --file src/upload.rs
+nomd plan --input plan.json          # um plano e os passos, gravados de uma vez antes do trabalho
 nomd link 3 blocks 5
 nomd update 12 --append --body-file achado.md   # complementa um item: o texto vai no fim do corpo
 nomd archive 12                      # um item fechado, fora das listas (--undo traz de volta)
@@ -1178,6 +1179,28 @@ nomd brief --set "..."               # o brief do projeto, lido por toda sessão
 nomd objective --set "..."           # aonde o projeto quer chegar: decisão que diverge vai para você
 nomd handoff --summary "..." --next "..."   # grava o desta sessão (num terminal comum: numa sessão própria)
 ```
+
+### Um plano, gravado antes do trabalho
+
+Um plano longo que só existe na conversa se perde com ela. Depois de aprovado,
+o agente o grava inteiro com `create_plan` (`nomd plan`, com o mesmo JSON): uma
+task com o texto do plano e, abaixo dela, uma task para cada passo, bloqueada
+pelos passos que ela espera (o anterior, se `after` não disser outra coisa). É
+uma escrita só: se um passo é recusado, nada é gravado. O guia que abre toda
+sessão pede isso.
+
+```json
+{"title": "Passar os uploads para uma fila", "body": "Por que, como, o que foi descartado.",
+ "steps": [{"title": "Criar a fila"}, {"title": "Mandar os uploads por ela"},
+           {"title": "Documentar", "after": [1]}]}
+```
+
+Daí em diante são itens como os outros: `start` pega o próximo passo, o texto
+se corrige com `update_item`, um passo é acrescentado abaixo do plano ou
+descartado, e a task do próprio plano entra na lista de afazeres quando não
+sobra passo. O `nomd web` mostra o andamento ("3 de 8 concluídos") na página do
+item, na lista de itens e no que espera na página de afazeres. Os juízes não leem um
+plano: busque antes de gravar um.
 
 ### Apontando um item para o agente: escreva `#12`
 
@@ -1203,9 +1226,9 @@ itens o citem (aí o juiz escolhe). Se os itens citados não cabem
 nos 2.000 tokens da mensagem, o resto vem como linhas de título e o agente
 chama `show` para eles.
 
-O agente recebe 27 ferramentas MCP:
+O agente recebe 28 ferramentas MCP:
 
-- itens: `create_item`, `update_item`, `set_status`, `archive_item`, `link`,
+- itens: `create_item`, `create_plan`, `update_item`, `set_status`, `archive_item`, `link`,
   `claim`, `start`, `todo`, `list_items`, `search`, `show`;
 - sessões, o brief e o objetivo: `record_session`, `close_handoff`,
   `set_brief`, `set_objective`;

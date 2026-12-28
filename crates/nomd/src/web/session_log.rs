@@ -284,6 +284,7 @@ fn item_keys(tool: &str) -> &'static [&'static str] {
         "update_item" => &["id", "item", "item_id", "parent_id"],
         "set_status" => &["id", "item", "item_id", "notes", "note", "note_ids"],
         "create_item" => &["parent_id", "not_same_as"],
+        "create_plan" => &["parent_id"],
         "link" => &["src", "dst"],
         _ => &[],
     }

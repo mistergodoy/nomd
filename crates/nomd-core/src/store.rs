@@ -17,6 +17,7 @@
 //! - `claims`: who works on an item: claiming, starting and releasing it;
 //! - `review`: work that another conversation approves or returns;
 //! - `owner`: what only the owner decides;
+//! - `plans`: a plan recorded with its steps, and how far it is;
 //! - `links`: links between items, parents and `#N` citations;
 //! - `lists`: the listings and the to-do list, and `focus` the topics a
 //!   worktree works on;
@@ -42,6 +43,7 @@ mod items;
 mod links;
 mod lists;
 mod owner;
+mod plans;
 mod project;
 mod review;
 mod rules;
@@ -65,6 +67,7 @@ pub(crate) use links::{
 };
 pub use lists::TodoView;
 pub use owner::{Answered, AskOwner, OwnerQuestion, WAIT_MARK, choice_line};
+pub use plans::{PlanCreated, PlanStep, Progress};
 pub use project::{
     BRIEF_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, objective_heading, objective_version,
 };

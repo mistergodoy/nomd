@@ -1,14 +1,14 @@
-//! Writing items: one created, changed, given an image or moved from one
+//! Writing items: one created, a plan with its steps, one changed, given an image or moved from one
 //! status to another.
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use nomd_core::file_refs::file_ref;
 use nomd_core::{Choice, ItemPatch, NewItem, Status, Store};
 
-use super::text_file;
-use crate::changes::{self, file_refs, given, period};
+use super::{json_text, text_file};
+use crate::changes::{self, PlanInput, file_refs, given, period};
 use crate::cli::{AddArgs, StatusArgs, UpdateArgs};
 use crate::output::{out, outln};
 use crate::similar::AgentReading;
@@ -48,6 +48,17 @@ pub(super) fn add(store: &mut Store, a: AddArgs, root: &Path, cwd: &Path) -> Res
     let cited = store.unlinked_citations(id, &text, "")?;
     let tags = store.show(id)?.tags;
     out!("{}", created.notes(&tags, &cited, Via::Cli));
+    Ok(())
+}
+
+/// `nomd plan` (#905): the plan the MCP tool create_plan would record of the
+/// same JSON ([`changes::create_plan`]).
+pub(super) fn plan(store: &mut Store, input: Option<&Path>, root: &Path, cwd: &Path) -> Result<()> {
+    let text = json_text(input, "the plan")?;
+    let plan: PlanInput = serde_json::from_str(&text)
+        .context("the plan is one JSON object: title, body and steps (nomd plan --help)")?;
+    let file = |_: &Store, f: &str| file_ref(root, Some(cwd), f);
+    outln!("{}", changes::create_plan(store, plan, file, Via::Cli)?);
     Ok(())
 }
 

@@ -5,6 +5,7 @@
 //! and `database`. What a change to an item does and says as the server's is
 //! in `changes.rs`.
 
+use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -52,6 +53,35 @@ pub(crate) fn text_file(path: &Path) -> Result<String> {
         bail!("{} has no text", path.display());
     }
     Ok(text.replace("\r\n", "\n"))
+}
+
+/// The JSON of `what` a command takes: from the file `input` ([`text_file`]),
+/// or the standard input, in UTF-8 or in UTF-16 with its byte order mark,
+/// which Windows PowerShell 5.1 writes.
+pub(crate) fn json_text(input: Option<&Path>, what: &str) -> Result<String> {
+    if let Some(path) = input {
+        let text = text_file(path)?;
+        return Ok(text.trim_start_matches('\u{feff}').to_owned());
+    }
+    // A terminal would wait for what no one types.
+    if std::io::stdin().is_terminal() {
+        bail!("give {what} as JSON on the standard input, or in a file with --input");
+    }
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut raw)
+        .with_context(|| format!("reading {what} from the standard input"))?;
+    let Text { text, lost } = decode(&raw);
+    if let Some(why) = lost {
+        bail!("the standard input: {why}; send it as UTF-8");
+    }
+    if text.trim().is_empty() {
+        bail!(
+            "nothing on the standard input: give {what} as JSON there, or in a file with --input"
+        );
+    }
+    let text = text.replace("\r\n", "\n");
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
 /// The words of the command line after `nomd`. One that is not Unicode, which
@@ -126,6 +156,7 @@ pub(super) fn dispatch(
             None => context::of_message(store, prompt.as_deref(), budget, judge.as_deref(), dir)?,
         },
         Command::Add(args) => items::add(store, args, &root(), cwd)?,
+        Command::Plan { input } => items::plan(store, input.as_deref(), &root(), cwd)?,
         Command::Update(args) => items::update(store, args, &root(), cwd)?,
         Command::Tag { id, add, remove } => items::tag(store, id, add, remove)?,
         Command::File { id, add, remove } => items::file(store, id, add, remove, &root(), cwd)?,

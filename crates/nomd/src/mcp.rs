@@ -174,7 +174,7 @@ impl Nomd {
 // ------------------------------------------------------------- parameters
 
 /// Agents sometimes send ids as text (`"12"`, `"#12"`); accept them.
-mod flex {
+pub(crate) mod flex {
     use serde::de::Error;
     use serde::{Deserialize, Deserializer};
 

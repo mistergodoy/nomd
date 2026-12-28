@@ -2,23 +2,21 @@
 //! or from a file: UTF-8, or UTF-16 with its byte order mark, which Windows
 //! PowerShell 5.1 writes.
 
-use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use nomd_core::Kind;
-use nomd_core::encoding::{Text, decode};
 use nomd_core::rounds::{Confidence, NewCandidate, Severity};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::commands::text_file;
+use crate::commands::json_text;
 
 /// The candidates of `path`, or of the standard input: one JSON object, or a
 /// list of them.
 pub(super) fn candidates(path: Option<&Path>) -> Result<Vec<NewCandidate>> {
-    let text = read_input(path)?;
-    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    let text = json_text(path, "the candidates")?;
+    let value: Value = serde_json::from_str(&text)
         .context("the candidates are not JSON: one object, or a list of objects")?;
     let list = match value {
         Value::Array(list) => list,
@@ -45,29 +43,6 @@ pub(super) fn candidates(path: Option<&Path>) -> Result<Vec<NewCandidate>> {
             })
         })
         .collect()
-}
-
-/// The JSON of `round add`: from `input`, or the standard input.
-fn read_input(input: Option<&Path>) -> Result<String> {
-    if let Some(path) = input {
-        return text_file(path);
-    }
-    // A terminal would wait for what no one types.
-    if std::io::stdin().is_terminal() {
-        bail!("give the candidates as JSON on the standard input, or in a file with --input");
-    }
-    let mut raw = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut raw)
-        .context("reading the candidates from the standard input")?;
-    let Text { text, lost } = decode(&raw);
-    if let Some(why) = lost {
-        bail!("the standard input: {why}; send it as UTF-8");
-    }
-    if text.trim().is_empty() {
-        bail!("no candidate on the standard input: give the JSON there, or in a file with --input");
-    }
-    Ok(text.replace("\r\n", "\n"))
 }
 
 /// A candidate as JSON (`nomd round add`).

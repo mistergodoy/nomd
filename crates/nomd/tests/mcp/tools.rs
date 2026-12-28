@@ -942,3 +942,38 @@ fn a_closed_item_is_archived_and_taken_back_over_mcp() {
     assert!(c.ok("list_items", closed).contains("Ship"));
     c.close();
 }
+
+/// #905: a plan and its steps in one call, or nothing.
+#[test]
+fn create_plan_records_the_steps_in_order() {
+    let (_dir, db) = common::new_db();
+    let mut c = Client::spawn(&db);
+    let refused = c.refused(
+        "create_plan",
+        json!({"title": "P", "body": "Why", "steps": [{"title": "a", "after": [1]}]}),
+    );
+    assert!(refused.contains("step 1: after: 1 is not"), "{refused}");
+    let made = c.ok(
+        "create_plan",
+        json!({"title": "The plan", "body": "Why", "priority": 1, "steps": [
+            {"title": "One", "files": "src/a.rs"},
+            {"title": "Two", "body": "As in #1"},
+            {"title": "Apart", "after": []},
+        ]}),
+    );
+    // Nothing of the refused one stayed, and a step citing its own plan
+    // needs no link.
+    assert_eq!(
+        made,
+        "created #1, the plan, and its steps:\n#2 One\n#3 Two\n#4 Apart"
+    );
+    let two = c.ok("show", json!({"id": 3}));
+    assert!(
+        two.contains("priority: P1") && two.contains("parent: #1"),
+        "{two}"
+    );
+    assert!(two.contains("#2 task blocks this: One"), "{two}");
+    assert!(c.ok("show", json!({"id": 2})).contains("src/a.rs"));
+    assert!(c.ok("start", json!({})).contains("#2 One"));
+    c.close();
+}

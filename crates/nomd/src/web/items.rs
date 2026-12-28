@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use nomd_core::topics::Topic;
-use nomd_core::{Error, Item, ItemFilter, Kind, Status, Store, render};
+use nomd_core::{Error, Item, ItemFilter, Kind, Progress, Status, Store, render};
 
 use super::i18n::{t, tf};
 use super::layout::layout;
@@ -230,7 +230,13 @@ pub(super) fn items(store: &Store, q: &Params) -> Res {
         "<p class=\"count-line\">{}</p>",
         tf("{} item(s)", &[&found.len()])
     );
-    c.push_str(&item_table(&found.iter().collect::<Vec<_>>(), &tags, true));
+    let progress: BTreeMap<i64, String> = store
+        .progress_by_item()?
+        .into_iter()
+        .map(|(id, p)| (id, progress_text(p)))
+        .collect();
+    let found: Vec<&Item> = found.iter().collect();
+    c.push_str(&item_table_noted(&found, &tags, true, &progress));
     let (title, nav, intro) = f.view();
     Ok(layout(store, title, nav, intro, &c))
 }
@@ -266,6 +272,11 @@ fn tag_options<'a>(topics: &'a [Topic], tags: &'a Tags) -> Vec<(&'a str, String)
             .map(|tag| (tag.as_str(), tf("{} (not a topic)", &[tag]))),
     );
     options
+}
+
+/// How far the work under an item is: `3 of 8 done` (#905).
+pub(super) fn progress_text(p: Progress) -> String {
+    tf("{} of {} done", &[&p.done, &p.total])
 }
 
 pub(super) fn item_table(items: &[&Item], tags: &Tags, with_branch: bool) -> String {

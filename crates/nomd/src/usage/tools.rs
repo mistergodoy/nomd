@@ -26,6 +26,15 @@ pub(super) const MCP: &[Entry] = &[
         ],
     },
     Entry {
+        name: "create_plan",
+        pt: "Grava um plano antes da execução: uma task com o texto do plano e cada passo uma task filha, na ordem, tudo de uma vez ou nada",
+        examples: &[ex(
+            r#"{"title": "Move the uploads to a queue", "body": "Why, how, what was ruled out.", "tags": ["upload"], "steps": [{"title": "Create the queue"}, {"title": "Send the uploads through it"}, {"title": "Document it", "after": [1]}]}"#,
+            "Each step waits on the one before it; the third, only on the first.",
+            "Cada passo espera o anterior; o terceiro, só o primeiro.",
+        )],
+    },
+    Entry {
         name: "update_item",
         pt: "Muda campos de um item (prazo e período incluídos), põe ou tira arquivos e assuntos; ou marca um recorrente como revisado",
         examples: &[
