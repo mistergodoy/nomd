@@ -556,6 +556,54 @@ fn duplicates_always_leave_one_candidate_kept() {
     s.close_round(round, false).unwrap();
 }
 
+/// A duplicate whose candidate became a duplicate itself, later, keeps its
+/// verdict open to correction: the same one again is taken, with no cycle in
+/// it. One in a cycle from before the refusal is not (#826).
+#[test]
+fn a_duplicate_is_given_again_after_its_candidate_became_one() {
+    let mut s = store();
+    let review = s.create_item(NewItem::new(Kind::Task, "Review")).unwrap();
+    let round = s.open_round(review, None, "o").unwrap();
+    let names = ["One", "Two", "Three", "Four"].map(found);
+    let c = s.add_candidates(round, &names, "f").unwrap();
+    let dup = |of: i64, note: &str| {
+        let mut v = VerdictGiven::new(Verdict::Duplicate, "c");
+        v.duplicate_of = Some(of);
+        v.note = Some(note.to_owned());
+        v
+    };
+    s.give_verdict(c[0], &dup(c[1], "first")).unwrap();
+    s.give_verdict(c[1], &dup(c[2], "later")).unwrap();
+    verdict(&mut s, c[2], Verdict::Confirmed);
+    promote(&mut s, c[2]).unwrap();
+
+    s.give_verdict(c[0], &dup(c[1], "corrected")).unwrap();
+    let one = s.candidate(c[0]).unwrap();
+    assert_eq!(one.duplicate_of, Some(c[1]));
+    assert_eq!(one.verdict_note.as_deref(), Some("corrected"));
+    // Another candidate naming it now is told which one is kept.
+    let m = invalid(s.give_verdict(c[3], &dup(c[1], "new")));
+    assert!(m.contains(&format!("--of C{})", c[2])), "{m}");
+    // And the one kept may be named instead.
+    s.give_verdict(c[0], &dup(c[2], "direct")).unwrap();
+    assert_eq!(s.candidate(c[0]).unwrap().duplicate_of, Some(c[2]));
+
+    s.connection()
+        .execute(
+            "UPDATE round_candidates SET duplicate_of = ?1 WHERE id = ?2",
+            [c[1], c[0]],
+        )
+        .unwrap();
+    s.connection()
+        .execute(
+            "UPDATE round_candidates SET duplicate_of = ?1 WHERE id = ?2",
+            [c[0], c[1]],
+        )
+        .unwrap();
+    let m = invalid(s.give_verdict(c[0], &dup(c[1], "again")));
+    assert!(m.contains("the finding would be lost"), "{m}");
+}
+
 /// `force` closes a round whose duplicates repeat each other.
 #[test]
 fn force_closes_a_round_with_a_cycle_of_duplicates() {
