@@ -363,9 +363,15 @@ pub(super) fn random_key(t: &str) -> bool {
 /// Whether `t` is a path, with three `/` or more, whose every folder has less
 /// than 8 characters, reads as words or is hex (an id, a UUID): one of short
 /// names, with too few words for [`path_words`]. Of five million random keys
-/// of base64, three of 40 characters are so, and none of 44, 64 or 88.
+/// of base64, three of 40 characters are so, and none of 44, 64 or 88. Two `/`
+/// are enough with a folder that is a whole id of 32 hex digits or more, which
+/// a random key has not: `t` comes without the `/` it starts with
+/// ([`after_slashes`]), as `/SDK/<uuid>/MyApp` does.
 fn plain_folders(t: &str) -> bool {
-    t.matches('/').nth(2).is_some()
+    let whole_id =
+        |folder: &str| hex_id(folder) && folder.bytes().filter(u8::is_ascii_hexdigit).count() >= 32;
+    let slashes = t.matches('/').count();
+    (slashes >= 3 || (slashes == 2 && t.split('/').any(whole_id)))
         && t.split('/')
             .all(|folder| folder.len() < 8 || word_runs(folder).is_some() || hex_id(folder))
 }

@@ -1034,6 +1034,44 @@ fn long_paths_with_an_id_are_not_keys() {
 }
 
 #[test]
+fn short_paths_around_a_whole_id_are_not_keys() {
+    // #871: three `/` with the first one, which is cut before the path is read.
+    let id = uuid(818); // With digits enough for the entropy of a key.
+    let hex = id.replace('-', "");
+    for path in [
+        format!("/SDK/{id}/MyApp"),
+        format!("/SDK/{hex}/MyTool"),
+        format!("/{id}/SDK/MyApp"),
+        format!("/SDK/MyApp/{id}"),
+        format!("SDK/{id}/MyApp"),
+        format!("/SDK/{id}/MyApp/"),
+    ] {
+        assert!(random_looking(path.trim_matches('/')), "{path}");
+        for text in [
+            path.clone(),
+            format!("the output is in {path}."),
+            format!("DIR={path}"),
+            format!(r#"{{"command":"cp \"{path}\" x"}}"#),
+            format!(r"done\n{path}\nnext"),
+            format!(r"done\n{}\n", path.replace('/', r"\/")),
+        ] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+        }
+    }
+    // A key next to the id is one, and so is one cut by two `/`, with a short
+    // id in the middle or not.
+    for text in [
+        format!("/SDK/{id}/{RANDOM}"),
+        format!("/{RANDOM}/{id}/MyApp"),
+        format!("/SDK/{id}/{}", &RANDOM[..12]),
+        format!("{}/3f9c2b1/{}", &RANDOM[..20], &RANDOM[20..]),
+        format!("/{}/{}/{}", &RANDOM[..7], &RANDOM[7..35], &RANDOM[35..]),
+    ] {
+        assert_eq!(kind(&text), Some(LONG_RANDOM), "{text}");
+    }
+}
+
+#[test]
 fn base64_with_an_equals_sign_between_escapes_is_found() {
     // #873: neither side is long enough alone.
     let rnd = "[secret: a long random-looking string]";
