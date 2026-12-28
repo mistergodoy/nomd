@@ -992,6 +992,40 @@ fn a_kept_folder_that_cannot_be_listed_says_so_too() {
     }
 }
 
+/// #881: a folder whose name is not UTF-8 is in the inventory with U+FFFD,
+/// and does not hide who names a file of a folder really named so.
+#[cfg(unix)]
+#[test]
+fn a_folder_not_unicode_does_not_hide_a_reference_to_the_real_one() {
+    use std::os::unix::ffi::OsStrExt;
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    // Some file systems (macOS) refuse such a name.
+    if std::fs::create_dir(&odd).is_err() {
+        return;
+    }
+    std::fs::write(odd.join("a.md"), "# Odd\n").unwrap();
+    let real = "sub/caf\u{fffd}/a.md";
+    write(root, real, "# Real\n");
+    write(root, "run.sh", "cat caf\u{fffd}/a.md\n");
+    git(root, &["add", "-A"]);
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    let refs = nomd_core::mdrefs::of_scan(root, &found).unwrap();
+    assert_eq!(refs.keys().collect::<Vec<_>>(), [real]);
+    assert_eq!(refs[real][0].from, "run.sh");
+
+    // Archived, the inventory still says so.
+    let db = tempfile::tempdir().unwrap();
+    let rows = archive_found(&mut s, root, db.path(), &found);
+    let refs = nomd_core::mdrefs::of_inventory(root, &rows).unwrap();
+    assert_eq!(refs.keys().collect::<Vec<_>>(), [real]);
+}
+
 /// #851, #881: outside Windows a `\` is a character of the name. The file is
 /// read, archived and put back as itself, not as the one of a folder.
 #[cfg(unix)]

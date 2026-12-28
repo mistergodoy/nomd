@@ -31,6 +31,10 @@
 //! it names both (`named_by`). A mention with `/` names only the first. So
 //! too `a\ b.md`, which a shell reads as `a b.md` (#900, `named_in`).
 //!
+//! On Unix a name may not be UTF-8: the inventory has it with U+FFFD, and so
+//! has a line that writes it. A mention with that character may be of such a
+//! file or of one really named so: it names both (#881, `resolve`).
+//!
 //! **Read or cited** ([`Mention::code`]): a name in a file that is not prose,
 //! out of a comment, may be what the code opens, and is listed apart, first.
 //! It is a guess by the line alone, with no parser: a docstring or a block
@@ -50,6 +54,9 @@ const LISTED_LINES: usize = 5;
 
 /// How many archived files are listed with who names them.
 const LISTED_TARGETS: usize = 40;
+
+/// What stands in a path for the bytes that are not UTF-8.
+const CONVERTED: char = char::REPLACEMENT_CHARACTER;
 
 /// One line that names an archived file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,7 +108,13 @@ fn references(
     }
     let known: BTreeSet<String> = targets.iter().cloned().chain(others).collect();
     let (names, folders) = names_and_folders(&known);
-    let by_name = Known::new(&known);
+    let mut by_name = Known::new(&known);
+    // An archived one was read by its path: it is really named so.
+    by_name.converted = known
+        .difference(targets)
+        .filter(|p| p.contains(CONVERTED) && !root.join(p).exists())
+        .map(String::as_str)
+        .collect();
     for (from, line, text) in git::grep(root, &[".md", ".markdown"])? {
         // It leaves with them.
         if targets.contains(&from) {
@@ -263,7 +276,12 @@ fn is_mentioned(lower: &str) -> bool {
 /// The project's markdown files by their name, folded, each with its path
 /// and the path folded: folded once, not at each mention (#726), and a
 /// mention looks only at the files of its own name.
-struct Known<'a>(HashMap<String, Vec<(String, &'a str)>>);
+struct Known<'a> {
+    by_name: HashMap<String, Vec<(String, &'a str)>>,
+    /// Those that are not on the disk by this path: their name is not UTF-8
+    /// and was converted (#881).
+    converted: HashSet<&'a str>,
+}
 
 impl<'a> Known<'a> {
     fn new(paths: &'a BTreeSet<String>) -> Self {
@@ -275,13 +293,16 @@ impl<'a> Known<'a> {
                 .or_default()
                 .push((folded, p));
         }
-        Known(by_name)
+        Known {
+            by_name,
+            converted: HashSet::new(),
+        }
     }
 
     /// The files named as `path` (folded) is whose folded path `is` takes,
     /// in the order of their paths.
     fn named(&self, path: &str, is: impl Fn(&str) -> bool) -> Vec<&'a str> {
-        self.0
+        self.by_name
             .get(base(path))
             .into_iter()
             .flatten()
@@ -308,11 +329,36 @@ fn named_by<'a>(from: &str, written: &str, known: &Known<'a>) -> Vec<&'a str> {
     out
 }
 
-/// The files of `known` that `token`, with `/` as separator, written in the file `from`, names.
+/// The files of `known` that `token`, with `/` as separator, written in the
+/// file `from`, names. A converted path it leads to does not hide the file
+/// that really has the U+FFFD of `token` in its path (#881).
 fn resolve<'a>(from: &str, token: &str, known: &Known<'a>) -> Vec<&'a str> {
+    let mut out = resolve_among(from, token, known, |_| true);
+    if token.contains(CONVERTED) && out.iter().any(|p| known.converted.contains(p)) {
+        for path in resolve_among(from, token, known, |p| !known.converted.contains(p)) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// [`resolve`], with only the files of `known` that `counts` takes.
+fn resolve_among<'a>(
+    from: &str,
+    token: &str,
+    known: &Known<'a>,
+    counts: impl Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    let named = |path: &str, is: &dyn Fn(&str) -> bool| -> Vec<&'a str> {
+        let mut found = known.named(path, is);
+        found.retain(|p| counts(p));
+        found
+    };
     let is = |path: &str| -> Vec<&'a str> {
         let path = fold(path);
-        known.named(&path, |k| k == path)
+        named(&path, &|k| k == path)
     };
     let parts: Vec<&str> = token
         .split('/')
@@ -351,7 +397,7 @@ fn resolve<'a>(from: &str, token: &str, known: &Known<'a>) -> Vec<&'a str> {
         long.strip_suffix(short)
             .is_some_and(|left| left.ends_with('/'))
     };
-    known.named(&rest, |k| {
+    named(&rest, &|k| {
         bare || ends(k, &rest) || (k.contains('/') && ends(&rest, k))
     })
 }
@@ -556,6 +602,23 @@ mod tests {
         );
         // Another folder's is not the root's.
         assert!(r("a.js", "other/README.md").is_empty());
+    }
+
+    /// #881: a path converted from a name not UTF-8 does not hide the file
+    /// really named so in another folder; nor is it dropped.
+    #[test]
+    fn a_converted_path_does_not_hide_the_real_one() {
+        let odd = "caf\u{fffd}/a.md";
+        let real = "sub/caf\u{fffd}/a.md";
+        let k = known(&[odd, real, "x/a.md"]);
+        let mut k = Known::new(&k);
+        // Both real: the one the path leads to.
+        assert_eq!(resolve("t.py", odd, &k), [odd]);
+        k.converted.insert(odd);
+        assert_eq!(resolve("t.py", odd, &k), [odd, real]);
+        assert_eq!(resolve("t.py", real, &k), [real]);
+        // The file next to it, whatever its folder's name, is still the one.
+        assert_eq!(resolve("caf\u{fffd}/t.py", "a.md", &k), [odd]);
     }
 
     /// #851: on Unix a `\` may be part of a name, and the line does not tell
