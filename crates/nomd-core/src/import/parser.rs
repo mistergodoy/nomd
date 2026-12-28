@@ -396,38 +396,78 @@ fn checkbox(text: &str) -> Option<(bool, &str)> {
 }
 
 /// Whether heading `h` says that what is under it is done (`## Done`,
-/// `## Concluídas`). Only a whole word says it, so `Undone`,
-/// `Unfinished` and `Abandoned` do not, and not after a word that denies
-/// it or puts it ahead (`Not done`, `Não concluído`, `To be done`, `A ser
-/// feito`), up to two words before it (`Not yet done`, `Não está pronto`):
-/// review of 508816d, where `## Not done` closed the tasks under it.
-/// `Pronto` is also "ready", so it says it only where the heading ends or
-/// has punctuation after it, not in `Pronto para desenvolver` (#854). Each
-/// one is read by what follows it: `Pronto para desenvolver? Pronto.` says it.
+/// `## Concluídas`). Closing open work is the worse mistake, so where the
+/// heading leaves a doubt it does not say it. Only a whole word says it, so
+/// `Undone`, `Unfinished` and `Abandoned` do not, and:
+///
+/// - a question says nothing: only what comes after the last `?` counts
+///   (`Pronto para desenvolver? Pronto.` says it, `Done?` does not);
+/// - a word that denies it or holds it back does so wherever it is (`Not yet
+///   done`, `Pronto: não`, `Quase pronto`), and one that puts it ahead, up to
+///   two words before it (`To be done`, `A ser feito`): review of 508816d,
+///   where `## Not done` closed the tasks under it;
+/// - `Pronto` is also "ready", so it says it only where the heading ends or
+///   has punctuation after it, and nowhere in a heading that says what
+///   something is ready for (`Pronto? Não, pronto para desenvolver`): #854.
 pub(super) fn is_done_heading(h: &str) -> bool {
     const DONE: [&str; 5] = ["done", "feito", "feitos", "finished", "completed"];
     const READY: [&str; 2] = ["pronto", "prontos"];
-    const DENIED: [&str; 10] = [
-        "not", "não", "nao", "never", "nunca", "sem", "be", "being", "ser", "sendo",
+    // `t` is what is left of `isn't`; a definition of done closes nothing.
+    const DENIED: [&str; 19] = [
+        "not",
+        "t",
+        "cannot",
+        "never",
+        "nothing",
+        "none",
+        "almost",
+        "definition",
+        "não",
+        "nao",
+        "nunca",
+        "nada",
+        "nenhum",
+        "nenhuma",
+        "quase",
+        "falta",
+        "faltam",
+        "definição",
+        "definicao",
     ];
+    const AHEAD: [&str; 6] = ["be", "being", "ser", "sendo", "sem", "no"];
+    const FOR: [&str; 3] = ["para", "pra", "p"];
     let h = h.to_lowercase();
+    let answer = h.rsplit(['?', '？']).next().unwrap_or_default();
+    // The words between two punctuation marks, together.
+    let runs: Vec<Vec<&str>> = answer
+        .split(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .map(|run| run.split_whitespace().collect())
+        .collect();
+    // `no` alone is the English answer (`Done: no`); in a run it may be the
+    // Portuguese "in the" (`Feito no servidor`).
+    if runs.iter().any(|run| run[..] == ["no"]) {
+        return false;
+    }
     // Each word, and whether another one comes after it with only space in
     // between.
-    let words: Vec<(&str, bool)> = h
-        .split(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
-        .flat_map(|run| {
-            let mut run = run.split_whitespace().peekable();
-            std::iter::from_fn(move || run.next().map(|w| (w, run.peek().is_some())))
-        })
+    let words: Vec<(&str, bool)> = runs
+        .iter()
+        .flat_map(|run| run.iter().enumerate().map(|(i, &w)| (w, i + 1 < run.len())))
         .collect();
+    if words.iter().any(|(w, _)| DENIED.contains(w)) {
+        return false;
+    }
+    let ready_for = words
+        .windows(2)
+        .any(|w| READY.contains(&w[0].0) && FOR.contains(&w[1].0));
     words.iter().enumerate().any(|(i, (w, runs_on))| {
         let says = DONE.contains(w)
             || w.starts_with("concluíd")
             || w.starts_with("concluid")
-            || (READY.contains(w) && !runs_on);
+            || (READY.contains(w) && !runs_on && !ready_for);
         says && !words[i.saturating_sub(2)..i]
             .iter()
-            .any(|(p, _)| DENIED.contains(p))
+            .any(|(p, _)| AHEAD.contains(p))
     })
 }
 

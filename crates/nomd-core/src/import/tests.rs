@@ -525,7 +525,8 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
         "Pronto (v1)",
         "Pronto: parser",
         "Pronto para desenvolver? Pronto.",
-        "Pronto, e pronto para publicar",
+        "Pronto? Sim, pronto.",
+        "Feito no servidor",
         "O que está pronto",
         "Tarefas feitas e concluídas em 2025",
     ] {
@@ -546,6 +547,28 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
         "Pronto para desenvolver",
         "Itens prontos para desenvolver",
         "Pronto para desenvolver? Não pronto.",
+        // #854: a question, a denial after the word, and what is ready for
+        // something, whatever the punctuation.
+        "Pronto? Não, pronto para desenvolver",
+        "Pronto? Sim, pronto para desenvolver",
+        "Pronto? Pronto para desenvolver",
+        "Pronto?",
+        "Done?",
+        "Done? Not yet",
+        "Done? No, ready for development",
+        "Done: no",
+        "Isn't done",
+        "Pronto: não",
+        "Concluído (ainda não)",
+        "Nada ainda foi feito",
+        "Não está ainda totalmente pronto",
+        "Quase pronto",
+        "Pronto: para desenvolver",
+        "**Pronto** para desenvolver",
+        "Itens prontos: prontos para desenvolver",
+        "Pronto, e pronto para publicar",
+        "Definition of Done",
+        "Definição de pronto",
         "Feitoria",
         "Conclusão",
         "A concluir",
@@ -568,6 +591,11 @@ fn a_heading_that_denies_done_and_an_empty_box_close_nothing() {
             })
             .collect()
     };
+    let ready = "## Pronto? Não, pronto para desenvolver\n\n- Alpha\n";
+    assert_eq!(
+        done(FileClass::List(Kind::Task), ready),
+        [("Alpha".into(), false)]
+    );
     let todo = "## Not done\n\n- Alpha\n- [x] Beta\n\n## Done\n\n- Gamma\n- [ ] Delta\n";
     assert_eq!(
         done(FileClass::List(Kind::Task), todo),
