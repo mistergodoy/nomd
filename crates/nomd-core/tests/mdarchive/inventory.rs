@@ -931,7 +931,11 @@ fn the_projects_own_archive_folder_is_in_the_inventory_with_the_database_at_the_
     write(root, "archive/2025/plan.md", "# Plan\n");
     let mut s = open(&root.join("state.db"));
     let archive_dir = s.md_archive_dir().unwrap();
-    assert_eq!(archive_dir, root.join("archive"));
+    // Both as the disk has them: macOS's temporary folder is behind a link.
+    assert_eq!(
+        archive_dir.canonicalize().unwrap(),
+        root.join("archive").canonicalize().unwrap()
+    );
     let paths = |found: &[Found]| {
         let mut p: Vec<String> = found.iter().map(|f| f.path.clone()).collect();
         p.sort();
