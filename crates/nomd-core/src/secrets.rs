@@ -83,8 +83,10 @@ pub struct Secret {
 
 /// Every secret in `text`, in order, without overlaps. A quote written by its
 /// code (`\u0022`) is read as one written `\"` (#877, `escapes_by_code`), and a
-/// line break or tab (`\u000a`) as `\n` (#874), but a quote may be part of the password of a URL, whose word it would cut before the
-/// `@`: those are read in the text as it is written too.
+/// line break or tab (`\u000a`) as `\n` (#874), but a quote may be part of the
+/// password of a URL, whose word it would cut before the `@`: those are read in
+/// the text as it is written too, where a quote may also end the URL
+/// (`formats::ends_in_quotes_by_code`).
 pub fn scan(text: &str) -> Vec<Secret> {
     let Some(read) = escapes_by_code(text) else {
         return scan_with(text, &Nesting::new(text));

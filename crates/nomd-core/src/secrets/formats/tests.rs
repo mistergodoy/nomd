@@ -1176,6 +1176,71 @@ fn passwords_in_urls_with_a_quote_written_by_its_code() {
     }
 }
 
+/// #877: the quotes, written by their code, of a URL with no password end it:
+/// the email after them is not its host.
+#[test]
+fn a_url_between_quotes_written_by_their_code_ends_at_them() {
+    for text in [
+        r"{\u0022http://db.example:8080\u0022:\u0022bob@b.example\u0022}",
+        r"{\u0027http://db.example:8080\u0027:\u0027bob@b.example\u0027}",
+        r"{\u0022a\u0022:1,\u0022http://db.example:8080\u0022:\u0022bob@b.example\u0022}",
+        r"{\u0022http:\/\/db.example:8080\u0022:\u0022bob@b.example\u0022}",
+        r"{\\u0022http://db.example:8080\\u0022:\\u0022bob@b.example\\u0022}",
+        r"{\\\u0022http://db.example:8080\\\u0022:\\\u0022bob@b.example\\\u0022}",
+        // No port.
+        r"{\u0022https://db.example\u0022:\u0022bob@b.example\u0022}",
+        // A line break or a tab beside the `:`.
+        r"{\u0022http://db.example:8080\u0022:\n\t\u0022bob@b.example\u0022}",
+        r"{\u0022http://db.example:8080\u0022\u000D\u000a:\u0009\u0022bob@b.example\u0022}",
+        // On the next line, and in a tag.
+        r"\u0022http://db.example:8080\u0022\nbob@b.example",
+        r"\u003Ca href=\u0022http://db.example:8080\u0022\u003Ebob@b.example\u003C/a\u003E",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        assert!(refuse("the body", text).is_ok(), "{text}");
+        assert_eq!(mask(text), text);
+    }
+    let pw = "[secret: a password in a URL]";
+    for (text, want) in [
+        // The quote is part of the password: another one, or not at its end.
+        (
+            r"\u0022https://bob:2024\u0027:\u0027x@db.example\u0022",
+            format!(r"\u0022https://bob:{pw}@db.example\u0022"),
+        ),
+        (
+            r"\u0027https://bob:2024\u0027x@db.example\u0027",
+            format!(r"\u0027https://bob:{pw}@db.example\u0027"),
+        ),
+        (
+            r"\u0027https://bob:hunter\u002722@db.example\u0027",
+            format!(r"\u0027https://bob:{pw}@db.example\u0027"),
+        ),
+        (
+            r"\u0022https://bob:hunter\\\u002222@db.example\u0022",
+            format!(r"\u0022https://bob:{pw}@db.example\u0022"),
+        ),
+        // No quote before the URL, or more than a port before the next.
+        (
+            r"https://bob:2024\u0027:\u0027x@db.example",
+            format!("https://bob:{pw}@db.example"),
+        ),
+        (
+            r"\u0027https://bob:hunter22\u0027:\u0027x@db.example\u0027",
+            format!(r"\u0027https://bob:{pw}@db.example\u0027"),
+        ),
+        // The value of such a key is still read.
+        (
+            r"{\u0022http://db.example:8080\u0022:\u0022https://bob:hunter\u002722@db.example\u0022}",
+            format!(
+                r"{{\u0022http://db.example:8080\u0022:\u0022https://bob:{pw}@db.example\u0022}}"
+            ),
+        ),
+    ] {
+        assert_eq!(mask(text), want, "{text}");
+        assert!(refuse("the body", text).is_err(), "{text}");
+    }
+}
+
 #[test]
 fn a_port_or_a_mailto_before_an_email_is_no_password_in_a_url() {
     // #875: with no `/` after the host, what comes next is read with it.

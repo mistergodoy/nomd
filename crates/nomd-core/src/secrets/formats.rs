@@ -29,7 +29,7 @@
 use std::borrow::Cow;
 
 use super::Secret;
-use super::escapes::{ends_escape, escape, written_break};
+use super::escapes::{ends_escape, escape, without_written_spaces, written_break};
 use super::value::placeholder;
 
 /// The kind of a PEM private key.
@@ -527,7 +527,9 @@ fn ends_in_drive(before: &str) -> bool {
 /// line that written breaks set apart, the two sides of a `sed`. What is read
 /// for each ends at the next `/`, so before the next one's host: a word of
 /// many is read once. A port or a `mailto:` before the `@` of an email is no
-/// password ([`port_then_more`], [`ends_in_mailto`]).
+/// password ([`port_then_more`], [`ends_in_mailto`]), nor is what comes after
+/// the quotes, written by their code, of a URL without one
+/// ([`ends_in_quotes_by_code`]).
 pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let slash = |at: usize| {
         let after = t[at..].trim_start_matches('\\');
@@ -543,7 +545,8 @@ pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '
         (!pass.is_empty()
             && !placeholder(pass)
             && !port_then_more(user, pass)
-            && !ends_in_mailto(user))
+            && !ends_in_mailto(user)
+            && !ends_in_quotes_by_code(&t[..i], authority))
         .then_some((host + colon + 1, host + at))
     })
 }
@@ -571,6 +574,65 @@ fn port_then_more(user: &str, pass: &str) -> bool {
     };
     host && pass[..pass.len() - rest.len()].parse::<u16>().is_ok()
         && (parameter() || written_break(rest).is_some())
+}
+
+/// Whether the URL whose scheme ends `before`, and whose host starts
+/// `authority`, is a string of its own, between quotes written by their code,
+/// with only a host and maybe a port (#877:
+/// `{\u0022http://db.example:8080\u0022:\u0022bob@b.example\u0022}`): the `@`
+/// after it is of something else. A quote may be part of a password, so it ends
+/// the URL only if it is written as the one right before the scheme, and if
+/// what follows cannot be more of the same word: a `:` and another such quote,
+/// a line break or tab, or the `>` of a tag (`\u003E`).
+fn ends_in_quotes_by_code(before: &str, authority: &str) -> bool {
+    let outside = before
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let slashes = outside.len() - outside.trim_end_matches('\\').len();
+    let word = &before[outside.len()..];
+    if slashes == 0 || !(word.starts_with("u0022") || word.starts_with("u0027")) {
+        return false;
+    }
+    let quote = &before[outside.len() - slashes..outside.len() + 5];
+    let after_host =
+        authority.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let after_port = after_host.strip_prefix(':').map_or(after_host, |port| {
+        let rest = port.trim_start_matches(|c: char| c.is_ascii_digit());
+        if port[..port.len() - rest.len()].parse::<u16>().is_ok() {
+            rest
+        } else {
+            after_host
+        }
+    });
+    let Some(after) = after_port.strip_prefix(quote) else {
+        return false;
+    };
+    let next = without_spaces_by_code(after);
+    next.len() < after.len()
+        || next
+            .strip_prefix(':')
+            .is_some_and(|value| without_spaces_by_code(value).starts_with(quote))
+        || escaped_code(next).is_some_and(|(_, code)| code.eq_ignore_ascii_case("003e"))
+}
+
+/// The `\u` escape `t` starts with, after one or more backslashes: its length
+/// and its four digits.
+fn escaped_code(t: &str) -> Option<(usize, &str)> {
+    let (len, b'u') = escape(t)? else {
+        return None;
+    };
+    Some((len + 4, t.get(len..len + 4)?))
+}
+
+/// `t` without the line breaks and tabs it starts with, written in two
+/// characters (`\n`) or by their code (`\u000a`).
+fn without_spaces_by_code(mut t: &str) -> &str {
+    loop {
+        t = without_written_spaces(t);
+        match escaped_code(t) {
+            Some((len, "000a" | "000A" | "000d" | "000D" | "0009")) => t = &t[len..],
+            _ => return t,
+        }
+    }
 }
 
 /// Whether `user`, read before the `:` of a URL's password, ends in the
