@@ -28,7 +28,8 @@
 //! A `\` in a mention is a separator, as Windows writes it, and on Unix it
 //! may also be part of a name (#851): `cat 'a\b.md'` reads the file `a\b.md`.
 //! The line does not tell which, so with both `a/b.md` and `a\b.md` there,
-//! it names both (`named_by`). A mention with `/` names only the first.
+//! it names both (`named_by`). A mention with `/` names only the first. So
+//! too `a\ b.md`, which a shell reads as `a b.md` (#900, `named_in`).
 //!
 //! **Read or cited** ([`Mention::code`]): a name in a file that is not prose,
 //! out of a comment, may be what the code opens, and is listed apart, first.
@@ -106,23 +107,18 @@ fn references(
         if targets.contains(&from) {
             continue;
         }
-        // A space as a link and as a shell write it.
-        let text = text.replace("%20", " ").replace("\\ ", " ");
-        for (at, token) in tokens(&text, &names, &folders) {
-            let code = !is_prose(&from) && !in_comment(&from, &text, at);
-            for path in named_by(&from, &token, &by_name) {
-                if !targets.contains(path) {
-                    continue;
-                }
-                let of = out.entry(path.to_owned()).or_default();
-                match of.iter_mut().find(|m| m.from == from && m.line == line) {
-                    Some(m) => m.code |= code,
-                    None => of.push(Mention {
-                        from: from.clone(),
-                        line,
-                        code,
-                    }),
-                }
+        for (path, code) in named_in(&from, &text, &names, &folders, &by_name) {
+            if !targets.contains(path) {
+                continue;
+            }
+            let of = out.entry(path.to_owned()).or_default();
+            match of.iter_mut().find(|m| m.from == from && m.line == line) {
+                Some(m) => m.code |= code,
+                None => of.push(Mention {
+                    from: from.clone(),
+                    line,
+                    code,
+                }),
             }
         }
     }
@@ -130,6 +126,45 @@ fn references(
         of.sort();
     }
     Some(out)
+}
+
+/// The files of `known` that `line`, of the file `from`, names, each with
+/// whether it is in code ([`Mention::code`]). One named twice comes twice.
+fn named_in<'a>(
+    from: &str,
+    line: &str,
+    names: &HashSet<String>,
+    folders: &HashSet<String>,
+    known: &Known<'a>,
+) -> Vec<(&'a str, bool)> {
+    let line = line.replace("%20", " ");
+    // A space as a shell writes it.
+    let text = line.replace("\\ ", " ");
+    let mut out = Vec::new();
+    for (at, token) in tokens(&text, names, folders) {
+        let code = !is_prose(from) && !in_comment(from, &text, at);
+        let mut named = named_by(from, &token, known);
+        // The folder may be another's, that ends as the words before this
+        // one do (`cat a/b.md`, with a folder `cat a`): then fewer words.
+        let mut rest = token.as_str();
+        while named.is_empty()
+            && let Some((_, fewer)) = rest.split_once(' ')
+            && fewer.contains(['/', '\\'])
+        {
+            rest = fewer;
+            named = named_by(from, rest, known);
+        }
+        out.extend(named.into_iter().map(|p| (p, code)));
+    }
+    // Or the `\` before the space is of the name, on Unix.
+    if text != line {
+        for (at, token) in tokens(&line, names, folders) {
+            let code = !is_prose(from) && !in_comment(from, &line, at);
+            let named = named_by(from, &token, known).into_iter();
+            out.extend(named.filter(|p| p.contains("\\ ")).map(|p| (p, code)));
+        }
+    }
+    out
 }
 
 /// The file names and the folder names of `known`, folded, as [`tokens`]
@@ -531,10 +566,9 @@ mod tests {
             let k = known(paths);
             let (names, folders) = names_and_folders(&k);
             let by_name = Known::new(&k);
-            let mut out: Vec<String> = tokens(line, &names, &folders)
-                .iter()
-                .flat_map(|(_, t)| named_by(from, t, &by_name))
-                .map(str::to_owned)
+            let mut out: Vec<String> = named_in(from, line, &names, &folders, &by_name)
+                .into_iter()
+                .map(|(path, _)| path.to_owned())
                 .collect();
             out.sort();
             out
@@ -552,6 +586,25 @@ mod tests {
         let folder = [r"my x\y z/b.md"];
         assert_eq!(named(&folder, "t.sh", r"cat 'my x\y z/b.md'"), folder);
         assert_eq!(named(&folder, r"my x\y z/t.sh", "cat b.md"), folder);
+        // #900: before a space, which a shell escapes with it.
+        let spaced = ["a b.md", r"a\ b.md"];
+        assert_eq!(named(&spaced, "run.sh", r"cat a\ b.md"), spaced);
+        assert_eq!(named(&spaced[1..], "run.sh", r"cat 'a\ b.md'"), spaced[1..]);
+        assert_eq!(named(&spaced, "run.sh", "cat 'a b.md'"), ["a b.md"]);
+        let docs = ["Docs/a.md", "My Docs/a.md"];
+        assert_eq!(named(&docs, "run.sh", r"cat My\ Docs/a.md"), docs[1..]);
+        // #900: a folder that ends as the words before the path do.
+        let words = ["a/b.md", r"weird\cat a/other.md"];
+        assert_eq!(named(&words, "run.sh", "cat a/b.md"), ["a/b.md"]);
+        let words = ["a/b.md", "cat a/other.md"];
+        assert_eq!(named(&words, "run.sh", "cat a/b.md"), ["a/b.md"]);
+        let words = ["cat my docs/x.md", "docs/b.md", "my docs/b.md"];
+        assert_eq!(
+            named(&words, "run.sh", "cat my docs/b.md"),
+            ["my docs/b.md"]
+        );
+        let words = ["a/b.md", "cat a/b.md"];
+        assert_eq!(named(&words, "run.sh", "cat a/b.md"), ["cat a/b.md"]);
     }
 
     /// #726: the known paths are folded once, and a mention looks only at
