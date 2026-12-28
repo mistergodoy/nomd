@@ -49,6 +49,7 @@ use crate::config_file::{self, JsonFile, Server};
 use crate::exclude::{exclude, say_excluded};
 use crate::harness::{self, Harness};
 use crate::hook::{Event, PROGRAM, TIMEOUT};
+use crate::js_regex;
 use crate::output::outln;
 
 /// The project's file, relative to the worktree's root.
@@ -99,8 +100,9 @@ fn is_nomds(hook: &Value, event: Event) -> bool {
 }
 
 /// Whether ZCode runs a group of `matcher` for `name`: all with none, blank
-/// or `*`; exact names split by `|`; a regular expression otherwise (one the
-/// regex crate cannot read takes in none, as in `claude::covers`).
+/// or `*`; exact names split by `|`; a regular expression otherwise (one
+/// nomd cannot read, [`js_regex::read`], takes in none, as in
+/// `claude::covers`).
 fn covers(matcher: Option<&str>, name: &str) -> bool {
     match matcher {
         None | Some("" | "*") => true,
@@ -110,7 +112,7 @@ fn covers(matcher: Option<&str>, name: &str) -> bool {
         {
             m.split('|').any(|n| n == name)
         }
-        Some(m) => regex::Regex::new(m).is_ok_and(|r| r.is_match(name)),
+        Some(m) => js_regex::read(m).is_some_and(|r| r.is_match(name)),
     }
 }
 
@@ -452,6 +454,14 @@ pub fn add_shell_hook(root: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #885: ZCode's matcher is JavaScript's too, to which `\x{61}` is not
+    /// `a`.
+    #[test]
+    fn a_matcher_javascript_reads_otherwise_covers_nothing() {
+        assert!(covers(Some("^(?:startup|clear)$"), "startup"));
+        assert!(!covers(Some(r"^st\x{61}rtup$"), "startup"));
+    }
 
     #[test]
     fn the_hooks_and_the_server_go_in_once() {

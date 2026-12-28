@@ -110,6 +110,29 @@ fn install_leaves_a_session_start_it_cannot_read() {
     assert_eq!(v["hooks"]["SessionStart"], start);
 }
 
+/// #885: nomd's PreCompact under a matcher that only Rust reads as `auto`
+/// does not count as running for it: `init --hooks` says so.
+#[test]
+fn install_tells_of_a_matcher_javascript_reads_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let settings = d.join(".claude").join("settings.local.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let hooks = json!([{"type": "command", "command": "nomd", "args": ["hook", "pre-compact"]}]);
+    let compact = json!([
+        {"matcher": "manual", "hooks": hooks.clone()},
+        {"matcher": r"^\x{61}uto$", "hooks": hooks},
+    ]);
+    let before = json!({"hooks": {"PreCompact": compact.clone()}});
+    std::fs::write(&settings, before.to_string()).unwrap();
+
+    let out = ok(d, &db, &["init", "--hooks"]);
+    assert!(out.contains("note: nomd's PreCompact hook"), "{out}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(v["hooks"]["PreCompact"], compact);
+}
+
 /// #375: a settings file with a byte order mark (what `Set-Content
 /// -Encoding UTF8` writes in PowerShell 5.1), empty or only whitespace
 /// takes the hooks, read as Claude Code reads it, and keeps its mark. One

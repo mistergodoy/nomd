@@ -31,6 +31,7 @@ mod harness;
 mod hook;
 mod http_client;
 mod init;
+mod js_regex;
 mod judge;
 mod kimi;
 mod kind_judge;

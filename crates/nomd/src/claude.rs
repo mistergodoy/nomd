@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use crate::config_file;
 use crate::harness::Harness;
 use crate::hook::{Event, NOMD_TOOLS, PROGRAM, TIMEOUT};
+use crate::js_regex;
 use crate::output::outln;
 use crate::skill;
 
@@ -120,8 +121,8 @@ fn to_exec(hook: &mut Value, event: Event) {
 /// Whether Claude Code runs a group of `matcher` for `name` (a tool, or a
 /// source of SessionStart), or it is `name` itself (nomd's own
 /// `mcp__nomd__.*`): every one with none, blank or `*`; the names of a list split by `|` or `,` (`Bash|Monitor`);
-/// a regular expression otherwise. One the regex crate cannot read (JavaScript's
-/// lookahead) takes in none (#796): the group nomd then adds beside it for a
+/// a regular expression otherwise. One nomd cannot read as JavaScript does
+/// ([`js_regex::read`]: a lookahead, `\x{61}`) takes in none (#796): the group nomd then adds beside it for a
 /// tool is added once and runs the hook twice at worst, while taking it as
 /// covering could leave a tool without its rules and say nothing. For an event
 /// with a list of values nothing is added beside it ([`unreadable`]).
@@ -135,14 +136,14 @@ fn covers(matcher: Option<&str>, name: &str) -> bool {
         {
             m.split(['|', ',']).any(|n| n.trim() == name)
         }
-        Some(m) => regex::Regex::new(m).is_ok_and(|r| r.is_match(name)),
+        Some(m) => js_regex::read(m).is_some_and(|r| r.is_match(name)),
     }
 }
 
 /// Whether `matcher` is a regular expression [`covers`] cannot read: Claude
 /// Code may run its group for any name.
 fn unreadable(matcher: &str) -> bool {
-    matcher != "*" && regex::Regex::new(matcher).is_err()
+    matcher != "*" && js_regex::read(matcher).is_none()
 }
 
 /// The `if` of a hook entry, a permission rule (`Bash(git *)`) that narrows
@@ -974,6 +975,14 @@ mod tests {
                 "startup|resume|clear|compact|fork",
             ),
             (Event::PreCompact, "^(?!auto$)", "manual", "manual|auto"),
+            // Only the regex crate reads these as `auto` and `clear` (#885).
+            (
+                Event::PreCompact,
+                r"^\x{61}uto$",
+                "manual",
+                "^(?:manual|auto)$",
+            ),
+            (Event::SessionEnd, r"\Aclear\z", "resume", ".*"),
             (Event::SessionEnd, "^(?!clear$)", "clear", ".*"),
         ] {
             let there = group(event, Some(unread));
