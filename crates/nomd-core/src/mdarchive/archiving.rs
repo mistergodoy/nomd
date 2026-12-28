@@ -428,11 +428,31 @@ fn remove(root: &Path, f: &Found, is_link: bool) -> std::result::Result<(), Stri
     }
 }
 
-/// Whether a folder of the archive named `name` is one [`Copied::write`]
-/// makes, by the first 12 digits of a SHA-256: anything else there is not
-/// nomd's.
-pub(super) fn is_copies_folder(name: &str) -> bool {
-    name.len() == 12 && name.bytes().all(|c| c.is_ascii_hexdigit())
+/// Whether `name` is `digits` lowercase hex digits, as nomd names a folder.
+fn is_hex(name: &str, digits: usize) -> bool {
+    name.len() == digits && name.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a folder of the archive named `name` may be one [`Copied::write`]
+/// makes, by the first 12 digits of a SHA-256. A folder of the project may
+/// have such a name too: what is in it is nomd's by [`is_copy`].
+fn is_copies_folder(name: &str) -> bool {
+    is_hex(name, 12)
+}
+
+/// Whether what is at `rel` in the archive at `archive_root` is a copy nomd
+/// made, recorded or not, and not a file of the project's own `archive/`
+/// (#853): in a folder of its own, as [`Copied::write`] makes it, or, as
+/// before #474, right in the folder of its content, whose SHA-256 then begins
+/// with the folder's name. Such a copy changed since is known only by its
+/// row, which the caller has.
+pub(super) fn is_copy(archive_root: &Path, rel: &str) -> bool {
+    let Some((top, rest)) = rel.split_once('/') else {
+        return false;
+    };
+    is_copies_folder(top)
+        && (is_hex(rest.split('/').next().unwrap_or_default(), 16)
+            || std::fs::read(archive_root.join(rel)).is_ok_and(|b| sha256_hex(&b).starts_with(top)))
 }
 
 /// What `nomd verify` finds between `md_files` and the archive (#415).
@@ -442,15 +462,16 @@ pub(crate) struct ArchiveCheck {
     pub missing: Vec<String>,
     /// Rows whose copy cannot be read or no longer matches its checksum.
     pub changed: Vec<String>,
-    /// Files of the archive no row points to, relative to it.
+    /// Copies in the archive no row points to, relative to it.
     pub unrecorded: Vec<String>,
 }
 
 impl Store {
     /// Compares the rows of `md_files` with the archive at `archive_root`
-    /// (#415): a row whose copy is gone or changed, and a file no row
+    /// (#415): a row whose copy is gone or changed, and a copy no row
     /// points to, which nothing else would find. Only the folders of the
-    /// archive's layout are looked into (`<first 12 of a SHA-256>/`).
+    /// archive's layout are looked into (`<first 12 of a SHA-256>/`), and a
+    /// file of the project in one is not a copy ([`is_copy`], #853).
     pub(crate) fn md_archive_check(&self, archive_root: &Path) -> Result<ArchiveCheck> {
         let mut out = ArchiveCheck::default();
         let rows = self.md_files(None)?;
@@ -496,7 +517,7 @@ impl Store {
                         .map(|c| c.as_os_str().to_string_lossy())
                         .collect::<Vec<_>>()
                         .join("/");
-                    if !recorded.contains(rel.as_str()) {
+                    if !recorded.contains(rel.as_str()) && is_copy(archive_root, &rel) {
                         out.unrecorded.push(rel);
                     }
                 }

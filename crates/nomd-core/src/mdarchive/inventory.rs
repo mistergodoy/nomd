@@ -25,9 +25,10 @@
 //! Code, tests, scripts and skills may cite or read a file that leaves: the
 //! scan and the inventory list them (#701, module [`crate::mdrefs`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::archiving::is_copies_folder;
+use super::archiving::is_copy;
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
 use super::rows::{first_copy, put_back_row};
 use crate::encoding::{Text, decode};
@@ -414,26 +415,30 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
     // The archive itself, when the database lives inside the worktree
     // (`NOMD_DB`, or `.nomd/` outside git): its copies are never scanned
     // again. Only them: with the database at the root, `archive/` may be a
-    // folder of the project too (#853).
-    let archive: Option<String> = store
-        .md_archive_dir()
-        .ok()
-        .and_then(|a| {
-            let a = a.canonicalize().unwrap_or(a);
-            let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-            a.strip_prefix(&r).ok().map(Path::to_path_buf)
-        })
-        .map(|p| match slashed_from_disk(&p) {
+    // folder of the project too, whatever the names in it (#853).
+    let archive: Option<(PathBuf, String)> = store.md_archive_dir().ok().and_then(|a| {
+        let a = a.canonicalize().unwrap_or(a);
+        let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let prefix = match slashed_from_disk(a.strip_prefix(&r).ok()?) {
             // The worktree is the archive's folder.
             p if p.is_empty() => p,
             p => format!("{p}/"),
-        });
-    let is_copy = |path: &str| {
-        archive
-            .as_deref()
-            .and_then(|a| path.strip_prefix(a))
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(top, _)| is_copies_folder(top))
+        };
+        Some((a, prefix))
+    });
+    let recorded: HashSet<String> = match archive {
+        Some(_) => store
+            .md_files(None)?
+            .into_iter()
+            .map(|f| f.archive_path)
+            .collect(),
+        None => HashSet::new(),
+    };
+    let in_archive = |path: &str| {
+        archive.as_ref().is_some_and(|(dir, prefix)| {
+            path.strip_prefix(prefix.as_str())
+                .is_some_and(|rel| recorded.contains(rel) || is_copy(dir, rel))
+        })
     };
     let mut out: Vec<Found> = Vec::new();
     let kept_by_path = |path: &str| match kept_by_rule(path) {
@@ -441,7 +446,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
         None => excluded.is_match(path).then(|| "--exclude".to_owned()),
     };
     for Listed { path, unread } in listing(root)? {
-        if is_copy(&path) {
+        if in_archive(&path) {
             continue;
         }
         let full = root.join(&path);

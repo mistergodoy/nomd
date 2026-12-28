@@ -753,7 +753,11 @@ fn verify_compares_the_inventory_with_the_archive() {
     let id = |p: &str| rows.iter().find(|r| r.path == p).unwrap().id;
     std::fs::remove_file(copy_of(&archive, "a.md", "# A\n")).unwrap();
     std::fs::write(copy_of(&archive, "b.md", "# B\n"), "# B, edited\n").unwrap();
-    write(&archive, "0123456789ab/docs/lost.md", "# Lost\n");
+    write(
+        &archive,
+        "0123456789ab/0123456789abcdef/docs/lost.md",
+        "# Lost\n",
+    );
     let found = md(&mut s);
     assert_eq!(found.len(), 3, "{found:?}");
     assert!(
@@ -769,7 +773,8 @@ fn verify_compares_the_inventory_with_the_archive() {
         found[1]
     );
     assert!(
-        found[2].contains("no row") && found[2].contains("0123456789ab/docs/lost.md"),
+        found[2].contains("no row")
+            && found[2].contains("0123456789ab/0123456789abcdef/docs/lost.md"),
         "{}",
         found[2]
     );
@@ -1076,4 +1081,64 @@ fn the_projects_own_archive_folder_is_in_the_inventory_with_the_database_at_the_
     write(root, "archive/new.md", "# New\n");
     let found = mdarchive::scan(&s, &archive_dir, &[]).unwrap();
     assert_eq!(paths(&found), ["new.md"]);
+}
+
+/// #853: a folder of the project's `archive/` named as nomd names those of its
+/// copies, 12 hex digits, is in the inventory too, and `nomd verify` does not
+/// take its files for copies left without a row. The copies are left out:
+/// recorded or not, and in the layout from before #474.
+#[test]
+fn a_folder_of_the_project_named_as_one_of_copies_is_in_the_inventory() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let own = [
+        "archive/20250101abcd/deep/plan.md",
+        "archive/20250101abcd/plan.md",
+    ];
+    write(root, own[0], "# Deep\n");
+    write(root, own[1], "# Plan\n");
+    write(root, "notes.md", "# Notes\n");
+    let mut s = open(&root.join("state.db"));
+    let archive_dir = s.md_archive_dir().unwrap();
+    let keep = ["archive/**".to_owned()];
+    let found = mdarchive::scan(&s, root, &keep).unwrap();
+    assert_eq!(found.len(), 3, "{found:?}");
+    mdarchive::archive(&mut s, root, &archive_dir, &found).unwrap();
+    // Copies no row points to, as an archive that stopped leaves them.
+    let top = |text: &str| sha256_hex(text.as_bytes())[..12].to_owned();
+    let left = format!("{}/0123456789abcdef/left.md", top("# Left\n"));
+    let old = format!("{}/docs/old.md", top("# Old\n"));
+    write(root, &format!("archive/{left}"), "# Left\n");
+    write(root, &format!("archive/{old}"), "# Old\n");
+
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let mut paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, own);
+    assert!(found.iter().all(|f| f.action == Action::Archive));
+
+    let full = nomd_core::verify::VerifyOptions {
+        full: true,
+        ..Default::default()
+    };
+    let report = format!("{:?}", s.verify(None, full).unwrap());
+    assert!(report.contains(&left) && report.contains(&old), "{report}");
+    assert!(!report.contains("20250101abcd"), "{report}");
+
+    // A copy its row records stays out, whatever its folder and content.
+    let row = s.md_files(None).unwrap().remove(0);
+    drop(s);
+    let old_row = "20250101abcd/plan.md";
+    rusqlite::Connection::open(root.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE md_files SET archive_path = ?1 WHERE id = ?2",
+            rusqlite::params![old_row, row.id],
+        )
+        .unwrap();
+    let s = open(&root.join("state.db"));
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, own[..1]);
 }
