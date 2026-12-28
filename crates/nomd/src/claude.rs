@@ -121,9 +121,10 @@ fn to_exec(hook: &mut Value, event: Event) {
 /// source of SessionStart), or it is `name` itself (nomd's own
 /// `mcp__nomd__.*`): every one with none, blank or `*`; the names of a list split by `|` or `,` (`Bash|Monitor`);
 /// a regular expression otherwise. One the regex crate cannot read (JavaScript's
-/// lookahead) takes in none (#796): the group nomd then adds beside it is
-/// added once and runs the hook twice at worst, while taking it as covering
-/// could leave a tool without its rules and say nothing.
+/// lookahead) takes in none (#796): the group nomd then adds beside it for a
+/// tool is added once and runs the hook twice at worst, while taking it as
+/// covering could leave a tool without its rules and say nothing. For an event
+/// with a list of values nothing is added beside it ([`unreadable`]).
 fn covers(matcher: Option<&str>, name: &str) -> bool {
     match matcher {
         None | Some("" | "*") => true,
@@ -136,6 +137,12 @@ fn covers(matcher: Option<&str>, name: &str) -> bool {
         }
         Some(m) => regex::Regex::new(m).is_ok_and(|r| r.is_match(name)),
     }
+}
+
+/// Whether `matcher` is a regular expression [`covers`] cannot read: Claude
+/// Code may run its group for any name.
+fn unreadable(matcher: &str) -> bool {
+    matcher != "*" && regex::Regex::new(matcher).is_err()
 }
 
 /// The `if` of a hook entry, a permission rule (`Bash(git *)`) that narrows
@@ -206,14 +213,17 @@ enum Missing {
     /// The matcher of each group to add (`None`: a group with no matcher);
     /// empty: nothing is missing.
     Groups(Vec<Option<String>>),
-    /// Some subagent types, which nomd can neither tell nor list: its hook
-    /// is under a regular expression ([`subagents_missing`]).
+    /// Some values, maybe, which nomd cannot tell: its hook is under a
+    /// regular expression it cannot read ([`unreadable`]), or, for subagent
+    /// types, one that does more than name them ([`subagents_missing`]).
     Unknown,
 }
 
 /// What `groups` lacks for nomd's hook of `event`. One that runs for some of
 /// the event's values gets a group for the others alone (#833, #885): with no
-/// matcher, it would run twice for those.
+/// matcher, it would run twice for those. So would a group added beside one
+/// whose matcher nomd cannot read, for the values that one does run for:
+/// nothing is added unless the other groups leave none out.
 fn missing(groups: &[Value], event: Event) -> Missing {
     let values: &[&'static str] = match event {
         Event::SessionStart => &START_SOURCES,
@@ -235,6 +245,13 @@ fn missing(groups: &[Value], event: Event) -> Missing {
         }
     };
     let left = values_left(groups, event, values);
+    let unread = |g: &Value| {
+        g["matcher"].as_str().is_some_and(unreadable)
+            && has_command(std::slice::from_ref(g), event, None)
+    };
+    if !left.is_empty() && groups.iter().any(unread) {
+        return Missing::Unknown;
+    }
     Missing::Groups(match left.len() {
         0 => vec![],
         n if n == values.len() => vec![None],
@@ -479,9 +496,9 @@ struct Installed {
     added: usize,
     /// nomd hooks moved from shell form to exec form (#519).
     converted: usize,
-    /// The events whose nomd hook may leave subagent types out, left as they
-    /// are ([`Missing::Unknown`]).
-    partial: Vec<&'static str>,
+    /// The events whose nomd hook may leave some values out, left as they are
+    /// ([`Missing::Unknown`]).
+    partial: Vec<Event>,
 }
 
 /// The `hooks` object of the settings, made if missing.
@@ -560,7 +577,7 @@ fn install_hooks(settings: &mut Value, others: &[SettingsFile]) -> Result<Instal
                     done.added += 1;
                 }
             }
-            Missing::Unknown => done.partial.push(event.name()),
+            Missing::Unknown => done.partial.push(event),
         }
         if new && groups.is_empty() {
             hooks.remove(event.name());
@@ -684,13 +701,7 @@ fn update(mut settings: Settings, others: &[SettingsFile], no_auto_memory: bool)
         outln!("{note}");
     }
     for event in partial {
-        outln!(
-            "note: nomd's {event} hook in Claude Code's settings ({files}) runs under a regular \
-             expression that nomd cannot \
-             tell matches every subagent type, and it was left as it is: a group for the others \
-             would run nomd's hook twice for some. For nomd in every subagent, give that group no \
-             matcher, or one of names (Explore|Plan), which init completes"
-        );
+        outln!("{}", partial_note(event, &files));
     }
     if added == 0 && converted == 0 && !memory_off {
         outln!("hooks already installed: {files}");
@@ -718,6 +729,26 @@ fn update(mut settings: Settings, others: &[SettingsFile], no_auto_memory: bool)
          nomd tools (the hooks apply right away)"
     );
     Ok(())
+}
+
+/// What to say of nomd's hook of `event`, left as it is in `files` under a
+/// regular expression that may leave some values out ([`Missing::Unknown`]).
+fn partial_note(event: Event, files: &str) -> String {
+    let (every, whole, names) = match event {
+        Event::SubagentStart | Event::SubagentStop => {
+            ("subagent type", "in every subagent", "Explore|Plan")
+        }
+        Event::PreCompact => ("trigger", "at every compaction", "manual|auto"),
+        Event::SessionEnd => ("reason", "at the end of every session", "clear|logout"),
+        _ => ("source", "at the start of every session", "startup|resume"),
+    };
+    format!(
+        "note: nomd's {} hook in Claude Code's settings ({files}) runs under a regular expression \
+         that nomd cannot tell matches every {every}, and it was left as it is: a group for the \
+         others could run nomd's hook twice for some. For nomd {whole}, give that group no \
+         matcher, or one of names ({names}), which init completes",
+        event.name()
+    )
 }
 
 /// Takes out the handoff skill's file an earlier `init --hooks` wrote: the
@@ -926,8 +957,45 @@ mod tests {
         }});
         assert_eq!(
             install_hooks(&mut settings, &[]).unwrap().partial,
-            ["SubagentStop"]
+            [Event::SubagentStop]
         );
+    }
+
+    /// #833: nomd's hook under a regular expression it cannot read (it may
+    /// run for any value) gets no group beside it, which could run twice, and
+    /// is told, unless the other groups cover every value.
+    #[test]
+    fn a_matcher_nomd_cannot_read_gets_no_group_beside_it() {
+        for (event, unread, some, every) in [
+            (
+                Event::SessionStart,
+                "^(?=startup$)startup$",
+                "resume",
+                "startup|resume|clear|compact|fork",
+            ),
+            (Event::PreCompact, "^(?!auto$)", "manual", "manual|auto"),
+            (Event::SessionEnd, "^(?!clear$)", "clear", ".*"),
+        ] {
+            let there = group(event, Some(unread));
+            for groups in [
+                vec![there.clone()],
+                vec![there.clone(), group(event, Some(some))],
+            ] {
+                let mut settings = json!({"hooks": {event.name(): groups.clone()}});
+                let done = install_hooks(&mut settings, &[]).unwrap();
+                assert_eq!(done.partial, [event], "{groups:?}");
+                assert_eq!(settings["hooks"][event.name()], json!(groups));
+            }
+            for matcher in [None, Some("*"), Some(every)] {
+                let groups = [there.clone(), group(event, matcher)];
+                assert_eq!(missing(&groups, event), Missing::Groups(vec![]));
+            }
+            // Another's hook under such a matcher says nothing of nomd's.
+            let other = json!({"matcher": unread, "hooks": [
+                {"type": "command", "command": "echo hi"}
+            ]});
+            assert_eq!(missing(&[other], event), Missing::Groups(vec![None]));
+        }
     }
 
     /// #886: a hook of nomd's with an `if`, in another settings file or in

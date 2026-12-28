@@ -84,6 +84,32 @@ fn install_completes_a_partial_subagent_hook() {
     assert_eq!(v["hooks"]["SubagentStop"], stop);
 }
 
+/// #833: nomd's SessionStart under a matcher only JavaScript reads (a
+/// lookahead) runs for sources nomd cannot tell: `init --hooks` adds no group
+/// that could run beside it, and says so each time.
+#[test]
+fn install_leaves_a_session_start_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    let settings = d.join(".claude").join("settings.local.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let start = json!([{"matcher": "^(?=startup$)startup$", "hooks": [
+        {"type": "command", "command": "nomd", "args": ["hook", "session-start"]}
+    ]}]);
+    let before = json!({"hooks": {"SessionStart": start.clone()}});
+    std::fs::write(&settings, before.to_string()).unwrap();
+
+    for said in ["hooks installed", "hooks already installed"] {
+        let out = ok(d, &db, &["init", "--hooks"]);
+        assert!(out.contains(said), "{out}");
+        assert!(out.contains("note: nomd's SessionStart hook"), "{out}");
+        assert!(out.contains("matches every source"), "{out}");
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(v["hooks"]["SessionStart"], start);
+}
+
 /// #375: a settings file with a byte order mark (what `Set-Content
 /// -Encoding UTF8` writes in PowerShell 5.1), empty or only whitespace
 /// takes the hooks, read as Claude Code reads it, and keeps its mark. One
