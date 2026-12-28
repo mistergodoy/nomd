@@ -64,8 +64,10 @@ pub(super) fn inline_code(html: &str) -> String {
 /// Item bodies, and how an item ended, as HTML: the Markdown agents and people
 /// already write in them, a small subset, everything escaped. Paragraphs keep
 /// their line breaks; `- `, `* ` and `1. ` lists (an indented line continues
-/// the item; a numbered list starts at its first number, so one that code, a
-/// table or another list cut in two goes on counting, #844); code fences of backticks or tildes, as CommonMark reads them
+/// the item, and a code fence indented or right after the marker is a block
+/// inside it; a numbered list starts at its first number, so one that code at
+/// the margin, a table or another list cut in two goes on counting, #844);
+/// code fences of backticks or tildes, as CommonMark reads them
 /// ([`nomd_core::markdown`]); `#`, `##` or `###` and a space start a heading;
 /// GitHub-style tables ([`table_start`]); and [`inline`] inside. Anything else
 /// is plain text.
@@ -87,17 +89,10 @@ pub(super) fn markdown(src: &str) -> String {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
-        if fenced[i] == Fenced::Open {
+        // A fence after a list marker (`2. ```sh`) is the item's, below.
+        if fenced[i] == Fenced::Open && list_item(line).is_none() {
             flush(&mut para, &mut out);
-            let mut code = Vec::new();
-            i += 1;
-            while i < lines.len() && fenced[i] == Fenced::Inside {
-                code.push(lines[i]);
-                i += 1;
-            }
-            // Past the closing fence, if there is one.
-            i += 1;
-            let _ = write!(out, "<pre><code>{}</code></pre>", esc(&code.join("\n")));
+            out.push_str(&code_block(&lines, &fenced, &mut i));
             continue;
         }
         if trimmed.is_empty() {
@@ -105,7 +100,9 @@ pub(super) fn markdown(src: &str) -> String {
             i += 1;
             continue;
         }
-        if let Some(aligns) = lines.get(i + 1).and_then(|next| table_start(line, next)) {
+        if fenced[i] == Fenced::Outside
+            && let Some(aligns) = lines.get(i + 1).and_then(|next| table_start(line, next))
+        {
             flush(&mut para, &mut out);
             let mut rows = vec![table_cells(line)];
             i += 2;
@@ -122,33 +119,21 @@ pub(super) fn markdown(src: &str) -> String {
             i += 1;
             continue;
         }
-        if let Some((number, first)) = list_item(line) {
+        if let Some((number, _)) = list_item(line) {
             flush(&mut para, &mut out);
-            let mut entries = vec![first.to_owned()];
-            i += 1;
-            while i < lines.len() {
-                let next = lines[i];
-                match list_item(next) {
-                    Some((n, text)) if n.is_some() == number.is_some() => {
-                        entries.push(text.to_owned())
-                    }
-                    Some(_) => break,
-                    None if next.starts_with([' ', '\t']) && !next.trim().is_empty() => {
-                        let last = entries.last_mut().expect("one entry at least");
-                        last.push('\n');
-                        last.push_str(next.trim());
-                    }
-                    None => break,
-                }
-                i += 1;
-            }
             let tag = if number.is_some() { "ol" } else { "ul" };
             let _ = match number {
                 Some(n) if n != 1 => write!(out, "<ol start=\"{n}\">"),
                 _ => write!(out, "<{tag}>"),
             };
-            for e in entries {
-                let _ = write!(out, "<li>{}</li>", inline_lines(&e));
+            while let Some((n, first)) = lines.get(i).and_then(|l| list_item(l))
+                && n.is_some() == number.is_some()
+            {
+                let _ = write!(
+                    out,
+                    "<li>{}</li>",
+                    list_entry(first, &lines, &fenced, &mut i)
+                );
             }
             let _ = write!(out, "</{tag}>");
             continue;
@@ -157,6 +142,58 @@ pub(super) fn markdown(src: &str) -> String {
         i += 1;
     }
     flush(&mut para, &mut out);
+    out
+}
+
+/// The code block whose opening fence is line `i`, which is left past the
+/// closing one, if there is one. The code loses the indentation of its fence,
+/// or as much of it as each line has.
+fn code_block(lines: &[&str], fenced: &[Fenced], i: &mut usize) -> String {
+    let indent = lines[*i].find(['`', '~']).unwrap_or(0);
+    let mut code = Vec::new();
+    *i += 1;
+    while *i < lines.len() && fenced[*i] == Fenced::Inside {
+        let line = lines[*i];
+        let blanks = line.len() - line.trim_start_matches([' ', '\t']).len();
+        code.push(&line[blanks.min(indent)..]);
+        *i += 1;
+    }
+    *i += 1;
+    format!("<pre><code>{}</code></pre>", esc(&code.join("\n")))
+}
+
+/// What a list item holds: `first`, its text on line `i`, and the indented
+/// lines under it, with the code fenced in them as blocks: a line of code is
+/// neither the next item nor the end of the list, wherever it starts (#844).
+/// `i` is left past the item.
+fn list_entry(first: &str, lines: &[&str], fenced: &[Fenced], i: &mut usize) -> String {
+    let mut out = String::new();
+    let mut text: Vec<&str> = Vec::new();
+    let mut line = first;
+    loop {
+        if fenced[*i] == Fenced::Open {
+            // Before the fence there may be the marker of a list inside.
+            let before = line.find(['`', '~']).map_or("", |at| line[..at].trim());
+            if !before.is_empty() {
+                text.push(before);
+            }
+            if !text.is_empty() {
+                out.push_str(&inline_lines(&text.join("\n")));
+                text.clear();
+            }
+            out.push_str(&code_block(lines, fenced, i));
+        } else {
+            text.push(line);
+            *i += 1;
+        }
+        match lines.get(*i) {
+            Some(next) if next.starts_with([' ', '\t']) && !next.trim().is_empty() => {
+                line = next.trim();
+            }
+            _ => break,
+        }
+    }
+    out.push_str(&inline_lines(&text.join("\n")));
     out
 }
 
@@ -510,6 +547,40 @@ mod tests {
         );
         assert_eq!(markdown("1234567890. a"), "<p>1234567890. a</p>");
         assert_eq!(markdown(". a"), "<p>. a</p>");
+    }
+
+    /// #844 (review): a fence in a list item is a block of the item, and a
+    /// line of its code that looks like an item is not one, at the margin
+    /// either.
+    #[test]
+    fn markdown_fence_in_a_list_item_is_not_read_as_items() {
+        assert_eq!(
+            markdown("1. a\n  ```\n9. exemplo\n  ```\n2. b\n3. c"),
+            "<ol><li>a<pre><code>9. exemplo</code></pre></li><li>b</li><li>c</li></ol>"
+        );
+        // The fence's indentation goes, the code's own stays; blank lines
+        // and markers of the other kind are code; the item goes on after it.
+        assert_eq!(
+            markdown("- a\n  ~~~sh\n  if x\n    y\n\n- z\n  ~~~\n  more\n- b\nend"),
+            "<ul><li>a<pre><code>if x\n  y\n\n- z</code></pre>more</li><li>b</li></ul>\
+             <p>end</p>"
+        );
+        // Right after the marker: the item keeps its place, the first too.
+        assert_eq!(
+            markdown("2. ```\n   9. x\n   ```\n3. ```\n1. y\n```\n4. b"),
+            "<ol start=\"2\"><li><pre><code>9. x</code></pre></li>\
+             <li><pre><code>1. y</code></pre></li><li>b</li></ol>"
+        );
+        // In a list inside the item, whose marker stays as text.
+        assert_eq!(
+            markdown("1. a\n   - ```\n     x\n     ```\n2. b"),
+            "<ol><li>a<br>-<pre><code>x</code></pre></li><li>b</li></ol>"
+        );
+        // Never closed: code to the end.
+        assert_eq!(
+            markdown("1. a\n   ```\n2. b"),
+            "<ol><li>a<pre><code>2. b</code></pre></li></ol>"
+        );
     }
 
     /// #353: a fence of tildes, or one longer than a fence inside it,
