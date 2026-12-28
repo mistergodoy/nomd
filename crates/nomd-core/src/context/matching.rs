@@ -158,7 +158,9 @@ pub(super) fn path_signal(
 /// What an item's reference to `file` (normalized) gives, its points and the
 /// path that brings it, as [`path_signal`]. Of the paths that match, the
 /// longest: a message that writes `parser.rs` beside `src/a/parser.rs` and
-/// `src/b/parser.rs` still names two files (#823). `None` too when it is
+/// `src/b/parser.rs` still names two files (#823). Of two as long, the first
+/// in alphabetical order, not in the message's: the same paths written in
+/// another order bring the same items. `None` too when it is
 /// another spelling of a path in `counted`, those that already gave the item
 /// their points; the item's longest references go first.
 pub(super) fn file_signal<'a>(
@@ -186,7 +188,7 @@ pub(super) fn file_signal<'a>(
         if p.len() >= file.len() && counted.contains(&p) {
             return None;
         }
-        if best.is_none_or(|b| p.len() > b.len()) {
+        if best.is_none_or(|b| (p.len(), b) > (b.len(), p)) {
             best = Some(p);
         }
     }

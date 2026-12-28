@@ -747,6 +747,26 @@ fn a_short_name_beside_whole_paths_does_not_merge_their_files() {
     }
 }
 
+/// #823: a short reference that two whole paths of one length match goes to
+/// the same one whatever their order, so the order does not change what goes
+/// in: on the path four items cite, it would leave all of them out.
+#[test]
+fn the_order_of_the_paths_does_not_change_what_a_short_reference_brings() {
+    let mut s = store();
+    citing(&mut s, 1, "src/a/parser.rs");
+    citing(&mut s, 4, "src/b/parser.rs");
+    item(&mut s, Kind::Note, "Zebra short", None, &["parser.rs"]);
+    for ask in [
+        "parser.rs: see src/a/parser.rs and src/b/parser.rs",
+        "parser.rs: see src/b/parser.rs and src/a/parser.rs",
+    ] {
+        let ctx = s
+            .context_prompt(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(ctx.injected, 6, "{ask}: {}", ctx.text);
+    }
+}
+
 /// #823: git's paths are whole, so a changed file at the root is not a short
 /// name of another.
 #[test]
