@@ -274,11 +274,24 @@ fn event_items(e: &Event) -> Vec<i64> {
 }
 
 /// Keys of a tool's arguments that hold item ids, whatever the tool.
-const ID_KEYS: &[&str] = &["item", "item_id", "src", "dst", "parent_id", "ids", "notes"];
+const ID_KEYS: &[&str] = &[
+    "src",
+    "dst",
+    "parent_id",
+    "ids",
+    "notes",
+    "note",
+    "note_ids",
+];
 
-/// The tools whose `id` is an item's. In the others it is a rule's
-/// (`update_rule`), a session's (`close_handoff`) or a Markdown file's
-/// (`md_read`) (#846).
+/// The key of what a tool is about, and the names it also takes (the
+/// `alias`es of the `id` parameters in `mcp/`). They do not say what it is:
+/// `update_rule` takes its rule as `item_id` too (#846).
+const OWN_ID_KEYS: &[&str] = &["id", "item", "item_id"];
+
+/// The tools whose own id ([`OWN_ID_KEYS`]) is an item's. In the others it
+/// is a rule's (`update_rule`), a session's (`close_handoff`) or a Markdown
+/// file's (`md_read`) (#846).
 const ITEM_TOOLS: &[&str] = &[
     "show",
     "start",
@@ -320,7 +333,8 @@ fn call_items(call: &Call) -> Vec<i64> {
             let mut out = Vec::new();
             if let Ok(Value::Object(o)) = serde_json::from_str(args) {
                 for (k, v) in &o {
-                    if ID_KEYS.contains(&k.as_str()) || (item_tool && k == "id") {
+                    let k = k.as_str();
+                    if ID_KEYS.contains(&k) || (item_tool && OWN_ID_KEYS.contains(&k)) {
                         ids(v, &mut out);
                     }
                 }
