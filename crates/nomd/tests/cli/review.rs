@@ -23,7 +23,6 @@ fn review_and_the_owners_answer_from_the_cli() {
     ok(d, &db, &["add", "Write the parser"]); // #1
     ok(d, &db, &["add", "Pick a storage"]); // #2
     ok(d, &db, &["add", "Later"]); // #3
-    assert!(ok(d, &db, &["review"]).contains("review: off"));
     let on = ok(d, &db, &["review", "on", "task"]);
     assert!(on.contains("review: required for task"), "{on}");
     let out = nomd(d, &db, &["review", "on", "note"]);
@@ -220,6 +219,41 @@ fn review_and_the_owners_answer_from_the_cli() {
         "{shown}"
     );
     assert!(ok(d, &db, &["review", "off"]).contains("review: off"));
+}
+
+/// #903 (decision #907): a database `nomd init` creates requires review for
+/// every kind of work, refusing a direct done, and `review off` lasts over
+/// another init. One that was there before, with no setting, stays off.
+#[test]
+fn init_turns_review_on_only_in_a_database_it_creates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, db) = (dir.path(), dir.path().join("state.db"));
+    let init = ok(d, &db, &["init"]);
+    assert!(init.contains("review before done: on"), "{init}");
+    let review = ok(d, &db, &["review"]);
+    assert!(review.contains("required for task, bug, debt"), "{review}");
+    let done = ["done", "--summary", "written", "--no-notes", "x"];
+    for (id, kind) in [("1", "task"), ("2", "bug"), ("3", "debt")] {
+        ok(d, &db, &["add", &format!("Some {kind}"), "-k", kind]);
+        ok(d, &db, &["start", id]);
+        let out = nomd(d, &db, &[&["status", id][..], &done].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{kind} done with no review");
+        assert!(err.contains("set_status review"), "{err}");
+    }
+    ok(d, &db, &["review", "off"]);
+    let again = ok(d, &db, &["init"]);
+    assert!(!again.contains("review before done"), "{again}");
+    assert!(ok(d, &db, &["review"]).contains("review: off"));
+
+    let old = d.join("old.db");
+    drop(nomd_core::Store::open(&old, nomd_core::Actor::default()).unwrap());
+    let init = ok(d, &old, &["init"]);
+    assert!(init.contains("already initialized"), "{init}");
+    assert!(ok(d, &old, &["review"]).contains("review: off"));
+    ok(d, &old, &["add", "Old work"]);
+    ok(d, &old, &["start", "1"]);
+    ok(d, &old, &[&["status", "1"][..], &done].concat());
 }
 
 /// The day written in the owner's answer, in the wait it leaves and in the

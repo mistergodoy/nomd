@@ -15,6 +15,8 @@ fn basic_flow() {
 
     assert!(ok(d, &db, &["init"]).contains("initialized"));
     assert!(ok(d, &db, &["init"]).contains("already initialized"));
+    // Done directly, with no review (#903).
+    ok(d, &db, &["review", "off"]);
 
     assert!(
         ok(
@@ -530,6 +532,8 @@ fn a_change_with_nothing_to_change_is_refused() {
 fn done_names_the_notes_taken_from_the_work() {
     let (dir, db) = new_project();
     let d = dir.path();
+    // Done directly, with no review (#903).
+    ok(d, &db, &["review", "off"]);
     ok(d, &db, &["add", "Measure the cache"]); // #1
     ok(d, &db, &["add", "Cache hits 92%", "-k", "note"]); // #2
     ok(d, &db, &["start", "1"]);
@@ -573,6 +577,8 @@ fn done_names_the_notes_taken_from_the_work() {
 fn status_reads_an_empty_option_as_not_given() {
     let (dir, db) = new_project();
     let d = dir.path();
+    // Done directly, with no review (#903).
+    ok(d, &db, &["review", "off"]);
     ok(d, &db, &["add", "Fix the parser", "-k", "bug"]); // #1
     ok(d, &db, &["start", "1"]);
     let done = [
@@ -600,6 +606,8 @@ fn status_reads_an_empty_option_as_not_given() {
 fn a_citation_without_a_link_is_suggested() {
     let (dir, db) = new_project();
     let d = dir.path();
+    // Done directly, with no review (#903).
+    ok(d, &db, &["review", "off"]);
     ok(d, &db, &["add", "Retry three times", "-k", "decision"]); // #1
     ok(d, &db, &["add", "Queue the uploads"]); // #2
     let out = ok(

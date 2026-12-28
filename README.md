@@ -658,6 +658,11 @@ claude mcp add nomd -- nomd mcp      # the MCP tools for the agent
 
 Already on markdown files? The next section moves them into the database.
 
+A new database starts with [review before
+done](#review-and-questions-only-you-answer) on: a task, bug or debt closes
+when another conversation, or you, approves it. `nomd review off` turns it
+off.
+
 `init --hooks` also turns off Claude Code's auto memory in that project, so
 the database is the only memory (`--keep-auto-memory` to keep it). What the
 auto memory already holds for the project is not loaded any more either:
@@ -1207,10 +1212,13 @@ reaching later work.
 
 ```sh
 nomd start 12
-nomd status 12 done --summary "Fixed the parser (abc1234)" --note 30
+nomd status 12 review --summary "Fixed the parser (abc1234)" --note 30
 nomd start 13
-nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename"
+nomd status 13 review --summary "Renamed the flag (def5678)" --no-notes "a rename"
 ```
+
+With `review`, the work waits for approval, which closes it (next section);
+where review is off, `done` in its place closes it directly.
 
 ### Review, and questions only you answer
 
@@ -1219,7 +1227,9 @@ Two statuses keep work from ending, or stalling, out of sight:
 ![The statuses of a task, bug or debt: open, in progress, then done, or review first where it is on. Review returns work with what is missing; work in progress may wait on the owner or be blocked.](docs/images/status.svg)
 
 - **`review`**: where review is on (`nomd review on`; `nomd review on bug`
-  for some kinds only; off by default), a task, bug or debt is not done
+  for some kinds only, `nomd review off` for none), as it is for all three
+  in a database `nomd init` creates (one from before that default keeps
+  its setting), a task, bug or debt is not done
   directly: the agent submits it with the same summary and notes
   (`set_status` `review`), and another conversation approves it, a
   reviewer subagent included, never the one that submitted it. The

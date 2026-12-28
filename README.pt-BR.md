@@ -672,6 +672,11 @@ claude mcp add nomd -- nomd mcp      # as ferramentas MCP para o agente
 
 Já usa arquivos markdown? A próxima seção leva o conteúdo deles para o banco.
 
+Um banco novo começa com a [revisão antes de
+done](#revisão-e-perguntas-que-só-você-responde) ligada: uma tarefa, um bug
+ou uma dívida fecha quando outra conversa, ou você, aprova. O `nomd review
+off` desliga.
+
 O `init --hooks` também desliga a memória automática do Claude Code naquele
 projeto, para o banco ser a única memória (`--keep-auto-memory` a mantém). O
 que a memória automática já guarda do projeto também deixa de ser carregado: o
@@ -1229,10 +1234,13 @@ fecha, e um achado escrito só nele deixaria de chegar ao trabalho posterior.
 
 ```sh
 nomd start 12
-nomd status 12 done --summary "Corrigido o parser (abc1234)" --note 30
+nomd status 12 review --summary "Corrigido o parser (abc1234)" --note 30
 nomd start 13
-nomd status 13 done --summary "Renomeada a opção (def5678)" --no-notes "um rename"
+nomd status 13 review --summary "Renomeada a opção (def5678)" --no-notes "um rename"
 ```
+
+Com `review`, o trabalho espera a aprovação, que o fecha (próxima seção);
+onde a revisão está desligada, `done` no lugar fecha direto.
 
 ### Revisão, e perguntas que só você responde
 
@@ -1241,7 +1249,9 @@ Dois status evitam que trabalho termine, ou pare, fora de vista:
 ![Os status de uma tarefa, bug ou dívida: a fazer, em andamento e depois fechado, passando antes pela revisão onde ela está ligada. A revisão devolve o trabalho com o que falta; o que está em andamento pode esperar o dono ou ficar bloqueado.](docs/images/status.pt-BR.svg)
 
 - **`review`**: onde a revisão está ligada (`nomd review on`;
-  `nomd review on bug` para só alguns tipos; desligada por padrão), uma
+  `nomd review on bug` para só alguns tipos, `nomd review off` para nenhum),
+  como vem para os três num banco criado pelo `nomd init` (um de antes desse
+  padrão fica como está), uma
   task, bug ou debt não vai direto para done: o agente a envia com o mesmo
   resumo e as notas (`set_status` `review`), e outra conversa aprova,
   inclusive um subagente revisor, nunca a que enviou. O revisor pega o

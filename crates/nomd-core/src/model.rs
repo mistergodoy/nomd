@@ -90,11 +90,15 @@ str_enum!(
 );
 
 impl Kind {
+    /// The kinds of work ([`Kind::is_work`]), in the order `nomd review`
+    /// names them.
+    pub const WORK: [Kind; 3] = [Kind::Task, Kind::Bug, Kind::Debt];
+
     /// A piece of work (task, bug, debt): claimed while worked on, and
     /// closed as done with a resolution. Decisions and notes are
     /// knowledge (#214).
     pub fn is_work(self) -> bool {
-        matches!(self, Kind::Task | Kind::Bug | Kind::Debt)
+        Kind::WORK.contains(&self)
     }
 
     /// The tiebreak inside one priority (#178): a bug before a debt, a debt

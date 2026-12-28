@@ -119,7 +119,7 @@ pub(super) fn review(store: &mut Store, action: Option<ReviewCommand>) -> Result
         None => store.review_kinds()?,
         Some(ReviewCommand::Off) => store.set_review_kinds(&[])?,
         Some(ReviewCommand::On { kinds }) if kinds.is_empty() => {
-            store.set_review_kinds(&[Kind::Task, Kind::Bug, Kind::Debt])?
+            store.set_review_kinds(&Kind::WORK)?
         }
         Some(ReviewCommand::On { kinds }) => store.set_review_kinds(&kinds)?,
     };

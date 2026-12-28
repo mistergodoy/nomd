@@ -30,6 +30,10 @@ pub(super) struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Command {
     /// Create the database (shared by every worktree of the repository).
+    ///
+    /// A new database starts with review before done on for tasks, bugs and
+    /// debts (`nomd review off` turns it off); one already there keeps its
+    /// setting.
     #[command(group(
         clap::ArgGroup::new("claude_hooks")
             .args(["hooks", "harnesses"])
@@ -320,7 +324,8 @@ pub(super) enum Command {
         start: bool,
     },
     /// Review before done (#553): which kinds need it in this project, and
-    /// what is in review.
+    /// what is in review. On for tasks, bugs and debts in a database
+    /// `nomd init` creates (#903).
     Review {
         #[command(subcommand)]
         action: Option<ReviewCommand>,

@@ -337,6 +337,8 @@ fn rebasing_a_branch() {
 fn cherry_picks_patches_and_reverted_merges() {
     let tmp = repo();
     let d = tmp.path();
+    // Done directly, with no review (#903).
+    ok(d, &["review", "off"]);
     let patches = tempfile::tempdir().unwrap();
 
     // Part of the branch cherry-picked into the base: still pending.

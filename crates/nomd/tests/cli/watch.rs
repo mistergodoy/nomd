@@ -59,6 +59,8 @@ impl Drop for Watch {
 fn watch_waits_for_an_item_to_close() {
     let (dir, db) = new_project();
     let d = dir.path();
+    // Done directly, with no review (#903).
+    ok(d, &db, &["review", "off"]);
     ok(d, &db, &["add", "Write the parser"]);
     ok(d, &db, &["add", "Drop the lexer"]);
 

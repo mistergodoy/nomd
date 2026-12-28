@@ -1,9 +1,11 @@
-//! `nomd init`: the database, and what each harness needs to use it.
+//! `nomd init`: the database, and what each harness needs to use it. A
+//! database it creates starts with review before done on for tasks, bugs
+//! and debts (#903, decision #907); one already there keeps its setting.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use nomd_core::{Actor, Store, git, location};
+use nomd_core::{Actor, Kind, Store, git, location};
 
 use crate::harness::Harness;
 use crate::output::outln;
@@ -192,7 +194,10 @@ fn the_one_database(cwd: &Path, path: PathBuf, for_harness: bool) -> Result<Path
 }
 
 /// Makes the database at `path`, or opens the one there, and gives it the base
-/// branch of the repository `cwd` is in, if it has none.
+/// branch of the repository `cwd` is in, if it has none. Only one made here
+/// gets review before done turned on (#903): one already there may have it off
+/// by choice, or be from a version where off was the default, and turning it on
+/// would refuse the done its project is used to.
 fn create_database(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     let existed = path.is_file();
     if let Some(dir) = path.parent() {
@@ -205,6 +210,9 @@ fn create_database(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     {
         store.set_base_branch(&base)?;
     }
+    if !existed {
+        store.set_review_kinds(&Kind::WORK)?;
+    }
     let verb = if existed {
         "already initialized"
     } else {
@@ -213,6 +221,12 @@ fn create_database(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
     outln!("{verb}: {}", path.display());
     if let Some(base) = store.base_branch() {
         outln!("base branch: {base}");
+    }
+    if !existed {
+        outln!(
+            "review before done: on for task, bug and debt (another conversation or you approve \
+             the work; `nomd review off` turns it off)"
+        );
     }
     Ok(())
 }

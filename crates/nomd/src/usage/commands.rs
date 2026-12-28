@@ -15,8 +15,10 @@ pub(super) const CLI: &[Entry] = &[
             ),
             ex(
                 "nomd init",
-                "Only the database, for use from the CLI or the MCP server.",
-                "Só o banco, para usar pela CLI ou pelo servidor MCP.",
+                "Only the database, for use from the CLI or the MCP server. A new one starts with \
+                 review before done on (nomd review off turns it off).",
+                "Só o banco, para usar pela CLI ou pelo servidor MCP. Um banco novo começa com a \
+                 revisão antes de done ligada (nomd review off desliga).",
             ),
             ex(
                 "nomd init --harness codex",
@@ -411,8 +413,8 @@ pub(super) const CLI: &[Entry] = &[
         examples: &[
             ex(
                 "nomd review on",
-                "Tasks, bugs and debts are done only out of review.",
-                "Tasks, bugs e dívidas só ficam prontos saindo da revisão.",
+                "Tasks, bugs and debts are done only out of review: how a new project starts.",
+                "Tasks, bugs e dívidas só ficam prontos saindo da revisão: como um projeto novo começa.",
             ),
             ex(
                 "nomd review on task bug",

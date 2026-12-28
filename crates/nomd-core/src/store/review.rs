@@ -413,7 +413,8 @@ impl Store {
     }
 
     /// The kinds whose done needs review in this project (#553): none
-    /// unless turned on ([`Store::set_review_kinds`]).
+    /// unless turned on ([`Store::set_review_kinds`]), as `nomd init` does
+    /// for every kind of work in a database it creates (#903).
     pub fn review_kinds(&self) -> Result<Vec<Kind>> {
         review_kinds(&self.conn)
     }
@@ -427,7 +428,7 @@ impl Store {
                 "a {k} is never done, so it has no review: only a task, bug or debt"
             )));
         }
-        let kinds: Vec<Kind> = [Kind::Task, Kind::Bug, Kind::Debt]
+        let kinds: Vec<Kind> = Kind::WORK
             .into_iter()
             .filter(|k| kinds.contains(k))
             .collect();
