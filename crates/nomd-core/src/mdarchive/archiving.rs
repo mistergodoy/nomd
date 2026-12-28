@@ -455,14 +455,17 @@ pub(super) fn read_copy(path: &Path) -> std::io::Result<Vec<u8>> {
 /// (#853): in a folder of its own, as [`Copied::write`] makes it, or, as
 /// before #474, right in the folder of its content, whose SHA-256 then begins
 /// with the folder's name. Such a copy changed since is known only by its
-/// row, which the caller has.
+/// row, which the caller has. Only a regular file (or a link to one) is a
+/// copy, whatever its name.
 pub(super) fn is_copy(archive_root: &Path, rel: &str) -> bool {
     let Some((top, rest)) = rel.split_once('/') else {
         return false;
     };
+    let path = archive_root.join(rel);
     is_copies_folder(top)
-        && (is_hex(rest.split('/').next().unwrap_or_default(), 16)
-            || read_copy(&archive_root.join(rel)).is_ok_and(|b| sha256_hex(&b).starts_with(top)))
+        && path.is_file()
+        && (rest.split_once('/').is_some_and(|(own, _)| is_hex(own, 16))
+            || read_copy(&path).is_ok_and(|b| sha256_hex(&b).starts_with(top)))
 }
 
 /// What `nomd verify` finds between `md_files` and the archive (#415).

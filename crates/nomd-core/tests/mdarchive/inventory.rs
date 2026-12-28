@@ -1111,6 +1111,8 @@ fn a_folder_of_the_project_named_as_one_of_copies_is_in_the_inventory() {
     ];
     write(root, own[0], "# Deep\n");
     write(root, own[1], "# Plan\n");
+    // Named as the folder of a copy, but a file.
+    write(root, "archive/20250101abcd/0123456789abcdef", "data\n");
     write(root, "notes.md", "# Notes\n");
     let mut s = open(&root.join("state.db"));
     let archive_dir = s.md_archive_dir().unwrap();
@@ -1178,6 +1180,10 @@ fn a_fifo_in_the_archive_is_not_waited_on() {
         let row = archive_all(&mut s, &root, &archive).remove(0);
         std::fs::create_dir_all(archive.join("20250101abcd")).unwrap();
         fifo(&archive.join("20250101abcd/pipe.md"));
+        // Nor is one a copy by its name, or by that of its folder.
+        fifo(&archive.join("20250101abcd/0123456789abcdef"));
+        std::fs::create_dir_all(archive.join("20250101abcd/fedcba9876543210")).unwrap();
+        fifo(&archive.join("20250101abcd/fedcba9876543210/pipe.md"));
         let full = nomd_core::verify::VerifyOptions {
             full: true,
             ..Default::default()
