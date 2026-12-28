@@ -226,6 +226,28 @@ fn an_unreadable_index_is_found_beside_a_table_of_any_name() {
     }
 }
 
+/// #884: nor by a temporary table of the same name, which an unqualified
+/// name in the check would mean instead.
+#[test]
+fn an_unreadable_index_hides_no_problem_behind_a_temporary_table() {
+    let (_dir, db) = new_db();
+    sql(
+        &open(&db),
+        "CREATE TABLE other (n INTEGER CHECK (n < 5));
+         PRAGMA ignore_check_constraints = ON;
+         INSERT INTO other VALUES (77);
+         UPDATE items_fts_config SET v = 99 WHERE k = 'version';",
+    );
+    let mut s = open(&db);
+    sql(&s, "CREATE TEMP TABLE other (n INTEGER)");
+    for full in [true, false] {
+        let f = s.verify(None, VerifyOptions { full, fix: false }).unwrap();
+        let integrity = find(&f, "integrity").unwrap();
+        assert!(integrity.message.contains("other"), "{f:?}");
+        assert!(find(&f, "search index").is_some(), "{f:?}");
+    }
+}
+
 /// #890: SQLite's own check speaks of a corrupt index too. That is no reason
 /// to restore a backup, and hides nothing it says of the rest.
 #[test]

@@ -61,14 +61,14 @@ impl Store {
         let conn = self.connection();
         let tables: Vec<String> = db::rows(
             conn,
-            "SELECT name FROM sqlite_schema
+            "SELECT name FROM main.sqlite_schema
               WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
             [],
             |r| r.get(0),
         )?;
         let mut problems = Vec::new();
         for table in tables {
-            let check = format!("PRAGMA {pragma}({})", db::quoted(&table));
+            let check = format!("PRAGMA main.{pragma}({})", db::quoted(&table));
             let of: Vec<String> = db::rows(conn, &check, [], |r| r.get(0))?;
             problems.extend(of);
         }
