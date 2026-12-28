@@ -405,7 +405,9 @@ branch base main` a troca à mão.
 - `nomd web`: uma página em `http://127.0.0.1:7700/`, organizada
   como os arquivos que o nomd substitui (regras, handoff, TODO, decisões,
   dívidas, notas, assuntos), com filtros por tipo, status, assunto,
-  prioridade, branch e texto. O corpo dos itens é renderizado a partir de
+  prioridade, branch e texto. A aba do navegador e o topo de toda página dizem
+  o nome do projeto, para distinguir vários: o da pasta, ou o que você der com
+  `nomd name "..."`. O corpo dos itens é renderizado a partir de
   Markdown (listas, código, negrito, links, títulos), com as imagens. Uma aba
   Sessões lista cada sessão com os números do `nomd stats`, e a página de cada
   sessão mostra o log inteiro dela, em ordem: cada chamada (cada ferramenta MCP
@@ -1166,6 +1168,7 @@ nomd rule edit 4 "Rodar cargo test e clippy antes de todo commit"   # o texto; -
 nomd rule add "As notas da release são um resumo" --when release --when-cmd "git tag*"   # trazida por uma palavra ou um comando
 nomd rule when 5 --word release --word deploy   # troca o que traz uma regra
 nomd handoff                         # handoffs pendentes: onde as sessões pararam
+nomd name "Loja virtual"             # o que distingue o nomd web dele do de outro projeto (padrão: o nome da pasta)
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
 nomd objective --set "..."           # aonde o projeto quer chegar: decisão que diverge vai para você
 nomd handoff --summary "..." --next "..."   # grava o desta sessão (num terminal comum: numa sessão própria)

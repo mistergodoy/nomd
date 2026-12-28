@@ -53,7 +53,8 @@ const WRITTEN: &[TextColumns] = &[
     },
     TextColumns {
         table: "meta",
-        row: "CASE key WHEN 'brief' THEN 'the brief' WHEN 'objective' THEN 'the objective' END",
+        row: "CASE key WHEN 'name' THEN 'the name' WHEN 'brief' THEN 'the brief' \
+              WHEN 'objective' THEN 'the objective' END",
         columns: &[("value", "")],
     },
     TextColumns {

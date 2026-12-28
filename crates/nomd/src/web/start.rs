@@ -11,7 +11,7 @@ use super::items::{item_table, item_table_noted};
 use super::layout::layout;
 use super::markdown::{inline_code, text};
 use super::owner::release_links;
-use super::pieces::{empty, note, section_head};
+use super::pieces::{empty, esc, note, section_head};
 use super::rules::rule_card;
 use super::{Res, Tags};
 
@@ -64,10 +64,21 @@ fn guide_section() -> String {
     )
 }
 
-/// The brief, and the objective below it, as the start of a session shows
-/// them (#668).
+/// The name (#902), the brief, and the objective below it, as the start of a
+/// session shows them (#668); a name that is only the folder's, which the
+/// session does not get, with how to give one.
 fn project_section(store: &Store) -> Res {
     let mut c = format!("<section><h2>{}</h2>", t("Project"));
+    match (store.name()?, store.shown_name()?) {
+        (Some(name), _) => {
+            let _ = write!(c, "<p><strong>{}</strong></p>", esc(&name));
+        }
+        (None, Some(folder)) => c.push_str(&note(&tf(
+            "Shown as {}, the name of its folder: <code>nomd name \"…\"</code> gives it another.",
+            &[&format!("<strong>{}</strong>", esc(&folder))],
+        ))),
+        (None, None) => {}
+    }
     match store.brief()? {
         Some(b) => {
             let _ = write!(

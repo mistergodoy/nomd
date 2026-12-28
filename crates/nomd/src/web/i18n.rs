@@ -248,6 +248,9 @@ fn pt(en: &str) -> Option<&'static str> {
              instrução do servidor MCP."
         }
         "Project" => "Projeto",
+        "Shown as {}, the name of its folder: <code>nomd name \"…\"</code> gives it another." => {
+            "Aparece como {}, o nome da pasta dele: <code>nomd name \"…\"</code> lhe dá outro."
+        }
         "No project brief yet: <code>nomd brief --set \"…\"</code> or the MCP tool <code>set_brief</code>." => {
             "Ainda não há brief do projeto: <code>nomd brief --set \"…\"</code> ou a ferramenta \
              MCP <code>set_brief</code>."

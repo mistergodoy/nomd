@@ -5,7 +5,8 @@
 //! UTC (`Store::now_line`, #119), one line of what is overdue or due
 //! within `DUE_WINDOW_DAYS` (`Store::due_soon`, #122), the markdown files
 //! archived and still to convert (`Store::md_pending_line`, #133), the
-//! project brief with the objective below it (#668, `Store::project_text`:
+//! project's name, when one was given (#902), and its brief with the
+//! objective below it (#668, `Store::project_text`:
 //! one piece, which `Store::brief_given` tells as given), the
 //! `always` rules, the pending handoffs (newest first, each with its age),
 //! one line naming the automatic handoffs that had no room (#489), one line
@@ -412,7 +413,7 @@ impl Store {
         {
             left.lines.push("the markdown files to convert");
         }
-        // The brief with the objective below it, one piece (#668):
+        // The name given (#902), the brief and the objective, one piece (#668):
         // `Store::brief_given` tells by it whether `todo` has to bring it.
         if let Some(project) = self.project_text()? {
             b.section("project");

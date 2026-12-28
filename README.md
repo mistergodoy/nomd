@@ -391,7 +391,9 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   binary.
 - `nomd web`: a page on `http://127.0.0.1:7700/` laid out like the
   files nomd replaces (rules, handoff, TODO, decisions, debts, notes, topics),
-  with filters by kind, status, topic, priority, branch and text. Item bodies
+  with filters by kind, status, topic, priority, branch and text. The browser
+  tab and the top of every page name the project, to tell several apart: by
+  its folder, or as you call it with `nomd name "..."`. Item bodies
   are rendered from Markdown (lists, code, bold, links, headings), with their
   images. A Sessions tab lists every session with the `nomd stats` numbers,
   and each session's page shows its whole log, in order: every call (each MCP
@@ -1144,6 +1146,7 @@ nomd rule edit 4 "Run cargo test and clippy before every commit"   # the text; -
 nomd rule add "Release notes are a summary" --when release --when-cmd "git tag*"   # brought by a word or a command
 nomd rule when 5 --word release --word deploy   # replaces what brings a rule
 nomd handoff                         # pending handoffs: where sessions stopped
+nomd name "Online store"             # what tells its nomd web from another project's (default: the folder's name)
 nomd brief --set "..."               # the project brief read by every session
 nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
 nomd handoff --summary "..." --next "..."   # record this session's (from a plain terminal: one of its own)

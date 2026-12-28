@@ -860,6 +860,21 @@ pub(super) const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "name",
+        pt: "Mostra o nome do projeto ou lhe dá um: é o que distingue o `nomd web` dele do de \
+             outro projeto, na aba do navegador e no topo de toda página. Sem um, é o nome da \
+             pasta do projeto. Um nome dado também abre o brief no início de toda sessão",
+        examples: &[
+            ex("nomd name", "Show it.", "Mostra o nome."),
+            ex(r#"nomd name "Online store""#, "Set it.", "Define o nome."),
+            ex(
+                "nomd name --clear",
+                "Back to the folder's name.",
+                "Volta ao nome da pasta.",
+            ),
+        ],
+    },
+    Entry {
         name: "brief",
         pt: "Mostra o resumo do projeto (lido no início de toda sessão) ou o substitui",
         examples: &[

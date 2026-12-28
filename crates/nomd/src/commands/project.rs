@@ -1,4 +1,4 @@
-//! What every session starts from: the brief, the objective and the handoffs.
+//! What every session starts from: the project's name, the brief, the objective and the handoffs.
 
 use std::path::PathBuf;
 
@@ -30,6 +30,22 @@ fn say_set(what: &str, text: &str, changed: bool) {
         true => "updated",
     };
     outln!("{what} {done}");
+}
+
+/// `nomd name` (#902): the name given or, said as such, the folder's.
+pub(super) fn name(store: &mut Store, name: Option<String>, clear: bool) -> Result<()> {
+    if let Some(name) = given_text(name, None, clear)? {
+        say_set("name", &name, store.set_name(&name)?);
+        return Ok(());
+    }
+    match (store.name()?, store.shown_name()?) {
+        (Some(name), _) => outln!("{name}"),
+        (None, Some(folder)) => {
+            outln!("{folder}\n(the folder's name; to give another: nomd name \"NAME\")");
+        }
+        (None, None) => outln!("(no name yet: nomd name \"NAME\")"),
+    }
+    Ok(())
 }
 
 /// `nomd brief`.

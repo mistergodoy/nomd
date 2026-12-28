@@ -144,7 +144,8 @@ fn guide_missed(s: &mut Store) -> nomd_core::Result<String> {
     Ok(out)
 }
 
-/// The brief with the objective below it (#668), one piece, for `todo`. What
+/// The name given (#902), the brief and the objective below it (#668), one
+/// piece, for `todo`. What
 /// the start context already put in this conversation is not sent again: one
 /// line stands for it. What it left out, or a start that never came, is sent
 /// (#244), and recorded: the next call does not send it again (#257). So are
@@ -154,11 +155,15 @@ fn project_section(s: &mut Store) -> nomd_core::Result<String> {
         return Ok(String::new());
     };
     if s.brief_given()? {
-        let what = match (s.brief()?.is_some(), s.objective()?.is_some()) {
-            (true, true) => "the brief and the objective",
-            (true, false) => "the brief",
-            _ => "the objective",
-        };
+        let what: Vec<&str> = [
+            (s.name()?.is_some(), "the name"),
+            (s.brief()?.is_some(), "the brief"),
+            (s.objective()?.is_some(), "the objective"),
+        ]
+        .into_iter()
+        .filter_map(|(there, what)| there.then_some(what))
+        .collect();
+        let what = what.join(" and ");
         return Ok(format!("project: {what}, already in this conversation\n\n"));
     }
     give(s, Piece::Project, &project)?;

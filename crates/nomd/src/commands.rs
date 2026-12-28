@@ -212,6 +212,7 @@ pub(super) fn dispatch(
         Command::Rule { command } => rules::run(store, command, db, root)?,
         Command::Topic { command } => topics::run(store, command)?,
         Command::Focus { topics, clear } => topics::focus(store, &topics, clear)?,
+        Command::Name { name, clear } => project::name(store, name, clear)?,
         Command::Brief { set, file, clear } => project::brief(store, set, file, clear)?,
         Command::Objective { set, file, clear } => project::objective(store, set, file, clear)?,
         Command::Handoff {

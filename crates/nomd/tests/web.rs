@@ -127,6 +127,38 @@ fn serves_the_database_read_only() {
     assert_eq!(count("SELECT count(*) FROM injections"), 0);
 }
 
+/// #902: two projects' pages are told apart by the tab and the header, by
+/// the folder's name until one is given; an error page too.
+#[test]
+fn every_page_names_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = |folder: &str| {
+        let d = dir.path().join(folder);
+        std::fs::create_dir(&d).unwrap();
+        let db = d.join(".nomd").join("state.db");
+        nomd(&d, &db, &["init"]);
+        let (server, port) = serve(&d, &db);
+        (d, db, server, port)
+    };
+    let (d, db, _one, shop) = served("shop");
+    let (_, _, _other, blog) = served("blog");
+    for page in ["/", "/items", "/docs", "/pt/rules", "/item/42"] {
+        for (port, name) in [(shop, "shop"), (blog, "blog")] {
+            let got = get(port, page);
+            assert!(got.contains(&format!("<title>{name} · ")), "{page}: {got}");
+            assert!(got.contains(&format!(">{name}</span></a>")), "{page}");
+        }
+    }
+    assert!(nomd(&d, &db, &["name"]).starts_with("shop\n(the folder's name"));
+    assert_eq!(nomd(&d, &db, &["name", "Books & <more>"]), "name updated\n");
+    assert_eq!(nomd(&d, &db, &["name"]), "Books & <more>\n");
+    // The page already open shows it at the next request.
+    let got = get(shop, "/items");
+    assert!(got.contains("<title>Books &amp; &lt;more&gt; · "), "{got}");
+    assert_eq!(nomd(&d, &db, &["name", "--clear"]), "name cleared\n");
+    assert!(get(shop, "/").contains("<title>shop · "));
+}
+
 #[test]
 fn attached_images_show_on_the_item_page() {
     let dir = tempfile::tempdir().unwrap();

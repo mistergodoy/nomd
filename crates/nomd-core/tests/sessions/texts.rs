@@ -153,6 +153,61 @@ fn crlf_is_no_change_and_spaces_do_not_clear() {
     assert_eq!(s.objective().unwrap().as_deref(), Some(lf));
 }
 
+/// #902: the name is one short line, above the brief at the start of a
+/// session, and in the export.
+#[test]
+fn the_name_opens_the_brief() {
+    use nomd_core::NAME_MAX_CHARS;
+    let mut s = store();
+    assert_eq!(s.shown_name().unwrap(), None, "in memory, no folder");
+    assert!(s.set_name(" Online store ").unwrap());
+    assert!(!s.set_name("Online store").unwrap());
+    assert_eq!(s.shown_name().unwrap().as_deref(), Some("Online store"));
+    assert_eq!(
+        s.project_text().unwrap().as_deref(),
+        Some("Project: Online store")
+    );
+    s.set_brief("Sells books.").unwrap();
+    assert_eq!(
+        s.project_text().unwrap().as_deref(),
+        Some("Project: Online store\n\nSells books.")
+    );
+    let export = nomd_core::export::export(&s).unwrap();
+    assert!(export.contains("\nname: Online store\n"), "{export}");
+    for bad in [
+        "two\nlines",
+        " ",
+        "ghp_1234567890abcdefghijABCDEFGHIJ123456",
+        &"x".repeat(NAME_MAX_CHARS + 1),
+    ] {
+        assert!(s.set_name(bad).is_err(), "{bad:?}");
+    }
+    assert!(s.set_name("").unwrap());
+    assert_eq!(s.name().unwrap(), None);
+    assert_eq!(s.project_text().unwrap().as_deref(), Some("Sells books."));
+}
+
+/// #902: without a name, the project is called as its folder, told from
+/// where the database is.
+#[test]
+fn the_folder_names_the_project() {
+    use nomd_core::location::folder_name;
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("modules").join("parser");
+    std::fs::create_dir_all(&common).unwrap();
+    std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for (db, name) in [
+        ("shop/.git/nomd/state.db", "shop"),
+        ("shop/.nomd/state.db", "shop"),
+        ("modules/parser/nomd/state.db", "parser"),
+        ("copies/state.db", "copies"),
+        ("copies/nomd/state.db", "nomd"),
+    ] {
+        let db = dir.path().join(db);
+        assert_eq!(folder_name(&db).as_deref(), Some(name), "{db:?}");
+    }
+}
+
 /// #668: the objective is a text of its own, with its history, shown
 /// below the brief at the start of a session, in the start's budget.
 #[test]

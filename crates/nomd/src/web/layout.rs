@@ -1,4 +1,4 @@
-//! The frame every page goes in: the menu, the item views' tabs, the footer,
+//! The frame every page goes in: the project's name (#902), the menu, the item views' tabs, the footer,
 //! the links in the page's language, and the style sheet.
 
 use std::fmt::Write as _;
@@ -34,19 +34,30 @@ const ITEM_TABS: &[(&str, &str, &str)] = &[
 ];
 
 /// The page: `content` (HTML) in its frame, under its title and `intro`.
-/// `nav`: its entry in the menu, or its tab among the items'.
+/// `nav`: its entry in the menu, or its tab among the items'. The project's
+/// name comes first in the browser's title (#902): a narrow tab cuts its end.
 pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content: &str) -> String {
     let title = esc(title);
+    // A name that cannot be read leaves the page without it, not unanswered.
+    let project = store.shown_name().ok().flatten().map(|n| esc(&n));
+    let of_project = project
+        .as_ref()
+        .map(|n| format!("{n} · "))
+        .unwrap_or_default();
     let in_items = nav == "item" || ITEM_TABS.iter().any(|(k, _, _)| *k == nav);
     let mut out = String::with_capacity(content.len() + 4096);
     let _ = write!(
         out,
         "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{title} · nomd</title><style>{CSS}</style></head><body><header>",
+         <title>{of_project}{title} · nomd</title><style>{CSS}</style></head><body><header>",
         i18n::lang().code()
     );
-    out.push_str(&menu(store, if in_items { "items" } else { nav }));
+    out.push_str(&menu(
+        store,
+        project.as_deref(),
+        if in_items { "items" } else { nav },
+    ));
     if in_items {
         out.push_str(&tabs(nav));
     }
@@ -65,9 +76,13 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
     in_language(out)
 }
 
-/// The menu, with the entry `nav` as the page's.
-fn menu(store: &Store, nav: &str) -> String {
-    let mut out = String::from("<nav><a class=\"brand\" href=\"/\">nomd</a>");
+/// The menu, after the name of the `project` (HTML), with the entry `nav` as
+/// the page's.
+fn menu(store: &Store, project: Option<&str>, nav: &str) -> String {
+    let name = project
+        .map(|n| format!(" <span class=\"project\" title=\"{n}\">{n}</span>"))
+        .unwrap_or_default();
+    let mut out = format!("<nav><a class=\"brand\" href=\"/\">nomd{name}</a>");
     // How many wait on the owner (#554), by the menu entry.
     let asked = store.awaiting_owner().map_or(0, |v| v.len());
     for (key, href, label) in NAV {
@@ -147,6 +162,7 @@ nav{display:flex;flex-wrap:wrap;align-items:center;gap:.15rem .25rem;max-width:1
 nav a{padding:.25rem .55rem;border-radius:6px;color:var(--fg)}
 nav a.active{background:var(--soft);font-weight:600}
 nav a.brand{font-weight:700;margin-right:.5rem}
+nav .project{display:inline-block;max-width:16rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;color:var(--accent)}
 nav.tabs{padding:0 1rem;gap:0;border-top:1px solid var(--line);flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 nav.tabs a{border-radius:0;padding:.4rem .8rem;border-bottom:2px solid transparent;color:var(--muted)}
 nav.tabs a.active{background:none;color:var(--fg);border-bottom-color:var(--accent)}

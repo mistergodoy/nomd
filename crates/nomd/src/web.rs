@@ -6,7 +6,7 @@
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
-//! | `/` (Start) | what was read at start | the usage guide built into the binary, brief, objective (#668), `always` rules, pending handoffs, open sessions; items in progress, in review, waiting on the owner and blocked from outside, and the first of the to-do list, one title line each (#92), with how many wait on another item. The start's other lines are left out, and the page says so: the time, what is due, the Markdown files to convert, the index of the other rules (#201, on `/rules`) |
+//! | `/` (Start) | what was read at start | the usage guide built into the binary, the project's name, brief, objective (#668), `always` rules, pending handoffs, open sessions; items in progress, in review, waiting on the owner and blocked from outside, and the first of the to-do list, one title line each (#92), with how many wait on another item. The start's other lines are left out, and the page says so: the time, what is due, the Markdown files to convert, the index of the other rules (#201, on `/rules`) |
 //! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked, each with the form that changes it (#717, see below) |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
@@ -32,6 +32,10 @@
 //! Every page also exists in Portuguese under `/pt/` (`/pt/items?kind=bug`),
 //! with a link in the menu to the same page in the other language: see
 //! [`i18n`].
+//!
+//! Every page has the project's name in its header and first in the
+//! browser's title (#902), to tell the tabs of several projects apart: the one
+//! given with `nomd name` or its folder's (`Store::shown_name`).
 //!
 //! The menu has Start, Waiting on you (with how many), Rules, Handoff,
 //! Sessions, Items, Rounds, Topics and Docs; TODO, In review and the

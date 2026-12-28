@@ -1,6 +1,6 @@
 //! `nomd export`: the whole database as deterministic text, for reading and
 //! for reviewing changes in git, since the database itself stays out of it:
-//! the brief, the objective (#668), the rules with what brings them
+//! the name given to the project (#902), the brief, the objective (#668), the rules with what brings them
 //! (triggers), the topics with their descriptions, distinctions and aliases,
 //! the items with their due dates, links, references, tags and resolution, the
 //! handoffs and the branches. The same database always gives the same text:
@@ -22,6 +22,9 @@ use crate::{Result, Store, db};
 /// Markdown-ish text; an indented body keeps its line breaks.
 pub fn export(store: &Store) -> Result<String> {
     let mut out = String::from("# nomd export\n");
+    if let Some(name) = store.name()? {
+        let _ = writeln!(out, "\nname: {name}");
+    }
     if let Some(base) = store.base_branch() {
         let _ = writeln!(out, "\nbase branch: {base}");
     }

@@ -1,15 +1,20 @@
-//! What the project says of itself: the brief, the objective below it (#668),
-//! and the base branch.
+//! What the project says of itself: its name (#902), the brief, the objective
+//! below it (#668), and the base branch.
 
 use rusqlite::Connection;
 
 use super::{Store, Writer};
-use crate::{Error, Result, db, secrets};
+use crate::{Error, Result, db, location, secrets};
 
 /// The keys of `meta` this part writes.
 const BASE_BRANCH: &str = "base_branch";
 const BRIEF: &str = "brief";
+const NAME: &str = "name";
 const OBJECTIVE: &str = "objective";
+
+/// The name goes in the title of a browser tab and in the header of every page
+/// of `nomd web` (#902): a few words.
+pub const NAME_MAX_CHARS: usize = 60;
 
 /// The brief is read at the start of every session (~700 tokens at most).
 pub const BRIEF_MAX_CHARS: usize = 2000;
@@ -139,20 +144,56 @@ impl Store {
     }
 }
 
-/// The brief and, below it, the objective under [`objective_heading`]
-/// (#668), as the start of a session and `todo` show them: one text, the
-/// `project` piece. `None` when there is neither.
+/// The name given to the project (#902), the brief and, below it, the
+/// objective under [`objective_heading`] (#668), as the start of a session
+/// and `todo` show them: one text, the `project` piece. `None` when there is
+/// none of them. A project with no name given has no line for it: the agent
+/// knows the folder it is in.
 pub(crate) fn project_text(conn: &Connection) -> Result<Option<String>> {
-    let brief = db::meta(conn, BRIEF)?;
-    let Some(objective) = db::meta(conn, OBJECTIVE)? else {
-        return Ok(brief);
-    };
-    let above = brief.map(|b| format!("{b}\n\n")).unwrap_or_default();
-    let heading = objective_heading(&objective);
-    Ok(Some(format!("{above}{heading}\n{objective}")))
+    let name = db::meta(conn, NAME)?.map(|n| format!("Project: {n}"));
+    let objective = db::meta(conn, OBJECTIVE)?.map(|o| format!("{}\n{o}", objective_heading(&o)));
+    let parts: Vec<String> = [name, db::meta(conn, BRIEF)?, objective]
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }
 
 impl Store {
+    /// The name given to the project (`nomd name`, #902), if any.
+    pub fn name(&self) -> Result<Option<String>> {
+        db::meta(&self.conn, NAME)
+    }
+
+    /// What the project is called where several are told apart (`nomd web`,
+    /// #902): the name given or, without one, that of its folder
+    /// ([`location::folder_name`]). `None` when neither says, as for a
+    /// database in memory.
+    pub fn shown_name(&self) -> Result<Option<String>> {
+        Ok(self
+            .name()?
+            .or_else(|| db::file(&self.conn).and_then(location::folder_name)))
+    }
+
+    /// Names the project (an empty text takes the name out, back to the
+    /// folder's). Returns `false` when nothing changed. Refused past
+    /// [`NAME_MAX_CHARS`], on more than one line, with a secret, or if it
+    /// would take the start of a session, which reads it above the brief,
+    /// past [`START_BUDGET`](crate::context::START_BUDGET).
+    pub fn set_name(&mut self, name: &str) -> Result<bool> {
+        if name.trim().chars().any(char::is_control) {
+            return Err(Error::invalid(
+                "the name is one line, with no control characters",
+            ));
+        }
+        self.set_start_text(
+            NAME,
+            name,
+            NAME_MAX_CHARS,
+            "a few words; what the project is goes in the brief",
+        )
+    }
+
     /// The project brief: what the project is, shown first at the start of
     /// every session.
     pub fn brief(&self) -> Result<Option<String>> {
@@ -169,9 +210,9 @@ impl Store {
         db::meta(&self.conn, OBJECTIVE)
     }
 
-    /// The brief and the objective as the start of a session shows them:
-    /// the brief, then the objective under [`objective_heading`]. `None`
-    /// when there is neither.
+    /// The name given, the brief and the objective as the start of a session
+    /// shows them: `Project: NAME`, the brief, then the objective under
+    /// [`objective_heading`]. `None` when there is none of them.
     pub fn project_text(&self) -> Result<Option<String>> {
         project_text(&self.conn)
     }
@@ -205,7 +246,7 @@ impl Store {
         )
     }
 
-    /// Sets `key`, the brief or the objective, to `text`, of `max`
+    /// Sets `key`, the name, the brief or the objective, to `text`, of `max`
     /// characters at most; `keep` is what one longer is told to keep. CRLF
     /// is recorded as LF, and is no change by itself. Only an empty text
     /// clears it: one of spaces alone is refused (#841).

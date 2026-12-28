@@ -423,6 +423,18 @@ pub(super) enum Command {
         #[arg(long, value_name = "SESSION", conflicts_with = "summary")]
         close: Option<i64>,
     },
+    /// Show the project's name, or give it one: what tells its `nomd web`
+    /// from another project's, in the browser tab and at the top of every
+    /// page. Without one, it is the name of the project's folder. A name
+    /// given also opens the brief at the start of every session.
+    Name {
+        /// The new name: one line, 60 characters at most.
+        #[arg(conflicts_with = "clear")]
+        name: Option<String>,
+        /// Remove the name given: back to the folder's.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Show the project brief (read at the start of every session), or
     /// replace it.
     Brief {

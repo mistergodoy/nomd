@@ -23,7 +23,7 @@
 //! - `search`: full-text search, and the items close to a text;
 //! - `sessions`: sessions and their context epochs, and `handoffs` what one
 //!   leaves to the next;
-//! - `project`: the brief, the objective and the base branch;
+//! - `project`: the name, the brief, the objective and the base branch;
 //! - `rules`: the project's rules;
 //! - `upkeep`: what nomd writes by itself, for no session.
 
@@ -65,7 +65,9 @@ pub(crate) use links::{
 };
 pub use lists::TodoView;
 pub use owner::{Answered, AskOwner, OwnerQuestion, WAIT_MARK, choice_line};
-pub use project::{BRIEF_MAX_CHARS, OBJECTIVE_MAX_CHARS, objective_heading, objective_version};
+pub use project::{
+    BRIEF_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, objective_heading, objective_version,
+};
 pub use review::{CHANGED_WHILE_READ, JudgedPriority, ReturnCheck, ReturnPriority};
 pub use sessions::{CallOrigin, Compaction, Opener, SessionBy, SessionKey, SessionSeen};
 pub(crate) use sessions::{SESSION_COLUMNS, session_from_row, session_named};
