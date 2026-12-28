@@ -657,6 +657,52 @@ fn verify_does_not_say_masked_when_masking_failed() {
     );
 }
 
+/// #830: nor is one whose text another process changed between its reading
+/// and its writing (here a trigger, as the first of each is masked): it is
+/// named, the others are masked, and the next run masks it.
+#[test]
+fn verify_does_not_say_masked_what_changed_meanwhile() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Deploy")).unwrap();
+    s.create_item(NewItem::new(Kind::Task, "Release")).unwrap();
+    s.connection()
+        .execute_batch(&format!(
+            "UPDATE items SET resolution = 'finished with {GH}';
+             INSERT INTO topics(name, description, distinctions)
+               VALUES ('alpha', 'The first of the two topics', 'other: {GH}'),
+                      ('beta', 'The second of the two topics', 'other: {GH}');
+             CREATE TRIGGER item_meanwhile AFTER UPDATE OF resolution ON items WHEN NEW.id = 1
+             BEGIN UPDATE items SET body = 'changed' WHERE id = 2; END;
+             CREATE TRIGGER topic_meanwhile AFTER UPDATE OF distinctions ON topics
+               WHEN NEW.name = 'alpha'
+             BEGIN UPDATE topics SET distinctions = distinctions || '!' WHERE name = 'beta'; END;"
+        ))
+        .unwrap();
+    let mut secrets = |fix| {
+        s.verify(None, VerifyOptions { full: true, fix })
+            .unwrap()
+            .into_iter()
+            .find(|f| f.check == "secrets")
+    };
+    let found = secrets(true).expect("reported");
+    assert!(found.fixable && !found.fixed, "{found:?}");
+    assert_eq!(
+        found.repair_error.as_deref(),
+        Some("item #2, topic beta changed while being masked; run it again")
+    );
+    assert!(
+        found.message.ends_with(": nomd verify --fix masks it"),
+        "{found:?}"
+    );
+    let left = secrets(false).expect("still there").message;
+    assert!(
+        left.contains("in item #2 summary (a GitHub token), topic beta distinctions"),
+        "{left}"
+    );
+    assert!(secrets(true).expect("reported").fixed);
+    assert_eq!(secrets(false), None);
+}
+
 /// #733: no command writes a review round's texts again, so the full run
 /// masks them, as it does what was captured; and the name of a batch, which
 /// is made of the units (#749).

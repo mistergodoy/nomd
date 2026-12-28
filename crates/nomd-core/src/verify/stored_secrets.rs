@@ -8,7 +8,7 @@ use rusqlite::params;
 use super::checks::Run;
 use super::finding::{Finding, Repair, SECRETS, Severity};
 use crate::search::search_body;
-use crate::{Result, Store, db, render, secrets};
+use crate::{Error, Result, Store, db, render, secrets};
 
 /// The columns of a table with text written on purpose.
 struct TextColumns {
@@ -228,9 +228,11 @@ impl Store {
 
     /// Masks the secrets in [`UNWRITABLE`]. What an item is searched by holds
     /// its summary (#288), and is written with it. A text changed since it
-    /// was read is left for the next run.
+    /// was read is left for the next run, and is an error that names it, given
+    /// once the others are masked (#830).
     fn mask_unwritable(&self) -> Result<()> {
         let conn = self.connection();
+        let mut left = Vec::new();
         let summaries: Vec<(i64, Option<String>, String)> = db::rows(
             conn,
             "SELECT id, body, resolution FROM items WHERE resolution IS NOT NULL",
@@ -240,11 +242,14 @@ impl Store {
         for (id, body, text) in summaries {
             if let Cow::Owned(masked) = secrets::mask(&text) {
                 let searched = search_body(body.as_deref(), Some(&masked));
-                conn.execute(
+                let written = conn.execute(
                     "UPDATE items SET resolution = ?1, search_body = ?2
                       WHERE id = ?3 AND resolution = ?4 AND body IS ?5",
                     params![masked, searched, id, text, body],
                 )?;
+                if written == 0 {
+                    left.push(format!("item #{id}"));
+                }
             }
         }
         let distinctions: Vec<(String, String)> = db::rows(
@@ -255,13 +260,22 @@ impl Store {
         )?;
         for (name, text) in distinctions {
             if let Cow::Owned(masked) = secrets::mask(&text) {
-                conn.execute(
+                let written = conn.execute(
                     "UPDATE topics SET distinctions = ?1 WHERE name = ?2 AND distinctions = ?3",
-                    [masked, name, text],
+                    [&masked, &name, &text],
                 )?;
+                if written == 0 {
+                    left.push(format!("topic {name}"));
+                }
             }
         }
-        Ok(())
+        if left.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!(
+            "{} changed while being masked; run it again",
+            left.join(", ")
+        )))
     }
 
     /// Values of [`CAPTURED`] with a secret (masked or refused when
