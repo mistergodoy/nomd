@@ -673,3 +673,51 @@ fn a_written_path_many_items_cite_goes_to_the_judge() {
         ctx.text
     );
 }
+
+/// #823: an item that writes the same file two ways gets its points once.
+/// Counted twice, five items citing it would each pass the threshold.
+#[test]
+fn a_file_an_item_cites_in_two_spellings_counts_once() {
+    let mut s = store();
+    let spellings: [&[&str]; 5] = [
+        &["src/parser.rs", "./src/parser.rs"],
+        &["src/parser.rs", r"src\parser.rs"],
+        &["src/parser.rs", "parser.rs"],
+        &["src/parser.rs"],
+        &["src/parser.rs"],
+    ];
+    let mut ids: Vec<i64> = Vec::new();
+    for files in spellings {
+        ids.push(item(&mut s, Kind::Note, "Zebra", None, files));
+    }
+    let changed = ["src/parser.rs".to_owned()];
+    for (ask, changed) in [("go on", &changed[..]), ("look at src/parser.rs", &[])] {
+        // No judge: a fifth of the points each, under the threshold.
+        let ctx = s
+            .context_prompt(ask, changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(ctx.injected, 0, "{ask}: {}", ctx.text);
+        // With one, it decides on all five, the two spellings too.
+        let judge = FakeJudge::new(&[], false);
+        s.context_prompt_with(ask, changed, PROMPT_BUDGET, &DEFAULT_COUNTER, Some(&judge))
+            .unwrap();
+        let mut asked = judge.asked.borrow()[0].2.clone();
+        asked.sort();
+        assert_eq!(asked, keys(&ids), "{ask}");
+    }
+
+    // Two files are still two: both shares count.
+    let two = item(
+        &mut s,
+        Kind::Note,
+        "Zebra two",
+        None,
+        &["src/parser.rs", "src/lexer.rs"],
+    );
+    let changed = ["src/parser.rs".to_owned(), "src/lexer.rs".to_owned()];
+    let ctx = s
+        .context_prompt("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
+        .unwrap();
+    assert_eq!(ctx.injected, 1, "{}", ctx.text);
+    assert!(ctx.text.contains(&format!("#{two} ")), "{}", ctx.text);
+}

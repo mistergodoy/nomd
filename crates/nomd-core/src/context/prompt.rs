@@ -184,6 +184,9 @@ impl Store {
             ))
         })?;
         let mut found = Vec::new();
+        // A path counts once per item, however many of its references it
+        // matches: `src/a.rs` and `./src/a.rs` are one file (#823).
+        let mut seen = HashSet::new();
         // The items each path brings, of those that may enter uncited: its
         // points are shared among them (#823).
         let mut citing: HashMap<&str, HashSet<i64>> = HashMap::new();
@@ -193,6 +196,9 @@ impl Store {
             if let Some((points, signal, path)) =
                 path_signal(&message.paths, message.changed, |p| same_file(&value, p))
             {
+                if !seen.insert((id, path)) {
+                    continue;
+                }
                 found.push((id, points, signal, path));
                 if enters {
                     citing.entry(path).or_default().insert(id);

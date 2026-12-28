@@ -31,6 +31,8 @@
 //! where no judge answered, a path counts only its share, so the `README.md`
 //! or the big module that dozens of items cite brings none of them by itself.
 //! A rule's scope is written for its files: its points are never shared.
+//! An item that writes one file two ways (`src/a.rs`, `./src/a.rs`) gets its
+//! points once.
 //!
 //! Priority and in-progress bonuses only reorder; they are not signals
 //! (#250). The signals' points alone decide what reaches `THRESHOLD`:
