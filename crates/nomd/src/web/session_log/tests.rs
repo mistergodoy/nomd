@@ -364,3 +364,90 @@ fn the_item_filter_skips_numbers_of_other_things() {
     assert!(b.contains("MCP show") && b.contains("nomd link 3"), "{b}");
     assert!(!b.contains("MCP update_rule") && !b.contains("nomd md read"));
 }
+
+/// A name that holds an item in one tool holds none in the tools that do not
+/// take it as such: every name, in every tool (#846). `md_done` takes a text
+/// as `note`, which may be a number.
+#[test]
+fn a_tools_argument_is_an_item_only_where_the_tool_takes_one() {
+    use nomd_core::session_log::{CallVia, NewCall};
+    const OWN: [&str; 3] = ["id", "item", "item_id"];
+    let names = [
+        "id",
+        "item",
+        "item_id",
+        "parent_id",
+        "not_same_as",
+        "notes",
+        "note",
+        "note_ids",
+        "src",
+        "dst",
+        "session",
+        "session_id",
+        "limit",
+        "part",
+        "every",
+        "priority",
+        "seen_version",
+    ];
+    let takes = |tool: &str, name: &str| match tool {
+        "show" | "start" | "claim" | "archive_item" => OWN.contains(&name),
+        "update_item" => OWN.contains(&name) || name == "parent_id",
+        "set_status" => OWN.contains(&name) || ["notes", "note", "note_ids"].contains(&name),
+        "create_item" => ["parent_id", "not_same_as"].contains(&name),
+        "link" => ["src", "dst"].contains(&name),
+        _ => false,
+    };
+    let tools = [
+        "show",
+        "start",
+        "claim",
+        "archive_item",
+        "update_item",
+        "set_status",
+        "create_item",
+        "link",
+        "todo",
+        "list_items",
+        "search",
+        "list_rules",
+        "create_rule",
+        "update_rule",
+        "set_rule_active",
+        "set_rule_triggers",
+        "md_read",
+        "md_classify",
+        "md_done",
+        "record_session",
+        "close_handoff",
+        "set_brief",
+        "set_objective",
+        "list_topics",
+        "create_topic",
+        "update_topic",
+        "merge_topic",
+    ];
+    let mut s = store();
+    let sid = s.actor().session_id.unwrap();
+    let mut calls = Vec::new();
+    for tool in tools {
+        for name in names {
+            for value in ["12", r#""12""#, r##"["#12"]"##] {
+                calls.push((tool, name, format!("{{\"{name}\":{value}}}")));
+            }
+        }
+    }
+    for (tool, _, args) in &calls {
+        let mark = s.call_mark().unwrap();
+        let mut call = NewCall::new(CallVia::Mcp, tool);
+        call.args = Some(args);
+        s.log_call(&mark, &call).unwrap();
+    }
+    let log = s.session_log(sid).unwrap();
+    let logged: Vec<&Entry> = log.iter().filter(|e| matches!(e, Entry::Call(_))).collect();
+    assert_eq!(logged.len(), calls.len());
+    for (e, (tool, name, args)) in logged.into_iter().zip(&calls) {
+        assert_eq!(about_item(e, 12), takes(tool, name), "{tool} {args}");
+    }
+}

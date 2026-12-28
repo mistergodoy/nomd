@@ -273,33 +273,21 @@ fn event_items(e: &Event) -> Vec<i64> {
     }
 }
 
-/// Keys of a tool's arguments that hold item ids, whatever the tool.
-const ID_KEYS: &[&str] = &[
-    "src",
-    "dst",
-    "parent_id",
-    "ids",
-    "notes",
-    "note",
-    "note_ids",
-];
-
-/// The key of what a tool is about, and the names it also takes (the
-/// `alias`es of the `id` parameters in `mcp/`). They do not say what it is:
-/// `update_rule` takes its rule as `item_id` too (#846).
-const OWN_ID_KEYS: &[&str] = &["id", "item", "item_id"];
-
-/// The tools whose own id ([`OWN_ID_KEYS`]) is an item's. In the others it
-/// is a rule's (`update_rule`), a session's (`close_handoff`) or a Markdown
-/// file's (`md_read`) (#846).
-const ITEM_TOOLS: &[&str] = &[
-    "show",
-    "start",
-    "claim",
-    "update_item",
-    "set_status",
-    "archive_item",
-];
+/// The arguments of the MCP tool `tool` that hold item ids, by every name it
+/// takes them (the `alias`es of its parameters in `mcp/`). By tool, for the
+/// same name is something else in another: `id`, `item` and `item_id` are a
+/// rule in `update_rule`, `id` a session in `close_handoff` and a Markdown
+/// file in `md_done`, whose `note` is a text (#846).
+fn item_keys(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "show" | "start" | "claim" | "archive_item" => &["id", "item", "item_id"],
+        "update_item" => &["id", "item", "item_id", "parent_id"],
+        "set_status" => &["id", "item", "item_id", "notes", "note", "note_ids"],
+        "create_item" => &["parent_id", "not_same_as"],
+        "link" => &["src", "dst"],
+        _ => &[],
+    }
+}
 
 /// Whether the bare numbers of the command `name` are items: not a rule's,
 /// a Markdown file's, a review round's or its candidate's, a session's, nor
@@ -329,12 +317,11 @@ fn call_items(call: &Call) -> Vec<i64> {
     };
     match call.via {
         CallVia::Mcp => {
-            let item_tool = ITEM_TOOLS.contains(&call.name.as_str());
+            let keys = item_keys(&call.name);
             let mut out = Vec::new();
             if let Ok(Value::Object(o)) = serde_json::from_str(args) {
                 for (k, v) in &o {
-                    let k = k.as_str();
-                    if ID_KEYS.contains(&k) || (item_tool && OWN_ID_KEYS.contains(&k)) {
+                    if keys.contains(&k.as_str()) {
                         ids(v, &mut out);
                     }
                 }
