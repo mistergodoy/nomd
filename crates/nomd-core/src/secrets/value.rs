@@ -32,7 +32,7 @@
 
 use std::cell::OnceCell;
 
-use super::escapes::{ends_escape, opening_quote};
+use super::escapes::{ends_escape, opening_quote, written_space};
 use super::formats::known;
 use super::is_delim;
 use super::literal::literal_by_line;
@@ -296,11 +296,15 @@ fn extent(text: &str, after: Assignment<'_>, nesting: &Nesting<'_>) -> Option<Ex
 /// next paragraph (the review of 2a26637): it ends a label's value in prose.
 /// But it ends nothing of code (the review of e8c3a09), after a name in quotes
 /// (JSON takes any space between `:` and the value) or a `=` (an argument of
-/// Python across lines).
-fn value_start(text: &str, after: Assignment<'_>) -> usize {
+/// Python across lines). The line break may be written in two characters, in a
+/// string ([`written_value_start`]).
+pub(super) fn value_start(text: &str, after: Assignment<'_>) -> usize {
     let spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
     let start = after.at + spaces(&text[after.at..]);
     let rest = &text[start..];
+    if rest.starts_with('\\') {
+        return written_value_start(text, after, start).unwrap_or(start);
+    }
     let next = if !rest.starts_with(['\n', '\r']) {
         None
     } else if after.quoted_name || after.sep == b'=' {
@@ -312,6 +316,49 @@ fn value_start(text: &str, after: Assignment<'_>) -> usize {
     };
     next.filter(|next| opening_quote(next).is_some())
         .map_or(start, |next| text.len() - next.len())
+}
+
+/// Where the value in quotes starts past the line breaks and tabs written in
+/// two characters at byte `start` of `text` (#874, the review of 4e44101:
+/// `{\"token\":\n\"…\"}` was let through), if one does; as after real ones, not
+/// past a blank line after a label.
+///
+/// The quote is of the string the break is in: `\n` comes with `\"`, `\\n` with
+/// `\\\"` (as in [`quoted_end`]). One with no backslash closes the string
+/// (`"token=\n" + x`), unless it is the one the name is in
+/// (`'{"token":\n"…"}'`), which then is not that of the string.
+fn written_value_start(text: &str, after: Assignment<'_>, start: usize) -> Option<usize> {
+    let mut at = start;
+    let mut depth = None;
+    let mut lines = 0;
+    let mut last = 0;
+    while let Some((len, c)) = written_space(&text[at..]) {
+        if *depth.get_or_insert(len - 1) != len - 1 {
+            return None;
+        }
+        // `\r\n` is one break.
+        lines += usize::from(c == b'r' || (c == b'n' && last != b'r'));
+        last = c;
+        at += len;
+        let rest = &text[at..];
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if spaces > 0 {
+            last = 0;
+        }
+        at += spaces;
+    }
+    if lines > 1 && !after.quoted_name && after.sep == b':' {
+        return None;
+    }
+    let (slashes, quote) = opening_quote(&text[at..])?;
+    let of_name = || {
+        let name = text[..after.at].trim_end_matches([':', '=', ' ', '\t']);
+        after.quoted_name
+            && name
+                .strip_suffix(quote)
+                .is_some_and(|name| !name.ends_with('\\'))
+    };
+    (2 * depth? == slashes + 1 || (slashes == 0 && of_name())).then_some(at)
 }
 
 /// Whether the backtick at a byte of the text closes the code span of markdown

@@ -780,12 +780,69 @@ fn a_literal_on_a_line_written_in_a_string() {
     }
 }
 
+/// #874, the review of 4e44101: a line break written in two characters
+/// between the separator and the value in quotes, as a real one there.
+#[test]
+fn a_value_after_a_written_break() {
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, value) in [
+        (r#"{"body":"{\"token\":\n\"riverstone\"}"}"#, "riverstone"),
+        (
+            r#"{"body":"{\"token\":\r\n  \"riverstone\",\n\"a\":1}"}"#,
+            "riverstone",
+        ),
+        (r#"{\"token\" : \n\n\t\"river stone\"}"#, "river stone"),
+        (r#"{\"token\":\t\"riverstone\"}"#, "riverstone"),
+        (r"{\'token\':\n\'riverstone\'}", "riverstone"),
+        // One string deeper, and quotes written by their code.
+        (r#"{\\\"token\\\":\\n\\\"riverstone\\\"}"#, "riverstone"),
+        (
+            r"{\u0022token\u0022:\n\u0022riverstone\u0022}",
+            "riverstone",
+        ),
+        // In a string of the other quote.
+        (r#"'{"token":\n  "riverstone"}'"#, "riverstone"),
+        // A name out of quotes.
+        (r#""password=\n\"riverstone\"""#, "riverstone"),
+        (r#""password =\n\"riverstone\"""#, "riverstone"),
+        (r#""password :=\n\"riverstone\"""#, "riverstone"),
+        (r#""the token:\n\"hunter22\"""#, "hunter22"),
+        (r#""user: bob\ntoken:\n  \"riverstone\"""#, "riverstone"),
+    ] {
+        let want = text.replace(value, a);
+        assert_eq!(mask(text), want, "{text}");
+        assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+        assert!(refuse("the body", text).is_err(), "{text}");
+    }
+    for text in [
+        // The quote closes the string the break is in.
+        r#"print("token=\n" + riverstone + "x")"#,
+        r#"print("the token:\n" + hunter22 + "x")"#,
+        r#"print("{\"token\":\n" + hunter22 + "x")"#,
+        r#"print('{"token":\n' + hunter22 + 'x')"#,
+        r#"{\"token\":\n\"\"}"#,
+        r#"{\"token\":\n\"$TOKEN\"}"#,
+        r#"{\"token\":\n{\"type\":\"string\"}}"#,
+        r#"{\"token\":\nnull,\"a\":\"riverstone\"}"#,
+        r"token :=\n\n x",
+        // As after a real break: a label of prose, its value not deeper, or
+        // past a blank line.
+        r#""user: bob\ntoken:\n\"riverstone\"""#,
+        r#""user: bob\n  token:\n  \"riverstone\"""#,
+        r#""the token:\n\n\"hunter22\"""#,
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
 #[test]
 fn many_escaped_quotes_take_linear_time() {
     for unit in [
         r#"\"token\":\"riverstone\","#,
         r#"\"token\":\"$x\\\""#,
         r#"token=\""#,
+        r#"\"token\":\n\"riverstone\","#,
+        r"token:\n\n",
         r#"token=\\\" "#,
         r"\u0022token\u0022:\u0022riverstone\u0022,",
         r"\\\\u0022",

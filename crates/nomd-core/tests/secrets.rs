@@ -153,6 +153,11 @@ fn a_token_glued_to_a_written_escape_is_seen_everywhere() {
             "assigned to a name",
         ),
         (
+            r#"{"body":"{\"token\":\n\"riverstone\"}"}"#.to_owned(),
+            format!(r#"{{"body":"{{\"token\":\n\"{assigned}\"}}"}}"#),
+            "assigned to a name",
+        ),
+        (
             r"{\u0022token\u0022:\u0022riverstone\u0022}".to_owned(),
             format!(r"{{\u0022token\u0022:\u0022{assigned}\u0022}}"),
             "assigned to a name",

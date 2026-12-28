@@ -15,16 +15,20 @@
 //!
 //! The quotes of a name and of its value may be escaped, as in JSON inside a
 //! string (`{\"token\":\"…\"}`, #874), or written by their code (`\u0022`,
-//! #877), which [`scan`](super::scan) reads as the same.
+//! #877), which [`scan`](super::scan) reads as the same. A line break written
+//! in two characters may come between the separator and the value there
+//! (`\"token\":\n\"…\"`).
 //!
 //! After any of these also with spaces around the separator
 //! (`config.py:12:password = …`, what grep prints, #739). A path is no name
 //! (`token::decode`, #283).
 
-use super::escapes::{after_breaks, ends_escape, opening_quote, without_quote_escape};
+use super::escapes::{
+    after_breaks, ends_escape, opening_quote, without_quote_escape, without_written_spaces,
+};
 use super::names::{last_name, secret_name};
 use super::nesting::Nesting;
-use super::value::{Assignment, value_span};
+use super::value::{Assignment, value_span, value_start};
 
 /// Only spaces and quotes between a name and its separator, with the
 /// backslashes that escape a quote: anything else (a comma, a closing backtick, a new line) means it is not an assignment.
@@ -115,8 +119,14 @@ fn assignment_spaced(
         let glued = s.strip_prefix('=').is_some_and(|value| {
             !value.starts_with(['=', '~']) && !text[spos + 1..].starts_with('>')
         });
-        let sep_len = if s == ":=" { 2 } else { 1 };
-        if (glued || s == ":" || s == ":=") && adjacent(before) {
+        // Line breaks written in two characters may be glued to it, before a
+        // value in quotes (`\"token\":\n\"…\"`, the review of 4e44101).
+        let colon = [":=", ":"].into_iter().find(|sep| {
+            s.strip_prefix(sep)
+                .is_some_and(|rest| without_written_spaces(rest).is_empty())
+        });
+        let sep_len = colon.map_or(1, str::len);
+        if (glued || colon.is_some()) && adjacent(before) {
             let rest = &text[spos + sep_len..];
             // A separator in quotes of its own is grammar, not an
             // assignment: `token "=" ( token / quoted-string )`. The quote
@@ -124,12 +134,12 @@ fn assignment_spaced(
             let own = before
                 .strip_suffix(['"', '\''])
                 .is_some_and(|b| b.ends_with([' ', '\t']) && rest.starts_with(&before[b.len()..]));
-            if own || (s == ":" && at > 0 && arn_resource(&text[..pos + at - 1])) {
+            if own || (colon == Some(":") && at > 0 && arn_resource(&text[..pos + at - 1])) {
                 return None;
             }
             let after = Assignment {
                 at: spos + sep_len,
-                sep: if s == ":" { b':' } else { b'=' },
+                sep: if colon == Some(":") { b':' } else { b'=' },
                 amp: false,
                 until: None,
                 // With the value glued to the `=`, a word of letters reads
@@ -142,6 +152,11 @@ fn assignment_spaced(
                 name_at: name_place(tok, at).then_some(pos + at),
                 assigning,
             };
+            if colon.is_some_and(|sep| sep.len() < s.len())
+                && opening_quote(&text[value_start(text, after)..]).is_none()
+            {
+                return None;
+            }
             return value_span(text, after, nesting);
         }
     }

@@ -161,6 +161,28 @@ fn ends_entry(text: &str, end: usize, quote: char, place: Place) -> bool {
         || (spaced && comment)
 }
 
+/// Whether the value in quotes whose text starts at byte `body` is on a line
+/// after that of its name, and not indented deeper than it. The line break may
+/// be written in two characters (#874), and then so may the one before the
+/// name, at byte `name_at`.
+fn on_a_shallow_line(text: &str, after: usize, name_at: usize, body: usize) -> bool {
+    let between = &text[after..body];
+    if between.contains(['\n', '\r']) {
+        return indent(text, body) <= indent(text, after);
+    }
+    let Some(line) = ["\\n", "\\r"]
+        .iter()
+        .filter_map(|line| between.rfind(line))
+        .max()
+    else {
+        return false;
+    };
+    let value = between[line + 2..].trim_end_matches(['"', '\'', '\\']);
+    let lead = text[..name_at].trim_end_matches([' ', '\t', '-', '*']);
+    let name = &text[lead.len()..name_at];
+    value.len() <= name.len() - name.trim_start_matches([' ', '\t']).len()
+}
+
 /// Whether `name` is written as the first word of a sentence: a capital,
 /// then lower case letters (`Password`, `Senha`; not `password`,
 /// `PASSWORD` or `Db_password`).
@@ -200,12 +222,12 @@ pub(super) fn literal_by_line(
     v: &str,
     nesting: &Nesting<'_>,
 ) -> bool {
-    let place = after
-        .name_at
-        .map_or(Place::Prose, |at| place_at(text, at, nesting));
-    let next_line = text[after.at..body].contains(['\n', '\r']);
+    let Some(name_at) = after.name_at else {
+        return false;
+    };
+    let place = place_at(text, name_at, nesting);
     if place == Place::Prose
-        || (next_line && indent(text, body) <= indent(text, after.at))
+        || on_a_shallow_line(text, after.at, name_at, body)
         || !ends_entry(text, end, quote, place)
     {
         return false;

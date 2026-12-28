@@ -209,6 +209,22 @@ pub(super) fn before_written_line(before: &str) -> Option<&str> {
     (text.len() < before.len()).then_some(text)
 }
 
+/// The line break or tab written in two characters that `t` starts with
+/// (`\n`, `\r`, `\t`): its length, one more than its backslashes, and its
+/// letter.
+pub(super) fn written_space(t: &str) -> Option<(usize, u8)> {
+    escape(t).filter(|&(_, c)| matches!(c, b'n' | b'r' | b't'))
+}
+
+/// `t` without the line breaks and tabs written in two characters it starts
+/// with ([`written_space`]).
+pub(super) fn without_written_spaces(mut t: &str) -> &str {
+    while let Some((len, _)) = written_space(t) {
+        t = &t[len..];
+    }
+    t
+}
+
 /// Where what follows each [`written_break`] of `t` starts, or the last of
 /// those with nothing between them (`\r\n`): between the two, the `\n` would
 /// be read as part of what follows (`\nnext_token`).
