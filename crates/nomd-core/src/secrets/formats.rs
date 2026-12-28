@@ -616,7 +616,9 @@ fn starts_parameter(t: &str) -> bool {
 /// after it is of something else. A quote may be part of a password, so it ends
 /// the URL only if it is written as the one right before the scheme, and if
 /// what follows cannot be more of the same word: a `:` and another such quote,
-/// a line break or tab, or the `>` of a tag (`\u003E`).
+/// a line break or tab, or the `>` of a tag (`\u003E`). With no host
+/// (`redis://:2024\u0022\u003E…@cache.example`), the user is empty and what
+/// reads as a port starts the password.
 fn ends_in_quotes_by_code(before: &str, authority: &str) -> bool {
     let outside = before
         .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
@@ -628,6 +630,9 @@ fn ends_in_quotes_by_code(before: &str, authority: &str) -> bool {
     let quote = &before[outside.len() - slashes..outside.len() + 5];
     let after_host =
         authority.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !authority[..authority.len() - after_host.len()].contains(char::is_alphanumeric) {
+        return false;
+    }
     let after_port = after_host.strip_prefix(':').map_or(after_host, |port| {
         let rest = port.trim_start_matches(|c: char| c.is_ascii_digit());
         if port[..port.len() - rest.len()].parse::<u16>().is_ok() {

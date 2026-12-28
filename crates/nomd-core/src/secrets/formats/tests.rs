@@ -1235,6 +1235,19 @@ fn a_url_between_quotes_written_by_their_code_ends_at_them() {
             r"\u0027https://bob:hunter22\u0027:\u0027x@db.example\u0027",
             format!(r"\u0027https://bob:{pw}@db.example\u0027"),
         ),
+        // No host: the user is empty and the password starts with digits.
+        (
+            r"\u0022redis://:2024\u0022\u003Eriver@cache.example\u0022",
+            format!(r"\u0022redis://:{pw}@cache.example\u0022"),
+        ),
+        (
+            r"\u0027redis://:2024\u0027:\u0027river@cache.example\u0027",
+            format!(r"\u0027redis://:{pw}@cache.example\u0027"),
+        ),
+        (
+            r"\u0022redis:\/\/-:2024\u0022\nriver@cache.example\u0022",
+            format!(r"\u0022redis:\/\/-:{pw}@cache.example\u0022"),
+        ),
         // The value of such a key is still read.
         (
             r"{\u0022http://db.example:8080\u0022:\u0022https://bob:hunter\u002722@db.example\u0022}",
