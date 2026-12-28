@@ -51,6 +51,7 @@ mod search;
 mod sessions;
 mod status;
 mod upkeep;
+mod workflows;
 
 pub use atomic::Interrupt;
 pub(crate) use atomic::check_interrupt;
@@ -76,6 +77,7 @@ pub use sessions::{CallOrigin, Compaction, Opener, SessionBy, SessionKey, Sessio
 pub(crate) use sessions::{SESSION_COLUMNS, session_from_row, session_named};
 pub use status::Kept;
 pub(crate) use status::{closed_at_after, waiting_reason};
+pub use workflows::{WORKFLOW_MAX_CHARS, WORKFLOW_NAME_MAX_CHARS, Workflow};
 
 use atomic::Atomic;
 use project::base_branch_of;

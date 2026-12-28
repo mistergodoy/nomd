@@ -1,8 +1,8 @@
 //! `nomd export`: the whole database as deterministic text, for reading and
 //! for reviewing changes in git, since the database itself stays out of it:
-//! the name given to the project (#902), the brief, the objective (#668), the rules with what brings them
-//! (triggers), the topics with their descriptions, distinctions and aliases,
-//! the items with their due dates, links, references, tags and resolution, the
+//! the name given to the project (#902), the brief, the objective (#668), the
+//! workflows saved (#906), the rules with what brings them (triggers), the
+//! topics with their descriptions, distinctions and aliases, the items with their due dates, links, references, tags and resolution, the
 //! handoffs and the branches. The same database always gives the same text:
 //! ordered by id (topics by name), and without what changes on its own
 //! (`updated_at`, claims, telemetry), the settings kept in `meta` (the focus
@@ -36,6 +36,9 @@ pub fn export(store: &Store) -> Result<String> {
         if let Some(text) = text {
             let _ = writeln!(out, "\n## {heading}\n\n{text}");
         }
+    }
+    for w in store.workflows()?.iter().filter(|w| w.saved) {
+        let _ = writeln!(out, "\n## Workflow {}\n\n{}", w.name, w.text);
     }
     rules(&mut out, store)?;
     topics(&mut out, store)?;

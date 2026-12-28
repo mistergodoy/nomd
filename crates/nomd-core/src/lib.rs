@@ -45,6 +45,7 @@ pub use store::{
     Actor, Answered, AskOwner, BRIEF_MAX_CHARS, CHANGED_WHILE_READ, CallOrigin, Compaction,
     Interrupt, JudgedPriority, Kept, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, Opener, OwnerQuestion,
     PlanCreated, PlanStep, Progress, ReturnCheck, ReturnPriority, SessionBy, SessionKey,
-    SessionSeen, Store, TodoView, WAIT_MARK, choice_line, conversation_holder, item_version,
-    objective_heading, objective_version, session_holder,
+    SessionSeen, Store, TodoView, WAIT_MARK, WORKFLOW_MAX_CHARS, WORKFLOW_NAME_MAX_CHARS, Workflow,
+    choice_line, conversation_holder, item_version, objective_heading, objective_version,
+    session_holder,
 };

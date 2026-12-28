@@ -1,14 +1,15 @@
 //! `nomd web`: a local page over the database, laid out like the files
 //! nomd replaces (rules, handoff, TODO, decisions...), with filters. It
 //! reads, and writes only through its forms: the owner's answers to what
-//! waits on them, the changes to an item on its page (#667) and to a rule
-//! on `/rules` (#717).
+//! waits on them, the changes to an item on its page (#667), to a rule
+//! on `/rules` (#717) and to a workflow on `/workflows` (#906).
 //!
 //! | Page | Stands for | Content |
 //! |---|---|---|
 //! | `/` (Start) | what was read at start | the usage guide built into the binary, the project's name, brief, objective (#668), `always` rules, pending handoffs, open sessions; items in progress, in review, waiting on the owner and blocked from outside, and the first of the to-do list, one title line each (#92), with how many wait on another item. The start's other lines are left out, and the page says so: the time, what is due, the Markdown files to convert, the index of the other rules (#201, on `/rules`) |
 //! | `/owner` (Waiting on you) | — | the items waiting on the owner (#554), each with its question and alternatives in a form, then the ones the owner told to wait (#664), each with a form to release it: the answer or the release is written to the database (see below) |
 //! | `/rules` | AGENTS.md / CLAUDE.md | rules grouped: always, `project`/`global`, by path; each with what brings it (the words of a message and the commands of its triggers, #408); inactive ones marked, each with the form that changes it (#717, see below) |
+//! | `/workflows` | the prompt written at every session | the workflows (#906), the built-in ones marked, each with the form that changes it and the one that removes it; and a form for a new one |
 //! | `/handoff` | HANDOFF.md | pending handoffs (automatic ones marked), open sessions with their draft, taken-over ones; filter by branch |
 //! | `/items` | the rest | every item, filtered |
 //! | `/todo` | TODO.md | the `todo` view (open items only), then the items in progress (#233), in review (#553) and waiting on the owner (#554), then what waits on another item (an open blocker or child) with what holds it (#120), and what waits on something outside (status blocked) with its reason (#199) |
@@ -37,8 +38,8 @@
 //! browser's title (#902), to tell the tabs of several projects apart: the one
 //! given with `nomd name` or its folder's (`Store::shown_name`).
 //!
-//! The menu has Start, Waiting on you (with how many), Rules, Handoff,
-//! Sessions, Items, Rounds, Topics and Docs; TODO, In review and the
+//! The menu has Start, Waiting on you (with how many), Rules, Workflows,
+//! Handoff, Sessions, Items, Rounds, Topics and Docs; TODO, In review and the
 //! kinds show as tabs under it on the item pages. Filters of `/items`:
 //! text (the search, by relevance), kind, status, priority, topic (read
 //! as `ls` reads it: an alias or another spelling finds it), origin branch,
@@ -59,14 +60,16 @@
 //! change, through the store's one write path (an event per field, as the
 //! CLI writes, as the person at the terminal that started the page, with
 //! no session: what an agent's session holds does not stop it, as it does
-//! not stop the CLI). Three pages take them:
+//! not stop the CLI). Four pages take them:
 //! - `/owner`: the owner's answer to each question, and the go-ahead on an
 //!   item they told to wait (`owner`);
 //! - `/item/N` (#667): the fields of the item (`item_edit`), its status
 //!   (`item_status`), its links, the archive and the claim of a session that
 //!   left it;
 //! - `/rules` (#717): a rule's text, scope, always, triggers and whether it is
-//!   active (`rules`).
+//!   active (`rules`);
+//! - `/workflows` (#906): a workflow's text, a new one, one removed
+//!   (`workflows`).
 //!
 //! What a form carries is in `form`, what is done with one sent in `post`, and
 //! the HTTP side in `http`: the standard library only, bound to 127.0.0.1.
@@ -119,6 +122,7 @@ mod start;
 mod tests;
 mod todo;
 mod topics;
+mod workflows;
 
 use form::Refused;
 use handoff::handoff;
@@ -137,6 +141,7 @@ use sessions::sessions;
 use start::start;
 use todo::todo;
 use topics::topics;
+use workflows::workflows;
 
 pub const DEFAULT_PORT: u16 = 7700;
 
@@ -322,8 +327,8 @@ fn route(store: &Store, path: &str, q: &Params) -> Page {
 }
 
 /// [`route`], with the form refused (#591, #667) for its page to show:
-/// `/owner` says why, an item's page and `/rules` also keep what the edit
-/// form carried.
+/// `/owner` says why, an item's page, `/rules` and `/workflows` also keep what
+/// the edit form carried.
 fn route_with(store: &Store, path: &str, q: &Params, refused: Option<&Refused>) -> Page {
     // `/pt/…`: the same page in Portuguese (#94).
     let (lang, path) = i18n::of_path(path);
@@ -343,6 +348,7 @@ fn route_with(store: &Store, path: &str, q: &Params, refused: Option<&Refused>) 
         "" => start(store),
         "/owner" => owner(store, q, refused.map(|r| r.why.as_str())),
         "/rules" => rules(store, q, refused),
+        "/workflows" => workflows(store, q, refused),
         "/handoff" => handoff(store, q),
         "/todo" => todo(store),
         "/items" => items(store, q),

@@ -54,7 +54,8 @@ const WRITTEN: &[TextColumns] = &[
     TextColumns {
         table: "meta",
         row: "CASE key WHEN 'name' THEN 'the name' WHEN 'brief' THEN 'the brief' \
-              WHEN 'objective' THEN 'the objective' END",
+              WHEN 'objective' THEN 'the objective' \
+              ELSE CASE WHEN key LIKE 'workflow:%' THEN 'the workflow ' || substr(key, 10) END END",
         columns: &[("value", "")],
     },
     TextColumns {
@@ -395,6 +396,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret in a workflow's text is said to be there, by its name (#906).
+    #[test]
+    fn a_secret_in_a_workflow_is_found() {
+        let s = Store::open_in_memory(crate::Actor::default()).unwrap();
+        db::set_meta(
+            s.connection(),
+            "workflow:queue",
+            Some("Use password=hunter22"),
+        )
+        .unwrap();
+        db::set_meta(s.connection(), "focus:/x", Some("password=hunter22")).unwrap();
+        let found = format!("{:?}", s.secrets_to_rewrite().unwrap().unwrap());
+        assert!(found.contains("the workflow queue"), "{found}");
+        assert!(!found.contains("hunter22"), "{found}");
+    }
 
     /// The text columns no secret is looked for in, by why.
     const LEFT_OUT: &[(&str, &[&str])] = &[

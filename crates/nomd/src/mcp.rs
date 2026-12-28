@@ -25,7 +25,8 @@
 //! With `open_world_hint` true on a tool that writes, Codex would ask for
 //! approval before each call of it, and `codex exec` would refuse it (#798).
 //!
-//! Besides the tools, it serves the handoff skill (`skill.rs`, #521).
+//! Besides the tools, it serves the handoff skill (`skill.rs`, #521) and the
+//! project's workflows as prompts (`prompts`, #906).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ mod archive;
 mod call;
 mod items;
 mod project;
+mod prompts;
 mod reading;
 mod related;
 mod rules;
@@ -386,10 +388,31 @@ impl ServerHandler for Nomd {
         Ok(ReadResourceResult::new(vec![file]).into())
     }
 
+    async fn list_prompts(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListPromptsResult, rmcp::ErrorData> {
+        let prompts = self.read_apart(prompts::list).await?;
+        Ok(rmcp::model::ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: rmcp::model::GetPromptRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
+        let got = self
+            .read_apart(move |s| prompts::get(s, &request.name))
+            .await?;
+        Ok(got.into())
+    }
+
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
+                .enable_prompts()
                 // The Skills extension rides on resources.
                 .enable_resources()
                 .enable_skills()

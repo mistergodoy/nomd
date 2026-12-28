@@ -946,6 +946,56 @@ pub(super) const CLI: &[Entry] = &[
         ],
     },
     Entry {
+        name: "workflow",
+        pt: "Os workflows do projeto: prompts gravados uma vez em vez de reescritos a cada sessão, \
+             como o que esvazia a lista de afazeres. O servidor MCP dá cada um como prompt, que \
+             no Claude Code vira comando (`/mcp__nomd__queue`)",
+        examples: &[],
+    },
+    Entry {
+        name: "workflow ls",
+        pt: "Lista os workflows, cada um com a primeira linha do texto",
+        examples: &[ex(
+            "nomd workflow ls",
+            "The project's and the two nomd brings.",
+            "Os do projeto e os dois que o nomd traz.",
+        )],
+    },
+    Entry {
+        name: "workflow show",
+        pt: "Imprime o texto de um workflow, para um agente seguir",
+        examples: &[ex(
+            "nomd workflow show queue",
+            "For an agent whose harness has no MCP prompts: ask it to run this and follow it.",
+            "Para um agente cujo harness não tem prompts MCP: peça que rode isto e siga o texto.",
+        )],
+    },
+    Entry {
+        name: "workflow set",
+        pt: "Grava um workflow, no lugar do que tem o mesmo nome",
+        examples: &[
+            ex(
+                "nomd workflow set queue --file queue.md",
+                "This project's own way to empty the list, in place of the one nomd brings.",
+                "O jeito deste projeto de esvaziar a lista, no lugar do que o nomd traz.",
+            ),
+            ex(
+                r#"nomd workflow set triage --text "Read the open bugs and give each a priority""#,
+                "A new one: /mcp__nomd__triage in Claude Code, once nomd is reconnected in /mcp.",
+                "Um novo: /mcp__nomd__triage no Claude Code, depois de reconectar o nomd no /mcp.",
+            ),
+        ],
+    },
+    Entry {
+        name: "workflow rm",
+        pt: "Remove um workflow gravado; um que o nomd traz volta ao texto dele",
+        examples: &[ex(
+            "nomd workflow rm queue",
+            "Back to the one nomd brings.",
+            "Volta ao que o nomd traz.",
+        )],
+    },
+    Entry {
         name: "mcp",
         pt: "Roda o servidor MCP no stdio (para `claude mcp add nomd -- nomd mcp`)",
         examples: &[

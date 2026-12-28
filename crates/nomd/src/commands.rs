@@ -1,7 +1,7 @@
 //! What each command does on the database: [`dispatch`] gives it to its
 //! function, in a file per subject: the ones of the MCP server's tools
 //! (`items`, `work`, `reading`, `rules`, `topics`, `project`, `archive`), and
-//! the command line's own, `similar`, `context`, `import`, `stats`, `branches`
+//! the command line's own, `workflows`, `similar`, `context`, `import`, `stats`, `branches`
 //! and `database`. What a change to an item does and says as the server's is
 //! in `changes.rs`.
 
@@ -31,6 +31,7 @@ mod similar;
 mod stats;
 mod topics;
 mod work;
+mod workflows;
 
 /// The text of a file: UTF-8, or UTF-16 with its byte order mark, which the
 /// `>` of Windows PowerShell 5.1 writes; the mark taken off. What does not
@@ -246,6 +247,7 @@ pub(super) fn dispatch(
         Command::Name { name, clear } => project::name(store, name, clear)?,
         Command::Brief { set, file, clear } => project::brief(store, set, file, clear)?,
         Command::Objective { set, file, clear } => project::objective(store, set, file, clear)?,
+        Command::Workflow { command } => workflows::run(store, command)?,
         Command::Handoff {
             summary,
             next,

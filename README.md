@@ -417,8 +417,8 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   block, back to the to-do list, close as done, approve or return work in
   review, reopen, discard), archives a closed one, adds and removes its links
   and lets go of a claim. On **Rules**, each rule's text, scope, triggers, always and active
-  are edited the same way. A form made before an agent changed the item does not undo that
-  change: the fields you did not touch are left alone, one you changed
+  are edited the same way, and on **Workflows** each workflow's text.
+  A form made before an agent changed the item does not undo that change: the fields you did not touch are left alone, one you changed
   that the agent changed too is refused, with what you typed kept, and so
   is a status move or a claim release from a status or a holder the item
   no longer has. The check and the write are one transaction.
@@ -1156,6 +1156,7 @@ nomd name "Online store"             # what tells its nomd web from another proj
 nomd brief --set "..."               # the project brief read by every session
 nomd objective --set "..."           # where the project wants to go: a decision that diverges goes to you
 nomd handoff --summary "..." --next "..."   # record this session's (from a plain terminal: one of its own)
+nomd workflow set queue --file queue.md     # the prompt that empties the to-do list, saved once
 ```
 
 ### A plan, recorded before the work
@@ -1179,6 +1180,34 @@ discarded, and the plan's own task comes into the to-do list when no step is
 left. `nomd web` shows how far it is ("3 of 8 done") on the item's page, in the
 list of items and in what waits on the to-do page. The judges do not read a plan: search
 before recording one.
+
+### Workflows: the prompt you would write again
+
+"Start the next item until none is left, one subagent an item, one at a time,
+no review here": a prompt like that is saved once, as a workflow. In Claude
+Code each workflow is a command, by the MCP server's prompts:
+
+```text
+/mcp__nomd__queue                    empty the to-do list, a subagent an item, one at a time
+/mcp__nomd__review                   review what is in review, a subagent that did not do the work for each
+```
+
+These two come with nomd. How the work is done (the model and the effort of the
+subagents, one at a time or several, review or not) is said in the text, so to
+change it you write the text your way: on the **Workflows** page of `nomd web`,
+or from the CLI:
+
+```sh
+nomd workflow ls                         # the workflows
+nomd workflow show queue > queue.md      # its text, to start from
+nomd workflow set queue --file queue.md  # yours, in place of the one nomd brings
+nomd workflow set triage --text "Read the open bugs and give each a priority"   # a new one
+nomd workflow rm queue                   # back to the one nomd brings
+```
+
+A new workflow shows as a command once nomd is reconnected (`/mcp`), and a
+changed text goes at its next use. In a harness with no MCP prompts, ask the
+agent to follow `nomd workflow show queue`.
 
 ### Pointing the agent at an item: write `#12`
 

@@ -129,6 +129,25 @@ fn pt(en: &str) -> Option<&'static str> {
         // Menu and tabs.
         "Start" => "Início",
         "Rules" => "Regras",
+        "Workflows" => "Workflows",
+        // The workflows (#906).
+        "Prompts saved once instead of written again at every session. In Claude Code each is a command, /mcp__nomd__NAME (a new one, once nomd is reconnected in /mcp); elsewhere, ask the agent to follow nomd workflow show NAME." => {
+            "Prompts gravados uma vez em vez de reescritos a cada sessão. No Claude Code cada um é um comando, /mcp__nomd__NOME (um novo, depois de reconectar o nomd no /mcp); nos outros, peça ao agente que siga nomd workflow show NOME."
+        }
+        "built into nomd" => "de fábrica",
+        "changed here" => "alterado aqui",
+        "Back to the one nomd brings" => "Voltar ao de fábrica",
+        "Remove this workflow" => "Remover este workflow",
+        "New workflow" => "Novo workflow",
+        "Name: lowercase letters, digits and hyphens" => {
+            "Nome: letras minúsculas, dígitos e hifens"
+        }
+        "{} saved." => "{} salvo.",
+        "{} removed." => "{} removido.",
+        "{} is back to the one nomd brings." => "{} voltou ao de fábrica.",
+        "Nothing changed: the form had {} as it is." => {
+            "Nada mudou: o formulário tinha {} como está."
+        }
         "Handoff" => "Handoff",
         "Sessions" => "Sessões",
         "Items" => "Itens",
@@ -786,6 +805,7 @@ mod tests {
         for k in [
             "Start",
             "Rules",
+            "Workflows",
             "Handoff",
             "Sessions",
             "Items",

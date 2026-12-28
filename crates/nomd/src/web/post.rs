@@ -1,4 +1,4 @@
-//! A form sent to the page (#591, #667, #717): what it is refused for, what
+//! A form sent to the page (#591, #667, #717, #906): what it is refused for, what
 //! it writes, and the page it goes back to.
 //!
 //! A form is refused unless the `Host` is this machine's, an `Origin` (if
@@ -6,8 +6,8 @@
 //! (an address typed in), the body is a urlencoded form, and the form's token
 //! is the one this process put in the page (random per process: another site
 //! cannot read it). A good one redirects to the page again (303), which says
-//! what it did; a refused one shows the page with why, an item's or a rule's
-//! edit form with what was typed, a secret in it masked.
+//! what it did; a refused one shows the page with why, an item's, a rule's or
+//! a workflow's edit form with what was typed, a secret in it masked.
 
 use std::borrow::{Borrow, Cow};
 
@@ -20,12 +20,12 @@ use super::item::item_change;
 use super::owner::owner_answer;
 use super::query::{Params, decode};
 use super::rules::rule_change;
+use super::workflows::workflow_change;
 use super::{Page, route_with};
 
 /// What a POST is refused with on any other path, and a method other
 /// than GET, HEAD and POST anywhere.
-pub(super) const ONLY_FORMS: &str =
-    "nomd web reads (GET), and writes only through the forms of /owner, /rules and /item/N (POST)";
+pub(super) const ONLY_FORMS: &str = "nomd web reads (GET), and writes only through the forms of /owner, /rules, /workflows and /item/N (POST)";
 
 /// The pages with forms, which take a POST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,8 @@ enum FormPage {
     Owner,
     /// `/rules`: a change to a rule (#717).
     Rules,
+    /// `/workflows`: a change to a workflow (#906).
+    Workflows,
     /// `/item/N`: a change to the item.
     Item(i64),
 }
@@ -45,6 +47,7 @@ impl FormPage {
         match path.trim_end_matches('/') {
             "/owner" => Some(FormPage::Owner),
             "/rules" => Some(FormPage::Rules),
+            "/workflows" => Some(FormPage::Workflows),
             p => p
                 .strip_prefix("/item/")
                 .and_then(|n| n.parse().ok())
@@ -158,6 +161,7 @@ fn write(
             }
         }
         FormPage::Rules => writes()?.atomically(|w| rule_change(w, form))?,
+        FormPage::Workflows => writes()?.atomically(|w| workflow_change(w, form))?,
         // Read, checked against what the form was made from and written
         // in one transaction: no other writer lands in between.
         FormPage::Item(id) => {

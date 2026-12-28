@@ -125,7 +125,7 @@ impl Nomd {
 
 impl State {
     /// Makes the store ready for a call, `cancelled` once its client says so.
-    fn ready(&mut self, cancelled: Option<Interrupt>) -> Result<(), String> {
+    pub(super) fn ready(&mut self, cancelled: Option<Interrupt>) -> Result<(), String> {
         // The store hears of a cancellation from now on (#314): one that
         // came while the call waited (for a judge, for the lock) stops it
         // here, before it reads or writes anything.

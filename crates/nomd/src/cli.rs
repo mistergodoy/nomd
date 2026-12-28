@@ -490,6 +490,19 @@ pub(super) enum Command {
         #[arg(long)]
         clear: bool,
     },
+    /// The project's workflows: prompts saved once instead of written again
+    /// at every session, as the one that empties the to-do list.
+    ///
+    /// The MCP server gives each as a prompt, which in Claude Code is a
+    /// command (`/mcp__nomd__queue`); where the harness has no MCP prompts,
+    /// ask the agent to follow `nomd workflow show queue`. How it is to be
+    /// done (which model, one subagent at a time or several, review or not)
+    /// is said in the text. nomd brings two, `queue` and `review`, and one
+    /// saved under their name takes their place.
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommand,
+    },
     /// Run the MCP server on stdio (for `claude mcp add nomd -- nomd mcp`).
     Mcp {
         /// The agent harness that runs it (default: Claude Code): its
@@ -692,11 +705,11 @@ pub(super) enum Command {
         baseline: Vec<PathBuf>,
     },
     /// Local web page over the database (rules, handoff, sessions, to-do,
-    /// items with filters, rounds, topics, and docs of every command), on
-    /// 127.0.0.1. It writes only through its forms: the owner's answers on
+    /// items with filters, rounds, topics, workflows, and docs of every
+    /// command), on 127.0.0.1. It writes only through its forms: the owner's answers on
     /// Waiting on you, on an item's page its fields, status, links,
-    /// archive and claim (#667), and on Rules each rule (#717), as this
-    /// terminal writes.
+    /// archive and claim (#667), and on Rules each rule (#717) and on
+    /// Workflows each workflow (#906), as this terminal writes.
     Web {
         #[arg(long, default_value_t = web::DEFAULT_PORT)]
         port: u16,
@@ -1125,6 +1138,28 @@ pub(super) enum TopicCommand {
     },
     /// Merge `from` into `into`: its items move, its name becomes an alias.
     Merge { from: String, into: String },
+}
+
+#[derive(Subcommand)]
+pub(super) enum WorkflowCommand {
+    /// List the workflows, each with the first line of its text.
+    Ls,
+    /// Print a workflow's text, for an agent to follow.
+    Show { name: String },
+    /// Save a workflow, in place of the one with its name.
+    Set {
+        /// What it is called by: lowercase letters, digits and hyphens.
+        name: String,
+        /// Its text: what the agent is told, as you would write it.
+        #[arg(long, conflicts_with = "file", required_unless_present = "file")]
+        text: Option<String>,
+        /// Read the text from this file: UTF-8, or UTF-16 with its byte
+        /// order mark.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Remove a saved workflow; one nomd brings goes back to its text.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]

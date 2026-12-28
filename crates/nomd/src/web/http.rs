@@ -1,7 +1,7 @@
 //! The HTTP side: a connection read and answered, one thread each.
 //!
-//! The standard library only: GET and HEAD, and POST on `/owner`, `/rules` and
-//! `/item/N` alone; one thread per connection (browsers open idle connections
+//! The standard library only: GET and HEAD, and POST on `/owner`, `/rules`,
+//! `/workflows` and `/item/N` alone; one thread per connection (browsers open idle connections
 //! ahead, and one must not hold up the others), bound to 127.0.0.1. The
 //! request line and headers are up to 16 KiB, a form's body up to 256 KiB (an
 //! item's body goes whole in it, percent-encoded): longer headers are refused

@@ -13,6 +13,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("start", "/", "Start"),
     ("owner", "/owner", "Waiting on you"),
     ("rules", "/rules", "Rules"),
+    ("workflows", "/workflows", "Workflows"),
     ("handoff", "/handoff", "Handoff"),
     ("sessions", "/sessions", "Sessions"),
     ("items", "/items", "Items"),

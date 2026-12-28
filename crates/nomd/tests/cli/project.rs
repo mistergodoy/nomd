@@ -352,3 +352,41 @@ fn in_a_subfolder_outside_git_the_root_is_the_folder_of_the_database() {
     let out = run(&sub, &["show", id], "");
     assert!(out.contains("file: sub/TODO.md"), "{out}");
 }
+
+/// #906: `nomd workflow`, for the agents with no MCP prompts.
+#[test]
+fn a_workflow_is_saved_shown_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.db");
+    ok(d, &db, &["init"]);
+    let brought = ok(d, &db, &["workflow", "show", "queue"]);
+    assert!(brought.contains("awaiting_owner"), "{brought}");
+    std::fs::write(d.join("queue.md"), "Mine.\r\nGo.\r\n").unwrap();
+    let set = ["workflow", "set", "queue", "--file", "queue.md"];
+    assert_eq!(ok(d, &db, &set), "workflow queue saved\n");
+    assert_eq!(ok(d, &db, &set), "workflow queue unchanged\n");
+    assert_eq!(ok(d, &db, &["workflow", "show", "queue"]), "Mine.\nGo.\n");
+    ok(
+        d,
+        &db,
+        &["workflow", "set", "triage", "--text", "Read the bugs"],
+    );
+    let list = ok(d, &db, &["workflow", "ls"]);
+    assert!(
+        list.starts_with("queue (built in, changed here): Mine.\nreview (built in): "),
+        "{list}"
+    );
+    assert!(list.ends_with("triage: Read the bugs\n"), "{list}");
+    let export = ok(d, &db, &["export"]);
+    assert!(
+        export.contains("## Workflow queue\n\nMine.\nGo.\n"),
+        "{export}"
+    );
+    assert!(!export.contains("Workflow review"), "{export}");
+    let back = ok(d, &db, &["workflow", "rm", "queue"]);
+    assert_eq!(back, "workflow queue is back to the one nomd brings\n");
+    assert_eq!(ok(d, &db, &["workflow", "show", "queue"]), brought);
+    let gone = ok(d, &db, &["workflow", "rm", "triage"]);
+    assert_eq!(gone, "workflow triage removed\n");
+}

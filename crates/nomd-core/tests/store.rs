@@ -17,6 +17,8 @@ mod plans;
 mod search;
 #[path = "store/work.rs"]
 mod work;
+#[path = "store/workflows.rs"]
+mod workflows;
 
 use common::{done, invalid, nothing, open, pull, remove_file, task, topic};
 use nomd_core::{

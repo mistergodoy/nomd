@@ -432,8 +432,8 @@ branch base main` a troca à mão.
   como done, aprovar ou devolver trabalho em revisão, reabrir, descartar),
   arquiva um fechado, acrescenta e remove ligações e solta um claim. Em **Regras**, o texto, o
   escopo, os gatilhos, o always e o ativa de cada regra são editados do mesmo
-  jeito. Um formulário feito antes de um agente mudar o item não desfaz essa
-  mudança: os campos que você não tocou são deixados em paz, um que você mudou
+  jeito, e em **Workflows** o texto de cada workflow.
+  Um formulário feito antes de um agente mudar o item não desfaz essa mudança: os campos que você não tocou são deixados em paz, um que você mudou
   e o agente também mudou é recusado, mantido o que você digitou, e o mesmo
   vale para uma troca de status ou uma liberação de claim a partir de um
   status ou de um dono que o item não tem mais. A conferência e a gravação são
@@ -1178,6 +1178,7 @@ nomd name "Loja virtual"             # o que distingue o nomd web dele do de out
 nomd brief --set "..."               # o brief do projeto, lido por toda sessão
 nomd objective --set "..."           # aonde o projeto quer chegar: decisão que diverge vai para você
 nomd handoff --summary "..." --next "..."   # grava o desta sessão (num terminal comum: numa sessão própria)
+nomd workflow set queue --file queue.md     # o prompt que esvazia a lista de afazeres, gravado uma vez
 ```
 
 ### Um plano, gravado antes do trabalho
@@ -1201,6 +1202,34 @@ descartado, e a task do próprio plano entra na lista de afazeres quando não
 sobra passo. O `nomd web` mostra o andamento ("3 de 8 concluídos") na página do
 item, na lista de itens e no que espera na página de afazeres. Os juízes não leem um
 plano: busque antes de gravar um.
+
+### Workflows: o prompt que você escreveria de novo
+
+"Comece o próximo item até não sobrar nenhum, um subagente por item, um por
+vez, sem revisar aqui": um prompt assim é gravado uma vez, como workflow. No
+Claude Code cada workflow é um comando, pelos prompts do servidor MCP:
+
+```text
+/mcp__nomd__queue                    esvazia a lista de afazeres, um subagente por item, um por vez
+/mcp__nomd__review                   revisa o que está em revisão, cada item com um subagente que não fez o trabalho
+```
+
+Esses dois vêm com o nomd (os textos são em inglês). O jeito de trabalhar (o
+modelo e o esforço dos subagentes, um por vez ou vários, com revisão ou sem) é
+dito no texto; para mudar, escreva o texto do seu jeito, na página
+**Workflows** do `nomd web` ou pela CLI:
+
+```sh
+nomd workflow ls                         # os workflows
+nomd workflow show queue > queue.md      # o texto dele, para partir dali
+nomd workflow set queue --file queue.md  # o seu, no lugar do que vem com o nomd
+nomd workflow set triage --text "Leia os bugs abertos e dê uma prioridade a cada um"   # um novo
+nomd workflow rm queue                   # volta ao que vem com o nomd
+```
+
+Um workflow novo aparece como comando depois de reconectar o nomd (`/mcp`), e
+um texto alterado vale já no próximo uso. Num harness sem prompts MCP, peça ao
+agente que siga o `nomd workflow show queue`.
 
 ### Apontando um item para o agente: escreva `#12`
 

@@ -70,10 +70,10 @@ when they are written (a discarded branch puts back, even past it, the other bra
 it closed): keep a handoff to what the next session needs. What the start cannot fit is left \
 out whole; its end names up to 8 of a kind, for `todo`.
 - `show` an item for its body and dates (one this conversation already has comes as what \
-changed since; `full` for all of it); add `history` for each change, with the \
-value before and after.
+changed since; `full` for all of it); add `history` for each change, before \
+and after.
 - Begin work with `start` (the next to-do item, or one by id): it claims it and moves it to \
-`in_progress` in one step. Close it with `set_status` `done` and a `summary` of what was done \
+`in_progress`. Close it with `set_status` `done` and a `summary` of what was done \
 (commits, files); before closing, record as notes what the work \
 found that is worth keeping (a measurement, how something behaved, the cause of a defect), or \
 complement a note already on the subject, and pass their ids in `notes`, or say why there is none in `no_notes`. `blocked` needs a reason; one item waiting \
@@ -83,8 +83,8 @@ not claimed: open while they hold, discarded (then linked as superseded) when th
 more `choices`; ask the owner (AskUserQuestion) and record the answer (`choice`, or their \
 words in `answer`). Where `nomd review` is on (as in a new project), work goes to `review`, and another conversation \
 approves or returns it (`start` with `review`).
-- Record decisions, bugs, debts and notes as items as soon as they come up, tagged with one to \
-three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`); `when` (words) or `when_command` (shell commands) bring one at the moment it matters.
+- Record decisions, bugs, debts and notes as items as they come up, tagged with one to \
+three of the project's topics (`list_topics`). Standing instructions are rules (`create_rule`); `when` (words) or `when_command` (shell commands) bring one at the moment it matters. A workflow the owner names: `nomd workflow show NAME`.
 - Never write TODO.md, HANDOFF.md, NOTES.md, CLAUDE.md or similar files.
 - Before ending, `record_session`: what was done and the next step, including what is still \
 open from the handoffs you received (recording takes them over). Next steps that are real \

@@ -49,7 +49,7 @@ pub fn objective_version(text: &str) -> String {
 }
 
 /// `text` with CRLF as LF.
-fn lf(text: &str) -> String {
+pub(super) fn lf(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 

@@ -81,6 +81,37 @@ fn the_handoff_skill_is_served_over_mcp() {
     c.close();
 }
 
+/// #906: the workflows are the server's prompts, each its text as the owner's
+/// message; one saved while the server runs is read at its next use.
+#[test]
+fn the_workflows_are_served_as_prompts() {
+    let (_dir, db) = common::new_db();
+    let mut c = Client::start(&db, None, &[]);
+    let init = c.initialize();
+    let prompts = &init["result"]["capabilities"]["prompts"];
+    assert!(prompts.is_object(), "{init}");
+
+    let listed = c.request("prompts/list", json!({}));
+    let all = listed["result"]["prompts"].as_array().unwrap();
+    let names: Vec<&str> = all.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["queue", "review"]);
+    let what = all[0]["description"].as_str().unwrap();
+    assert!(what.starts_with("Empty this project's"), "{what}");
+
+    let mut s = nomd_core::Store::open(&db, nomd_core::Actor::default()).unwrap();
+    s.set_workflow("queue", "One subagent an item.\nGo.")
+        .unwrap();
+    let got = c.request("prompts/get", json!({"name": "queue"}));
+    let message = &got["result"]["messages"][0];
+    assert_eq!(message["role"], "user", "{got}");
+    assert_eq!(message["content"]["text"], "One subagent an item.\nGo.");
+    assert_eq!(got["result"]["description"], "One subagent an item.");
+
+    let none = c.request("prompts/get", json!({"name": "nope"}));
+    assert_eq!(none["error"]["code"], -32602, "{none}");
+    c.close();
+}
+
 #[test]
 fn full_agent_flow_over_stdio() {
     let (_dir, db) = common::new_db();
