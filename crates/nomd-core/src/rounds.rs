@@ -29,6 +29,14 @@
 //!   checked against the project objective in that write, as a new one is
 //!   (#668): whoever promotes says what becomes of it.
 //!
+//! A refactoring round (#904, [`RoundKind::Refactor`], schema v45) goes the
+//! same way, over what to refactor: a candidate is a debt when its writer
+//! gives no kind, and the tasks and debts it promotes go under the item the
+//! round is for, which so stays open until they are done, whatever
+//! conversation does them. A bug found on the way does not: its fix changes
+//! behavior, which no refactoring does. The script its agents follow is the
+//! CLI's (`nomd round guide`).
+//!
 //! Isolation by construction (decision #434): the to-do list, the context,
 //! the search, the judges and the export read the items only, so a
 //! candidate reaches none of them.
@@ -69,7 +77,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::str_enum;
 use crate::store::{NOW, clean_title, get_item};
-use crate::{Error, Result, Store, db, secrets};
+use crate::{Error, Kind, Result, Store, db, secrets};
 
 mod batches;
 mod candidates;
@@ -130,10 +138,47 @@ str_enum!(
     }
 );
 
-/// A review round.
+str_enum!(
+    /// What a round looks for (#904).
+    RoundKind {
+        /// Findings about the code.
+        Review => "review",
+        /// What to refactor in it.
+        Refactor => "refactor",
+    }
+);
+
+impl RoundKind {
+    /// What a round of this kind is called.
+    pub fn round_name(self) -> &'static str {
+        match self {
+            RoundKind::Review => "review round",
+            RoundKind::Refactor => "refactoring round",
+        }
+    }
+
+    /// [`RoundKind::round_name`], at the start of a sentence.
+    pub fn round_title(self) -> &'static str {
+        match self {
+            RoundKind::Review => "Review round",
+            RoundKind::Refactor => "Refactoring round",
+        }
+    }
+
+    /// The kind of a candidate whose writer gave none.
+    fn candidate_kind(self) -> Kind {
+        match self {
+            RoundKind::Review => Kind::Bug,
+            RoundKind::Refactor => Kind::Debt,
+        }
+    }
+}
+
+/// A round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Round {
     pub id: i64,
+    pub kind: RoundKind,
     /// The work the round is part of (the review task).
     pub item_id: i64,
     pub title: String,
@@ -150,10 +195,11 @@ fn round_from_row(r: &Row<'_>) -> rusqlite::Result<Round> {
         opened_by: r.get(3)?,
         opened_at: r.get(4)?,
         closed_at: r.get(5)?,
+        kind: r.get(6)?,
     })
 }
 
-const ROUND_COLUMNS: &str = "id, item_id, title, opened_by, opened_at, closed_at";
+const ROUND_COLUMNS: &str = "id, item_id, title, opened_by, opened_at, closed_at, kind";
 
 fn get_round(conn: &Connection, id: i64) -> Result<Round> {
     conn.query_row(
@@ -165,14 +211,16 @@ fn get_round(conn: &Connection, id: i64) -> Result<Round> {
     .ok_or_else(|| Error::invalid(format!("no review round {id} (nomd round ls)")))
 }
 
-/// Refuses a write to round `id` once it is closed.
-fn refuse_closed(conn: &Connection, id: i64) -> Result<()> {
-    if get_round(conn, id)?.closed_at.is_some() {
+/// Round `id`, to be written to: refused once it is closed.
+fn open_to_writes(conn: &Connection, id: i64) -> Result<Round> {
+    let round = get_round(conn, id)?;
+    if round.closed_at.is_some() {
         return Err(Error::invalid(format!(
-            "review round {id} is closed: nothing more is written to it"
+            "{} {id} is closed: nothing more is written to it",
+            round.kind.round_name()
         )));
     }
-    Ok(())
+    Ok(round)
 }
 
 /// The name of a reviewer, trimmed; refused empty or with a line break.
@@ -217,6 +265,17 @@ impl Store {
     /// Opens a review round for the work item `item_id` (the review
     /// task), titled `title` or, without one, as that item. `by` opened it.
     pub fn open_round(&mut self, item_id: i64, title: Option<&str>, by: &str) -> Result<i64> {
+        self.open_round_of(RoundKind::Review, item_id, title, by)
+    }
+
+    /// [`Store::open_round`], for a round of kind `kind`.
+    pub fn open_round_of(
+        &mut self,
+        kind: RoundKind,
+        item_id: i64,
+        title: Option<&str>,
+        by: &str,
+    ) -> Result<i64> {
         let by = reviewer_name(by)?.to_owned();
         let title = title.map(clean_title).transpose()?.map(str::to_owned);
         if let Some(t) = &title {
@@ -226,8 +285,8 @@ impl Store {
             let item = get_item(w.conn, item_id)?;
             let title = title.unwrap_or(item.title);
             w.conn.execute(
-                "INSERT INTO rounds(item_id, title, opened_by) VALUES (?1, ?2, ?3)",
-                params![item_id, title, by],
+                "INSERT INTO rounds(item_id, title, opened_by, kind) VALUES (?1, ?2, ?3, ?4)",
+                params![item_id, title, by, kind],
             )?;
             let id = w.conn.last_insert_rowid();
             w.event("round", id, "create", None, None, Some(&title))?;
@@ -259,7 +318,7 @@ impl Store {
     /// stay out of the items.
     pub fn close_round(&mut self, id: i64, force: bool) -> Result<()> {
         self.write_with(false, |w| {
-            refuse_closed(w.conn, id)?;
+            open_to_writes(w.conn, id)?;
             let left: i64 = w.conn.query_row(
                 "SELECT count(*) FROM round_candidates
                   WHERE round_id = ?1 AND verdict = 'confirmed' AND item_id IS NULL",

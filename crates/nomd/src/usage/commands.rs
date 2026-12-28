@@ -563,11 +563,31 @@ pub(super) const CLI: &[Entry] = &[
     },
     Entry {
         name: "round open",
-        pt: "Abre uma rodada de revisão para o trabalho de que ela faz parte (a task da revisão)",
+        pt: "Abre uma rodada, de revisão ou de refatoração, para o trabalho de que ela faz parte (a \
+             task da revisão)",
+        examples: &[
+            ex(
+                "nomd round open --for 112",
+                "A round for task #112; its title is the task's.",
+                "Uma rodada para a task #112; o título é o da task.",
+            ),
+            ex(
+                "nomd round open --for 113 --kind refactor",
+                "A refactoring round: prints its script; what it confirms becomes debts under \
+                 #113.",
+                "Uma rodada de refatoração: imprime o roteiro; o que ela confirma vira débito \
+                 filho do #113.",
+            ),
+        ],
+    },
+    Entry {
+        name: "round guide",
+        pt: "O roteiro de uma rodada de refatoração: o que procurar, os passos e como provar que \
+             nada mudou",
         examples: &[ex(
-            "nomd round open --for 112",
-            "A round for task #112; its title is the task's.",
-            "Uma rodada para a task #112; o título é o da task.",
+            "nomd round guide 3",
+            "The script again, after a cut or for a new agent.",
+            "O roteiro de novo, depois de um corte ou para um agente novo.",
         )],
     },
     Entry {

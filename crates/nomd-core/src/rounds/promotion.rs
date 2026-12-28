@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::candidates::{Candidate, get_candidate};
-use super::{Round, Verdict, item_exists, refuse_closed};
+use super::{Round, RoundKind, Verdict, item_exists, open_to_writes};
 use crate::store::{Writer, clean_opt, link_exists, mirrored};
 use crate::{AskOwner, Error, Kind, LinkKind, NewItem, RefKind, Result, Store};
 
@@ -24,7 +24,9 @@ impl Store {
     /// The item candidate `c` becomes: its kind and title; its text,
     /// the evidence, the scenario and where it came from as the body;
     /// the priority of its severity; its files; its topics or, with
-    /// none, those the items that cite its files have most.
+    /// none, those the items that cite its files have most. A task or a
+    /// debt of a refactoring round goes under the item the round is for
+    /// (#904).
     pub fn promotion_item(&self, c: &Candidate) -> Result<NewItem> {
         let round = self.round(c.round_id)?;
         let mut item = NewItem::new(c.kind, c.title.trim());
@@ -36,6 +38,9 @@ impl Store {
         } else {
             c.tags.clone()
         };
+        if round.kind == RoundKind::Refactor && matches!(c.kind, Kind::Task | Kind::Debt) {
+            item.parent_id = Some(round.item_id);
+        }
         Ok(item)
     }
 
@@ -165,7 +170,7 @@ fn same_for_item(a: &Candidate, b: &Candidate) -> bool {
 /// Refuses a candidate that is not to be promoted: in a closed round,
 /// promoted already, or not confirmed.
 fn check_promotable(conn: &Connection, c: &Candidate) -> Result<()> {
-    refuse_closed(conn, c.round_id)?;
+    open_to_writes(conn, c.round_id)?;
     if let Some(item) = c.item_id {
         return Err(Error::invalid(format!(
             "C{} is already promoted, as #{item}",
@@ -230,7 +235,8 @@ fn promotion_body(c: &Candidate, round: &Round) -> String {
         parts.push(format!("Scenario: {s}"));
     }
     let mut origin = format!(
-        "From review round {} (#{}), candidate C{}{}: severity {}",
+        "From {} {} (#{}), candidate C{}{}: severity {}",
+        round.kind.round_name(),
         round.id,
         round.item_id,
         c.id,

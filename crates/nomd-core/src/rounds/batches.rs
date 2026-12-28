@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 
 use super::candidates::{Candidate, read_candidates};
-use super::{refuse_closed, reviewer_name};
+use super::{open_to_writes, reviewer_name};
 use crate::store::{NOW, Writer};
 use crate::{Error, Result, Store, db};
 
@@ -104,7 +104,7 @@ impl Store {
             return Err(Error::invalid("a batch holds one candidate at least"));
         }
         let made = self.write_with(false, |w| {
-            refuse_closed(w.conn, round)?;
+            open_to_writes(w.conn, round)?;
             let loose = read_candidates(
                 w.conn,
                 "round_id = ?1 AND batch_id IS NULL AND verdict IS NULL",
@@ -132,7 +132,7 @@ impl Store {
     pub fn next_batch(&mut self, round: i64, holder: &str, batch: Option<i64>) -> Result<Next> {
         let holder = reviewer_name(holder)?.to_owned();
         let (taken, from, again) = self.write_with(false, |w| {
-            refuse_closed(w.conn, round)?;
+            open_to_writes(w.conn, round)?;
             let all = batches(w.conn, round)?;
             let pick = match batch {
                 Some(b) => Some(all.iter().find(|x| x.id == b).cloned().ok_or_else(|| {

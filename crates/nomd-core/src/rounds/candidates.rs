@@ -5,14 +5,15 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
-use super::{Confidence, Severity, Verdict, get_round, item_exists, refuse_closed, reviewer_name};
+use super::{Confidence, Severity, Verdict, get_round, item_exists, open_to_writes, reviewer_name};
 use crate::store::{Writer, clean_opt, clean_title};
 use crate::{Error, Kind, Result, Store, db, secrets};
 
 /// A finding (or a lead) as its reviewer gives it.
 #[derive(Debug, Clone, Default)]
 pub struct NewCandidate {
-    /// What it becomes once promoted; a bug when not given.
+    /// What it becomes once promoted; a bug when not given, or a debt in a
+    /// refactoring round (#904).
     pub kind: Option<Kind>,
     /// Something to look into rather than a finding.
     pub lead: bool,
@@ -247,11 +248,11 @@ impl Store {
             check_candidate(c).map_err(|e| of_candidate(e, n, new))?;
         }
         self.write_with(false, |w| {
-            refuse_closed(w.conn, round)?;
+            let kind = open_to_writes(w.conn, round)?.kind.candidate_kind();
             new.iter()
                 .enumerate()
                 .map(|(n, c)| {
-                    insert_candidate(w, round, c, &by).map_err(|e| of_candidate(e, n, new))
+                    insert_candidate(w, round, kind, c, &by).map_err(|e| of_candidate(e, n, new))
                 })
                 .collect()
         })
@@ -351,9 +352,15 @@ fn check_named(conn: &Connection, round: i64, c: &NewCandidate) -> Result<()> {
     Ok(())
 }
 
-/// Writes candidate `c` into round `round`. It may bear on one this same
-/// write added before it.
-fn insert_candidate(w: &Writer<'_>, round: i64, c: &NewCandidate, by: &str) -> Result<i64> {
+/// Writes candidate `c` into round `round`, as `kind` when it gives none. It
+/// may bear on one this same write added before it.
+fn insert_candidate(
+    w: &Writer<'_>,
+    round: i64,
+    kind: Kind,
+    c: &NewCandidate,
+    by: &str,
+) -> Result<i64> {
     let tags = topics_of(w.conn, c)?;
     check_named(w.conn, round, c)?;
     w.conn.execute(
@@ -362,7 +369,7 @@ fn insert_candidate(w: &Writer<'_>, round: i64, c: &NewCandidate, by: &str) -> R
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             round,
-            c.kind.unwrap_or(Kind::Bug),
+            c.kind.unwrap_or(kind),
             c.lead,
             c.title.trim(),
             clean_opt(c.body.as_deref()),

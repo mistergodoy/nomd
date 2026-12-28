@@ -532,6 +532,7 @@ mod tests {
                 "round_candidates.severity",
                 "round_candidates.verdict",
                 "round_refs.kind",
+                "rounds.kind",
                 "sessions.ended_by",
                 "sessions.handoff_source",
                 "sessions.harness",

@@ -595,10 +595,7 @@ fn other_target(e: &Event) -> String {
     let id = esc(&e.target_id);
     match e.target_type.as_str() {
         "rule" => tf("rule R{}", &[&id]),
-        "round" => format!(
-            "<a href=\"/round/{id}\">{}</a>",
-            tf("review round {}", &[&id])
-        ),
+        "round" => format!("<a href=\"/round/{id}\">{}</a>", tf("round {}", &[&id])),
         "round_batch" => tf("batch B{}", &[&id]),
         "round_candidate" => tf("candidate C{}", &[&id]),
         "session" => session_link(id),

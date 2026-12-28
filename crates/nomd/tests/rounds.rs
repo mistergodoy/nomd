@@ -630,6 +630,65 @@ fn an_id_of_the_other_kind_is_refused() {
     }
 }
 
+/// #904: a refactoring round prints its script, again with `guide`; its
+/// candidates are debts by default, and the ones promoted go under its task,
+/// which waits for them, but for a bug, whose fix is no refactoring.
+#[test]
+fn a_refactoring_round_has_a_script_and_promotes_under_its_task() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Refactor the parser"]);
+    let opened = ok(
+        d,
+        &db,
+        &["round", "open", "--for", "1", "--kind", "refactor"],
+    );
+    let script = opened
+        .strip_prefix("opened refactoring round 1 for #1\n\n")
+        .unwrap_or_else(|| panic!("{opened}"));
+    assert!(script.contains("nomd round add 1 --as"), "{script}");
+    assert!(script.contains("become items under #1:"), "{script}");
+    assert!(!script.contains(['{', '}']), "{script}");
+    assert_eq!(ok(d, &db, &["round", "guide", "1"]), script);
+
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"[{"title": "Two token readers do the same", "category": "duplication"},
+            {"title": "Lexer drops the final token", "kind": "bug"}]"#,
+        &[],
+    );
+    for c in ["C1", "C2"] {
+        ok(d, &db, &["round", "verdict", c, "confirmed"]);
+    }
+    let dry = ok(d, &db, &["round", "promote", "1", "--dry-run"]);
+    assert!(
+        dry.contains("C1 -> debt P2 [no topic]: Two token readers do the same (under #1)\n"),
+        "{dry}"
+    );
+    assert!(
+        dry.contains("C2 -> bug P2 [no topic]: Lexer drops the final token\n"),
+        "{dry}"
+    );
+    ok(d, &db, &["round", "promote", "1"]);
+    let debt = ok(d, &db, &["show", "2"]);
+    assert!(
+        debt.contains("From refactoring round 1 (#1), candidate C1"),
+        "{debt}"
+    );
+    let todo = ok(d, &db, &["todo"]);
+    assert!(todo.contains("open child #2"), "{todo}");
+    assert!(ok(d, &db, &["round", "summary", "1"]).starts_with("Refactoring round 1 for #1"));
+    assert!(ok(d, &db, &["round", "ls"]).starts_with("round 1 for #1 (refactoring, open): "));
+    assert!(ok(d, &db, &["round", "close", "1"]).starts_with("closed refactoring round 1:"));
+
+    // A review round has no script.
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    let err = failed(d, &db, &["round", "guide", "2"], "");
+    assert!(err.contains("round 2 is a review round"), "{err}");
+}
+
 /// The JSON from a file in UTF-16, as Windows PowerShell 5.1 writes it
 /// with `>`: read whole, accents and all.
 #[test]

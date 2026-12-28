@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use nomd_core::rounds::{Candidate, Verdict};
+use nomd_core::rounds::{Candidate, RoundKind, Verdict};
 use nomd_core::{Error, Store, render};
 
 use super::i18n::{t, tf};
@@ -30,9 +30,15 @@ pub(super) fn rounds(store: &Store) -> Res {
             Some(at) => tf("closed {}", &[&esc(&render::time(at))]),
             None => t("open").to_owned(),
         };
+        let kind = match r.kind {
+            RoundKind::Review => String::new(),
+            RoundKind::Refactor => {
+                format!(" <span class=\"muted\">({})</span>", t("refactoring"))
+            }
+        };
         let _ = write!(
             rows,
-            "<tr><td><a href=\"/round/{id}\">{id}</a></td><td>{}</td><td>{}</td><td>{state}</td>\
+            "<tr><td><a href=\"/round/{id}\">{id}</a></td><td>{}</td><td>{}{kind}</td><td>{state}</td>\
              <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
              <td class=\"num\">{}</td></tr>",
             item_link(r.item_id),
@@ -132,7 +138,10 @@ pub(super) fn round(store: &Store, id: i64) -> Res {
         t("Candidates"),
         table("", &heads, &rows)
     );
-    let title = tf("Review round {}: {}", &[&r.id, &r.title]);
+    let title = match r.kind {
+        RoundKind::Review => tf("Review round {}: {}", &[&r.id, &r.title]),
+        RoundKind::Refactor => tf("Refactoring round {}: {}", &[&r.id, &r.title]),
+    };
     Ok(layout(store, &title, "rounds", "", &c))
 }
 

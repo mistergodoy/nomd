@@ -6,21 +6,24 @@
 //! How a round goes, and what each command writes, is in
 //! `nomd_core::rounds`. Here: the arguments and the lists, one line per
 //! candidate. The candidates read as JSON are in `input`, and those made
-//! items in `promotion`.
+//! items in `promotion`; the script of a refactoring round (#904) in `guide`.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Subcommand;
 use nomd_core::file_refs::file_ref;
 use nomd_core::render::{one_line, time};
-use nomd_core::rounds::{Batch, Candidate, Next, Round, Severity, Verdict, VerdictGiven};
+use nomd_core::rounds::{
+    Batch, Candidate, Next, Round, RoundKind, Severity, Verdict, VerdictGiven,
+};
 use nomd_core::text::ids;
 use nomd_core::{Kind, Store};
 
 use crate::cli::at_least_one;
 use crate::output::{out, outln};
 
+mod guide;
 mod input;
 mod promotion;
 
@@ -31,7 +34,13 @@ const WARN_MAX: usize = 3;
 
 #[derive(Subcommand)]
 pub enum RoundCommand {
-    /// Open a review round for the work it is part of (the review task).
+    /// Open a round for the work it is part of (the review task).
+    ///
+    /// A review round looks for findings about the code; a refactoring round
+    /// (`--kind refactor`), for what to refactor in it with no change of
+    /// behavior: it prints the script its agents follow (`guide`), a candidate
+    /// is a debt unless it says otherwise, and the tasks and debts it promotes
+    /// go under the item it is for.
     Open {
         /// The item the round is for.
         #[arg(long = "for", value_name = "ITEM")]
@@ -39,7 +48,13 @@ pub enum RoundCommand {
         /// Its title; default: the item's.
         #[arg(long)]
         title: Option<String>,
+        /// What it looks for: review or refactor.
+        #[arg(long, default_value_t = RoundKind::Review)]
+        kind: RoundKind,
     },
+    /// The script of a refactoring round: what to look for, how the round
+    /// goes, and how to show that a refactoring changed nothing.
+    Guide { round: i64 },
     /// The rounds; with a round, its candidates, one line each.
     Ls {
         round: Option<i64>,
@@ -54,7 +69,8 @@ pub enum RoundCommand {
     /// or a list of them, all added or none.
     ///
     /// Fields: `title` (required); `body`; `kind` (task, debt, decision,
-    /// note or bug, the default); `lead` (true: something to look into);
+    /// note or bug, the default; in a
+    /// refactoring round the default is debt); `lead` (true: something to look into);
     /// `severity` (critical, high, medium (default), low, info: the
     /// item's priority, P0 to P4); `category`; `confidence` (high, medium,
     /// low); `evidence`; `scenario`; `unit` (what batches group by: a
@@ -238,11 +254,15 @@ pub fn line(c: &Candidate) -> String {
     )
 }
 
-/// Whether a round is open.
+/// Whether a round is open, and that it is a refactoring one.
 fn state(r: &Round) -> String {
-    match &r.closed_at {
+    let state = match &r.closed_at {
         Some(at) => format!("closed {}", time(at)),
         None => "open".to_owned(),
+    };
+    match r.kind {
+        RoundKind::Review => state,
+        RoundKind::Refactor => format!("refactoring, {state}"),
     }
 }
 
@@ -267,13 +287,24 @@ fn batch_line(b: &Batch) -> String {
 pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> PathBuf) -> Result<()> {
     let me = store.actor().holder();
     match command {
-        RoundCommand::Open { item, title } => {
-            let id = store.open_round(item, title.as_deref(), &me)?;
-            outln!(
-                "opened review round {id} for #{item}: add what the reviewers find with `nomd \
-                 round add {id}` (JSON on the standard input; `nomd round add --help`)"
-            );
+        RoundCommand::Open { item, title, kind } => {
+            let id = store.open_round_of(kind, item, title.as_deref(), &me)?;
+            let name = kind.round_name();
+            match guide::guide(&store.round(id)?) {
+                Some(script) => out!("opened {name} {id} for #{item}\n\n{script}"),
+                None => outln!(
+                    "opened {name} {id} for #{item}: add what the reviewers find with `nomd \
+                     round add {id}` (JSON on the standard input; `nomd round add --help`)"
+                ),
+            }
         }
+        RoundCommand::Guide { round } => match guide::guide(&store.round(round)?) {
+            Some(script) => out!("{script}"),
+            None => bail!(
+                "round {round} is a review round, which has no script: how it goes is in `nomd \
+                 round --help`"
+            ),
+        },
         RoundCommand::Ls {
             round: None,
             verdict: _,
@@ -324,7 +355,8 @@ pub fn run(store: &mut Store, command: RoundCommand, root: impl FnOnce() -> Path
         RoundCommand::Summary { round } => out!("{}", store.round_summary(round)?),
         RoundCommand::Close { round, force } => {
             store.close_round(round, force)?;
-            outln!("closed review round {round}: it is kept (nomd round ls {round})");
+            let name = store.round(round)?.kind.round_name();
+            outln!("closed {name} {round}: it is kept (nomd round ls {round})");
         }
     }
     Ok(())

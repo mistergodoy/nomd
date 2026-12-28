@@ -425,7 +425,7 @@ impl Nomd {
             &p.not_same_as,
             Via::Mcp,
             |s, id| {
-                // A subagent while a review round is open (#431): if this is a
+                // A subagent while a round is open (#431): if this is a
                 // finding of the round, it belongs there.
                 let rounds = if s.actor().agent.is_some() {
                     s.open_rounds()?
@@ -442,10 +442,13 @@ impl Nomd {
             .iter()
             .map(|r| {
                 format!(
-                    "\nReview round {} (for #{}) is open: if #{id} is a finding of that round, \
+                    "\n{} {} (for #{}) is open: if #{id} is a finding of that round, \
                      discard it (set_status discarded) and add it to the round instead: `nomd \
                      round add {}`. The round's findings become items only when promoted.",
-                    r.id, r.item_id, r.id
+                    r.kind.round_title(),
+                    r.id,
+                    r.item_id,
+                    r.id
                 )
             })
             .collect();

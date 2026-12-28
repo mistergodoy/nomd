@@ -1367,6 +1367,23 @@ existiam. Um subagente aberto enquanto há uma rodada aberta é avisado de onde
 vão os achados dele, e um que cria um item em vez disso é lembrado. As rodadas
 e os candidatos estão na página **Rodadas** do `nomd web`.
 
+Uma refatoração também é um trabalho longo, e uma rodada a organiza do mesmo
+jeito:
+
+```sh
+nomd round open --for 113 --kind refactor        # uma rodada para a tarefa de refatoração #113, e o roteiro
+nomd round guide 1                               # o roteiro de novo, para cada agente ou depois de um corte
+```
+
+O roteiro (em inglês) diz o que procurar (duplicação, módulos e funções
+grandes demais, nomes que não servem mais, código morto), os passos da rodada
+e como mostrar que nada mudou: o programa de antes e o de depois, lado a
+lado. Os candidatos são débitos, a não ser que digam outra coisa, e os
+confirmados ficam sob a tarefa da rodada, pequenos o bastante para um commit
+cada, feitos um por vez. Uma sessão cortada no meio não perde nada: o que
+falta está na rodada e nos filhos abertos da tarefa. Um bug achado no caminho
+vira um item à parte, porque o conserto muda o comportamento.
+
 ## Comparado com
 
 | | Markdown (Memory Bank, `CLAUDE.md`, `TODO.md`) | Beads (`bd`) | nomd |

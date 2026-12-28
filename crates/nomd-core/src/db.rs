@@ -90,6 +90,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0042_md_reader.sql"),
     include_str!("../migrations/0043_calls_judge.sql"),
     include_str!("../migrations/0044_shell_calls_ambiguous.sql"),
+    include_str!("../migrations/0045_round_kind.sql"),
 ];
 
 /// Schema version this binary writes.

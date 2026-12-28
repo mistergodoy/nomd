@@ -381,6 +381,10 @@ pub(super) enum Command {
     /// (`next --as`), a verdict per candidate (`verdict`); then `promote
     /// --dry-run`, `promote`, `summary` (the text of the note) and
     /// `close`. `status` and `next` pick a round up where a cut left it.
+    ///
+    /// A refactoring round (`open --kind refactor`, #904) goes the same way
+    /// over what to refactor, with a script ready (`guide`); its confirmed
+    /// candidates become debts under the item it is for, done one at a time.
     Round {
         #[command(subcommand)]
         command: round::RoundCommand,

@@ -20,7 +20,10 @@ use crate::via::Via;
 pub(super) fn promote(store: &mut Store, round: i64, dry_run: bool) -> Result<()> {
     let r = store.round(round)?;
     if r.closed_at.is_some() {
-        bail!("review round {round} is closed: nothing more is promoted from it");
+        bail!(
+            "{} {round} is closed: nothing more is promoted from it",
+            r.kind.round_name()
+        );
     }
     let all = store.candidates(round, None)?;
     // The items the round already made: the judge reading one as the same
@@ -99,12 +102,16 @@ fn say_would_become(store: &Store, c: &Candidate, item: &NewItem) -> Result<()> 
     let to: Vec<String> = (c.cites.iter().map(|i| format!("#{i}")))
         .chain(c.related.iter().map(|i| format!("C{i}")))
         .collect();
+    let under = match item.parent_id {
+        Some(parent) => format!(" (under #{parent})"),
+        None => String::new(),
+    };
     let related = if to.is_empty() {
         String::new()
     } else {
         format!(" (related: {})", to.join(", "))
     };
-    outln!("C{} -> {}{related}", c.id, becomes(item));
+    outln!("C{} -> {}{under}{related}", c.id, becomes(item));
     for close in store.similar_candidates(c.id, WARN_MAX)? {
         let gone = matches!(
             close.candidate.verdict,

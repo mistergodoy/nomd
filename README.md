@@ -1345,6 +1345,22 @@ the items that existed. A subagent started while a round is open is told
 where its findings go, and one that creates an item instead is reminded.
 The rounds and their candidates are on the **Rounds** page of `nomd web`.
 
+A refactoring is long work too, and a round holds it together the same way:
+
+```sh
+nomd round open --for 113 --kind refactor        # a round for the refactoring task #113, and its script
+nomd round guide 1                               # the script again, for each agent or after a cut
+```
+
+The script says what to look for (duplication, modules and functions too big,
+names that no longer fit, dead code), the steps of the round, and how to show
+that nothing changed: the program from before and the one from after, side by
+side. The candidates are debts unless they say otherwise, and the confirmed
+ones go under the task the round is for, small enough for one commit each, to
+be done one at a time. A session cut midway loses nothing: what is left is in
+the round and in the task's open children. A bug found on the way becomes an
+item of its own, since its fix changes behavior.
+
 ## Compared with
 
 | | Markdown (Memory Bank, `CLAUDE.md`, `TODO.md`) | Beads (`bd`) | nomd |

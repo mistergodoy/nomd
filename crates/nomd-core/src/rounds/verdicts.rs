@@ -3,7 +3,7 @@
 use rusqlite::{Connection, params};
 
 use super::candidates::{Candidate, add_ref, get_candidate};
-use super::{Severity, Verdict, item_exists, refuse_closed, reviewer_name};
+use super::{Severity, Verdict, item_exists, open_to_writes, reviewer_name};
 use crate::store::{NOW, clean_opt};
 use crate::{Error, Kind, Result, Store, secrets};
 
@@ -144,7 +144,7 @@ impl Store {
         v.check(id)?;
         self.write_with(false, |w| {
             let before = get_candidate(w.conn, id)?;
-            refuse_closed(w.conn, before.round_id)?;
+            open_to_writes(w.conn, before.round_id)?;
             if let Some(item) = before.item_id {
                 return Err(Error::invalid(format!(
                     "C{id} is already promoted, as #{item}: change the item instead"

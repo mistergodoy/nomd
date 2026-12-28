@@ -5,6 +5,7 @@ use std::path::Path;
 
 use nomd_core::Store;
 use nomd_core::context::utf16_len;
+use nomd_core::rounds::{Round, RoundKind};
 use nomd_core::verify::Finding;
 
 use super::compactions::take_compactions;
@@ -48,7 +49,7 @@ project's topics (`list_topics`).
 - Do not call `record_session`: the agent that started you records the session's handoff. \
 Never write TODO.md, NOTES.md or similar files.";
 
-/// [`SUBAGENT_GUIDE`], with a line for each review round open (#431):
+/// [`SUBAGENT_GUIDE`], with a line for each round open (#431, #904):
 /// what a subagent reviewing for one finds goes into the round, not into
 /// the items, which only the promotion makes. Without an open round, the
 /// guide alone: it weighs nothing more on every other subagent.
@@ -61,11 +62,19 @@ pub fn subagent_guide(store: &Store) -> nomd_core::Result<String> {
 }
 
 /// The line of [`subagent_guide`] for round `r`.
-fn round_line(r: &nomd_core::rounds::Round) -> String {
+fn round_line(r: &Round) -> String {
+    let doing = match r.kind {
+        RoundKind::Review => "if you review for it,".to_owned(),
+        RoundKind::Refactor => format!(
+            "if you work for it, `nomd round guide {}` says what to look for;",
+            r.id
+        ),
+    };
     format!(
-        "\n- Review round {id} (for #{item}) is open: if you review for it, each finding goes to \
+        "\n- {name} {id} (for #{item}) is open: {doing} each finding goes to \
          `nomd round add {id}` (JSON on the standard input; `nomd round add --help`), not to \
          items: the confirmed ones become items when the round is promoted.",
+        name = r.kind.round_title(),
         id = r.id,
         item = r.item_id
     )

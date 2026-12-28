@@ -38,6 +38,21 @@ fn a_subagent_gets_its_guide_and_its_claims_end_with_it() {
         "{out}"
     );
     ok(d, &db, &["round", "close", "1"]);
+    // A refactoring one (#904): where its script is, too.
+    ok(
+        d,
+        &db,
+        &["round", "open", "--for", "1", "--kind", "refactor"],
+    );
+    let out = hook(d, &db, "subagent-start", other.clone());
+    assert!(
+        context(&out).contains(
+            "- Refactoring round 2 (for #1) is open: if you work for it, `nomd round guide 2` \
+             says what to look for; each finding goes to `nomd round add 2`"
+        ),
+        "{out}"
+    );
+    ok(d, &db, &["round", "close", "2"]);
     assert!(!context(&hook(d, &db, "subagent-start", other)).contains("round"));
     // Without an agent id (never sent so): nothing.
     assert_eq!(

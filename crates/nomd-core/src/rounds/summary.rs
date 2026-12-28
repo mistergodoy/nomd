@@ -74,7 +74,8 @@ impl Store {
         let st = RoundStatus::of(self.round(id)?, &all, self.batches(id)?);
         let r = &st.round;
         let mut out = format!(
-            "Review round {} for #{} ({}), opened {} by {}{}.\n\n",
+            "{} {} for #{} ({}), opened {} by {}{}.\n\n",
+            r.kind.round_title(),
             r.id,
             r.item_id,
             r.title,
