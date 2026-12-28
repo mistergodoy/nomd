@@ -66,7 +66,7 @@ pub(crate) use masking::mask_opt;
 pub use masking::{MASK_PREFIX, mask, mask_after, mask_cut, mask_cut_with};
 
 use assign::{Pair, assignments, named_pairs};
-use escapes::quotes_by_code;
+use escapes::escapes_by_code;
 use formats::{
     INNER_SEPS, LONG_RANDOM, between_escapes, inside, known, private_keys, random_key,
     url_passwords,
@@ -82,11 +82,11 @@ pub struct Secret {
 }
 
 /// Every secret in `text`, in order, without overlaps. A quote written by its
-/// code (`\u0022`) is read as one written `\"` (#877, `quotes_by_code`), but
-/// it may be part of the password of a URL, whose word it would cut before the
+/// code (`\u0022`) is read as one written `\"` (#877, `escapes_by_code`), and a
+/// line break or tab (`\u000a`) as `\n` (#874), but a quote may be part of the password of a URL, whose word it would cut before the
 /// `@`: those are read in the text as it is written too.
 pub fn scan(text: &str) -> Vec<Secret> {
-    let Some(read) = quotes_by_code(text) else {
+    let Some(read) = escapes_by_code(text) else {
         return scan_with(text, &Nesting::new(text));
     };
     let mut found = scan_with(&read.text, &Nesting::new(&read.text));

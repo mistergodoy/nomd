@@ -113,33 +113,35 @@ pub(super) fn opening_quote(t: &str) -> Option<(usize, char)> {
 }
 
 /// A text whose quotes written by their code (`\u0022`, `\u0027`, as .NET's
-/// JSON has them) are read as those written `\"` and `\'` ([`quotes_by_code`]).
-pub(super) struct QuotesByCode {
-    /// The text with them written `\"` and `\'`.
+/// JSON has them) are read as those written `\"` and `\'`, and its line breaks
+/// and tabs (`\u000a`, `\u000d`, `\u0009`) as `\n`, `\r` and `\t`
+/// ([`escapes_by_code`]).
+pub(super) struct EscapesByCode {
+    /// The text with them written in two characters.
     pub(super) text: String,
-    quotes: Vec<QuoteByCode>,
+    escapes: Vec<EscapeByCode>,
 }
 
-/// One quote of [`QuotesByCode`]: where its escape, its own backslashes
+/// One escape of [`EscapesByCode`]: where its escape, its own backslashes
 /// included, starts and ends in the text read and in the original.
-struct QuoteByCode {
+struct EscapeByCode {
     read: (usize, usize),
     written: (usize, usize),
 }
 
-impl QuotesByCode {
+impl EscapesByCode {
     /// The byte of the original text that byte `at` of the text read is. One
-    /// inside the escape of a quote is where that escape starts, so what ends
+    /// inside one of these escapes is where that escape starts, so what ends
     /// there leaves it whole.
     pub(super) fn written_at(&self, at: usize) -> usize {
-        let before = self.quotes.partition_point(|quote| quote.read.0 < at);
-        let Some(quote) = before.checked_sub(1).map(|i| &self.quotes[i]) else {
+        let before = self.escapes.partition_point(|escape| escape.read.0 < at);
+        let Some(escape) = before.checked_sub(1).map(|i| &self.escapes[i]) else {
             return at;
         };
-        if at < quote.read.1 {
-            quote.written.0
+        if at < escape.read.1 {
+            escape.written.0
         } else {
-            quote.written.1 + (at - quote.read.1)
+            escape.written.1 + (at - escape.read.1)
         }
     }
 }
@@ -152,15 +154,19 @@ impl QuotesByCode {
 /// the greatest power of two that divides `n` are the escape's own (the others
 /// write a `\` of the text before it), the same quote written `\"` has twice
 /// that power less one of its own: after 1, 2, 3 and 4 backslashes, it is after
-/// 1, 3, 3 and 7.
-pub(super) fn quotes_by_code(text: &str) -> Option<QuotesByCode> {
+/// 1, 3, 3 and 7. A line break or tab has as many backslashes in both forms:
+/// what is escaped is its letter (#874: `\"token\":\u000a\"…\"`).
+pub(super) fn escapes_by_code(text: &str) -> Option<EscapesByCode> {
     let mut out = String::new();
-    let mut quotes = Vec::new();
+    let mut escapes = Vec::new();
     let mut from = 0;
-    for (code, _) in text.match_indices("\\u002") {
-        let quote = match text.as_bytes().get(code + 5) {
-            Some(b'2') => '"',
-            Some(b'7') => '\'',
+    for (code, _) in text.match_indices("\\u00") {
+        let c = match text.as_bytes().get(code + 4..code + 6) {
+            Some(b"22") => '"',
+            Some(b"27") => '\'',
+            Some(b"0a" | b"0A") => 'n',
+            Some(b"0d" | b"0D") => 'r',
+            Some(b"09") => 't',
             _ => continue,
         };
         // Up to the last backslash, which is the one matched.
@@ -169,19 +175,24 @@ pub(super) fn quotes_by_code(text: &str) -> Option<QuotesByCode> {
         let written = (code + 1 - own, code + 6);
         out.push_str(&text[from..written.0]);
         let start = out.len();
-        out.extend(std::iter::repeat_n('\\', 2 * own - 1));
-        out.push(quote);
-        quotes.push(QuoteByCode {
+        let slashes = if matches!(c, '"' | '\'') {
+            2 * own - 1
+        } else {
+            own
+        };
+        out.extend(std::iter::repeat_n('\\', slashes));
+        out.push(c);
+        escapes.push(EscapeByCode {
             read: (start, out.len()),
             written,
         });
         from = written.1;
     }
-    if quotes.is_empty() {
+    if escapes.is_empty() {
         return None;
     }
     out.push_str(&text[from..]);
-    Some(QuotesByCode { text: out, quotes })
+    Some(EscapesByCode { text: out, escapes })
 }
 
 /// The word `tok`, which `after` follows in its text, without the backslashes

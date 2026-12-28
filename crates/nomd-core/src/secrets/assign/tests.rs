@@ -809,10 +809,12 @@ fn a_value_after_a_written_break() {
         (r#""the token:\n\"hunter22\"""#, "hunter22"),
         (r#""user: bob\ntoken:\n  \"riverstone\"""#, "riverstone"),
     ] {
-        let want = text.replace(value, a);
-        assert_eq!(mask(text), want, "{text}");
-        assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
-        assert!(refuse("the body", text).is_err(), "{text}");
+        for text in [text.to_owned(), breaks_by_code(text)] {
+            let want = text.replace(value, a);
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
     }
     for text in [
         // The quote closes the string the break is in.
@@ -831,8 +833,20 @@ fn a_value_after_a_written_break() {
         r#""user: bob\n  token:\n  \"riverstone\"""#,
         r#""the token:\n\n\"hunter22\"""#,
     ] {
-        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+        for text in [text.to_owned(), breaks_by_code(text)] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+        }
     }
+    // Hex digits in capitals.
+    let text = r#"{\"token\":\u000D\u000A\"riverstone\"}"#;
+    assert_eq!(mask(text), text.replace("riverstone", a));
+}
+
+/// `text` with its line breaks and tabs written by their code.
+fn breaks_by_code(text: &str) -> String {
+    text.replace(r"\n", r"\u000a")
+        .replace(r"\r", r"\u000d")
+        .replace(r"\t", r"\u0009")
 }
 
 #[test]
@@ -843,6 +857,8 @@ fn many_escaped_quotes_take_linear_time() {
         r#"token=\""#,
         r#"\"token\":\n\"riverstone\","#,
         r"token:\n\n",
+        r#"\"token\":\u000a\"riverstone\","#,
+        r"token:\u000a\u000a",
         r#"token=\\\" "#,
         r"\u0022token\u0022:\u0022riverstone\u0022,",
         r"\\\\u0022",

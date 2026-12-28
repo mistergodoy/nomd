@@ -16,8 +16,8 @@
 //! The quotes of a name and of its value may be escaped, as in JSON inside a
 //! string (`{\"token\":\"…\"}`, #874), or written by their code (`\u0022`,
 //! #877), which [`scan`](super::scan) reads as the same. A line break written
-//! in two characters may come between the separator and the value there
-//! (`\"token\":\n\"…\"`).
+//! in two characters, or by its code (`\u000a`), may come between the separator
+//! and the value there (`\"token\":\n\"…\"`).
 //!
 //! After any of these also with spaces around the separator
 //! (`config.py:12:password = …`, what grep prints, #739). A path is no name
