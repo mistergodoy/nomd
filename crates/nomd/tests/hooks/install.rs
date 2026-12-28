@@ -70,9 +70,11 @@ fn install_completes_a_partial_subagent_hook() {
     }});
     std::fs::write(&settings, before.to_string()).unwrap();
 
-    for said in ["hooks installed", "hooks already installed"] {
+    for said in ["hooks installed (", "no hooks added ("] {
         let out = ok(d, &db, &["init", "--hooks"]);
-        assert!(out.contains(said), "{out}");
+        let said = format!("{said}SubagentStop may not run every time");
+        assert!(out.contains(&said), "{out}");
+        assert!(!out.contains("already installed"), "{out}");
         assert!(out.contains("note: nomd's SubagentStop hook"), "{out}");
         assert!(!out.contains("nomd's SubagentStart hook"), "{out}");
     }
@@ -86,7 +88,8 @@ fn install_completes_a_partial_subagent_hook() {
 
 /// #833: nomd's SessionStart under a matcher only JavaScript reads (a
 /// lookahead) runs for sources nomd cannot tell: `init --hooks` adds no group
-/// that could run beside it, and says so each time.
+/// that could run beside it, and says so each time, never that the hooks are
+/// already installed: also when it only turns the auto memory off.
 #[test]
 fn install_leaves_a_session_start_it_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -100,9 +103,18 @@ fn install_leaves_a_session_start_it_cannot_read() {
     let before = json!({"hooks": {"SessionStart": start.clone()}});
     std::fs::write(&settings, before.to_string()).unwrap();
 
-    for said in ["hooks installed", "hooks already installed"] {
-        let out = ok(d, &db, &["init", "--hooks"]);
-        assert!(out.contains(said), "{out}");
+    for (args, said) in [
+        (
+            &["init", "--hooks", "--keep-auto-memory"][..],
+            "hooks installed (",
+        ),
+        (&["init", "--hooks"], "no hooks added ("),
+        (&["init", "--hooks"], "no hooks added ("),
+    ] {
+        let out = ok(d, &db, args);
+        let said = format!("{said}SessionStart may not run every time");
+        assert!(out.contains(&said), "{out}");
+        assert!(!out.contains("already installed"), "{out}");
         assert!(out.contains("note: nomd's SessionStart hook"), "{out}");
         assert!(out.contains("matches every source"), "{out}");
     }

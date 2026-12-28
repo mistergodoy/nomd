@@ -701,19 +701,29 @@ fn update(mut settings: Settings, others: &[SettingsFile], no_auto_memory: bool)
     for note in others.iter().filter_map(shell_form_note) {
         outln!("{note}");
     }
-    for event in partial {
+    for &event in &partial {
         outln!("{}", partial_note(event, &files));
     }
-    if added == 0 && converted == 0 && !memory_off {
-        outln!("hooks already installed: {files}");
-        return Ok(());
+    // Not "installed" alone for a hook that may not run every time (#833).
+    let uncertain = (!partial.is_empty()).then(|| {
+        let events: Vec<&str> = partial.iter().map(|e| e.name()).collect();
+        format!("{} may not run every time, see above", events.join(", "))
+    });
+    if added == 0 && converted == 0 {
+        match &uncertain {
+            Some(what) => outln!("no hooks added ({what}): {files}"),
+            None => outln!("hooks already installed: {files}"),
+        }
+        if !memory_off {
+            return Ok(());
+        }
     }
     settings.write()?;
-    if added == 0 && converted == 0 {
-        outln!("hooks already installed: {files}");
-    }
     if added > 0 {
-        outln!("hooks installed: {path}");
+        match &uncertain {
+            Some(what) => outln!("hooks installed ({what}): {path}"),
+            None => outln!("hooks installed: {path}"),
+        }
     }
     if converted > 0 {
         outln!(
