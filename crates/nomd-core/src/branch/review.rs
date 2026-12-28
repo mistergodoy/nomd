@@ -76,7 +76,13 @@
 //!   sessions whose last hook came before, departures and renames
 //!   (`git::branch_renames`) the reflog dates before. Older ones are another
 //!   branch's: inside the base, and maybe past where this one started
-//!   (one created from an older commit), they would make it merged.
+//!   (one created from an older commit), they would make it merged. Git
+//!   dates in whole seconds: a departure in the second the branch began
+//!   counts only if it began in this worktree, whose HEAD then left it
+//!   last (#897); begun in another, it may be an older branch's, and
+//!   verify asks. A rename in that second counts: which came first is
+//!   unknown too, but the branch it became is there, and asking would
+//!   offer to discard live work.
 //! - A session's HEAD counts for its branch only while the worktree is on
 //!   that branch (#266). `commit_hash`, which the handoff uses, follows
 //!   HEAD anywhere: a session that left its branch for the base and
@@ -343,6 +349,27 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether the write branch `name` began with (#413) was made in the
+    /// worktree `dir`. HEAD was on the branch there then, and a branch is
+    /// deleted only once HEAD left it: the last departure from that name in
+    /// this worktree is this branch's, not an older one's (#897).
+    fn began_in(&self, dir: &Path, name: &str) -> Result<bool> {
+        let began: Option<String> = self
+            .connection()
+            .query_row(
+                "SELECT worktree FROM branches WHERE name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        // As the disk has them: one may be spelled through a link.
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        Ok(began
+            .and_then(|w| real(Path::new(&w)))
+            .is_some_and(|w| real(dir) == Some(w)))
+    }
+
     /// What branch `b`, gone from the repository, last reached, by what
     /// was seen of it since it began (`since`, [`Store::tracked_since`]):
     /// the last HEAD the hooks saw on it in the newest session that
@@ -355,7 +382,9 @@ impl Store {
     /// when the departure came after the session's last hook, otherwise
     /// the one that contains the other; when neither does (history
     /// rewritten in between), both, less one that did not go past the
-    /// start.
+    /// start. A departure in the very second the branch began (#897) may be
+    /// from an older branch of that name: it counts only if this one began
+    /// in this worktree ([`Store::began_in`]).
     fn last_reached(
         &self,
         dir: &Path,
@@ -378,9 +407,10 @@ impl Store {
             )
             .optional()?;
         let since_at = since.and_then(|(_, at)| *at);
+        let began_here = self.began_in(dir, &b.name)?;
         let left = git::left_commits(dir, &b.name)
             .into_iter()
-            .find(|(_, at)| since_at.is_none_or(|s| *at >= s));
+            .find(|(_, at)| since_at.is_none_or(|s| *at > s || (*at == s && began_here)));
         Ok(match (session, left) {
             (Some((s, seen)), Some((l, at))) => {
                 if s == l || seen.is_some_and(|seen| at > seen) || git::is_ancestor(dir, &s, &l) {

@@ -610,6 +610,75 @@ fn a_merge_in_the_second_a_branch_began_does_not_merge_it() {
     );
 }
 
+/// #897: a branch left in this worktree, merged and deleted, and its name
+/// used again from an older commit, first written on in the second of that
+/// departure. Written on in another worktree, which came first is unknown:
+/// the departure does not count and verify asks. Written on in this one,
+/// HEAD left the new branch last, and that second counts.
+#[test]
+fn a_departure_in_the_second_a_branch_began_counts_only_where_it_began() {
+    common::out_of_git_env!();
+    let _limit = time_limit(LIMIT);
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut s, first) = repository(&tmp);
+    let repo = &repo;
+    let main = repo.display().to_string();
+    let other = tmp.path().join("other");
+    let wt = other.display().to_string();
+    // 2096-10-02T07:06:40Z.
+    let second = "4000000000 +0000";
+    let began = |s: &Store, name: &str, at: &str| {
+        s.connection()
+            .execute(
+                "UPDATE branches SET created_at = ?1 WHERE name = ?2",
+                [at, name],
+            )
+            .unwrap();
+        verdict(s, repo, name)
+    };
+    // `name` left here with a commit, merged and deleted.
+    let leave = |name: &str| {
+        commit(repo, name);
+        let tip = nomd_core::git::head_commit(repo).unwrap();
+        git_at(repo, second, &["switch", "-q", "main"]);
+        // Under another name: no merge of `name` in the base's reflog.
+        git(repo, &["merge", "-q", "--no-ff", "-m", "merge", &tip]);
+        git(repo, &["branch", "-q", "-D", name]);
+        tip
+    };
+
+    git(repo, &["switch", "-q", "-c", "reused"]);
+    let old_tip = leave("reused");
+    git(
+        repo,
+        &["worktree", "add", "-q", "-b", "reused", &wt, &first],
+    );
+    s.set_location(Some("reused".into()), Some(wt.clone()));
+    task(&mut s, Kind::Task, "Work on the new one");
+    commit(&other, "new");
+    git(repo, &["worktree", "remove", "--force", &wt]);
+    git(repo, &["branch", "-q", "-D", "reused"]);
+    let gone = Verdict::Gone { last_commit: None };
+    assert_eq!(began(&s, "reused", "2096-10-02T07:06:41Z"), gone, "before");
+    assert_eq!(began(&s, "reused", "2096-10-02T07:06:40Z"), gone, "same");
+    assert_eq!(
+        began(&s, "reused", "2096-10-02T07:06:39Z"),
+        Verdict::Merged { commit: old_tip },
+        "after"
+    );
+
+    // Created, written on and left here, all in that second.
+    git(repo, &["switch", "-q", "-c", "quick"]);
+    s.set_location(Some("quick".into()), Some(main));
+    task(&mut s, Kind::Task, "Work on it here");
+    let tip = leave("quick");
+    assert_eq!(
+        began(&s, "quick", "2096-10-02T07:06:40Z"),
+        Verdict::Merged { commit: tip },
+        "left here"
+    );
+}
+
 /// What a branch not merged yet wrote shows marked with it everywhere an
 /// item is listed or shown (#148): another branch's agent must not take it
 /// as definitive. A merge or a discard takes the mark away.
