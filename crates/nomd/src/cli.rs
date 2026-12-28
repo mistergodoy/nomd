@@ -541,8 +541,9 @@ pub(super) enum Command {
         /// more).
         #[arg(long, default_value_t = 5, value_parser = at_least_one)]
         samples: usize,
-        /// Count these files too (code, a README): shown, but the ratio
-        /// comes only from what nomd injects.
+        /// Count these files too (code, a README), UTF-8 or UTF-16 with
+        /// its byte order mark: shown, but the ratio comes only from what
+        /// nomd injects.
         #[arg(long = "file", value_name = "FILE", num_args = 1..)]
         files: Vec<PathBuf>,
     },
@@ -648,7 +649,8 @@ pub(super) enum Command {
         )]
         limit: usize,
         /// Markdown files the project loaded every session before nomd
-        /// (CLAUDE.md, TODO.md...), to compare token costs.
+        /// (CLAUDE.md, TODO.md...), to compare token costs: UTF-8, or
+        /// UTF-16 with its byte order mark.
         #[arg(long = "baseline", num_args = 1..)]
         baseline: Vec<PathBuf>,
     },

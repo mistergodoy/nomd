@@ -114,6 +114,45 @@ fn an_items_text_has_a_version() {
     );
 }
 
+/// #841: CRLF is LF in the brief and the objective: recorded so, and one an
+/// older nomd kept with CRLF neither changes nor has another version when the
+/// same text comes with LF. A text of spaces alone is refused, not a clear.
+#[test]
+fn crlf_is_no_change_and_spaces_do_not_clear() {
+    use nomd_core::objective_version;
+    let (crlf, lf) = (
+        "Never lose an upload.\r\nShip.",
+        "Never lose an upload.\nShip.",
+    );
+    assert_eq!(objective_version(crlf), objective_version(lf));
+    let mut s = store();
+    s.connection()
+        .execute(
+            "INSERT INTO meta(key, value) VALUES ('brief', ?1), ('objective', ?1)",
+            [crlf],
+        )
+        .unwrap();
+    for text in [lf, crlf] {
+        assert!(!s.set_brief(text).unwrap(), "{text:?}");
+        assert!(!s.set_objective(text).unwrap(), "{text:?}");
+    }
+    let spaces = "given has only spaces: an empty text clears it";
+    for text in [" ", "\r\n\t"] {
+        let err = s.set_brief(text).unwrap_err().to_string();
+        assert!(err.contains(&format!("the brief {spaces}")), "{err}");
+        let err = s.set_objective(text).unwrap_err().to_string();
+        assert!(err.contains(&format!("the objective {spaces}")), "{err}");
+    }
+    assert!(s.brief().unwrap().is_some() && s.objective().unwrap().is_some());
+
+    assert!(s.set_brief("").unwrap());
+    assert!(s.set_objective("").unwrap());
+    assert!(s.set_brief(crlf).unwrap());
+    assert!(s.set_objective(crlf).unwrap());
+    assert_eq!(s.brief().unwrap().as_deref(), Some(lf));
+    assert_eq!(s.objective().unwrap().as_deref(), Some(lf));
+}
+
 /// #668: the objective is a text of its own, with its history, shown
 /// below the brief at the start of a session, in the start's budget.
 #[test]

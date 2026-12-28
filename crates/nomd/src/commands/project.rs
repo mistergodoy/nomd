@@ -26,7 +26,7 @@ fn given_text(set: Option<String>, file: Option<PathBuf>, clear: bool) -> Result
 fn say_set(what: &str, text: &str, changed: bool) {
     let done = match changed {
         false => "unchanged",
-        true if text.trim().is_empty() => "cleared",
+        true if text.is_empty() => "cleared",
         true => "updated",
     };
     outln!("{what} {done}");

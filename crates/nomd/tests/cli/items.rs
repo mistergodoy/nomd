@@ -1164,10 +1164,32 @@ fn one_line_commands_say_what_they_did_or_fail() {
         refused(&file, "given.md has no text");
         std::fs::write(d.join("given.md"), b"Vers\xe3o").unwrap();
         refused(&file, "save it as UTF-8");
+        refused(&[what, "--set", " "], "has only spaces");
         assert!(ok(d, &db, &[what]).starts_with(was), "{what}");
         std::fs::write(d.join("given.md"), common::utf16("Versão nova.\r\n")).unwrap();
         assert_eq!(ok(d, &db, &file), format!("{what} updated\n"));
         assert!(ok(d, &db, &[what]).starts_with("Versão nova.\n"), "{what}");
+    }
+    // An objective kept with CRLF, as an older nomd recorded it, is the same
+    // when its file is applied again, with the same version.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'objective'",
+            ["Parse it all.\r\nFast."],
+        )
+        .unwrap();
+    let version = nomd_core::objective_version("Parse it all.\nFast.");
+    std::fs::write(d.join("given.md"), "Parse it all.\r\nFast.\r\n").unwrap();
+    assert_eq!(
+        ok(d, &db, &["objective", "--file", "given.md"]),
+        "objective unchanged\n"
+    );
+    assert!(ok(d, &db, &["objective"]).ends_with(&format!("(version {version})\n")));
+    // The help of every command that reads such a file says the encodings.
+    for what in ["brief", "objective", "stats", "calibrate"] {
+        let help = ok(d, &db, &[what, "--help"]);
+        assert!(help.contains("UTF-16"), "{what}: {help}");
     }
     assert_eq!(ok(d, &db, &["brief", "--clear"]), "brief cleared\n");
     assert!(ok(d, &db, &["brief"]).contains("(no brief yet"));

@@ -36,9 +36,16 @@ pub fn objective_heading(objective: &str) -> String {
 /// objective names the version it read, and is refused when the objective
 /// is no longer that one: the reading is of another objective (review of
 /// fab0c21). Equal texts have one version: an objective changed and then
-/// changed back still takes a reading of it.
+/// changed back still takes a reading of it. So do texts that differ only in
+/// CRLF and LF: one recorded with CRLF, as an older nomd kept it, has the
+/// version of the same file applied again (#841).
 pub fn objective_version(text: &str) -> String {
-    version_of(text.trim())
+    version_of(&lf(text.trim()))
+}
+
+/// `text` with CRLF as LF.
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 /// What a reading of `text` names it by: the first 8 hex digits of its
@@ -199,10 +206,18 @@ impl Store {
     }
 
     /// Sets `key`, the brief or the objective, to `text`, of `max`
-    /// characters at most; `keep` is what one longer is told to keep.
+    /// characters at most; `keep` is what one longer is told to keep. CRLF
+    /// is recorded as LF, and is no change by itself. Only an empty text
+    /// clears it: one of spaces alone is refused (#841).
     fn set_start_text(&mut self, key: &str, text: &str, max: usize, keep: &str) -> Result<bool> {
-        let text = text.trim();
         let what = format!("the {key}");
+        if !text.is_empty() && text.trim().is_empty() {
+            return Err(Error::invalid(format!(
+                "{what} given has only spaces: an empty text clears it"
+            )));
+        }
+        let text = lf(text.trim());
+        let text = text.as_str();
         secrets::refuse(&what, text)?;
         let chars = text.chars().count();
         if chars > max {
@@ -212,7 +227,7 @@ impl Store {
             )));
         }
         let new = (!text.is_empty()).then_some(text);
-        if db::meta(&self.conn, key)?.as_deref() == new {
+        if db::meta(&self.conn, key)?.map(|old| lf(&old)).as_deref() == new {
             return Ok(false);
         }
         self.write(|w| {
