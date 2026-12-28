@@ -964,6 +964,7 @@ fn long_paths_with_an_id_are_not_keys() {
         format!("C:/Users/dono/AppData/Local/Claude-Data/side-session-notes/local_{id}"),
         format!("C--Users-dono-AppData-Local-Claude-Data-scratch-workspaces-{id}"),
         format!("/c/Users/dono/claude/projects/C--Users-dono-Documents-Work-Notes/{id}/tasks"),
+        format!("/c/Users/dono/AppData/Local/Temp/a1/2026/12/27/3f9c2b1/{id}/src/bin/tasks"),
     ] {
         assert!(random_looking(path.trim_start_matches("C:/")), "{path}");
         for text in [
@@ -995,7 +996,17 @@ fn long_paths_with_an_id_are_not_keys() {
     }
     // A key among the folders of a path is one, with a `/` in it too.
     let slashed = format!("{}/{}/{}", &RANDOM[..14], &RANDOM[14..28], &RANDOM[28..]);
-    for key in [RANDOM, &slashed] {
+    // Also when what is between two `/` of it could be a short id or word.
+    let split = |middle: &str| format!("{}/{middle}/{}", &RANDOM[..20], &RANDOM[20..]);
+    let ends = format!("3f/{}/a7c", &RANDOM[..36]);
+    let mut keys = vec![RANDOM.to_string(), slashed, ends];
+    keys.extend(
+        [
+            "", "7", "3f", "a7c", "beef", "CAFE99", "0a1b2c3", "xy", "Qk",
+        ]
+        .map(split),
+    );
+    for key in &keys {
         for path in [
             format!("/srv/hooks/live/service/incoming/{key}"),
             format!("/srv/hooks/live/service/incoming/{key}/tasks"),

@@ -383,12 +383,18 @@ fn path_name(t: &str) -> bool {
 
 /// Whether the path `t` has a key in it: folders in a row, as base64 may have
 /// a `/`, that are random-looking without the ones around them that read as
-/// words, are hex ids or UUIDs, or are named after a path ([`path_name`]).
+/// words, are hex ids or UUIDs, or are named after a path ([`path_name`]). A
+/// folder of 3 characters or less, or of less than 8 hex digits, is too short
+/// to tell from what a random string has between two `/`, so it stays with the
+/// ones around it.
 fn key_in_path(t: &str) -> bool {
+    let hex = |folder: &str| folder.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let short = |folder: &str| folder.len() <= 3 || (folder.len() < 8 && hex(folder));
     let plain = |folder: &str| {
-        word_runs(folder).is_some()
-            || folder.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-            || (path_name(folder) && path_words(folder))
+        !short(folder)
+            && (word_runs(folder).is_some()
+                || hex(folder)
+                || (path_name(folder) && path_words(folder)))
     };
     let (mut start, mut at) = (0, 0);
     for folder in t.split('/') {
