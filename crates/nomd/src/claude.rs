@@ -138,17 +138,46 @@ fn covers(matcher: Option<&str>, name: &str) -> bool {
     }
 }
 
+/// The `if` of a hook entry, a permission rule (`Bash(git *)`) that narrows
+/// the calls Claude Code runs it for; `None` with none.
+fn condition(hook: &Value) -> Option<&Value> {
+    hook.get("if").filter(|rule| !rule.is_null())
+}
+
+/// Whether the `if` of the hook entry `hook` lets it run for every call that
+/// `name` (one of [`tool_matchers`]) takes in; without `name`, for some. Claude
+/// Code reads `if` on tool events alone, and on any other never runs a hook
+/// that has one (its hooks reference). Only a rule of the whole tool leaves
+/// nothing out: any other counts as not covering, as in [`covers`], since
+/// the group then added runs the hook twice for some calls at worst (#886).
+fn unconditional(hook: &Value, event: Event, name: Option<&str>) -> bool {
+    let Some(rule) = condition(hook) else {
+        return true;
+    };
+    if event != Event::PreToolUse {
+        return false;
+    }
+    match (name, rule.as_str()) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(NOMD_TOOLS), Some(rule)) => matches!(rule, "mcp__nomd" | "mcp__nomd__*"),
+        (Some(tool), Some(rule)) => rule.strip_suffix("(*)").unwrap_or(rule) == tool,
+    }
+}
+
 /// Whether a group of a hook group list (`hooks.<Event>`) runs nomd's hook
 /// for `event`, in either form; with `matcher`, a group of that matcher
 /// (the PreToolUse hook has several, #202) or of one that takes in what it
-/// names ([`covers`]). An event with a list of values is asked about one at
+/// names ([`covers`]), and with no `if` that leaves some of it out
+/// ([`unconditional`]). An event with a list of values is asked about one at
 /// a time ([`values_left`]).
 fn has_command(groups: &[Value], event: Event, matcher: Option<&str>) -> bool {
     groups.iter().any(|g| {
         matcher.is_none_or(|m| covers(g["matcher"].as_str(), m))
-            && g["hooks"]
-                .as_array()
-                .is_some_and(|hs| hs.iter().any(|h| form(h, event).is_some()))
+            && g["hooks"].as_array().is_some_and(|hs| {
+                hs.iter()
+                    .any(|h| form(h, event).is_some() && unconditional(h, event, matcher))
+            })
     })
 }
 
@@ -406,13 +435,13 @@ fn groups_in(files: &[SettingsFile], event: Event) -> Vec<Value> {
         .collect()
 }
 
-/// Whether a group of `groups` runs nomd's hook for `event` in `wanted`.
-fn has_form(groups: &[Value], event: Event, wanted: Form) -> bool {
+/// The entries of nomd's hook for `event` in shell form in `groups`.
+fn shell_forms(groups: &[Value], event: Event) -> impl Iterator<Item = &Value> {
     groups
         .iter()
         .filter_map(|g| g["hooks"].as_array())
         .flatten()
-        .any(|h| form(h, event) == Some(wanted))
+        .filter(move |h| form(h, event) == Some(Form::Shell))
 }
 
 /// What to say of the hooks of nomd's in shell form in `file`, one of
@@ -422,7 +451,11 @@ fn shell_form_note(file: &SettingsFile) -> Option<String> {
     let events: Vec<&str> = Harness::ClaudeCode
         .events()
         .into_iter()
-        .filter(|&e| has_form(&groups_in(std::slice::from_ref(file), e), e, Form::Shell))
+        .filter(|&e| {
+            shell_forms(&groups_in(std::slice::from_ref(file), e), e)
+                .next()
+                .is_some()
+        })
         .map(Event::name)
         .collect();
     (!events.is_empty()).then(|| {
@@ -491,7 +524,8 @@ fn group(event: Event, matcher: Option<&str>) -> Value {
 /// added here (#886). The same hook in two files runs once: Claude Code
 /// (2.1.337) compares `type`, `command`, `args`, `shell` and `if`. So one in
 /// shell form here stays in it while another file has the event's in that
-/// form too: moved, it would be another command, and both would run.
+/// form too, with the same `if`: moved, it would be another command, and both
+/// would run.
 ///
 /// The PreToolUse hook on shell commands ([`Harness::shell_tools`]) is one
 /// of them whether or not a rule has a command trigger (#202): it also says
@@ -503,7 +537,6 @@ fn install_hooks(settings: &mut Value, others: &[SettingsFile]) -> Result<Instal
     let mut done = Installed::default();
     for event in Harness::ClaudeCode.events() {
         let elsewhere = groups_in(others, event);
-        let keep_shell = has_form(&elsewhere, event, Form::Shell);
         let new = !hooks.contains_key(event.name());
         let groups = event_groups(hooks, event)?;
         // Every group's, also of a matcher this install does not add.
@@ -512,7 +545,9 @@ fn install_hooks(settings: &mut Value, others: &[SettingsFile]) -> Result<Instal
             .filter_map(|g| g.get_mut("hooks").and_then(|h| h.as_array_mut()))
             .flatten()
         {
-            if !keep_shell && form(hook, event) == Some(Form::Shell) {
+            if form(hook, event) == Some(Form::Shell)
+                && !shell_forms(&elsewhere, event).any(|h| condition(h) == condition(hook))
+            {
                 to_exec(hook, event);
                 done.converted += 1;
             }
@@ -893,5 +928,89 @@ mod tests {
             install_hooks(&mut settings, &[]).unwrap().partial,
             ["SubagentStop"]
         );
+    }
+
+    /// #886: a hook of nomd's with an `if`, in another settings file or in
+    /// this one, covers a tool only when the rule is the whole tool's; on an
+    /// event with no tool it never runs, and covers nothing.
+    #[test]
+    fn a_hook_with_an_if_covers_only_a_whole_tool() {
+        let with_if = |event, matcher, rule: &Value| {
+            let mut group = group(event, matcher);
+            group["hooks"][0]["if"] = rule.clone();
+            group
+        };
+        let tool = Event::PreToolUse;
+        // The matcher and the `if` there, and whether they cover the matcher
+        // `name`.
+        for (matcher, rule, name, covered) in [
+            ("Bash", json!("Bash(git *)"), "Bash", false),
+            ("Bash", json!("Bash"), "Bash", true),
+            ("Bash", json!("Bash(*)"), "Bash", true),
+            ("Bash", json!(null), "Bash", true),
+            ("Bash", json!(1), "Bash", false),
+            ("*", json!("Bash"), "Bash", true),
+            ("*", json!("Bash"), "PowerShell", false),
+            ("*", json!("Bash"), NOMD_TOOLS, false),
+            (NOMD_TOOLS, json!("mcp__nomd__show"), NOMD_TOOLS, false),
+            (NOMD_TOOLS, json!("mcp__nomd__*"), NOMD_TOOLS, true),
+        ] {
+            let there = with_if(tool, Some(matcher), &rule);
+            let case = format!("{matcher} if {rule}, for {name}");
+            let of_name = |groups: &Value| {
+                let groups = groups.as_array().unwrap().iter();
+                groups.filter(|g| g["matcher"] == name).count()
+            };
+            let file = json!({"hooks": {"PreToolUse": [there.clone()]}});
+            let mut here = file.clone();
+            let before = of_name(&here["hooks"]["PreToolUse"]);
+            install_hooks(&mut here, &[]).unwrap();
+            let after = of_name(&here["hooks"]["PreToolUse"]);
+            assert_eq!(after - before, usize::from(!covered), "{case}");
+            assert_eq!(here["hooks"]["PreToolUse"][0], there, "{case}");
+
+            let others = [(PathBuf::from("settings.json"), file)];
+            let mut local = json!({});
+            install_hooks(&mut local, &others).unwrap();
+            let added = of_name(&local["hooks"]["PreToolUse"]);
+            assert_eq!(added, usize::from(!covered), "{case}");
+            assert_eq!(
+                install_hooks(&mut local, &others).unwrap(),
+                Installed::default(),
+                "{case}"
+            );
+        }
+
+        for event in Harness::ClaudeCode.events() {
+            if event != tool {
+                let groups = [with_if(event, None, &json!("Bash"))];
+                assert_eq!(missing(&groups, event), Missing::Groups(vec![None]));
+            }
+        }
+    }
+
+    /// #886: a hook in shell form here waits for the same one in another
+    /// file, and one with another `if` is not the same.
+    #[test]
+    fn a_shell_form_hook_with_another_if_elsewhere_is_moved() {
+        let shell = |rule: Option<&str>| {
+            let words = Harness::ClaudeCode.hook_args(Event::PreToolUse).join(" ");
+            let mut hook = json!({"type": "command", "command": format!("{PROGRAM} {words}")});
+            if let Some(rule) = rule {
+                hook["if"] = json!(rule);
+            }
+            json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}})
+        };
+        let git = Some("Bash(git *)");
+        for (here, there, converted) in [
+            (None, git, 1),
+            (git, None, 1),
+            (None, None, 0),
+            (git, git, 0),
+        ] {
+            let others = [(PathBuf::from("settings.json"), shell(there))];
+            let done = install_hooks(&mut shell(here), &others).unwrap();
+            assert_eq!(done.converted, converted, "{here:?} {there:?}");
+        }
     }
 }
