@@ -249,7 +249,9 @@ fn list_entry(first: &str, lines: &[&str], fenced: &[Fenced], i: &mut usize) -> 
 /// The table that starts at line `i`, if one does ([`table_start`]); `i` is
 /// then left past it. In a list item (`in_item`), a line at the margin is not
 /// a row of it. Nor is the opening of a code fence anywhere, with a `|` after
-/// its marker or not (`~~~sh a|b`, #844).
+/// its marker or not (`~~~sh a|b`, #844), nor a list item with one in its
+/// text (``- `a|b` ``), as in GitHub; but `- | 5` is a row whose first cell is
+/// a dash.
 fn table_block(lines: &[&str], fenced: &[Fenced], i: &mut usize, in_item: bool) -> Option<String> {
     let aligns = table_start(lines[*i], lines.get(*i + 1)?)?;
     let mut rows = vec![table_cells(lines[*i])];
@@ -258,6 +260,7 @@ fn table_block(lines: &[&str], fenced: &[Fenced], i: &mut usize, in_item: bool) 
         && line.contains('|')
         && fenced[*i] == Fenced::Outside
         && (!in_item || line.starts_with([' ', '\t']))
+        && list_item(line.trim_start()).is_none_or(|(_, text)| text.trim_start().starts_with('|'))
     {
         rows.push(table_cells(line));
         *i += 1;
@@ -731,6 +734,48 @@ mod tests {
             markdown("x | y\n--|--\n1 | 2\n- ~~~sh a|b\n  9. x\n  ~~~\n- b"),
             format!("{xy}<ul><li><pre><code>9. x</code></pre></li><li>b</li></ul>")
         );
+    }
+
+    /// #844 (fourth review): a list item right under a table ends it, even
+    /// with a `|` in its text, in a list item and at the margin.
+    #[test]
+    fn markdown_list_item_with_a_bar_ends_the_table_above() {
+        let xy = markdown("x | y\n--|--\n1 | 2");
+        for (marker, open, close) in [
+            ("-", "<ul>", "</ul>"),
+            ("*", "<ul>", "</ul>"),
+            ("2.", "<ol start=\"2\">", "</ol>"),
+        ] {
+            assert_eq!(
+                markdown(&format!(
+                    "x | y\n--|--\n1 | 2\n{marker} `a|b`\n{marker} c | d"
+                )),
+                format!("{xy}{open}<li><code>a|b</code></li><li>c | d</li>{close}")
+            );
+        }
+        // Inside an item, where a marker stays as text.
+        assert_eq!(
+            markdown("1. a\n\n   x | y\n   --|--\n   1 | 2\n   - `a|b`\n2. b"),
+            format!("<ol><li>a{xy}- <code>a|b</code></li><li>b</li></ol>")
+        );
+        // Still rows: a first cell that is a dash, or that only looks like
+        // a marker, and any marker after an outer bar.
+        for (row, cell) in [
+            ("- | 5", "-"),
+            ("-1 | 5", "-1"),
+            ("1.5 | 5", "1.5"),
+            ("**b** | 5", "<strong>b</strong>"),
+            ("| - a | 5 |", "- a"),
+            ("| 1. a | 5 |", "1. a"),
+        ] {
+            let html = markdown(&format!("x | y\n--|--\n{row}\n1 | 2"));
+            assert!(
+                html.contains(&format!(
+                    "<tbody><tr><td>{cell}</td><td>5</td></tr><tr><td>1</td>"
+                )),
+                "{row:?}: {html}"
+            );
+        }
     }
 
     /// #353: a fence of tildes, or one longer than a fence inside it,
