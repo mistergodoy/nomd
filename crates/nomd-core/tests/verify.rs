@@ -191,6 +191,41 @@ fn an_unreadable_index_hides_no_other_problem() {
     assert!(find(&f, "search index").is_some(), "{f:?}");
 }
 
+/// #884: nor by the name of a table, whatever it is: each is checked by its
+/// name, and `--fix` still makes the index anew.
+#[test]
+fn an_unreadable_index_is_found_beside_a_table_of_any_name() {
+    for name in ["a\"b", "\"", "a'b", "a) b", "99"] {
+        let (_dir, db) = new_db();
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        {
+            let mut s = open(&db);
+            s.create_item(NewItem::new(Kind::Task, "Sessões")).unwrap();
+            sql(
+                &s,
+                &format!(
+                    "CREATE TABLE {quoted} (n INTEGER CHECK (n < 5));
+                     PRAGMA ignore_check_constraints = ON;
+                     INSERT INTO {quoted} VALUES (77);
+                     UPDATE items_fts_config SET v = 99 WHERE k = 'version';"
+                ),
+            );
+        }
+        let mut s = open(&db);
+        for full in [true, false] {
+            let f = s.verify(None, VerifyOptions { full, fix: false }).unwrap();
+            let integrity = find(&f, "integrity").unwrap();
+            assert!(integrity.message.contains(name), "{name}: {f:?}");
+            assert!(find(&f, "search index").is_some(), "{name}: {f:?}");
+        }
+        let f = s.verify(None, FIX).unwrap();
+        assert!(find(&f, "search index").unwrap().fixed, "{name}: {f:?}");
+        let f = s.verify(None, CHECK).unwrap();
+        assert!(find(&f, "search index").is_none(), "{name}: {f:?}");
+        assert_eq!(s.search("sessão", 5).unwrap().len(), 1, "{name}");
+    }
+}
+
 /// #890: SQLite's own check speaks of a corrupt index too. That is no reason
 /// to restore a backup, and hides nothing it says of the rest.
 #[test]

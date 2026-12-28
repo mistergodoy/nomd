@@ -336,7 +336,7 @@ fn data_tables(conn: &Connection) -> Result<Vec<String>> {
 }
 
 /// `name` as an SQL identifier.
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 

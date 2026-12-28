@@ -37,6 +37,7 @@ mod wait;
 pub use copies::{BACKUP_DIR, backup_dir, backups, daily_backup, manual_backup};
 pub(crate) use copies::{backed_up_today, daily_backup_due};
 pub use migration::migrate;
+pub(crate) use migration::quoted;
 pub(crate) use wait::wait_in_all;
 
 use migration::migrate_with;

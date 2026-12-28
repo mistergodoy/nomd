@@ -68,10 +68,8 @@ impl Store {
         )?;
         let mut problems = Vec::new();
         for table in tables {
-            let of: Vec<String> =
-                db::rows(conn, &format!("PRAGMA {pragma}(\"{table}\")"), [], |r| {
-                    r.get(0)
-                })?;
+            let check = format!("PRAGMA {pragma}({})", db::quoted(&table));
+            let of: Vec<String> = db::rows(conn, &check, [], |r| r.get(0))?;
             problems.extend(of);
         }
         Ok(problems)
