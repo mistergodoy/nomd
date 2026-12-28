@@ -71,6 +71,14 @@ impl Writer<'_> {
               WHERE id = ?4",
             params![summary, next_step, source, id],
         )?;
+        // Told in the history, as when the agent writes it again (#211):
+        // since when it is pending is read from there (#855).
+        if source == "draft" && !no_room && session.taken_over_at.is_some() {
+            let by = session
+                .taken_over_by
+                .map_or_else(|| "closed".to_owned(), |b| b.to_string());
+            self.pending_again(id, Some(&by))?;
+        }
         self.handoff_changed(
             id,
             (old_summary.as_deref(), old_next.as_deref()),
@@ -300,20 +308,24 @@ impl Store {
     /// another and end after it (#855). Nor `handoff_event`, which moves on
     /// when a handoff still pending is recorded again.
     pub fn handoffs_crowded_out(&self) -> Result<Vec<i64>> {
-        // Pending since the first event on its handoff after it was last
-        // taken over or closed, if it ever was.
+        // Pending since its handoff was first written or, taken over or
+        // closed since, since the event that made it pending again. Not
+        // since the first text after the close: a model rewrites a closed
+        // one, which stays closed. A draft that made it pending before that
+        // event was recorded for drafts left only `handoff_event`.
         let since: Option<i64> = self.connection().query_row(
-            "SELECT min(coalesce(
+            "WITH closed(id, event) AS (
+                 SELECT target_id, max(id) FROM events
+                  WHERE target_type = 'session' AND field = 'taken_over'
+                    AND new_value <> 'pending'
+                  GROUP BY target_id)
+             SELECT min(coalesce(
                     (SELECT min(e.id) FROM events e
                       WHERE e.target_type = 'session' AND e.target_id = CAST(s.id AS TEXT)
-                        AND e.field IN ('summary', 'next_step', 'taken_over')
-                        AND e.id > coalesce(
-                            (SELECT max(t.id) FROM events t
-                              WHERE t.target_type = 'session'
-                                AND t.target_id = CAST(s.id AS TEXT)
-                                AND t.field = 'taken_over' AND t.new_value <> 'pending'), 0)),
+                        AND CASE WHEN c.event IS NULL THEN e.field IN ('summary', 'next_step')
+                                 ELSE e.field = 'taken_over' AND e.id > c.event END),
                     s.handoff_event, 0))
-               FROM sessions s
+               FROM sessions s LEFT JOIN closed c ON c.id = CAST(s.id AS TEXT)
               WHERE s.summary IS NOT NULL AND s.taken_over_at IS NULL",
             [],
             |r| r.get(0),

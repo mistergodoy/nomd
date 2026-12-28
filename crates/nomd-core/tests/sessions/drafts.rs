@@ -490,6 +490,69 @@ fn a_session_opened_before_the_pending_one_is_named_when_left_out() {
     );
 }
 
+/// #855, from the review: a handoff left out and rewritten by a model stays
+/// closed. Its session resumed, it is pending since the new draft, not since
+/// the rewrite: what was left out in between was not by it.
+#[test]
+fn a_model_rewrite_of_a_closed_handoff_does_not_make_it_pending() {
+    let mut s = store();
+    let long = "Worked on a long piece of the parser and wrote it all down. ".repeat(110);
+    start(&mut s, "full");
+    let full = s.record_session(&long, "Go on with the parser").unwrap();
+    let resumed = ends_without_a_handoff(&mut s, 1);
+    s.take_summary_job(resumed).unwrap().unwrap();
+    assert!(
+        s.set_model_handoff(resumed, "Wrote the lexer", "Test it")
+            .unwrap()
+    );
+    let other = ends_without_a_handoff(&mut s, 2);
+    assert_eq!(s.handoffs_crowded_out().unwrap(), [resumed, other]);
+    s.close_handoff(full).unwrap();
+
+    // The same conversation again: its new draft fits, and is pending.
+    assert_eq!(s.start_session(Some("claude-1")).unwrap(), resumed);
+    works_and_ends(&mut s, 3);
+    assert_eq!(pending(&s), [resumed]);
+    assert!(s.handoffs_without_room().unwrap().contains(&other));
+    assert!(s.handoffs_crowded_out().unwrap().is_empty());
+    let reopened = |s: &Store| -> i64 {
+        s.connection()
+            .query_row(
+                "SELECT count(*) FROM events
+                  WHERE target_type = 'session' AND target_id = ?1
+                    AND field = 'taken_over' AND new_value = 'pending'",
+                [resumed.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(reopened(&s), 1, "the history tells it");
+
+    // One reopened by a draft before the history told it.
+    s.connection()
+        .execute_batch(
+            "DROP TRIGGER events_no_delete;
+             DELETE FROM events WHERE new_value = 'pending';",
+        )
+        .unwrap();
+    assert_eq!(reopened(&s), 0);
+    assert!(s.handoffs_crowded_out().unwrap().is_empty());
+
+    // Left out since: named.
+    start(&mut s, "filler");
+    let filler = "Worked on a long piece of the parser and wrote it all down. ".repeat(80);
+    s.record_session(&filler, "Go on with the parser").unwrap();
+    let mut n = 3;
+    let late = loop {
+        n += 1;
+        let id = ends_without_a_handoff(&mut s, n);
+        if s.get_session(id).unwrap().unwrap().taken_over_at.is_some() {
+            break id;
+        }
+    };
+    assert_eq!(s.handoffs_crowded_out().unwrap(), [late]);
+}
+
 /// #286: the model's summary takes the place of the draft it rewrites. A
 /// draft closed for lack of room stays closed, now with the model's text
 /// whole; a pending draft whose room cannot hold 200 characters of each
