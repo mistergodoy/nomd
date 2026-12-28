@@ -357,7 +357,22 @@ fn folder_slug(t: &str) -> bool {
 /// and no path with an id in it, which has the letters, the digits and the
 /// entropy of one (#825, #871).
 pub(super) fn random_key(t: &str) -> bool {
-    random_looking(t) && !(path_words(t) && !key_in_path(t))
+    random_looking(t) && !(path_words(t) && !key_in_path(t)) && !plain_folders(t)
+}
+
+/// Whether `t` is a path, with three `/` or more, whose every folder has less
+/// than 8 characters, reads as words or is hex (an id, a UUID): one of short
+/// names, with too few words for [`path_words`]. Of five million random keys
+/// of base64, three of 40 characters are so, and none of 44, 64 or 88.
+fn plain_folders(t: &str) -> bool {
+    t.matches('/').nth(2).is_some()
+        && t.split('/')
+            .all(|folder| folder.len() < 8 || word_runs(folder).is_some() || hex_id(folder))
+}
+
+/// Whether `folder` has only hex digits and `-`, as an id or a UUID.
+fn hex_id(folder: &str) -> bool {
+    folder.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 /// Whether `t` reads as a path, or as the name Claude Code makes of one
@@ -389,12 +404,11 @@ fn path_name(t: &str) -> bool {
 /// ones around it. Short folders alone (`CLI/SDK/v2/arm/x86/…`) are no key: of
 /// a million random ones of 40 characters, one has no 8 in a row without a `/`.
 fn key_in_path(t: &str) -> bool {
-    let hex = |folder: &str| folder.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
-    let short = |folder: &str| folder.len() <= 3 || (folder.len() < 8 && hex(folder));
+    let short = |folder: &str| folder.len() <= 3 || (folder.len() < 8 && hex_id(folder));
     let plain = |folder: &str| {
         !short(folder)
             && (word_runs(folder).is_some()
-                || hex(folder)
+                || hex_id(folder)
                 || (path_name(folder) && path_words(folder)))
     };
     let key = |run: &str| {

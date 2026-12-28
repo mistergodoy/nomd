@@ -965,6 +965,10 @@ fn long_paths_with_an_id_are_not_keys() {
     for path in [
         format!("/srv/work/tools/cache/vendor/{short}/{id}/tasks"),
         format!("/srv/work/tools/cache/vendor/{id}/{short}"),
+        // With less than four words.
+        format!("/{short}/{id}/tasks"),
+        format!("/srv/{id}/{short}"),
+        format!("/c/Users/ana/src/GUI/x86/v2/{id}/QA/Go/tmp/k8s"),
         format!("/c/Users/dono/AppData/Local/Temp/claude/0ce94f057bdb7500/{id}/tasks"),
         format!("C:/Users/dono/AppData/Local/Claude-Data/side-session-notes/local_{id}"),
         format!("C--Users-dono-AppData-Local-Claude-Data-scratch-workspaces-{id}"),
@@ -1018,6 +1022,9 @@ fn long_paths_with_an_id_are_not_keys() {
             format!("/srv/hooks/live/service/incoming/{key}"),
             format!("/srv/hooks/live/service/incoming/{key}/tasks"),
             format!("{key}/hooks/live/service/incoming"),
+            // With less than four words.
+            format!("/srv/x86/v2/{key}"),
+            format!("/c/QA/{key}/bin/{}", uuid(7)),
         ] {
             for text in [path.clone(), format!("DIR={path}"), format!(r"a\n{path}\n")] {
                 assert_eq!(kind(&text), Some(LONG_RANDOM), "{text}");
