@@ -548,6 +548,68 @@ fn a_merge_in_the_bases_reflog_merges_a_branch_no_session_saw() {
     assert_eq!(verdict(&s, repo, "wt/undone"), gone(None));
 }
 
+/// #821: a branch merged and deleted, and its name used again from an
+/// older commit, first written on in the second of that merge: which came
+/// first is unknown, so the merge does not count and verify asks. From the
+/// next second on, the merge is this branch's.
+#[test]
+fn a_merge_in_the_second_a_branch_began_does_not_merge_it() {
+    common::out_of_git_env!();
+    let _limit = time_limit(LIMIT);
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut s, first) = repository(&tmp);
+    let repo = &repo;
+    let main = repo.display().to_string();
+    let other = tmp.path().join("other");
+    let wt = other.display().to_string();
+
+    git(
+        repo,
+        &["worktree", "add", "-q", "-b", "wt/reused", &wt, "main"],
+    );
+    commit(&other, "old");
+    let old_tip = nomd_core::git::head_commit(&other).unwrap();
+    // 2096-10-02T07:06:40Z.
+    git_at(
+        repo,
+        "4000000000 +0000",
+        &["merge", "-q", "--no-ff", "wt/reused"],
+    );
+    let remove = || {
+        git(repo, &["worktree", "remove", "--force", &wt]);
+        git(repo, &["branch", "-q", "-D", "wt/reused"]);
+    };
+    remove();
+    git(
+        repo,
+        &["worktree", "add", "-q", "-b", "wt/reused", &wt, &first],
+    );
+    s.set_location(Some("wt/reused".into()), Some(wt.clone()));
+    s.create_item(NewItem::new(Kind::Task, "Work on the new one"))
+        .unwrap();
+    s.set_location(Some("main".into()), Some(main));
+    commit(&other, "new");
+    remove();
+
+    let began = |at: &str| {
+        s.connection()
+            .execute(
+                "UPDATE branches SET created_at = ?1 WHERE name = 'wt/reused'",
+                [at],
+            )
+            .unwrap();
+        verdict(&s, repo, "wt/reused")
+    };
+    let gone = Verdict::Gone { last_commit: None };
+    assert_eq!(began("2096-10-02T07:06:41Z"), gone, "merged before");
+    assert_eq!(began("2096-10-02T07:06:40Z"), gone, "the same second");
+    assert_eq!(
+        began("2096-10-02T07:06:39Z"),
+        Verdict::Merged { commit: old_tip },
+        "merged after"
+    );
+}
+
 /// What a branch not merged yet wrote shows marked with it everywhere an
 /// item is listed or shown (#148): another branch's agent must not take it
 /// as definitive. A merge or a discard takes the mark away.

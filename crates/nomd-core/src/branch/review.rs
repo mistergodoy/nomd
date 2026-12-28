@@ -65,6 +65,8 @@
 //!   outside it (work after the merge, or rewritten) leaves the question to
 //!   the rules above. The merge is itself the proof, so the tip may be the
 //!   branch's start: one first written on after its last commit. A merge
+//!   in the same second as the branch's first write may be of an older
+//!   branch of that name, and is no proof. A merge
 //!   made after conflicts with a message of one's own names no branch in
 //!   the reflog, and verify still asks.
 //! - All of it goes by the name, and a name can be used again (#413): a
@@ -424,9 +426,10 @@ impl Base<'_> {
     /// base's reflog (#821), if it is still in the base and holds every
     /// commit of `known`, the last ones seen of the branch: one outside it
     /// may be work done after the merge. A tip before the branch's start is
-    /// an older branch's of that name (#413). One at the start counts if
-    /// merged in a later second than the first write: in the same one, it
-    /// may be an older branch's too, the new one created from its merge.
+    /// an older branch's of that name (#413); one at the start counts. The
+    /// merge must be of a later second than the first write: git dates in
+    /// whole seconds, and one of the same second may be an older branch's,
+    /// deleted and its name used again right after. verify asks then.
     fn merged_by_name(
         &self,
         dir: &Path,
@@ -440,7 +443,7 @@ impl Base<'_> {
             .into_iter()
             .next()?;
         let of_this_branch =
-            at > since && start == Some(tip.as_str()) || at >= since && went_past(dir, &tip, start);
+            at > since && (start == Some(tip.as_str()) || went_past(dir, &tip, start));
         (of_this_branch
             && self.holds(dir, &tip)
             && known.iter().all(|c| git::is_ancestor(dir, c, &tip)))
