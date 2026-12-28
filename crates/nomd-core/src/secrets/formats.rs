@@ -547,13 +547,12 @@ pub(super) fn url_passwords(t: &str) -> impl Iterator<Item = (usize, usize)> + '
 /// `/` after them, and then a parameter or a written break (#875:
 /// `localhost:3000&login_hint=` and an email, `localhost:3000\n@scope/pkg`).
 /// A `?`, `&` or `#` counts only before a `name=`: a password may start with
-/// digits and have one of them (`2024#abc`).
+/// digits and have one of them (`2024#abc`). Only `localhost` and an IPv4
+/// address count as the host: `bob:2024&k=v@db.example` has the same shape, and
+/// any other name, with dots too (`bob.smith`), may be a user.
 fn port_then_more(user: &str, pass: &str) -> bool {
     let rest = pass.trim_start_matches(|c: char| c.is_ascii_digit());
-    let host = !user.is_empty()
-        && user
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'));
+    let host = user.eq_ignore_ascii_case("localhost") || user.parse::<std::net::Ipv4Addr>().is_ok();
     let parameter = || {
         rest.strip_prefix(['?', '&', '#'])
             .and_then(|query| query.split_once('='))
