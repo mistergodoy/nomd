@@ -511,6 +511,39 @@ fn outside_git_the_walk_leaves_out_hidden_and_build_folders() {
     );
 }
 
+/// #852: a hidden folder named as an agent's but for the case is that agent's
+/// only where the disk does not tell the two names apart; where it does,
+/// it is a hidden folder like any other, beside the agent's own or not.
+#[test]
+fn outside_git_a_folder_in_another_case_is_the_agents_only_where_the_disk_says_so() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if skipped_in_git(root) {
+        return;
+    }
+    write(root, "a/.GITHUB/draft.md", "# Draft\n");
+    write(root, "a/.Kimi-Code/AGENTS.md", "# Agents\n");
+    write(root, "b/.github/copilot-instructions.md", "# Copilot\n");
+    let one_name = root.join("a/.github").exists();
+    if !one_name {
+        write(root, "b/.GITHUB/draft.md", "# Another draft\n");
+    }
+    let s = Store::open_in_memory(Actor::default()).unwrap();
+    let found = mdarchive::scan(&s, root, &[]).unwrap();
+    let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    let expected: &[&str] = if one_name {
+        &[
+            "a/.GITHUB/draft.md",
+            "a/.Kimi-Code/AGENTS.md",
+            "b/.github/copilot-instructions.md",
+        ]
+    } else {
+        &["b/.github/copilot-instructions.md"]
+    };
+    assert_eq!(paths, expected);
+}
+
 /// #415: a file leaves the worktree only once its copy is checked and
 /// recorded. A failure stops the archive at that file, left in place
 /// with nothing recorded and nothing in the archive; those before it stay

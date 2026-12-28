@@ -212,10 +212,13 @@ const HARNESS_CONFIG: [(&str, &[&str]); 4] = [
 /// `instructions/`).
 const INSTRUCTION_FOLDERS: [&str; 1] = [".github"];
 
-/// Whether the walk outside git goes into a folder named `name`, at any
+/// Whether the walk outside git goes into the folder `name` of `dir`, at any
 /// depth: not `target`, `node_modules` or a hidden one, but the agents'
 /// hidden folders, whose instruction files they load in every session (#852).
-fn is_walked(name: &str) -> bool {
+/// One written in another case (`.GITHUB`) is the agent's only where the disk
+/// opens it by the name the agent looks for: `inside`, what is in `dir`, tells
+/// it from another folder that has that name.
+fn is_walked(dir: &Path, name: &str, inside: &[(PathBuf, std::fs::FileType)]) -> bool {
     if !name.starts_with('.') {
         return name != "target" && name != "node_modules";
     }
@@ -224,7 +227,14 @@ fn is_walked(name: &str) -> bool {
         .flat_map(|(_, folders)| folders.iter())
         .filter_map(|f| f.split('/').next())
         .chain(INSTRUCTION_FOLDERS)
-        .any(|f| f.eq_ignore_ascii_case(name))
+        .any(|f| {
+            f == name
+                || f.eq_ignore_ascii_case(name)
+                    && dir.join(f).symlink_metadata().is_ok()
+                    && !inside
+                        .iter()
+                        .any(|(p, _)| p.file_name() == Some(f.as_ref()))
+        })
 }
 
 /// Why a file stays where it is whatever `--exclude` says: only an agent
@@ -372,7 +382,7 @@ fn listing(root: &Path) -> Result<Vec<Listed>> {
                 continue;
             }
         };
-        for (path, kind) in inside {
+        for (path, kind) in &inside {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -380,11 +390,11 @@ fn listing(root: &Path) -> Result<Vec<Listed>> {
             // The type does not follow a link: a link to a folder is not a
             // folder here.
             if kind.is_dir() {
-                if is_walked(&name) {
-                    dirs.push(path);
+                if is_walked(&dir, &name, &inside) {
+                    dirs.push(path.clone());
                 }
             } else if is_markdown(&name)
-                && may_be_file(&path)
+                && may_be_file(path)
                 && let Ok(rel) = path.strip_prefix(root)
             {
                 out.push(Listed::file(rel));
