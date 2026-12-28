@@ -918,6 +918,86 @@ fn a_folder_that_cannot_be_listed_and_a_name_not_unicode_are_said() {
     }
 }
 
+/// #851: a folder that stays by rule, or by `--exclude`, and cannot be listed
+/// says both: the files in it are not in the inventory.
+#[cfg(unix)]
+#[test]
+fn a_kept_folder_that_cannot_be_listed_says_so_too() {
+    common::out_of_git_env!();
+    for in_git in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if in_git {
+            git(root, &["init", "-q"]);
+        } else if skipped_in_git(root) {
+            continue;
+        }
+        write(root, ".claude/skills/x/SKILL.md", "# X\n");
+        write(root, "shut/b.md", "# B\n");
+        let Some(_skills) = Unreadable::new(&root.join(".claude/skills")) else {
+            return;
+        };
+        let _shut = Unreadable::new(&root.join("shut")).unwrap();
+        let s = Store::open_in_memory(Actor::default()).unwrap();
+        let found = mdarchive::scan(&s, root, &["shut/**".to_owned()]).unwrap();
+        for (path, kept) in [
+            (".claude/skills/", "Claude Code configuration"),
+            ("shut/", "--exclude"),
+        ] {
+            let folder = file_at(&found, path);
+            let start = format!("{kept}; cannot list this folder (");
+            assert!(
+                matches!(&folder.action, Action::Keep(why) if why.starts_with(&start)),
+                "{folder:?}"
+            );
+        }
+    }
+}
+
+/// #851, #881: outside Windows a `\` is a character of the name. The file is
+/// read, archived and put back as itself, not as the one of a folder.
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_a_name_is_not_a_folder() {
+    common::out_of_git_env!();
+    for in_git in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if in_git {
+            git(root, &["init", "-q"]);
+        } else if skipped_in_git(root) {
+            continue;
+        }
+        write(root, "a/b.md", "# In the folder\n");
+        write(root, r"a\b.md", "# Backslash\n");
+        write(root, r"c\d.md", "# Alone\n");
+        if in_git {
+            git(root, &["add", "-A"]);
+        }
+        let mut s = Store::open_in_memory(Actor::default()).unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let found = mdarchive::scan(&s, root, &[]).unwrap();
+        assert_eq!(found.len(), 3, "{found:?}");
+        for (path, text) in [
+            ("a/b.md", "# In the folder\n"),
+            (r"a\b.md", "# Backslash\n"),
+            (r"c\d.md", "# Alone\n"),
+        ] {
+            let file = file_at(&found, path);
+            assert_eq!(file.action, Action::Archive, "{file:?}");
+            assert_eq!(file.sha256, sha256_hex(text.as_bytes()), "{file:?}");
+        }
+        let rows = archive_found(&mut s, root, db.path(), &found);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(!root.join(r"a\b.md").exists());
+        for row in &rows {
+            s.md_restore(root, db.path(), row.id, None).unwrap();
+        }
+        let back = std::fs::read_to_string(root.join(r"a\b.md")).unwrap();
+        assert_eq!(back, "# Backslash\n");
+    }
+}
+
 /// #853: with the database at the root of the worktree, the archive is
 /// `archive/`, which may be a folder of the project too: only the copies
 /// nomd made in it are left out of the inventory.

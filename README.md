@@ -1004,7 +1004,8 @@ not read whole as text also stays, with where it fails: saved in a legacy
 encoding (CP1252, Latin-1), it needs saving as UTF-8 and scanning again.
 UTF-16 with a byte order mark, what `>` writes in Windows PowerShell 5.1,
 is read as text. A file that cannot be read at all (open in another program,
-no permission) stays with the reason, and the others are listed. To keep more
+no permission) stays with the reason, and the others are listed; so does a
+folder that cannot be listed, even one that stays anyway. To keep more
 where it is:
 
 ```sh

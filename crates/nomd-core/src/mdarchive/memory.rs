@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::inventory::{Found, entries, exclusions, is_markdown, unlisted, unreadable};
-use crate::file_refs::slashed;
+use super::inventory::{Found, entries, exclusions, is_markdown, unlisted, unreadable, why_unread};
+use crate::file_refs::slashed_from_disk;
 use crate::{Result, Store, git};
 
 /// Where Claude Code keeps what it knows of each project, as the inventory
@@ -85,7 +85,10 @@ fn memory_files(config: &Path, root: &Path) -> Vec<(String, PathBuf, Option<Stri
             let inside = match entries(&dir) {
                 Ok(inside) => inside,
                 Err(e) => {
-                    let rel = dir.strip_prefix(&top).map(slashed).unwrap_or_default();
+                    let rel = dir
+                        .strip_prefix(&top)
+                        .map(slashed_from_disk)
+                        .unwrap_or_default();
                     let label = memory_label(&key, &rel);
                     let label = format!("{}/", label.trim_end_matches('/'));
                     out.push((label, dir, Some(unlisted(&e))));
@@ -99,7 +102,7 @@ fn memory_files(config: &Path, root: &Path) -> Vec<(String, PathBuf, Option<Stri
                     && is_markdown(&path.to_string_lossy())
                     && let Ok(rel) = path.strip_prefix(&top)
                 {
-                    out.push((memory_label(&key, &slashed(rel)), path, None));
+                    out.push((memory_label(&key, &slashed_from_disk(rel)), path, None));
                 }
             }
         }
@@ -130,10 +133,8 @@ pub fn scan_memory(
         let raw = match raw {
             Ok(raw) => raw,
             Err(why) => {
-                let why = match excluded.is_match(&path) {
-                    true => "--exclude".to_owned(),
-                    false => why,
-                };
+                let kept = excluded.is_match(&path).then(|| "--exclude".to_owned());
+                let why = why_unread(&path, kept, why);
                 let mut file = Found::unread(path, why);
                 file.memory = Some(at);
                 found.push(file);

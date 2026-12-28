@@ -13,6 +13,17 @@ pub(crate) fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// `path`, as the disk or git gave it, with forward slashes. Unlike
+/// [`slashed`], a `\` stays outside Windows, where it is a character of the
+/// name: `a\b.md` is not the file `b.md` of a folder `a` (#851).
+pub(crate) fn slashed_from_disk(path: &Path) -> String {
+    if cfg!(windows) {
+        slashed(path)
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// How `file` is recorded, a path as the command line gave it (relative to
 /// `cwd`, or absolute): from `root`, the root of the worktree, with
 /// forward slashes, as git names it (#352). For an import, it is the

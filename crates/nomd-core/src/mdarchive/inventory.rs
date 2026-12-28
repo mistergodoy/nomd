@@ -31,7 +31,7 @@ use super::archiving::is_copies_folder;
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
 use super::rows::{first_copy, put_back_row};
 use crate::encoding::{Text, decode};
-use crate::file_refs::slashed;
+use crate::file_refs::slashed_from_disk;
 use crate::text::sha256_hex;
 use crate::{Error, Result, Store, git};
 
@@ -259,7 +259,7 @@ impl Listed {
     /// The file at `rel`, relative to the root.
     fn file(rel: &Path) -> Self {
         Self {
-            path: slashed(rel),
+            path: slashed_from_disk(rel),
             unread: rel
                 .to_str()
                 .is_none()
@@ -271,7 +271,7 @@ impl Listed {
     /// `e`.
     fn folder(rel: &Path, e: &std::io::Error) -> Self {
         Self {
-            path: format!("{}/", slashed(rel).trim_end_matches('/')),
+            path: format!("{}/", slashed_from_disk(rel).trim_end_matches('/')),
             unread: Some(unlisted(e)),
         }
     }
@@ -280,6 +280,18 @@ impl Listed {
 /// Why the folder that failed with `e` stands in the inventory (#851).
 pub(super) fn unlisted(e: &std::io::Error) -> String {
     format!("cannot list this folder ({e}): the files in it are not in this list")
+}
+
+/// Why what is at `path` and could not be read or listed (`why`) stays, when
+/// it would stay whatever is in it, for `kept`. A file says only that: reading
+/// it changes nothing. A folder says both, for the files in it are missing
+/// from the inventory (#851).
+pub(super) fn why_unread(path: &str, kept: Option<String>, why: String) -> String {
+    match kept {
+        Some(kept) if path.ends_with('/') => format!("{kept}; {why}"),
+        Some(kept) => kept,
+        None => why,
+    }
 }
 
 /// Why the file whose reading failed with `e` stays (#851).
@@ -401,7 +413,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             a.strip_prefix(&r).ok().map(Path::to_path_buf)
         })
-        .map(|p| match slashed(&p) {
+        .map(|p| match slashed_from_disk(&p) {
             // The worktree is the archive's folder.
             p if p.is_empty() => p,
             p => format!("{p}/"),
@@ -428,9 +440,9 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
             Some(why) => Err(why),
             None => std::fs::read(&full).map_err(|e| unreadable(&e)),
         };
-        let link = full
-            .is_symlink()
-            .then(|| std::fs::read_link(&full).map_or_else(|_| "?".to_owned(), |t| slashed(&t)));
+        let link = full.is_symlink().then(|| {
+            std::fs::read_link(&full).map_or_else(|_| "?".to_owned(), |t| slashed_from_disk(&t))
+        });
         let mut found = match raw {
             Ok(raw) => Found::of(store, path, &raw, &out, |path, sha256| {
                 if let Some(why) = kept_by_path(path) {
@@ -440,7 +452,7 @@ pub fn scan(store: &Store, root: &Path, exclude: &[String]) -> Result<Vec<Found>
                 Ok(back.map(|id| format!("put back before (md #{id})")))
             })?,
             Err(why) => {
-                let why = kept_by_path(&path).unwrap_or(why);
+                let why = why_unread(&path, kept_by_path(&path), why);
                 Found::unread(path, why)
             }
         };
