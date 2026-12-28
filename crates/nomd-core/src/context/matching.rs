@@ -139,21 +139,59 @@ pub(super) fn same_file(a: &str, b: &str) -> bool {
         || b.strip_suffix(a).is_some_and(|p| p.ends_with('/'))
 }
 
-/// What the first path that `matches` gives, its points and the path: one
-/// the message writes (`written`), else one changed in the worktree.
-pub(super) fn path_signal<'a>(
+/// What a path that `matches` gives, and its points: one the message writes
+/// (`written`), else one changed in the worktree.
+pub(super) fn path_signal(
+    written: &[String],
+    changed: &[String],
+    matches: impl Fn(&str) -> bool,
+) -> Option<(f64, Signal)> {
+    if written.iter().any(|p| matches(p)) {
+        Some((PATH_IN_PROMPT, Signal::PathInPrompt))
+    } else if changed.iter().any(|p| matches(&normalize_path(p))) {
+        Some((PATH_CHANGED, Signal::PathChanged))
+    } else {
+        None
+    }
+}
+
+/// What an item's reference to `file` (normalized) gives, its points and the
+/// path that brings it, as [`path_signal`]. Of the paths that match, the
+/// longest: a message that writes `parser.rs` beside `src/a/parser.rs` and
+/// `src/b/parser.rs` still names two files (#823). `None` too when it is
+/// another spelling of a path in `counted`, those that already gave the item
+/// their points; the item's longest references go first.
+pub(super) fn file_signal<'a>(
+    file: &str,
     written: &'a [String],
     changed: &'a [String],
-    matches: impl Fn(&str) -> bool,
+    counted: &[&str],
 ) -> Option<(f64, Signal, &'a str)> {
-    if let Some(p) = written.iter().find(|p| matches(p)) {
-        Some((PATH_IN_PROMPT, Signal::PathInPrompt, p))
+    let (points, signal) = path_signal(written, changed, |p| same_file(file, p))?;
+    let among = if signal == Signal::PathInPrompt {
+        written
     } else {
+        // Git gives whole paths: `README.md` is the one at the root, not a
+        // short name of `docs/README.md`.
+        if let Some(p) = changed.iter().find(|p| normalize_path(p) == file) {
+            return (!counted.contains(&p.as_str())).then_some((points, signal, p));
+        }
         changed
-            .iter()
-            .find(|p| matches(&normalize_path(p)))
-            .map(|p| (PATH_CHANGED, Signal::PathChanged, p.as_str()))
+    };
+    let mut best: Option<&'a str> = None;
+    for p in among.iter().map(String::as_str) {
+        if !same_file(file, &normalize_path(p)) {
+            continue;
+        }
+        if p.len() >= file.len() && counted.contains(&p) {
+            return None;
+        }
+        if best.is_none_or(|b| p.len() > b.len()) {
+            best = Some(p);
+        }
     }
+    best.filter(|p| !counted.contains(p))
+        .map(|p| (points, signal, p))
 }
 
 /// Whether an item may enter a context without a citation: not archived,

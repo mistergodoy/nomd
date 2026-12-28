@@ -9,7 +9,7 @@ use super::budget::TokenCounter;
 use super::builder::{Builder, Target, message_start};
 use super::judge::{Candidate, JUDGE_MAX, JudgeAnswer, RelevanceJudge, item_key, rule_key};
 use super::matching::{
-    Message, UNCITED_SQL, enters_uncited, normalize_path, path_signal, same_file, text_items,
+    Message, UNCITED_SQL, enters_uncited, file_signal, normalize_path, text_items,
 };
 use super::rules::give_rule;
 use super::signal::{BLOCKER, CITED, PARENT, Score, Scores, Signal, item_bonus};
@@ -179,26 +179,26 @@ impl Store {
         let refs = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
+                normalize_path(&r.get::<_, String>(1)?),
                 r.get::<_, bool>(2)?,
             ))
         })?;
+        let mut refs = refs.collect::<rusqlite::Result<Vec<_>>>()?;
+        // An item's longest references first, as `file_signal` asks.
+        refs.sort_by_key(|(id, file, _)| (*id, std::cmp::Reverse(file.len())));
         let mut found = Vec::new();
         // A path counts once per item, however many of its references it
         // matches: `src/a.rs` and `./src/a.rs` are one file (#823).
-        let mut seen = HashSet::new();
+        let mut counted: HashMap<i64, Vec<&str>> = HashMap::new();
         // The items each path brings, of those that may enter uncited: its
         // points are shared among them (#823).
         let mut citing: HashMap<&str, HashSet<i64>> = HashMap::new();
-        for r in refs {
-            let (id, value, enters) = r?;
-            let value = normalize_path(&value);
+        for (id, file, enters) in refs {
+            let before = counted.get(&id).map_or(&[][..], Vec::as_slice);
             if let Some((points, signal, path)) =
-                path_signal(&message.paths, message.changed, |p| same_file(&value, p))
+                file_signal(&file, &message.paths, message.changed, before)
             {
-                if !seen.insert((id, path)) {
-                    continue;
-                }
+                counted.entry(id).or_default().push(path);
                 found.push((id, points, signal, path));
                 if enters {
                     citing.entry(path).or_default().insert(id);

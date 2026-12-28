@@ -721,3 +721,48 @@ fn a_file_an_item_cites_in_two_spellings_counts_once() {
     assert_eq!(ctx.injected, 1, "{}", ctx.text);
     assert!(ctx.text.contains(&format!("#{two} ")), "{}", ctx.text);
 }
+
+/// #823: a short name in the message matches every file so named, but the
+/// whole paths beside it still tell them apart; and a short reference is no
+/// second file.
+#[test]
+fn a_short_name_beside_whole_paths_does_not_merge_their_files() {
+    let mut s = store();
+    citing(&mut s, 4, "src/a/parser.rs");
+    citing(&mut s, 4, "src/b/parser.rs");
+    let both = ["src/a/parser.rs", "src/b/parser.rs"];
+    let both = item(&mut s, Kind::Note, "Zebra both", None, &both);
+    // One file in two spellings: a share of one path only.
+    let one = ["parser.rs", "src/b/parser.rs"];
+    item(&mut s, Kind::Note, "Zebra one", None, &one);
+    for ask in [
+        "parser.rs: see src/a/parser.rs and src/b/parser.rs",
+        "see src/a/parser.rs and src/b/parser.rs, each parser.rs",
+    ] {
+        let ctx = s
+            .context_prompt(ask, &[], PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(ctx.injected, 1, "{ask}: {}", ctx.text);
+        assert!(ctx.text.contains(&format!("#{both} ")), "{}", ctx.text);
+    }
+}
+
+/// #823: git's paths are whole, so a changed file at the root is not a short
+/// name of another.
+#[test]
+fn changed_files_of_the_same_name_are_two() {
+    let mut s = store();
+    citing(&mut s, 2, "README.md");
+    citing(&mut s, 2, "docs/README.md");
+    let both = ["README.md", "docs/README.md"];
+    let both = item(&mut s, Kind::Note, "Zebra both", None, &both);
+    let mut changed = ["README.md".to_owned(), "docs/README.md".to_owned()];
+    for _ in 0..2 {
+        let ctx = s
+            .context_prompt("go on", &changed, PROMPT_BUDGET, &DEFAULT_COUNTER)
+            .unwrap();
+        assert_eq!(ctx.injected, 1, "{changed:?}: {}", ctx.text);
+        assert!(ctx.text.contains(&format!("#{both} ")), "{}", ctx.text);
+        changed.reverse();
+    }
+}

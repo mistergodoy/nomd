@@ -153,7 +153,7 @@ impl Store {
             let Ok(Some(scope)) = scope_matcher(&r.scope) else {
                 continue;
             };
-            if let Some((points, signal, _)) =
+            if let Some((points, signal)) =
                 path_signal(&message.paths, &changed, |p| scope.is_match(p))
             {
                 // Its scope was written for its files: never shared.
