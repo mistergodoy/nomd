@@ -32,7 +32,9 @@
 
 use std::cell::OnceCell;
 
-use super::escapes::{ends_escape, opening_quote, written_space};
+use super::escapes::{
+    before_written_spaces, ends_escape, opening_quote, written_space, written_spaces,
+};
 use super::formats::known;
 use super::is_delim;
 use super::literal::literal_by_line;
@@ -328,37 +330,21 @@ pub(super) fn value_start(text: &str, after: Assignment<'_>) -> usize {
 /// (`"token=\n" + x`), unless it is the one the name is in
 /// (`'{"token":\n"…"}'`), which then is not that of the string.
 fn written_value_start(text: &str, after: Assignment<'_>, start: usize) -> Option<usize> {
-    let mut at = start;
-    let mut depth = None;
-    let mut lines = 0;
-    let mut last = 0;
-    while let Some((len, c)) = written_space(&text[at..]) {
-        if *depth.get_or_insert(len - 1) != len - 1 {
-            return None;
-        }
-        // `\r\n` is one break.
-        lines += usize::from(c == b'r' || (c == b'n' && last != b'r'));
-        last = c;
-        at += len;
-        let rest = &text[at..];
-        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-        if spaces > 0 {
-            last = 0;
-        }
-        at += spaces;
-    }
+    let depth = written_space(&text[start..])?.0 - 1;
+    let (len, lines) = written_spaces(&text[start..], depth);
+    let at = start + len;
     if lines > 1 && !after.quoted_name && after.sep == b':' {
         return None;
     }
     let (slashes, quote) = opening_quote(&text[at..])?;
     let of_name = || {
-        let name = text[..after.at].trim_end_matches([':', '=', ' ', '\t']);
+        let name = before_written_spaces(text[..after.at].trim_end_matches([':', '=']));
         after.quoted_name
             && name
                 .strip_suffix(quote)
                 .is_some_and(|name| !name.ends_with('\\'))
     };
-    (2 * depth? == slashes + 1 || (slashes == 0 && of_name())).then_some(at)
+    (2 * depth == slashes + 1 || (slashes == 0 && of_name())).then_some(at)
 }
 
 /// Whether the backtick at a byte of the text closes the code span of markdown

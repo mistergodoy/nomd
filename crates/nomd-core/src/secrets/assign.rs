@@ -17,7 +17,8 @@
 //! string (`{\"token\":\"…\"}`, #874), or written by their code (`\u0022`,
 //! #877), which [`scan`](super::scan) reads as the same. A line break written
 //! in two characters, or by its code (`\u000a`), may come between the separator
-//! and the value there (`\"token\":\n\"…\"`).
+//! and the value there (`\"token\":\n\"…\"`), and so may one, or a tab,
+//! before the separator (`\"token\"\t:\"…\"`).
 //!
 //! After any of these also with spaces around the separator
 //! (`config.py:12:password = …`, what grep prints, #739). A path is no name
@@ -25,6 +26,7 @@
 
 use super::escapes::{
     after_breaks, ends_escape, opening_quote, without_quote_escape, without_written_spaces,
+    written_space, written_spaces,
 };
 use super::names::{last_name, secret_name};
 use super::nesting::Nesting;
@@ -75,6 +77,7 @@ pub(super) fn assignments(
             value_span(text, after, nesting)
         })
         .chain(assignment_spaced(text, toks, i, nesting, assigning))
+        .chain(assignments_past_breaks(text, toks[i], nesting, assigning))
         .collect()
 }
 
@@ -100,13 +103,7 @@ fn assignment_spaced(
 ) -> Option<(usize, usize)> {
     let (pos, tok) = toks[i];
     let tok = without_quote_escape(tok, &text[pos + tok.len()..]);
-    // The word itself, when all of it names a secret (`#db_password`, #750):
-    // read as a prefix, what comes before its last name hid where it stands.
-    let at = if !tok.contains(['=', ':']) && secret_name(tok) {
-        0
-    } else {
-        last_name(tok)?
-    };
+    let at = name_start(tok)?;
     let name = &tok[at..];
     if secret_name(name) {
         let (spos, s) = *toks.get(i + 1)?;
@@ -161,6 +158,118 @@ fn assignment_spaced(
         }
     }
     None
+}
+
+/// Where the name that a separator after the word `tok` gives a value to starts
+/// in it: at the word itself, when all of it names a secret (`#db_password`,
+/// #750: read as a prefix, what comes before its last name hid where it
+/// stands), or at its [`last_name`].
+fn name_start(tok: &str) -> Option<usize> {
+    if !tok.contains(['=', ':']) && secret_name(tok) {
+        Some(0)
+    } else {
+        last_name(tok)
+    }
+}
+
+/// The values in quotes given to a secret name of the word `tok`, at `pos` in
+/// `text`, with line breaks or tabs written in two characters between the name
+/// and the separator (#874, the review of 1f2d7c0: `\"token\"\t:\"…\"`,
+/// `password\t= \"…\"`): a name each run of them in the word ends, and the one
+/// the word ends with, whose quote or spaces come before them.
+fn assignments_past_breaks(
+    text: &str,
+    (pos, tok): (usize, &str),
+    nesting: &Nesting<'_>,
+    assigning: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    // Each name is looked for from the break before it on, so a word of many
+    // breaks is read once.
+    let mut from = 0;
+    let mut read = 0;
+    while let Some(found) = tok[read..].find('\\') {
+        let end = read + found;
+        let rest = &tok[end..];
+        let spaces = without_written_spaces(rest);
+        if spaces.len() < rest.len() {
+            out.extend(past_breaks(text, pos, tok, from..end, nesting, assigning));
+            from = tok.len() - spaces.len();
+            read = from;
+        } else {
+            read = tok.len() - rest.trim_start_matches('\\').len();
+        }
+    }
+    let end = without_quote_escape(tok, &text[pos + tok.len()..]).len();
+    if from < end {
+        out.extend(past_breaks(text, pos, tok, from..end, nesting, assigning));
+    }
+    out
+}
+
+/// The value of the name that ends the part `part` of the word `tok`, for
+/// [`assignments_past_breaks`]. Only one in quotes, and of the string the
+/// breaks are in, as after the separator (`value::value_start`): `\t` comes
+/// with `\"`, `\\t` with `\\\"`. A quote with no backslash is that of the
+/// string (`"token\t:" + x`), unless the name is in such quotes too
+/// (`'{"token"\t:"…"}'`).
+fn past_breaks(
+    text: &str,
+    pos: usize,
+    tok: &str,
+    part: std::ops::Range<usize>,
+    nesting: &Nesting<'_>,
+    assigning: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    let at = part.start + name_start(&tok[part.clone()])?;
+    let name = &tok[at..part.end];
+    if !secret_name(name) {
+        return None;
+    }
+    let end = pos + part.end;
+    // The quote that closes the name; a written break is none.
+    let name_quote = opening_quote(&text[end..]);
+    let gap = &text[end + name_quote.map_or(0, |(slashes, _)| slashes + 1)..];
+    let gap = gap.trim_start_matches([' ', '\t']);
+    let depth = written_space(gap)?.0 - 1;
+    let (len, lines) = written_spaces(gap, depth);
+    let rest = &gap[len..];
+    let sep = [":=", ":", "="]
+        .into_iter()
+        .find(|sep| rest.starts_with(sep))?;
+    let value = &rest[sep.len()..];
+    // Not the `::` of a path nor another operator (`==`, `=>`, `=~`).
+    if (sep == ":" && value.starts_with(':')) || (sep == "=" && value.starts_with(['=', '>', '~']))
+    {
+        return None;
+    }
+    // A label of prose is not read past a blank line, nor is the kind of
+    // resource of an ARN a name.
+    if sep == ":"
+        && ((lines > 1 && name_quote.is_none())
+            || (at > 0 && tok[..at].ends_with(':') && arn_resource(&text[..pos + at - 1])))
+    {
+        return None;
+    }
+    let after = Assignment {
+        at: text.len() - value.len(),
+        sep: if sep == ":" { b':' } else { b'=' },
+        amp: false,
+        until: None,
+        spaced: true,
+        quoted_name: name_quote.is_some(),
+        name,
+        name_at: name_place(tok, at).then_some(pos + at),
+        assigning,
+    };
+    let (slashes, _) = opening_quote(&text[value_start(text, after)..])?;
+    let in_string = 2 * depth == slashes + 1;
+    let same_quotes = name_quote.is_none_or(|(of_name, _)| of_name == slashes);
+    let in_other_quotes = slashes == 0 && name_quote.is_some();
+    if !same_quotes || !(in_string || in_other_quotes) {
+        return None;
+    }
+    value_span(text, after, nesting)
 }
 
 /// Where the `name=value` pairs of a word start (#281): the word itself,

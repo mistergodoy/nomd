@@ -842,6 +842,79 @@ fn a_value_after_a_written_break() {
     assert_eq!(mask(text), text.replace("riverstone", a));
 }
 
+/// #874, the review of 1f2d7c0: a line break or a tab written before the
+/// separator, in two characters or by its code.
+#[test]
+fn a_value_after_a_break_written_before_the_separator() {
+    let a = "[secret: a password or token assigned to a name]";
+    for before in [r"\t", r"\n", r"\r\n  ", r" \t ", r"\n\n\t"] {
+        for sep in [":", "=", ":="] {
+            for after in ["", " ", r"\t", r"\n", r" \r\n  "] {
+                for (name, value) in [
+                    (r#"{"body":"{\"token\"@\"riverstone\"}"}"#, "riverstone"),
+                    (r#"{\"token\"@\"river stone\",\"a\":1}"#, "river stone"),
+                    (r"{\'token\'@\'riverstone\'}", "riverstone"),
+                    (r"{\u0022token\u0022@\u0022riverstone\u0022}", "riverstone"),
+                    // In a string of the other quote.
+                    (r#"'{"token"@"riverstone"}'"#, "riverstone"),
+                ] {
+                    let gap = format!("{before}{sep}{after}");
+                    let text = name.replace('@', &gap);
+                    // One string deeper.
+                    let deeper = r#"{\\\"token\\\"@\\\"riverstone\\\"}"#
+                        .replace('@', &gap.replace('\\', r"\\"));
+                    let by_code = breaks_by_code(&text);
+                    for (text, value) in [(text, value), (by_code, value), (deeper, "riverstone")] {
+                        let want = text.replace(value, a);
+                        assert_eq!(mask(&text), want, "{text}");
+                        assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+                        assert!(refuse("the body", &text).is_err(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+    // A name out of quotes.
+    for (text, value) in [
+        (r#""password\t=\"riverstone\"""#, "riverstone"),
+        (r#""password \t = \"riverstone\"""#, "riverstone"),
+        (r#""password\n:=\n\"riverstone\"""#, "riverstone"),
+        (r#""the token\t: \"hunter22\"""#, "hunter22"),
+        (r#""user: bob\npassword\t=\t\"riverstone\"""#, "riverstone"),
+    ] {
+        for text in [text.to_owned(), breaks_by_code(text)] {
+            assert_eq!(mask(&text), text.replace(value, a), "{text}");
+        }
+    }
+    for text in [
+        // The quote closes the string the break is in.
+        r#"print("token\t:" + riverstone + "x")"#,
+        r#"print("the token\t: " + hunter22 + "x")"#,
+        r#"print("password\t=" + hunter22 + "x")"#,
+        r#"print("{\"token\"\t:" + hunter22 + "x")"#,
+        // No value, or none that is real.
+        r#"{\"token\"\t:\"\"}"#,
+        r#"{\"token\"\t:\"$TOKEN\"}"#,
+        r#"{\"token\"\t:{\"type\":\"string\"}}"#,
+        r#"{\"token\"\t:null,\"a\":\"riverstone\"}"#,
+        // Not a separator, nor a name.
+        r#"{\"token\"\t,\"riverstone\"}"#,
+        r#"if (\"token\"\t==\"riverstone\")"#,
+        r#"{\"token\"\t=>\"riverstone\"}"#,
+        r#"token\t::\"riverstone\""#,
+        r#"{\"title\"\t:\"riverstone\"}"#,
+        r#"C:\password\temp: \"riverstone\""#,
+        // A label of prose past a blank line.
+        r#""the token\n\n: \"hunter22\"""#,
+        // As with a space there: a word in quotes in a sentence.
+        r#""the password\t: \"Required\" field""#,
+    ] {
+        for text in [text.to_owned(), breaks_by_code(text)] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+        }
+    }
+}
+
 /// `text` with its line breaks and tabs written by their code.
 fn breaks_by_code(text: &str) -> String {
     text.replace(r"\n", r"\u000a")
@@ -859,6 +932,10 @@ fn many_escaped_quotes_take_linear_time() {
         r"token:\n\n",
         r#"\"token\":\u000a\"riverstone\","#,
         r"token:\u000a\u000a",
+        r#"\"token\"\t:\t\"riverstone\","#,
+        r"token\t",
+        r"token\t \n:",
+        r"\t ",
         r#"token=\\\" "#,
         r"\u0022token\u0022:\u0022riverstone\u0022,",
         r"\\\\u0022",

@@ -236,6 +236,39 @@ pub(super) fn without_written_spaces(mut t: &str) -> &str {
     t
 }
 
+/// The line breaks and tabs written in two characters, each with `depth`
+/// backslashes, that `t` starts with, spaces between and after them included:
+/// their length, and how many lines they end (`\r\n` is one break).
+pub(super) fn written_spaces(t: &str, depth: usize) -> (usize, usize) {
+    let mut at = 0;
+    let mut lines = 0;
+    let mut last = 0;
+    while let Some((len, c)) = written_space(&t[at..]).filter(|&(len, _)| len == depth + 1) {
+        lines += usize::from(c == b'r' || (c == b'n' && last != b'r'));
+        last = c;
+        at += len;
+        let rest = &t[at..];
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if spaces > 0 {
+            last = 0;
+        }
+        at += spaces;
+    }
+    (at, lines)
+}
+
+/// `t` without the line breaks and tabs, real tabs and spaces too, that it
+/// ends with, written in two characters or not.
+pub(super) fn before_written_spaces(mut t: &str) -> &str {
+    loop {
+        t = t.trim_end_matches([' ', '\t']);
+        match t.strip_suffix(['n', 'r', 't']) {
+            Some(before) if before.ends_with('\\') => t = before.trim_end_matches('\\'),
+            _ => return t,
+        }
+    }
+}
+
 /// Where what follows each [`written_break`] of `t` starts, or the last of
 /// those with nothing between them (`\r\n`): between the two, the `\n` would
 /// be read as part of what follows (`\nnext_token`).
