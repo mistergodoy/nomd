@@ -440,6 +440,16 @@ fn is_copies_folder(name: &str) -> bool {
     is_hex(name, 12)
 }
 
+/// The content of the copy at `path`, in the archive. Only a regular file (or
+/// a link to one) is read: opening a FIFO waits for who writes to it, and
+/// whoever asked, `nomd verify` too, would never end (#853).
+pub(super) fn read_copy(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !path.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    std::fs::read(path)
+}
+
 /// Whether what is at `rel` in the archive at `archive_root` is a copy nomd
 /// made, recorded or not, and not a file of the project's own `archive/`
 /// (#853): in a folder of its own, as [`Copied::write`] makes it, or, as
@@ -452,7 +462,7 @@ pub(super) fn is_copy(archive_root: &Path, rel: &str) -> bool {
     };
     is_copies_folder(top)
         && (is_hex(rest.split('/').next().unwrap_or_default(), 16)
-            || std::fs::read(archive_root.join(rel)).is_ok_and(|b| sha256_hex(&b).starts_with(top)))
+            || read_copy(&archive_root.join(rel)).is_ok_and(|b| sha256_hex(&b).starts_with(top)))
 }
 
 /// What `nomd verify` finds between `md_files` and the archive (#415).
@@ -476,7 +486,7 @@ impl Store {
         let mut out = ArchiveCheck::default();
         let rows = self.md_files(None)?;
         for f in &rows {
-            match std::fs::read(archive_root.join(&f.archive_path)) {
+            match read_copy(&archive_root.join(&f.archive_path)) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     out.missing.push(format!("md #{} {}", f.id, f.path));
                 }

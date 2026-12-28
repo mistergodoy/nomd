@@ -33,6 +33,7 @@ use std::path::Path;
 
 use rusqlite::params;
 
+use super::archiving::read_copy;
 use super::order::{MdCategory, Step, is_agent_file, listed, queue, step_label};
 use super::parts::{PART_CHARS, is_empty_text, split_parts};
 use super::{EMPTY_NOTE, MdFile, MdStatus, meanwhile};
@@ -689,7 +690,7 @@ pub fn inventory_text(files: &[MdFile]) -> String {
 /// would hide the first heading from the outline and from what the parts
 /// fall under, and UTF-16 read as such (#351).
 fn archived_text(archive_root: &Path, f: &MdFile) -> Result<Text> {
-    let raw = std::fs::read(archive_root.join(&f.archive_path)).map_err(|e| {
+    let raw = read_copy(&archive_root.join(&f.archive_path)).map_err(|e| {
         Error::invalid(format!(
             "md #{}: cannot read its archived copy {}: {e}",
             f.id, f.archive_path

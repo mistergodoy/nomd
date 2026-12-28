@@ -54,6 +54,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 
+use super::archiving::read_copy;
 use super::origin::{Root, home};
 use super::rows::{hand_over, md_lock};
 use super::{MdFile, MdStatus, meanwhile};
@@ -403,7 +404,7 @@ pub(super) fn write_back(
     let (folders, name) = folder::names(rel).map_err(NotBack::Cannot)?;
     // The copy first: missing, nothing in the worktree changes. What is
     // checked is what is written, not the copy read again.
-    let content = std::fs::read(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
+    let content = read_copy(copy).map_err(|e| NotBack::Cannot(e.to_string()))?;
     let way = Way::down(into, &folders)?;
     meanwhile("walked");
     match way.last().look(name) {

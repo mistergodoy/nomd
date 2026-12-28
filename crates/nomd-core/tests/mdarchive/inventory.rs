@@ -1155,3 +1155,51 @@ fn a_folder_of_the_project_named_as_one_of_copies_is_in_the_inventory() {
     let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, own[..1]);
 }
+
+/// #853: a FIFO in the archive, which nothing writes to, is not opened: `nomd
+/// verify` ends, whether no row points to it or one does, and so do reading
+/// and putting back the copy it took the place of. In a thread of its own: one
+/// that waits on the FIFO fails the test instead of holding the suite.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_the_archive_is_not_waited_on() {
+    common::out_of_git_env!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let (said, wait) = std::sync::mpsc::channel();
+    let work = std::thread::spawn(move || {
+        let fifo = |path: &Path| {
+            let out = common::command("mkfifo").arg(path).output().unwrap();
+            assert!(out.status.success(), "mkfifo: {out:?}");
+        };
+        write(&root, "notes.md", "# Notes\n");
+        let mut s = open(&root.join("state.db"));
+        let archive = s.md_archive_dir().unwrap();
+        let row = archive_all(&mut s, &root, &archive).remove(0);
+        std::fs::create_dir_all(archive.join("20250101abcd")).unwrap();
+        fifo(&archive.join("20250101abcd/pipe.md"));
+        let full = nomd_core::verify::VerifyOptions {
+            full: true,
+            ..Default::default()
+        };
+        let report = format!("{:?}", s.verify(None, full).unwrap());
+        assert!(!report.contains("md archive"), "{report}");
+
+        let copy = archive.join(&row.archive_path);
+        std::fs::remove_file(&copy).unwrap();
+        fifo(&copy);
+        let report = format!("{:?}", s.verify(None, full).unwrap());
+        assert!(report.contains("not a regular file"), "{report}");
+        let part = s.md_part(&archive, row.id, 1).unwrap_err().to_string();
+        assert!(part.contains("not a regular file"), "{part}");
+        let back = restore_refused(&mut s, &root, &archive, row.id);
+        assert!(back.contains("not a regular file"), "{back}");
+        said.send(()).unwrap();
+    });
+    // Disconnected: the thread panicked, and `join` says it.
+    if wait.recv_timeout(Duration::from_secs(60)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        panic!("still waiting on a FIFO after 60 s");
+    }
+    work.join().unwrap();
+}
