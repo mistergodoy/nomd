@@ -669,15 +669,19 @@ fn without_spaces_by_code(mut t: &str) -> &str {
 }
 
 /// Whether `user`, read before the `:` of a URL's password, ends in the
-/// scheme of an email address that follows the URL (#875: `&to=mailto`), and
-/// is not just a user of that name.
+/// scheme of an email address that follows the URL (#875: `&to=mailto`), in
+/// any case, and is not just a user of that name.
 fn ends_in_mailto(user: &str) -> bool {
-    user.strip_suffix("mailto").is_some_and(|before| {
-        ends_escape(before)
-            || before.ends_with(|c: char| {
-                !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_' | '%' | '+')
-            })
-    })
+    let split = user.len().checked_sub("mailto".len());
+    split
+        .and_then(|at| user.split_at_checked(at))
+        .is_some_and(|(before, scheme)| {
+            scheme.eq_ignore_ascii_case("mailto")
+                && (ends_escape(before)
+                    || before.ends_with(|c: char| {
+                        !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_' | '%' | '+')
+                    }))
+        })
 }
 
 /// Whether `t` looks random: 40 characters or more of base64, of either

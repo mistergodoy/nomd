@@ -1265,6 +1265,9 @@ fn a_port_or_a_mailto_before_an_email_is_no_password_in_a_url() {
         "https://a.example/share?u=https://b.example&to=mailto:bob@x.example",
         "http://localhost:3000&to=mailto:bob@x.example",
         r"https://a.example\nmailto:bob@x.example",
+        "https://a.example&to=MAILTO:bob@x.example",
+        "https://a.example&to=Mailto:bob@x.example",
+        r"https://a.example\nMAILTO:bob@x.example",
     ] {
         assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
     }
@@ -1290,6 +1293,10 @@ fn a_port_or_a_mailto_before_an_email_is_no_password_in_a_url() {
         ("10.0.0", "2024&k=v"),
         ("mailto", "hunter22"),
         ("svc-mailto", "hunter22"),
+        ("MAILTO", "hunter22"),
+        ("svc-MAILTO", "hunter22"),
+        // The sixth byte from the end is inside a character.
+        ("éailto", "hunter22"),
     ] {
         assert_eq!(
             mask(&format!("redis://{user}:{pass}@db.example")),
