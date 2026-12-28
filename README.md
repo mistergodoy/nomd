@@ -677,7 +677,8 @@ an earlier `init --hooks` wrote as `"command": "nomd hook <event>"` are moved
 to that form, not added twice. A hook of nomd's already in the project's
 `.claude/settings.json` or in your own `~/.claude/settings.json` is not added
 again: Claude Code runs the hooks of every settings file. One that an `if`
-keeps to some calls (`Bash(git *)`) does not count. If an older Claude Code ignores `args` and
+keeps to some calls (`Bash(git *)`) does not count, nor does one there under
+a matcher nomd cannot read. If an older Claude Code ignores `args` and
 runs `nomd` alone, nomd takes the event from the hook's input, so the hooks
 still work. After updating nomd, run `init --hooks` again in each project: it
 adds the hooks an earlier version did not install, such as the one before

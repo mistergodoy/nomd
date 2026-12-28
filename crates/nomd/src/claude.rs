@@ -260,6 +260,26 @@ fn missing(groups: &[Value], event: Event) -> Missing {
     })
 }
 
+/// What the groups `here`, of the file `init` writes in, lack for nomd's hook
+/// of `event`, given those `elsewhere`, in the other files. A group elsewhere
+/// that alone leaves it [`Missing::Unknown`] then counts for nothing (#886):
+/// the hook added here is the same one, which Claude Code runs once
+/// ([`install_hooks`]), or at worst twice (that one in shell form), while
+/// adding none could leave sessions without it. Only a group here still leaves
+/// it unknown.
+fn missing_here(here: &[Value], elsewhere: &[Value], event: Event) -> Missing {
+    match missing(&[here, elsewhere].concat(), event) {
+        Missing::Unknown => {
+            let told = elsewhere
+                .iter()
+                .filter(|g| missing(std::slice::from_ref(g), event) != Missing::Unknown);
+            let groups: Vec<Value> = here.iter().chain(told).cloned().collect();
+            missing(&groups, event)
+        }
+        known => known,
+    }
+}
+
 /// [`missing`] of SubagentStart and SubagentStop, whose matcher is matched
 /// against the subagent's type: an open set (the user defines agents), so no
 /// types tried show that a matcher covers it (#885). Under names alone
@@ -570,8 +590,7 @@ fn install_hooks(settings: &mut Value, others: &[SettingsFile]) -> Result<Instal
                 done.converted += 1;
             }
         }
-        let all = [groups.as_slice(), &elsewhere].concat();
-        match missing(&all, event) {
+        match missing_here(groups, &elsewhere, event) {
             Missing::Groups(matchers) => {
                 for matcher in matchers {
                     groups.push(group(event, matcher.as_deref()));
@@ -1014,6 +1033,55 @@ mod tests {
                 {"type": "command", "command": "echo hi"}
             ]});
             assert_eq!(missing(&[other], event), Missing::Groups(vec![None]));
+        }
+    }
+
+    /// #886: nomd's hook under a regular expression it cannot read in another
+    /// settings file alone does not keep it from being added here, once; one
+    /// here still does (#833, #885).
+    #[test]
+    fn a_matcher_nomd_cannot_read_elsewhere_does_not_leave_the_hook_out() {
+        let unread = "^(?=startup$)startup$";
+        // The event, the matchers elsewhere and the one of the group added.
+        let cases: [(Event, &[M], M); 7] = [
+            (Event::SessionStart, &[Some(unread)], None),
+            (
+                Event::SessionStart,
+                &[Some(unread), Some("startup|clear")],
+                Some("resume|compact|fork"),
+            ),
+            (Event::PreCompact, &[Some("^(?!auto$)")], None),
+            (Event::SessionEnd, &[Some(r"\Aclear\z")], None),
+            (Event::SubagentStart, &[Some("Exp.*")], None),
+            (
+                Event::SubagentStart,
+                &[Some("Exp.*"), Some("Plan")],
+                Some("^(?!(?:Plan)$)"),
+            ),
+            (Event::SubagentStop, &[Some("^(?!Explore)")], None),
+        ];
+        for (event, there, added) in cases {
+            let there: Vec<Value> = there.iter().map(|m| group(event, *m)).collect();
+            let file = json!({"hooks": {event.name(): there.clone()}});
+            let others = [(PathBuf::from("settings.json"), file)];
+            let mut local = json!({});
+            let done = install_hooks(&mut local, &others).unwrap();
+            assert_eq!(done.partial, [], "{there:?}");
+            assert_eq!(
+                local["hooks"][event.name()],
+                json!([group(event, added)]),
+                "{there:?}"
+            );
+            assert_eq!(
+                install_hooks(&mut local, &others).unwrap(),
+                Installed::default(),
+                "{there:?}"
+            );
+
+            let mut local = json!({"hooks": {event.name(): [there[0].clone()]}});
+            let done = install_hooks(&mut local, &others).unwrap();
+            assert_eq!(done.partial, [event], "{there:?}");
+            assert_eq!(local["hooks"][event.name()], json!([there[0]]));
         }
     }
 

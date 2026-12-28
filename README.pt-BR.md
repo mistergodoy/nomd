@@ -692,7 +692,8 @@ hooks que um `init --hooks` anterior gravou como `"command": "nomd hook
 está no `.claude/settings.json` do projeto ou no seu
 `~/.claude/settings.json` não é acrescentado de novo: o Claude Code roda os
 hooks de todos os arquivos de configuração. Um que o `if` limita a algumas
-chamadas (`Bash(git *)`) não conta. Se um Claude Code mais
+chamadas (`Bash(git *)`) não conta, nem um que esteja lá sob um matcher que
+o nomd não consegue ler. Se um Claude Code mais
 antigo ignorar o `args` e rodar só `nomd`, o nomd tira o evento da entrada
 do hook, e os hooks seguem funcionando. Depois de atualizar o nomd, rode
 `init --hooks` de novo em cada projeto: ele acrescenta os hooks que uma
