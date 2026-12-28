@@ -82,7 +82,9 @@ pub struct Secret {
 }
 
 /// Every secret in `text`, in order, without overlaps. A quote written by its
-/// code (`\u0022`) is read as one written `\"` (#877, `quotes_by_code`).
+/// code (`\u0022`) is read as one written `\"` (#877, `quotes_by_code`), but
+/// it may be part of the password of a URL, whose word it would cut before the
+/// `@`: those are read in the text as it is written too.
 pub fn scan(text: &str) -> Vec<Secret> {
     let Some(read) = quotes_by_code(text) else {
         return scan_with(text, &Nesting::new(text));
@@ -92,7 +94,10 @@ pub fn scan(text: &str) -> Vec<Secret> {
         secret.start = read.written_at(secret.start);
         secret.end = read.written_at(secret.end);
     }
-    found
+    for (pos, tok) in tokens(text) {
+        passwords_of_urls(word_end_trimmed(tok), pos, &mut found);
+    }
+    joined(found)
 }
 
 /// [`scan`] with what is open around each byte of `text` in `nesting`, which
@@ -132,14 +137,8 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
             // (`https://user:pass@host/?token=…`); what falls inside the
             // value is dropped below as an overlap.
         }
-        let t = tok.trim_end_matches(['.', ':', '!', '?']);
-        for (start, end) in url_passwords(t) {
-            found.push(Secret {
-                start: pos + start,
-                end: pos + end,
-                kind: "a password in a URL",
-            });
-        }
+        let t = word_end_trimmed(tok);
+        passwords_of_urls(t, pos, &mut found);
         if let Some(kind) = known(t) {
             found.push(Secret {
                 start: pos,
@@ -167,6 +166,20 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
         }
     }
     without_overlaps(found)
+}
+
+/// The word `tok` without the punctuation of a sentence at its end.
+fn word_end_trimmed(tok: &str) -> &str {
+    tok.trim_end_matches(['.', ':', '!', '?'])
+}
+
+/// The passwords of the URLs in the word `t` at `pos` ([`url_passwords`]).
+fn passwords_of_urls(t: &str, pos: usize, found: &mut Vec<Secret>) {
+    found.extend(url_passwords(t).map(|(start, end)| Secret {
+        start: pos + start,
+        end: pos + end,
+        kind: "a password in a URL",
+    }));
 }
 
 /// The pairs of the words `toks` of `text` that assign to a secret name
@@ -210,6 +223,21 @@ fn without_overlaps(mut found: Vec<Secret>) -> Vec<Secret> {
     for s in found {
         if out.last().is_none_or(|l| s.start >= l.end) {
             out.push(s);
+        }
+    }
+    out
+}
+
+/// `found` in order, those that overlap as one, of the kind of the first: of
+/// two readings of a text, each may see a part of a secret the other does not
+/// (`token=https://user:pass\u0027word@host`).
+fn joined(mut found: Vec<Secret>) -> Vec<Secret> {
+    found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut out: Vec<Secret> = Vec::with_capacity(found.len());
+    for s in found {
+        match out.last_mut() {
+            Some(last) if s.start < last.end => last.end = last.end.max(s.end),
+            _ => out.push(s),
         }
     }
     out

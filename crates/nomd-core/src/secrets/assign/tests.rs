@@ -789,6 +789,7 @@ fn many_escaped_quotes_take_linear_time() {
         r#"token=\\\" "#,
         r"\u0022token\u0022:\u0022riverstone\u0022,",
         r"\\\\u0022",
+        r"https://bob:x\u0027y@h.example",
         r"\ntoken: 'x' ",
         r"\n\r",
         r"\\\\",

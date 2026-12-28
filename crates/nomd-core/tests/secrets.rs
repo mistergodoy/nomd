@@ -143,6 +143,11 @@ fn a_token_glued_to_a_written_escape_is_seen_everywhere() {
             "a password in a URL",
         ),
         (
+            r"https://bob:hunter\u002722@db.example.com/x".to_owned(),
+            "https://bob:[secret: a password in a URL]@db.example.com/x".to_owned(),
+            "a password in a URL",
+        ),
+        (
             r#"{\"token\":\"riverstone\"}"#.to_owned(),
             format!(r#"{{\"token\":\"{assigned}\"}}"#),
             "assigned to a name",

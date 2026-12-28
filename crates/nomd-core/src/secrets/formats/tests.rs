@@ -1103,6 +1103,72 @@ fn passwords_in_urls_next_to_written_escapes() {
     }
 }
 
+/// #877: a quote written by its code in the password of a URL, or in its user,
+/// does not end the URL.
+#[test]
+fn passwords_in_urls_with_a_quote_written_by_its_code() {
+    let pw = "[secret: a password in a URL]";
+    let a = "[secret: a password or token assigned to a name]";
+    for (text, want) in [
+        (
+            r"https://bob:hunter\u002722@db.example/x".to_owned(),
+            format!("https://bob:{pw}@db.example/x"),
+        ),
+        (
+            r"https://bob:\u0022hunter22\u0022@db.example".to_owned(),
+            format!("https://bob:{pw}@db.example"),
+        ),
+        (
+            r"https:\/\/bob:hunter\\u002722@db.example\/x".to_owned(),
+            format!(r"https:\/\/bob:{pw}@db.example\/x"),
+        ),
+        (
+            r"https://o\u0027hara:hunter22@db.example".to_owned(),
+            format!(r"https://o\u0027hara:{pw}@db.example"),
+        ),
+        // An `@` before the quote too: up to the last one.
+        (
+            r"https://bob:hunter@22\u0027x@db.example".to_owned(),
+            format!("https://bob:{pw}@db.example"),
+        ),
+        // In a string whose quotes are written so too.
+        (
+            r"{\u0022url\u0022:\u0022https://bob:hunter\u002722@db.example\u0022}".to_owned(),
+            format!(r"{{\u0022url\u0022:\u0022https://bob:{pw}@db.example\u0022}}"),
+        ),
+        // After another secret and characters of many bytes.
+        (
+            r"{\u0022token\u0022:\u0022riverstone\u0022} é https://bob:hunter\u002722@db.example."
+                .to_owned(),
+            format!(r"{{\u0022token\u0022:\u0022{a}\u0022}} é https://bob:{pw}@db.example."),
+        ),
+    ] {
+        assert_eq!(mask(&text), want, "{text}");
+        assert!(scan(&want).is_empty(), "{want}: {:?}", scan(&want));
+        assert!(refuse("the body", &text).is_err(), "{text}");
+    }
+    // The value of a name, cut at the quote, goes on to the end of the
+    // password; and a pair inside the password goes on to the end of the word.
+    for text in [
+        r"token=https://bob:hunter\u002722stone@db.example",
+        r"https://bob:hunter\u0027token=river22stone@db.example",
+    ] {
+        let masked = mask(text);
+        assert!(
+            !masked.contains("hunter") && !masked.contains("22stone"),
+            "{masked}"
+        );
+        assert_eq!(scan(text).len(), 1, "{text}: {:?}", scan(text));
+    }
+    for text in [
+        r"{\u0022url\u0022:\u0022https://db.example:8080\u0022,\u0022to\u0022:\u0022a@b.example\u0022}",
+        r"\u0022http://localhost:3000\u0022:\u0022a@b.example\u0022",
+        r"\u0022https://bob:password@localhost\u0022",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
 #[test]
 fn a_port_or_a_mailto_before_an_email_is_no_password_in_a_url() {
     // #875: with no `/` after the host, what comes next is read with it.
