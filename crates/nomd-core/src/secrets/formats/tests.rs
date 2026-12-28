@@ -959,7 +959,12 @@ fn long_paths_with_an_id_are_not_keys() {
     // #825: with an id in it, a long path has the letters, the digits and the
     // entropy of a random string, next to a written escape or not (#871).
     let id = uuid(7);
+    // Folders in a row too short to be told from pieces of a key.
+    let short = "CLI/SDK/v2/arm/x86/bin/log/tmp/QA/js/Go/k8s/3f9c2b1";
+    assert!(random_looking(short));
     for path in [
+        format!("/srv/work/tools/cache/vendor/{short}/{id}/tasks"),
+        format!("/srv/work/tools/cache/vendor/{id}/{short}"),
         format!("/c/Users/dono/AppData/Local/Temp/claude/0ce94f057bdb7500/{id}/tasks"),
         format!("C:/Users/dono/AppData/Local/Claude-Data/side-session-notes/local_{id}"),
         format!("C--Users-dono-AppData-Local-Claude-Data-scratch-workspaces-{id}"),
@@ -999,7 +1004,9 @@ fn long_paths_with_an_id_are_not_keys() {
     // Also when what is between two `/` of it could be a short id or word.
     let split = |middle: &str| format!("{}/{middle}/{}", &RANDOM[..20], &RANDOM[20..]);
     let ends = format!("3f/{}/a7c", &RANDOM[..36]);
-    let mut keys = vec![RANDOM.to_string(), slashed, ends];
+    // Or when its longest piece has 8 characters.
+    let eights: Vec<&str> = (0..5).map(|i| &RANDOM[i * 8..(i + 1) * 8]).collect();
+    let mut keys = vec![RANDOM.to_string(), slashed, ends, eights.join("/")];
     keys.extend(
         [
             "", "7", "3f", "a7c", "beef", "CAFE99", "0a1b2c3", "xy", "Qk",

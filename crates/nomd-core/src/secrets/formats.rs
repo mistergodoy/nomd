@@ -386,7 +386,8 @@ fn path_name(t: &str) -> bool {
 /// words, are hex ids or UUIDs, or are named after a path ([`path_name`]). A
 /// folder of 3 characters or less, or of less than 8 hex digits, is too short
 /// to tell from what a random string has between two `/`, so it stays with the
-/// ones around it.
+/// ones around it. Short folders alone (`CLI/SDK/v2/arm/x86/…`) are no key: of
+/// a million random ones of 40 characters, one has no 8 in a row without a `/`.
 fn key_in_path(t: &str) -> bool {
     let hex = |folder: &str| folder.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
     let short = |folder: &str| folder.len() <= 3 || (folder.len() < 8 && hex(folder));
@@ -396,18 +397,22 @@ fn key_in_path(t: &str) -> bool {
                 || hex(folder)
                 || (path_name(folder) && path_words(folder)))
     };
+    let key = |run: &str| {
+        let run = run.trim_matches('/');
+        random_looking(run) && run.split('/').any(|folder| folder.len() >= 8)
+    };
     let (mut start, mut at) = (0, 0);
     for folder in t.split('/') {
         let end = at + folder.len();
         if plain(folder) {
-            if random_looking(t[start..at].trim_matches('/')) {
+            if key(&t[start..at]) {
                 return true;
             }
             start = end;
         }
         at = (end + 1).min(t.len());
     }
-    random_looking(t[start..].trim_matches('/'))
+    key(&t[start..])
 }
 
 /// `t` without the `/` it starts with, written `/` or `\/`.
