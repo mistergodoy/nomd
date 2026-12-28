@@ -439,6 +439,10 @@ pub(super) fn apply(w: &Writer<'_>, plan: &mut DiscardPlan) -> Result<()> {
     let mut items = Vec::new();
     let mut links = Vec::new();
     for (step, e) in failed {
+        // Not reopened, the item stays in the archive, changed elsewhere (#868).
+        if let Step::Restore(id, _) = step {
+            conflicts.extend(plan.archive_held.get(&id).cloned());
+        }
         conflicts.push(step.failure(&e));
         match step {
             Step::Discard(item) => items.push(item.id),

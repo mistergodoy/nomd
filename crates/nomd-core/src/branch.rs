@@ -161,6 +161,10 @@ pub struct DiscardPlan {
     handoff_events: Vec<i64>,
     /// Events each item's action reverts, to mark when it is applied.
     item_events: BTreeMap<i64, Vec<i64>>,
+    /// The conflict of an archive changed elsewhere, by the item that leaves
+    /// it as it reopens: no conflict once the item is put back, but one if it
+    /// cannot be, since the archive is kept then (#868).
+    archive_held: BTreeMap<i64, String>,
     /// Events already at their pre-branch value (nothing to do).
     noop_events: Vec<i64>,
 }

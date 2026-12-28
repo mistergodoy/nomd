@@ -763,6 +763,59 @@ fn an_archive_that_goes_with_the_status_is_not_said_to_be_kept() {
     assert_eq!(left, [stays.to_string()], "only what was kept");
 }
 
+/// #868: an item that cannot reopen, its parent closed elsewhere, stays in the
+/// archive: the conflict of the archive is said too, whether the plan finds
+/// the parent closed or, the branch having touched it, only applying it does.
+#[test]
+fn an_archive_kept_as_its_item_cannot_reopen_is_said() {
+    for touched in [false, true] {
+        let mut s = store();
+        let parent = task(&mut s, Kind::Task, "Parent");
+        let mut c = NewItem::new(Kind::Task, "Child");
+        c.parent_id = Some(parent);
+        let child = s.create_item(c).unwrap();
+
+        on(&mut s, "feat");
+        done(&mut s, child).unwrap();
+        s.archive(child).unwrap();
+        if touched {
+            let patch = ItemPatch {
+                title: Some("Renamed on the branch".into()),
+                ..Default::default()
+            };
+            s.update_item(parent, patch).unwrap();
+        }
+
+        on(&mut s, "main");
+        s.unarchive(child).unwrap();
+        s.archive(child).unwrap();
+        done(&mut s, parent).unwrap();
+
+        let plan = s.discard_plan("feat").unwrap();
+        let undone = s.discard_branch("feat").unwrap();
+        if touched {
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        } else {
+            assert_eq!(undone.conflicts, plan.conflicts);
+        }
+        let said = &undone.conflicts;
+        assert_eq!(said.len(), 2, "{touched}: {said:?}");
+        assert_eq!(
+            said[0],
+            format!("#{child} archived: changed elsewhere after feat (now 1); kept"),
+            "{touched}"
+        );
+        assert!(
+            said[1].starts_with(&format!("#{child}: not restored")),
+            "{touched}: {said:?}"
+        );
+        assert!(undone.restore.iter().all(|c| c.item != child), "{touched}");
+        let i = s.get_item(child).unwrap();
+        assert_eq!((i.status, i.archived), (Status::Done, true), "{touched}");
+        assert!(pending(&s, "feat") > 0, "{touched}: what was kept");
+    }
+}
+
 /// #868: a field already as it was before the branch is no conflict, whether
 /// another discard or a change elsewhere put it back.
 #[test]

@@ -240,7 +240,11 @@ impl Planner<'_> {
                 let events = self.plan.item_events.entry(id).or_default();
                 events.extend(reverts.into_iter().flatten());
             }
-            Err(e) => self.conflict(not_restored(id, &e)),
+            Err(e) => {
+                let archive = self.plan.archive_held.remove(&id);
+                self.plan.conflicts.extend(archive);
+                self.conflict(not_restored(id, &e));
+            }
         }
         Ok(())
     }
@@ -322,7 +326,8 @@ impl Planner<'_> {
     /// archived again: an item the branch took out of the archive goes back
     /// into it only with the status as the branch left it, and one the
     /// changes reopen leaves it, wherever it was archived: an archive `held`
-    /// as changed elsewhere is not kept then, and is no conflict (#868).
+    /// as changed elsewhere is not kept then, and is no conflict (#868),
+    /// unless the item cannot be put back (`DiscardPlan::archive_held`).
     fn archive(
         &mut self,
         item: &Item,
@@ -365,10 +370,12 @@ impl Planner<'_> {
                 changes.remove(a);
             }
             None if item.archived => {
-                let events = held
-                    .iter()
-                    .position(|h| h.field == "archived")
-                    .map_or_else(Vec::new, |h| held.remove(h).events);
+                let mut events = Vec::new();
+                if let Some(h) = held.iter().position(|h| h.field == "archived") {
+                    let archive = held.remove(h);
+                    events = archive.events;
+                    self.plan.archive_held.insert(id, archive.why);
+                }
                 changes.push((
                     FieldChange {
                         item: id,
