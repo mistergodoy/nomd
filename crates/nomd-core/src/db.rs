@@ -197,7 +197,9 @@ fn prepare(mut conn: Connection, patience: Patience) -> Result<Connection> {
 /// (another connection moves the database on); or, `"opened"`, once a store
 /// opened with a deadline ([`crate::Store::open_within`], and so `open_until`)
 /// has the connection, before it reads the base branch (another connection
-/// takes the lock).
+/// takes the lock); or, `"newest read"`, before
+/// [`crate::Store::record_nomd`] writes over the version it read (another
+/// connection records its own).
 #[cfg(test)]
 pub(crate) fn meanwhile(step: &str) {
     let hook = tests::MEANWHILE.with(|m| m.borrow_mut().take());
@@ -320,6 +322,23 @@ pub(crate) fn set_meta(conn: &Connection, key: &str, value: Option<&str>) -> Res
         None => conn.execute("DELETE FROM meta WHERE key = ?1", [key])?,
     };
     Ok(())
+}
+
+/// Sets `key` in `meta` to `value` if it still is `was`, as read before
+/// (`None`: not there), in one statement. `false`: another connection changed
+/// it since, and nothing was written.
+pub(crate) fn replace_meta(
+    conn: &Connection,
+    key: &str,
+    was: Option<&str>,
+    value: &str,
+) -> Result<bool> {
+    let written = conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value IS ?3",
+        rusqlite::params![key, value, was],
+    )?;
+    Ok(written == 1)
 }
 
 /// The file of `conn`'s database; `None` in memory, where SQLite gives an

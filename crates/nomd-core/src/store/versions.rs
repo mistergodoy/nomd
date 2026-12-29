@@ -14,14 +14,24 @@ const NEWEST: &str = "newest_nomd";
 
 impl Store {
     /// Notes that nomd `version` opened the database, if none newer did. It
-    /// writes only when it is the newest yet: a read, on every other open.
+    /// writes only when it is the newest yet: a read, on every other open. One
+    /// that another connection records after that read is compared too, not
+    /// written over.
     pub fn record_nomd(&mut self, version: &str) -> Result<()> {
         self.check_atomic()?;
-        let newest = db::meta(&self.conn, NEWEST)?;
-        if newest.is_none_or(|n| parts(version) > parts(&n)) {
-            db::set_meta(&self.conn, NEWEST, Some(version))?;
+        loop {
+            let newest = db::meta(&self.conn, NEWEST)?;
+            if newest
+                .as_deref()
+                .is_some_and(|n| parts(version) <= parts(n))
+            {
+                return Ok(());
+            }
+            db::meanwhile("newest read");
+            if db::replace_meta(&self.conn, NEWEST, newest.as_deref(), version)? {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// The newest nomd that opened the database, if newer than `version`.

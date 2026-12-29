@@ -648,3 +648,32 @@ fn a_connection_opened_within_a_deadline_keeps_it_for_every_statement() {
     holder.execute_batch("ROLLBACK").unwrap();
     within.execute("UPDATE meta SET value = value", []).unwrap();
 }
+
+/// #909: a newer nomd that records itself between the read and the write of
+/// an older one stays recorded, whether or not one was there before.
+#[test]
+fn an_older_nomd_does_not_write_over_a_newer_one_recorded_meanwhile() {
+    for before in [None, Some("0.1.0")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        let open = || crate::Store::open(&path, crate::Actor::default()).unwrap();
+        let (mut older, mut newer) = (open(), open());
+        if let Some(version) = before {
+            older.record_nomd(version).unwrap();
+        }
+        let met = Rc::new(Cell::new(0));
+        let steps = {
+            let met = met.clone();
+            at_each_step(move |step| {
+                assert_eq!(step, "newest read");
+                met.set(met.get() + 1);
+                newer.record_nomd("0.10.0").unwrap();
+            })
+        };
+        older.record_nomd("0.9.0").unwrap();
+        drop(steps);
+        assert_eq!(met.get(), 1);
+        let newest = older.newer_nomd("0.9.0").unwrap();
+        assert_eq!(newest.as_deref(), Some("0.10.0"), "before: {before:?}");
+    }
+}
