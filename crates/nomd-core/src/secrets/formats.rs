@@ -296,7 +296,8 @@ const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
 /// which may be the start of a folder's name, a random-looking string is no
 /// key, as in the path of a URL, nor is what reads as the rest of that name
 /// ([`folder_slug`]). Any other key is. With one more folder after it, it is
-/// in a path even if nothing before says so (`work\tsk-1234-login\src`, #915).
+/// in a path even if nothing before says so (`work\tsk-1234-login\src`, #915);
+/// a `\b` or `\f` of JSON there is no folder ([`another_folder`]).
 ///
 /// A `\` that starts no escape stays in its piece, as in the folders of a
 /// Windows path, so a known format is looked for after each one too (#915:
@@ -312,7 +313,8 @@ pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
             let letter = at.checked_sub(1).filter(|&letter| {
                 first && t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\')
             });
-            let more = letter.is_some() && name.len() < piece.text.len();
+            let rest = &t[at + name.len()..piece.at + piece.text.len()];
+            let more = letter.is_some() && another_folder(rest);
             let in_path = first && (piece.in_path || more);
             let whole = known(&t[at..end])
                 .filter(|_| !(in_path && folder_slug(&t[at..end], more)))
@@ -359,6 +361,56 @@ fn random_pieces(t: &str, pos: usize, seps: &[char], found: &mut Vec<Secret>) {
     }
 }
 
+/// Names of folders that start with the letter of `\b` or `\f`, which
+/// [`another_folder`] would take for the escape.
+const B_F_FOLDERS: &[&str] = &[
+    "backend",
+    "backup",
+    "backups",
+    "base",
+    "bench",
+    "benches",
+    "bin",
+    "blog",
+    "bootstrap",
+    "build",
+    "bundle",
+    "features",
+    "files",
+    "fixtures",
+    "fonts",
+    "forms",
+    "frontend",
+    "functions",
+];
+
+/// Whether `rest`, what follows a name up to the end of its piece, goes on to
+/// another folder or a file of a path, and not to a `\b` or `\f` of JSON,
+/// which [`written_break`] leaves in the piece (#915: a key between a `\n` and
+/// a `\f`). After one of these letters it is a folder only if its name is a
+/// common one ([`B_F_FOLDERS`]) or has an extension (`\brief.md`), or if a
+/// folder that starts with another letter comes later (`\foo\src`).
+fn another_folder(rest: &str) -> bool {
+    let mut names = rest.split('\\').filter(|name| !name.is_empty());
+    let Some(next) = names.next() else {
+        return false;
+    };
+    if !next.starts_with(['b', 'f']) {
+        return true;
+    }
+    let extension = |(stem, ext): (&str, &str)| {
+        stem.len() > 1
+            && (1..=4).contains(&ext.len())
+            && ext
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    next.len() > 1
+        && (B_F_FOLDERS.contains(&next)
+            || next.rsplit_once('.').is_some_and(extension)
+            || names.any(|name| !name.starts_with(['b', 'f'])))
+}
+
 /// Whether `t`, a key by its format, reads as the rest of a folder's name
 /// after a letter taken for an escape's (`C:\work\tsk-1234-k8s-login`). After
 /// `sk-`, each run between `-` and `_` is a word ([`word`]) or 7 lower-case
@@ -366,8 +418,13 @@ fn random_pieces(t: &str, pos: usize, seps: &[char], found: &mut Vec<Secret>) {
 /// of a Helicone key. With `more`, another folder after it, which a key on a
 /// line of its own has not, the short runs may have capitals (`XGBoost`), and
 /// a UUID is a name too (#915). After the prefixes of Slack's and Stripe's
-/// that end words (`nxapp-storefront`, `tsk_test_…`), every run is a word.
+/// that end words (`nxapp-storefront`, `tsk_test_…`), every run is a word. A
+/// Langfuse key (`sk-lf-`), whose operator may choose words for it, is never
+/// one: no folder is likely to be named `tsk-lf-…`.
 fn folder_slug(t: &str, more: bool) -> bool {
+    if t.starts_with("sk-lf-") {
+        return false;
+    }
     if ["xapp-", "sk_test_", "sk_live_"]
         .iter()
         .any(|p| t.strip_prefix(p).is_some_and(|r| word_runs(r).is_some()))

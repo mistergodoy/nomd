@@ -1082,6 +1082,83 @@ fn a_folder_that_starts_with_the_letter_of_an_escape_is_no_key() {
     }
 }
 
+/// #915, its second review: a `\f` or `\b` of JSON after a key was read as one
+/// more folder, and a key made of words as the name of the one before it.
+#[test]
+fn a_key_between_two_escapes_of_json_is_found() {
+    let slack = format!("xapp-{}", body(4, 24, B62));
+    let mut keys = vec![
+        (GH.to_owned(), "a GitHub token"),
+        (glpat(false), "a GitLab token"),
+        (glpat(true), "a GitLab token"),
+        (slack, "a Slack token"),
+        ("AKIAIOSFODNN7EXAMPLE".to_owned(), "an AWS access key"),
+        (format!("npm_{}", body(5, 36, B62)), "an npm token"),
+        (format!("rk_live_{}", body(6, 24, B62)), "a Stripe key"),
+    ];
+    // Keys that read as words, as an operator may choose them.
+    for (key, kind) in [
+        ("sk-lf-local-dev-2024", "an API key (sk-)"),
+        (
+            "sk-lf-0a1b2c3d-1a2b-4c3d-8e4f-0123456789ab",
+            "an API key (sk-)",
+        ),
+        ("sk-1234-implement-login-page", "an API key (sk-)"),
+        (
+            "sk-0a1b2c3d-1a2b-4c3d-8e4f-0123456789ab",
+            "an API key (sk-)",
+        ),
+        ("sk-ant-local-development-key", "an Anthropic API key"),
+        ("xapp-storefront-admin", "a Slack token"),
+        ("sk_test_integration_suite_2024", "a Stripe key"),
+    ] {
+        keys.push((key.to_owned(), kind));
+    }
+    keys.extend(sk_keys());
+    for (key, kind) in &keys {
+        for before in [r"\n", r"\r", r"\t", r"\r\n", r"\u000a", r"\u000c", r#"\""#] {
+            for after in [
+                r"\b", r"\f", r"\n", r"\r", r"\t", r"\/", r"\u000c", r"\u0008", r"\u0022", r#"\""#,
+            ] {
+                for next in ["", "next", "Page"] {
+                    // The word may be one key with a `/`: masked whole.
+                    if after == r"\/" && !next.is_empty() {
+                        continue;
+                    }
+                    let text = format!(r#"{{"log":"done{before}{key}{after}{next}"}}"#);
+                    // As a string inside another has it, too.
+                    let nested = text.replace('\\', r"\\").replace('"', r#"\""#);
+                    for text in [text, nested] {
+                        let masked = mask(&text);
+                        assert!(!masked.contains(key.as_str()), "{text}: {masked}");
+                        assert!(masked.contains(kind), "{text}: {masked}");
+                        assert!(refuse("the body", &text).is_err(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+    // A Langfuse key is one in a folder too.
+    let text = r"C:\work\tsk-lf-local-dev-2024\docs";
+    assert_eq!(mask(text), r"C:\work\t[secret: an API key (sk-)]\docs");
+    // Folders that start with those letters are still folders.
+    for slug in ["sk-1234-implement-login-page", "xapp-storefront-admin"] {
+        for after in [
+            r"\backend",
+            r"\bin\x",
+            r"\frontend\src",
+            r"\foo\src",
+            r"\brief.md",
+            r"\build.rs",
+        ] {
+            let path = format!(r"work\t{slug}{after}");
+            for text in [path.clone(), path.replace('\\', r"\\")] {
+                assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+            }
+        }
+    }
+}
+
 #[test]
 fn long_paths_with_an_id_are_not_keys() {
     // #825: with an id in it, a long path has the letters, the digits and the
