@@ -1274,3 +1274,25 @@ fn a_plan_comes_from_json() {
     let todo = ok(d, &db, &["todo"]);
     assert!(todo.contains("One") && !todo.contains("Two"), "{todo}");
 }
+
+/// #905: the files of a plan are from the root, as its fields say and
+/// create_plan reads them, also run in a folder that has one of that name.
+#[test]
+fn the_files_of_a_plan_are_from_the_root() {
+    let (dir, db) = common::new_db();
+    let d = dir.path();
+    common::new_repo(d, "main");
+    let sub = d.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(d.join("y.rs"), "").unwrap();
+    std::fs::write(sub.join("y.rs"), "").unwrap();
+    let file = d.join("plan.json");
+    let plan = r#"{"title": "P", "body": "Why", "files": ["y.rs"],
+        "steps": [{"title": "One", "files": ["./y.rs"]}]}"#;
+    std::fs::write(&file, plan).unwrap();
+    ok(&sub, &db, &["plan", "--input", file.to_str().unwrap()]);
+    for id in ["1", "2"] {
+        let shown = ok(d, &db, &["show", id]);
+        assert!(shown.contains("file: y.rs\n"), "{shown}");
+    }
+}

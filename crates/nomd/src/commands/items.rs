@@ -52,12 +52,13 @@ pub(super) fn add(store: &mut Store, a: AddArgs, root: &Path, cwd: &Path) -> Res
 }
 
 /// `nomd plan` (#905): the plan the MCP tool create_plan would record of the
-/// same JSON ([`changes::create_plan`]).
-pub(super) fn plan(store: &mut Store, input: Option<&Path>, root: &Path, cwd: &Path) -> Result<()> {
+/// same JSON ([`changes::create_plan`]), its files too: from the root, as the
+/// fields say, wherever the command runs.
+pub(super) fn plan(store: &mut Store, input: Option<&Path>, root: &Path) -> Result<()> {
     let text = json_text(input, "the plan")?;
     let plan: PlanInput = serde_json::from_str(&text)
         .context("the plan is one JSON object: title, body and steps (nomd plan --help)")?;
-    let file = |_: &Store, f: &str| file_ref(root, Some(cwd), f);
+    let file = |_: &Store, f: &str| file_ref(root, None, f);
     outln!("{}", changes::create_plan(store, plan, file, Via::Cli)?);
     Ok(())
 }

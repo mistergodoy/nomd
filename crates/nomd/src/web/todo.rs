@@ -27,6 +27,17 @@ pub(super) fn todo(store: &Store) -> Res {
     let started = of(Status::InProgress);
     let waiting = store.waiting_on_items()?;
     let outside = of(Status::Blocked);
+    let progress = store.progress_by_item()?;
+    let mut outside_notes = release_links(&outside);
+    for i in &outside {
+        if let Some(p) = progress.get(&i.id) {
+            let note = outside_notes.entry(i.id).or_default();
+            if !note.is_empty() {
+                note.push_str(" · ");
+            }
+            note.push_str(&progress_text(*p));
+        }
+    }
     let c = [
         format!(
             "<p class=\"count-line\">{}</p>",
@@ -78,7 +89,7 @@ pub(super) fn todo(store: &Store) -> Res {
             ),
             &waiting.iter().map(|w| &w.item).collect::<Vec<_>>(),
             &tags,
-            &waiting_notes(&waiting, &store.progress_by_item()?),
+            &waiting_notes(&waiting, &progress),
         ),
         // What would be here but waits on something outside the project
         // (#199, status blocked, #15): each row says what, from its reason.
@@ -91,7 +102,7 @@ pub(super) fn todo(store: &Store) -> Res {
             ),
             &outside,
             &tags,
-            &release_links(&outside),
+            &outside_notes,
         ),
     ]
     .concat();
@@ -128,7 +139,8 @@ fn section(
 }
 
 /// What holds each item that waits on another, by its id: its open blockers
-/// and its open children, with how many are done of all (`progress`).
+/// and its open children, and how many of its children are done (`progress`),
+/// also when none is open.
 fn waiting_notes(waiting: &[Waiting], progress: &BTreeMap<i64, Progress>) -> BTreeMap<i64, String> {
     waiting
         .iter()
@@ -139,8 +151,8 @@ fn waiting_notes(waiting: &[Waiting], progress: &BTreeMap<i64, Progress>) -> BTr
             }
             if !w.children.is_empty() {
                 parts.push(tf("open children: {}", &[&item_links(&w.children)]));
-                parts.extend(progress.get(&w.item.id).map(|p| progress_text(*p)));
             }
+            parts.extend(progress.get(&w.item.id).map(|p| progress_text(*p)));
             (w.item.id, parts.join(" · "))
         })
         .collect()
@@ -200,6 +212,37 @@ mod tests {
             let pt = get(&s, &format!("/pt{page}")).body;
             assert!(pt.contains("1 de 3 concluídos"), "{page}");
         }
+    }
+
+    #[test]
+    fn a_blocked_plan_with_every_step_done_shows_it() {
+        // #905: held by another item, then by something outside.
+        let mut s = store();
+        let step = nomd_core::PlanStep {
+            item: NewItem::new(Kind::Task, "One"),
+            after: None,
+        };
+        let plan = s
+            .create_plan(NewItem::new(Kind::Task, "The plan"), vec![step])
+            .unwrap();
+        let holder = s.actor().holder();
+        s.start_item(plan.steps[0], &holder).unwrap();
+        let kept = nomd_core::Kept::Nothing("a test".into());
+        s.finish_item(plan.steps[0], Some("Did it"), Some(&kept))
+            .unwrap();
+        let blocker = s
+            .create_item(NewItem::new(Kind::Task, "Something else"))
+            .unwrap();
+        s.link(blocker, nomd_core::LinkKind::Blocks, plan.id)
+            .unwrap();
+        let p = get(&s, "/todo").body;
+        let (_, waiting) = p.split_once("<h2 id=\"waiting\">").unwrap();
+        assert!(waiting.contains("1 of 1 done"), "{waiting}");
+        s.set_status(plan.id, Status::Blocked, Some("a token"))
+            .unwrap();
+        let p = get(&s, "/todo").body;
+        let (_, blocked) = p.split_once("<h2 id=\"blocked\">").unwrap();
+        assert!(blocked.contains("1 of 1 done"), "{blocked}");
     }
 
     #[test]

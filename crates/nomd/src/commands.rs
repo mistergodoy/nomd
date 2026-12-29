@@ -157,7 +157,7 @@ pub(super) fn dispatch(
             None => context::of_message(store, prompt.as_deref(), budget, judge.as_deref(), dir)?,
         },
         Command::Add(args) => items::add(store, args, &root(), cwd)?,
-        Command::Plan { input } => items::plan(store, input.as_deref(), &root(), cwd)?,
+        Command::Plan { input } => items::plan(store, input.as_deref(), &root())?,
         Command::Update(args) => items::update(store, args, &root(), cwd)?,
         Command::Tag { id, add, remove } => items::tag(store, id, add, remove)?,
         Command::File { id, add, remove } => items::file(store, id, add, remove, &root(), cwd)?,
