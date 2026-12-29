@@ -40,11 +40,14 @@ pub(super) fn workflows(store: &Store, q: &Params, refused: Option<&Refused>) ->
             .map(|r| r.form)
             .filter(|f| f.get("do") == Some(what))
     };
+    let mut edited = typed("workflow");
     for w in store.workflows()? {
-        let typed = typed("workflow").filter(|f| f.get("name") == Some(&w.name));
+        let typed = edited.take_if(|f| f.get("name") == Some(&w.name));
         c.push_str(&card(&w, typed));
     }
-    c.push_str(&new_form(typed("new-workflow")));
+    // An edit left without its card, the workflow removed meanwhile, goes
+    // in the form for a new one: what was typed is not lost.
+    c.push_str(&new_form(typed("new-workflow").or(edited)));
     Ok(layout(
         store,
         t("Workflows"),
@@ -151,7 +154,13 @@ pub(super) fn workflow_change(w: &mut Store, form: &Params) -> nomd_core::Result
             "saved"
         }
         Some("workflow") => {
-            let now = w.workflow(&name)?;
+            let Some(now) = w.workflows()?.into_iter().find(|x| x.name == name) else {
+                return Err(Error::Invalid(format!(
+                    "someone removed the workflow {name} since this page was loaded (an agent, or \
+                     another tab): what you typed is in the form for a new one; send it to save \
+                     it again"
+                )));
+            };
             if now.text == text {
                 "same"
             } else {
@@ -262,6 +271,32 @@ mod tests {
             to(&browser_form(&page(), "remove-workflow", 0, &[])),
             "/workflows?done=removed&name=fila#w-fila"
         );
+
+        // One removed while it was edited: what was typed is in the form for
+        // a new one, a secret masked, and sending that brings it back.
+        to(&new("fila", "Vai."));
+        let old = page();
+        let edit = |text: &str| {
+            let at = (0..3)
+                .map(|n| browser_form(&old, "workflow", n, &[("text", text)]))
+                .find(|f| f.contains("name=fila"));
+            at.expect("the form of fila")
+        };
+        w.remove_workflow("fila").unwrap();
+        let p = send(&read, "/workflows", &edit("password=hunter22"));
+        assert_eq!(p.status, 400);
+        assert!(!p.body.contains("hunter22"), "{}", p.body);
+        let again = to(&browser_form(&p.body, "new-workflow", 0, &[]));
+        assert!(again.contains("still has the mask"), "{again}");
+        let p = send(&read, "/workflows", &edit("Vai <b>.\r\nJá."));
+        assert_eq!(p.status, 400);
+        assert!(p.body.contains("someone removed the workflow fila"));
+        assert!(p.body.contains("<details class=\"act\" open>"));
+        assert_eq!(
+            to(&browser_form(&p.body, "new-workflow", 0, &[])),
+            "/workflows?done=saved&name=fila#w-fila"
+        );
+        assert_eq!(read.workflow("fila").unwrap().text, "Vai <b>.\nJá.");
 
         // A secret comes back masked, and the mask is not written.
         let p = send(&read, "/workflows", &new("a", "password=hunter22"));
