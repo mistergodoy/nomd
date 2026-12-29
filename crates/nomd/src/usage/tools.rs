@@ -121,14 +121,14 @@ pub(super) const MCP: &[Entry] = &[
         pt: "Move um item para open, in_progress, review (pronto, à espera de outra conversa aprovar), awaiting_owner (pergunta e alternativas para o dono), blocked (com motivo), done (com resumo e as notas tiradas dele, ou por que não há) ou discarded",
         examples: &[
             ex(
-                r#"{"id": 12, "status": "done", "summary": "Fixed the parser (abc1234, src/parse.rs)", "notes": [30]}"#,
-                "Finished, with what was done and the notes recorded from it: required on a task, bug or debt.",
-                "Terminado, com o que foi feito e as notas tiradas dele: obrigatório em task, bug ou dívida.",
+                r#"{"id": 12, "status": "review", "summary": "Fixed the parser (abc1234, src/parse.rs)", "notes": [30]}"#,
+                "Finished, for another conversation to approve (review is on in a new project): what was done and the notes recorded from it, required on a task, bug or debt.",
+                "Terminado, para outra conversa aprovar (a revisão vem ligada em projeto novo): o que foi feito e as notas tiradas dele, obrigatórios em task, bug ou dívida.",
             ),
             ex(
-                r#"{"id": 13, "status": "done", "summary": "Renamed the flag (def5678)", "no_notes": "a rename, nothing found"}"#,
-                "Finished with nothing to keep: say why.",
-                "Terminado sem nada a guardar: diga por quê.",
+                r#"{"id": 13, "status": "review", "summary": "Renamed the flag (def5678)", "no_notes": "a rename, nothing found"}"#,
+                "The same with nothing to keep: say why.",
+                "O mesmo sem nada a guardar: diga por quê.",
             ),
             ex(
                 r#"{"id": 12, "status": "blocked", "reason": "the vendor's API key"}"#,
@@ -136,9 +136,14 @@ pub(super) const MCP: &[Entry] = &[
                 "Esperando algo de fora; outro item é um link blocks.",
             ),
             ex(
-                r#"{"id": 12, "status": "review", "summary": "Parser rewritten (abc1234)", "notes": [30]}"#,
-                "Done, for another conversation to approve (required where review is on).",
-                "Pronto, para outra conversa aprovar (obrigatório onde a revisão está ligada).",
+                r#"{"id": 12, "status": "done", "summary": "Parser rewritten (abc1234)", "notes": [30]}"#,
+                "Closes it directly, only where review is off (nomd review off): refused where it is on.",
+                "Fecha direto, só onde a revisão está desligada (nomd review off): recusado onde está ligada.",
+            ),
+            ex(
+                r#"{"id": 12, "status": "done", "summary": "Read the diff, ran the tests"}"#,
+                "Approves work in review: what the review checked.",
+                "Aprova o trabalho em revisão: o que a revisão conferiu.",
             ),
             ex(
                 r#"{"id": 12, "status": "in_progress", "reason": "no test for empty input"}"#,

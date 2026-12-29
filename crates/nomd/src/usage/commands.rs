@@ -318,19 +318,19 @@ pub(super) const CLI: &[Entry] = &[
                 "Esperando algo de fora: o motivo é obrigatório.",
             ),
             ex(
-                r#"nomd status 12 done --summary "Fixed the parser (abc1234, src/parse.rs)" --note 30"#,
-                "Done, saying what was done and the note recorded from it (#30): required on a task, bug or debt.",
-                "Pronto, dizendo o que foi feito e a nota tirada dele (#30): obrigatório em task, bug ou dívida.",
+                r#"nomd status 12 review --summary "Fixed the parser (abc1234, src/parse.rs)" --note 30"#,
+                "Done, for another conversation to approve (review is on in a new project): what was done and the note recorded from it (#30), required on a task, bug or debt.",
+                "Pronto, para outra conversa aprovar (a revisão vem ligada em projeto novo): o que foi feito e a nota tirada dele (#30), obrigatórios em task, bug ou dívida.",
             ),
             ex(
-                r#"nomd status 13 done --summary "Renamed the flag (def5678)" --no-notes "a rename, nothing found""#,
-                "Done with nothing to keep: say why.",
-                "Pronto sem nada a guardar: diga por quê.",
+                r#"nomd status 13 review --summary "Renamed the flag (def5678)" --no-notes "a rename, nothing found""#,
+                "The same with nothing to keep: say why.",
+                "O mesmo sem nada a guardar: diga por quê.",
             ),
             ex(
-                r#"nomd status 12 review --summary "Parser rewritten (abc1234)" --note 30"#,
-                "Done, for another conversation to approve: what done takes (required where review is on).",
-                "Pronto, para outra conversa aprovar: o mesmo que o done pede (obrigatório onde a revisão está ligada).",
+                r#"nomd status 12 done --summary "Parser rewritten (abc1234)" --note 30"#,
+                "Closes it directly, only where review is off (nomd review off): refused where it is on.",
+                "Fecha direto, só onde a revisão está desligada (nomd review off): recusado onde está ligada.",
             ),
             ex(
                 r#"nomd status 12 done --summary "Read the diff, ran the tests""#,

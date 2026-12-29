@@ -27,7 +27,7 @@ pub const HINT_START: &str =
 pub const HINT_DONE: &str = "When it is done: set_status done with a summary of how it was, the \
 cause (for a bug or debt) and what changed (commits, files), and what it leaves to remember: \
 each finding worth keeping once it closes recorded as a note, their ids in notes, or why there \
-is none in no_notes.";
+is none in no_notes. Where nomd review is on (as in a new project), review in place of done.";
 
 /// Hint when review starts (`start` with review, #553), once per
 /// conversation.
