@@ -903,8 +903,9 @@ pub(super) struct StatusArgs {
     /// With `done` or `review`: what was done, fixed or implemented
     /// (commits, files), kept as the item's resolution. Required on a
     /// task, bug or debt, which is done only from in_progress (`nomd
-    /// start`), or from review. Approving work in review: what the
-    /// review checked.
+    /// start`), or from review where the project turned review on
+    /// (`nomd review`). Approving work in review: what the review
+    /// checked.
     #[arg(long)]
     pub(super) summary: Option<String>,
     /// With `done` or `review` on a task, bug or debt, this or
