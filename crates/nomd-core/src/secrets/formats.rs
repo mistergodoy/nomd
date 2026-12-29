@@ -294,8 +294,9 @@ const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
 ///
 /// After what reads as an escape in a Windows path ([`Piece::in_path`]),
 /// which may be the start of a folder's name, a random-looking string is no
-/// key, as in the path of a URL, nor is a slug after `sk-`
-/// ([`folder_slug`]). A key of any other format is.
+/// key, as in the path of a URL, nor is what reads as the rest of that name
+/// ([`folder_slug`]). Any other key is. With one more folder after it, it is
+/// in a path even if nothing before says so (`work\tsk-1234-login\src`, #915).
 ///
 /// A `\` that starts no escape stays in its piece, as in the folders of a
 /// Windows path, so a known format is looked for after each one too (#915:
@@ -307,14 +308,18 @@ pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
         for name in piece.text.split('\\') {
             let first = at == piece.at;
             let end = at + name.trim_end_matches(['.', '!']).len();
+            // Where the letter of the escape before the name is.
+            let letter = at.checked_sub(1).filter(|&letter| {
+                first && t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\')
+            });
+            let more = letter.is_some() && name.len() < piece.text.len();
+            let in_path = first && (piece.in_path || more);
             let whole = known(&t[at..end])
-                .filter(|_| !(first && piece.in_path && folder_slug(&t[at..end])))
+                .filter(|_| !(in_path && folder_slug(&t[at..end], more)))
                 .map(|kind| (at, kind));
             let key = whole.or_else(|| {
-                let letter = at.checked_sub(1).filter(|_| first)?;
-                let escaped = t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\');
-                let kind = escaped.then(|| known(&t[letter..end])).flatten()?;
-                Some((letter, kind))
+                let letter = letter?;
+                Some((letter, known(&t[letter..end])?))
             });
             if let Some((start, kind)) = key {
                 found.push(Secret {
@@ -354,19 +359,31 @@ fn random_pieces(t: &str, pos: usize, seps: &[char], found: &mut Vec<Secret>) {
     }
 }
 
-/// Whether `t`, which starts with `sk-`, reads as the rest of a folder's
-/// name after a letter taken for an escape's (`C:\work\tsk-1234-k8s-login`):
-/// each run between `-` and `_` is a word ([`word`]) or 7 lower-case letters
-/// and digits at most (`k8s`, `https`, #873), but not the four groups of a
-/// Helicone key.
-fn folder_slug(t: &str) -> bool {
+/// Whether `t`, a key by its format, reads as the rest of a folder's name
+/// after a letter taken for an escape's (`C:\work\tsk-1234-k8s-login`). After
+/// `sk-`, each run between `-` and `_` is a word ([`word`]) or 7 lower-case
+/// letters and digits at most (`k8s`, `https`, #873), but not the four groups
+/// of a Helicone key. With `more`, another folder after it, which a key on a
+/// line of its own has not, the short runs may have capitals (`XGBoost`), and
+/// a UUID is a name too (#915). After the prefixes of Slack's and Stripe's
+/// that end words (`nxapp-storefront`, `tsk_test_…`), every run is a word.
+fn folder_slug(t: &str, more: bool) -> bool {
+    if ["xapp-", "sk_test_", "sk_live_"]
+        .iter()
+        .any(|p| t.strip_prefix(p).is_some_and(|r| word_runs(r).is_some()))
+    {
+        return true;
+    }
     let short = |r: &str| {
         r.len() <= 7
-            && r.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && r.bytes().all(|b| {
+                b.is_ascii_digit() || b.is_ascii_lowercase() || (more && b.is_ascii_uppercase())
+            })
     };
+    let uuid = |r: &str| r.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && hex_id(r);
     t.strip_prefix("sk-").is_some_and(|tail| {
         word_runs(tail).is_some()
+            || (more && uuid(tail))
             || (!helicone(tail) && tail.split(['-', '_']).all(|r| word(r) || short(r)))
     })
 }

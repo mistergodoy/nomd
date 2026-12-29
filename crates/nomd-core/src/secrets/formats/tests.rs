@@ -1010,6 +1010,78 @@ fn a_key_in_a_windows_path_is_found() {
     }
 }
 
+/// #915, its review: with the letter of an escape cut off, the rest of a
+/// folder's name was read as a key when another folder came after it.
+#[test]
+fn a_folder_that_starts_with_the_letter_of_an_escape_is_no_key() {
+    let slugs = [
+        "sk-1234-implement-login-page",
+        "sk-1234-k8s-deploy-login-v2",
+        "sk-1234-fix-XGBoost-on-iOS17",
+        "sk-0a1b2c3d-1a2b-4c3d-8e4f-0123456789ab",
+        "xapp-storefront-admin",
+        "sk_test_integration_suite_2024",
+        "sk_live_migration_checklist",
+    ];
+    for slug in slugs {
+        for letter in ["n", "r", "t"] {
+            for before in [
+                r"C:\work\",
+                r"\\nas\repos\",
+                r"..\work\",
+                r"work\",
+                r"repos\new\",
+                r"DIR=work\",
+                r"\",
+            ] {
+                for after in [r"\docs\x.md", r"\src", r"\.git\new"] {
+                    let path = format!("{before}{letter}{slug}{after}");
+                    for text in [
+                        format!("open {path} now"),
+                        format!(r#"{{"file":"{}"}}"#, path.replace('\\', r"\\")),
+                    ] {
+                        assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+                        assert!(refuse("the body", &text).is_ok(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+    // A key there is still found, and so is one on a line of its own.
+    let slack = format!("xapp-{}", body(4, 24, B62));
+    let stripe = format!("sk_test_{}", body(6, 24, B62));
+    let mut keys = vec![
+        (GH, "a GitHub token"),
+        (slack.as_str(), "a Slack token"),
+        (stripe.as_str(), "a Stripe key"),
+        ("AKIAIOSFODNN7EXAMPLE", "an AWS access key"),
+        ("sk-1234-implement-login-page", "an API key (sk-)"),
+    ];
+    let sk = format!("sk-{}", body(7, 32, B62));
+    let ant = format!("sk-ant-{}", body(8, 32, B62));
+    keys.push((&sk, "an API key (sk-)"));
+    keys.push((&ant, "an Anthropic API key"));
+    for (key, kind) in keys {
+        let slug = key.contains("login");
+        for letter in ["n", "r", "t"] {
+            for (before, after) in [
+                ("done", ""),
+                ("done", r"\nnext"),
+                (r"work", r"\docs"),
+                (r"C:\work", r"\docs"),
+                (r"C:\app\run.log", r"\nok"),
+            ] {
+                if slug && before != "done" {
+                    continue;
+                }
+                let text = format!(r"{before}\{letter}{key}{after}");
+                let want = format!(r"{before}\{letter}[secret: {kind}]{after}");
+                assert_eq!(mask(&text), want, "{text}");
+            }
+        }
+    }
+}
+
 #[test]
 fn long_paths_with_an_id_are_not_keys() {
     // #825: with an id in it, a long path has the letters, the digits and the
