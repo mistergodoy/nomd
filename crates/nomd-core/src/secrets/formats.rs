@@ -16,7 +16,8 @@
 //! inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or `*`
 //! (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL, `**ghp_…**`),
 //! and next to an escape written in two characters, as JSON or a log pasted
-//! has it: `\n`, `\r`, `\t`, `\"`, `\/` or `\u0022` (#825).
+//! has it: `\n`, `\r`, `\t`, `\"`, `\/` or `\u0022` (#825), or as a folder of
+//! a Windows path (`C:\work\ghp_…\x`, #915).
 //!
 //! Long random-looking strings: 40+ characters of base64 or base62 with
 //! upper case, lower case and digits, and a high Shannon entropy; inside a
@@ -295,17 +296,34 @@ const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
 /// which may be the start of a folder's name, a random-looking string is no
 /// key, as in the path of a URL, nor is a slug after `sk-`
 /// ([`folder_slug`]). A key of any other format is.
+///
+/// A `\` that starts no escape stays in its piece, as in the folders of a
+/// Windows path, so a known format is looked for after each one too (#915:
+/// `C:\work\ghp_…\x`), as after a `/`; a random-looking string is not. And
+/// the letter of an escape may be the first of a key (`C:\work\npm_…`).
 pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
     for piece in pieces(t, INNER_SEPS) {
-        let text = piece.text.trim_end_matches(['.', '!']);
-        if let Some(kind) = known(text)
-            && !(piece.in_path && folder_slug(text))
-        {
-            found.push(Secret {
-                start: pos + piece.at,
-                end: pos + piece.at + text.len(),
-                kind,
+        let mut at = piece.at;
+        for name in piece.text.split('\\') {
+            let first = at == piece.at;
+            let end = at + name.trim_end_matches(['.', '!']).len();
+            let whole = known(&t[at..end])
+                .filter(|_| !(first && piece.in_path && folder_slug(&t[at..end])))
+                .map(|kind| (at, kind));
+            let key = whole.or_else(|| {
+                let letter = at.checked_sub(1).filter(|_| first)?;
+                let escaped = t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\');
+                let kind = escaped.then(|| known(&t[letter..end])).flatten()?;
+                Some((letter, kind))
             });
+            if let Some((start, kind)) = key {
+                found.push(Secret {
+                    start: pos + start,
+                    end: pos + end,
+                    kind,
+                });
+            }
+            at += name.len() + 1;
         }
     }
     random_pieces(t, pos, RANDOM_SEPS, found);

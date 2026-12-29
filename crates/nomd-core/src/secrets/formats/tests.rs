@@ -954,6 +954,62 @@ fn windows_paths_are_not_cut_into_keys() {
     }
 }
 
+/// #915: a `\` that starts no escape was part of the name after it, and the
+/// letter of one that seems to start an escape was not.
+#[test]
+fn a_key_in_a_windows_path_is_found() {
+    let slack = format!("xoxb-{}", body(4, 24, B62));
+    let npm = format!("npm_{}", body(5, 36, B62));
+    let stripe = format!("rk_live_{}", body(6, 24, B62));
+    let (classic, routable) = (glpat(false), glpat(true));
+    let mut keys = vec![
+        (GH, "a GitHub token"),
+        (classic.as_str(), "a GitLab token"),
+        (routable.as_str(), "a GitLab token"),
+        (slack.as_str(), "a Slack token"),
+        ("AKIAIOSFODNN7EXAMPLE", "an AWS access key"),
+        (npm.as_str(), "an npm token"),
+        (stripe.as_str(), "a Stripe key"),
+    ];
+    let sk = sk_keys();
+    keys.extend(sk.iter().map(|(key, kind)| (key.as_str(), *kind)));
+    for (key, kind) in keys {
+        let m = format!("[secret: {kind}]");
+        for (before, after) in [
+            (r"C:\work\", r"\.nomd\state.db"),
+            (r"C:\work\", r"\target\x"),
+            (r"C:\work\", ""),
+            (r"C:\work\", "."),
+            (r"C:\", r"\x"),
+            (r"\\nas\repos\", r"\x"),
+            (r"..\work\", r"\x"),
+            (r"C:\new\é\", r"\ç"),
+            (r"DIR=C:\work\", r"\x"),
+        ] {
+            for (before, after) in [
+                (before.to_owned(), after.to_owned()),
+                // As JSON writes the path.
+                (before.replace('\\', r"\\"), after.replace('\\', r"\\")),
+            ] {
+                let text = format!("open {before}{key}{after} now");
+                let want = format!("open {before}{m}{after} now");
+                assert_eq!(mask(&text), want, "{text}");
+                assert!(scan(&want).is_empty(), "{want}");
+                assert!(refuse("the body", &text).is_err(), "{text}");
+            }
+        }
+    }
+    // Names that only start as a key does.
+    for text in [
+        r"C:\work\ghp_notes\npm_modules\rk_live_x\readme.md",
+        r"C:\work\npm_cache\sk-learn-tutorial-2024-intro\x",
+        r"C:\Users\dono\task-1234-implement-login-page\x",
+        r"\bghp_[A-Za-z0-9]{36}\b",
+    ] {
+        assert!(scan(text).is_empty(), "{text}: {:?}", scan(text));
+    }
+}
+
 #[test]
 fn long_paths_with_an_id_are_not_keys() {
     // #825: with an id in it, a long path has the letters, the digits and the
