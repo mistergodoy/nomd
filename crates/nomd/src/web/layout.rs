@@ -2,6 +2,7 @@
 //! the links in the page's language, and the style sheet.
 
 use std::fmt::Write as _;
+use std::path::is_separator;
 
 use nomd_core::{Store, secrets};
 
@@ -80,12 +81,13 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
 }
 
 /// `path` with a secret in the name of a folder masked (#902), each name read
-/// by itself: after a `\`, Windows's separator, the detector may read an
-/// escape and not where the secret starts.
+/// by itself: a value assigned in one (`token=…`) ends with it, and the rest
+/// of the path shows. Only the system's separators end a name: outside
+/// Windows a `\` is part of it, and may be of the value.
 fn masked_path(path: &str) -> String {
-    path.split_inclusive(['/', '\\'])
+    path.split_inclusive(is_separator)
         .map(|part| {
-            let name = part.trim_end_matches(['/', '\\']);
+            let name = part.trim_end_matches(is_separator);
             format!("{}{}", secrets::mask(name), &part[name.len()..])
         })
         .collect()
@@ -267,6 +269,23 @@ mod tests {
             assert!(shown.starts_with(&format!("C:{sep}work{sep}[secret: ")));
             assert!(shown.ends_with(&format!("]{sep}.nomd{sep}state.db")));
             assert_eq!(masked_path(&path("shop.git")), path("shop.git"));
+        }
+    }
+
+    /// #902: a value assigned in a folder's name is masked up to the end of
+    /// the name, past a `\` where it separates nothing.
+    #[test]
+    fn a_value_in_a_folder_is_masked_to_the_end_of_its_name() {
+        let shown = masked_path("/work/password=Xk29fQvW/.nomd/state.db");
+        assert!(!shown.contains("Xk29"), "{shown}");
+        assert!(shown.ends_with("]/.nomd/state.db"), "{shown}");
+        if !super::is_separator('\\') {
+            let shown = masked_path("/work/password=Xk29fQvW\\Lm47Rt8z/.nomd/state.db");
+            assert!(
+                !shown.contains("Xk29") && !shown.contains("Lm47"),
+                "{shown}"
+            );
+            assert!(shown.ends_with("]/.nomd/state.db"), "{shown}");
         }
     }
 }
