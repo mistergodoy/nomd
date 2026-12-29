@@ -35,10 +35,13 @@ What to look for (the category of the candidate):
    One candidate is one small commit: divide what is bigger. `unit`: the module; `files`; \
 `category`; `body`: what to change; `evidence`: the places (file:line) and the measure (lines, \
 copies, callers); `severity`: what leaving it costs (most are low or medium).
-2. Check. Another agent than the finder reads the code again, one batch per module:
+2. Check. Agents other than the finders read the code again, a batch each. A batch keeps a \
+module's candidates together: small modules share one, and a module with more than --size \
+(default 8) is split:
    nomd round batch {round}
    nomd round next {round} --as <name>
-   nomd round verdict <C> confirmed|refuted|uncertain|duplicate --note \"...\" --as <name>
+   nomd round verdict <C> confirmed|refuted|uncertain --note \"...\" --as <name>
+   nomd round verdict <C> duplicate --of <C>|--item <item> --note \"...\" --as <name>
    Confirmed: it is true, worth its commit, and can be done with no change of behavior. A matter \
 of taste is refuted.
 3. Promote. The confirmed tasks and debts become items under #{item}:

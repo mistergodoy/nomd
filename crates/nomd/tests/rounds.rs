@@ -689,6 +689,49 @@ fn a_refactoring_round_has_a_script_and_promotes_under_its_task() {
     assert!(err.contains("round 2 is a review round"), "{err}");
 }
 
+/// #904: what the script says of batches and of a duplicate is what the
+/// commands do: small modules share a batch, one over the size is split, and
+/// a duplicate names what it repeats.
+#[test]
+fn the_refactoring_script_says_what_its_commands_do() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Refactor the parser"]);
+    let script = ok(
+        d,
+        &db,
+        &["round", "open", "--for", "1", "--kind", "refactor"],
+    );
+    assert!(script.contains("small modules share one"), "{script}");
+    assert!(script.contains("more than --size (default 8)"), "{script}");
+    assert!(
+        script.contains("nomd round verdict <C> confirmed|refuted|uncertain --note"),
+        "{script}"
+    );
+    assert!(
+        script.contains("nomd round verdict <C> duplicate --of <C>|--item <item> --note"),
+        "{script}"
+    );
+
+    // Two small modules, and one of nine candidates.
+    let mut found = vec![
+        r#"{"title": "Reader copied", "unit": "a"}"#.to_owned(),
+        r#"{"title": "Writer too long", "unit": "b"}"#.to_owned(),
+    ];
+    found.extend((1..=9).map(|n| format!(r#"{{"title": "Unused field {n}", "unit": "c"}}"#)));
+    let json = format!("[{}]", found.join(","));
+    ok_with(d, &db, &["round", "add", "1"], &json, &[]);
+    let batches = ok(d, &db, &["round", "batch", "1"]);
+    assert!(batches.contains("B1 a, b: 2 candidate(s)"), "{batches}");
+    assert!(batches.contains("B2 c: 8 candidate(s)"), "{batches}");
+    assert!(batches.contains("B3 c: 1 candidate(s)"), "{batches}");
+
+    let duplicate = ["round", "verdict", "C2", "duplicate", "--note", "same"];
+    failed(d, &db, &duplicate, "");
+    ok(d, &db, &[&duplicate[..], &["--of", "C1"]].concat());
+    ok(d, &db, &[&duplicate[..], &["--item", "1"]].concat());
+}
+
 /// The JSON from a file in UTF-16, as Windows PowerShell 5.1 writes it
 /// with `>`: read whole, accents and all.
 #[test]
