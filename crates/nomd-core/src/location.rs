@@ -540,9 +540,10 @@ fn main_worktree_root(common: &Path) -> Option<&Path> {
 /// What the folder of the project whose database is `db` is called (#902),
 /// read from where the database is, so that every worktree gives the same:
 /// the folder that holds its `.nomd` or its `.git`. Of a git common dir of
-/// another name, that name without `.git`: a submodule's in
-/// `.git/modules/<name>`, a bare repository's `<name>.git`. Of a database
-/// anywhere else (`--db`), the folder it is in.
+/// another name, that name: a submodule's in `.git/modules/<name>`, a bare
+/// repository's `<name>.git`, whole, as `<name>` may be a project beside it.
+/// Of a database anywhere else (`--db`), the folder it is in. Folders of one
+/// name in different places are called the same: `nomd name` tells them apart.
 pub fn folder_name(db: &Path) -> Option<String> {
     let dir = db.parent()?;
     let common = dir
@@ -555,8 +556,7 @@ pub fn folder_name(db: &Path) -> Option<String> {
     } else {
         common.filter(|c| c.join("HEAD").is_file()).unwrap_or(dir)
     };
-    let name = folder.file_name()?.to_string_lossy();
-    Some(name.strip_suffix(".git").unwrap_or(&name).to_owned())
+    Some(folder.file_name()?.to_string_lossy().into_owned())
 }
 
 /// `path` with its `.` and `..` resolved as text, without the file system:

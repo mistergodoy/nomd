@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use nomd_core::Store;
+use nomd_core::{Store, secrets};
 
 use super::i18n::{self, Lang, t};
 use super::pieces::esc;
@@ -72,9 +72,23 @@ pub(super) fn layout(store: &Store, title: &str, nav: &str, intro: &str, content
         "</main><footer>nomd web · {} · {} · {}</footer></body></html>",
         t("context manager for AI coding agents"),
         t("writes only through its forms"),
-        esc(store.connection().path().unwrap_or("(in memory)"))
+        esc(&masked_path(
+            store.connection().path().unwrap_or("(in memory)")
+        ))
     );
     in_language(out)
+}
+
+/// `path` with a secret in the name of a folder masked (#902), each name read
+/// by itself: after a `\`, Windows's separator, the detector may read an
+/// escape and not where the secret starts.
+fn masked_path(path: &str) -> String {
+    path.split_inclusive(['/', '\\'])
+        .map(|part| {
+            let name = part.trim_end_matches(['/', '\\']);
+            format!("{}{}", secrets::mask(name), &part[name.len()..])
+        })
+        .collect()
 }
 
 /// The menu, after the name of the `project` (HTML), with the entry `nav` as
@@ -236,3 +250,23 @@ button.quiet{background:var(--bg);color:var(--fg);border-color:var(--line)}
 p.error{background:#ffe3e3;padding:.5em}
 footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:.8rem;border-top:1px solid var(--line)}
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::masked_path;
+
+    /// #902: a token as a folder's name does not show in the footer, with
+    /// the separators of either system; the rest of the path does.
+    #[test]
+    fn the_path_of_the_database_shows_no_secret() {
+        let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+        for sep in ["/", "\\"] {
+            let path = |folder: &str| ["C:", "work", folder, ".nomd", "state.db"].join(sep);
+            let shown = masked_path(&path(token));
+            assert!(!shown.contains("ghp_"), "{shown}");
+            assert!(shown.starts_with(&format!("C:{sep}work{sep}[secret: ")));
+            assert!(shown.ends_with(&format!("]{sep}.nomd{sep}state.db")));
+            assert_eq!(masked_path(&path("shop.git")), path("shop.git"));
+        }
+    }
+}

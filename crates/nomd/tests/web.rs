@@ -157,6 +157,16 @@ fn every_page_names_the_project() {
     assert!(got.contains("<title>Books &amp; &lt;more&gt; · "), "{got}");
     assert_eq!(nomd(&d, &db, &["name", "--clear"]), "name cleared\n");
     assert!(get(shop, "/").contains("<title>shop · "));
+
+    // A secret in the folder's name shows nowhere: tab, header, footer, CLI.
+    let token = "ghp_1234567890abcdefghijABCDEFGHIJ123456";
+    let (d, db, _secret, port) = served(token);
+    for page in ["/", "/items", "/item/42"] {
+        let got = get(port, page);
+        assert!(got.contains("<title>["), "{page}: {got}");
+        assert!(!got.contains("ghp_"), "{page}: {got}");
+    }
+    assert!(!nomd(&d, &db, &["name"]).contains("ghp_"));
 }
 
 #[test]

@@ -196,7 +196,13 @@ fn the_folder_names_the_project() {
     let common = dir.path().join("modules").join("parser");
     std::fs::create_dir_all(&common).unwrap();
     std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let bare = dir.path().join("shop.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     for (db, name) in [
+        // Beside `shop`, and not called the same.
+        ("shop.git/nomd/state.db", "shop.git"),
+        ("shop.git/.nomd/state.db", "shop.git"),
         ("shop/.git/nomd/state.db", "shop"),
         ("shop/.nomd/state.db", "shop"),
         ("modules/parser/nomd/state.db", "parser"),

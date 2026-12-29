@@ -167,12 +167,15 @@ impl Store {
 
     /// What the project is called where several are told apart (`nomd web`,
     /// #902): the name given or, without one, that of its folder
-    /// ([`location::folder_name`]). `None` when neither says, as for a
-    /// database in memory.
+    /// ([`location::folder_name`]), with a secret in it masked: no one
+    /// refused it, as [`Store::set_name`] does. `None` when neither says, as
+    /// for a database in memory.
     pub fn shown_name(&self) -> Result<Option<String>> {
-        Ok(self
-            .name()?
-            .or_else(|| db::file(&self.conn).and_then(location::folder_name)))
+        if let Some(name) = self.name()? {
+            return Ok(Some(name));
+        }
+        let folder = db::file(&self.conn).and_then(location::folder_name);
+        Ok(folder.map(|f| secrets::mask(&f).into_owned()))
     }
 
     /// Names the project (an empty text takes the name out, back to the
