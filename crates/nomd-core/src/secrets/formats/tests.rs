@@ -954,6 +954,87 @@ fn windows_paths_are_not_cut_into_keys() {
     }
 }
 
+/// #924: a link in the query of another has its separators written by their
+/// code, and so may JSON, a space, a line break or a `\` be.
+#[test]
+fn a_key_between_characters_written_by_their_code_is_found() {
+    let (classic, routable) = (glpat(false), glpat(true));
+    let jwt = format!(
+        "eyJ{}.{}.{}",
+        body(1, 20, B62),
+        body(2, 20, B62),
+        body(3, 40, B62)
+    );
+    let slack = format!("xoxb-{}", body(4, 24, B62));
+    let npm = format!("npm_{}", body(5, 36, B62));
+    let stripe = format!("rk_live_{}", body(6, 24, B62));
+    let google = format!("AIza{}", body(7, 35, B62));
+    let pypi = format!("pypi-{}", body(8, 60, B62));
+    let sendgrid = format!("SG.{}.{}", body(9, 22, B62), body(10, 43, B62));
+    let mut keys = vec![
+        (GH, "a GitHub token"),
+        (classic.as_str(), "a GitLab token"),
+        (routable.as_str(), "a GitLab token"),
+        (jwt.as_str(), "a JWT"),
+        (slack.as_str(), "a Slack token"),
+        ("AKIAIOSFODNN7EXAMPLE", "an AWS access key"),
+        (npm.as_str(), "an npm token"),
+        (stripe.as_str(), "a Stripe key"),
+        (google.as_str(), "a Google API key"),
+        (pypi.as_str(), "a PyPI token"),
+        (sendgrid.as_str(), "a SendGrid key"),
+    ];
+    let sk = sk_keys();
+    keys.extend(sk.iter().map(|(key, kind)| (key.as_str(), *kind)));
+    // A code of each, in either case, and of the `%` of another code.
+    let codes = [
+        "%3D", "%3d", "%3A", "%2F", "%40", "%3F", "%26", "%23", "%20", "%22", "%0A", "%0D%0A",
+        "%5C", "%C3%A9", "%253D", "%25253d", "%25",
+    ];
+    for (key, kind) in keys {
+        let m = format!("[secret: {kind}]");
+        for code in codes {
+            for (before, after) in [
+                (code.to_owned(), String::new()),
+                (String::new(), code.to_owned()),
+                (format!("x{code}"), format!("{code}next")),
+                (format!("x{code}"), format!(".{code}next")),
+                (format!("/cb?next=%2Fx%3Ft{code}"), "&b=1".to_owned()),
+                (format!(r"C:\work{code}"), format!(r"{code}\src\x")),
+                (r"done\n".to_owned(), format!("{code}next")),
+            ] {
+                let text = format!("open {before}{key}{after} now");
+                let want = format!("open {before}{m}{after} now");
+                assert_eq!(mask(&text), want, "{text}");
+                assert!(scan(&want).is_empty(), "{want}");
+                assert!(refuse("the body", &text).is_err(), "{text}");
+            }
+        }
+    }
+    // Nor does a key there hide one of another shape in the same word.
+    let base64 = format!("{}={}", &RANDOM[..20], &RANDOM[20..]);
+    assert_eq!(
+        mask(&format!(r"{base64}\nx%3D{GH}")),
+        format!(r"[secret: {LONG_RANDOM}]\nx%3D[secret: a GitHub token]")
+    );
+    // What has no known format is no key there (an id, a hash of a login),
+    // and a code closes no Windows path.
+    let id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE";
+    assert!(random_looking(id));
+    for text in [
+        format!("https://a.example/open?url=https%3A%2F%2Fdocs.example%2Fd%2F{id}%2Fedit"),
+        format!("https://a.example/login?next=%2Fauth%3Fcode_challenge%3D{id}%26state%3Dx"),
+        format!(r"C:\my%20files\t{id}"),
+        r"C:\my%20files\tsk-1234-implement-login-page\readme.md".to_owned(),
+        r"C:\work\tsk-1234-implement-login-page%20v2\readme.md".to_owned(),
+        r"work\tsk-1234-implement-login-page%20v2\src\x".to_owned(),
+        "https://a.example/?next=%2Fblog%2Fsk-learn-tutorial-2024-intro%2F".to_owned(),
+        "%3Dghp_, 100%, %2, %zz, 5%é, LIKE '%ghp_%' and %25".to_owned(),
+    ] {
+        assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+    }
+}
+
 /// #915: a `\` that starts no escape was part of the name after it, and the
 /// letter of one that seems to start an escape was not.
 #[test]
@@ -1665,7 +1746,8 @@ fn a_query_right_after_the_host_is_no_password() {
     }
 }
 
-/// #825: a word of many escapes, or of many `\`, is read once.
+/// #825: a word of many escapes, of many `\` or of many codes of a URL
+/// (#924) is read once.
 #[test]
 fn many_written_escapes_take_linear_time() {
     for unit in [
@@ -1687,6 +1769,12 @@ fn many_written_escapes_take_linear_time() {
         r"\\\\",
         r"\/",
         r"\u0022a",
+        "%",
+        "%25",
+        "%3D",
+        "%3Dsk-",
+        r"%5C\",
+        r"C:\n%20a",
     ] {
         assert_linear(unit, 40_000, |times| {
             let text = unit.repeat(times);

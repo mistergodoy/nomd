@@ -16,8 +16,9 @@
 //! inside a word: after `=`, `:`, `/`, `@`, `?`, `&`, `#` or `*`
 //! (`AWS_ACCESS_KEY_ID=AKIA…`, a token as the user of a URL, `**ghp_…**`),
 //! and next to an escape written in two characters, as JSON or a log pasted
-//! has it: `\n`, `\r`, `\t`, `\"`, `\/` or `\u0022` (#825), or as a folder of
-//! a Windows path (`C:\work\ghp_…\x`, #915).
+//! has it: `\n`, `\r`, `\t`, `\"`, `\/` or `\u0022` (#825), as a folder of
+//! a Windows path (`C:\work\ghp_…\x`, #915), or next to a character that a URL
+//! writes by its code (`?next=%2Fx%3Ftoken%3Dghp_…%26b`, #924).
 //!
 //! Long random-looking strings: 40+ characters of base64 or base62 with
 //! upper case, lower case and digits, and a high Shannon entropy; inside a
@@ -303,37 +304,84 @@ const RANDOM_SEPS: &[char] = &['=', ':', '@', '?', '&', '#', '*'];
 /// Windows path, so a known format is looked for after each one too (#915:
 /// `C:\work\ghp_…\x`), as after a `/`; a random-looking string is not. And
 /// the letter of an escape may be the first of a key (`C:\work\npm_…`).
-pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
+///
+/// Nor does a character written by its code cut a piece (`%3D`, #924): only a
+/// known format is looked for around it ([`between_codes`]), and a Windows path
+/// goes on past it (`C:\my%20files\t…`). A random-looking string there may be
+/// an id or a hash, as a link in the query of another often has. The keys next
+/// to such a character are given back, apart from `found`: they say nothing of
+/// the rest of the word, which may have a key of another shape.
+pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) -> Vec<Secret> {
+    let mut next_to_codes = Vec::new();
     for piece in pieces(t, INNER_SEPS) {
         let mut at = piece.at;
         for name in piece.text.split('\\') {
-            let first = at == piece.at;
-            let end = at + name.trim_end_matches(['.', '!']).len();
-            // Where the letter of the escape before the name is.
-            let letter = at.checked_sub(1).filter(|&letter| {
-                first && t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\')
-            });
             let rest = &t[at + name.len()..piece.at + piece.text.len()];
-            let more = letter.is_some() && another_folder(rest, piece.in_path);
-            let in_path = first && (piece.in_path || more);
-            let whole = known(&t[at..end])
-                .filter(|_| !(in_path && folder_slug(&t[at..end], more)))
-                .map(|kind| (at, kind));
-            let key = whole.or_else(|| {
-                let letter = letter?;
-                Some((letter, known(&t[letter..end])?))
-            });
-            if let Some((start, kind)) = key {
-                found.push(Secret {
-                    start: pos + start,
-                    end: pos + end,
-                    kind,
+            for (from, run) in between_codes(name) {
+                let at = at + from;
+                let first = at == piece.at;
+                let end = at + run.trim_end_matches(['.', '!']).len();
+                // Where the letter of the escape before the name is.
+                let letter = at.checked_sub(1).filter(|&letter| {
+                    first && t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\')
                 });
+                let more = letter.is_some() && another_folder(rest, piece.in_path);
+                let in_path = first && (piece.in_path || more);
+                let whole = known(&t[at..end])
+                    .filter(|_| !(in_path && folder_slug(&t[at..end], more)))
+                    .map(|kind| (at, kind));
+                let key = whole.or_else(|| {
+                    let letter = letter?;
+                    Some((letter, known(&t[letter..end])?))
+                });
+                if let Some((start, kind)) = key {
+                    let to = if run.len() < name.len() {
+                        &mut next_to_codes
+                    } else {
+                        &mut *found
+                    };
+                    to.push(Secret {
+                        start: pos + start,
+                        end: pos + end,
+                        kind,
+                    });
+                }
             }
             at += name.len() + 1;
         }
     }
     random_pieces(t, pos, RANDOM_SEPS, found);
+    next_to_codes
+}
+
+/// The runs of `name` between the characters written by their code in it
+/// ([`url_code`]), each with where it starts.
+fn between_codes(name: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut start = Some(0);
+    std::iter::from_fn(move || {
+        let from = start?;
+        let code = name[from..].match_indices('%').find_map(|(at, _)| {
+            let at = from + at;
+            Some((at, url_code(&name[at..])?))
+        });
+        start = code.map(|(at, len)| at + len);
+        Some((from, &name[from..code.map_or(name.len(), |(at, _)| at)]))
+    })
+}
+
+/// How long the code that `t` starts with is, if it is one of a URL: `%` and
+/// two hex digits (`%3D`), its own `%` written by its code too, once or more,
+/// when a URL that has it goes in another (`%253D`).
+fn url_code(t: &str) -> Option<usize> {
+    let code = |at: usize| {
+        let digits = t.as_bytes().get(at..at + 2)?;
+        digits.iter().all(u8::is_ascii_hexdigit).then_some(digits)
+    };
+    let mut at = 1;
+    while code(at)? == b"25" && code(at + 2).is_some() {
+        at += 2;
+    }
+    Some(at + 2)
 }
 
 /// The random-looking strings of the word `t` at `pos` that go from one

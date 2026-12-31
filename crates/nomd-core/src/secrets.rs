@@ -150,11 +150,13 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
             continue;
         }
         // A key inside the word (`KEY=…`, or glued to a `\n` written in two
-        // characters, #825) leaves the name visible; else the whole word may
-        // be one (base64 with `=` in the middle).
-        if t.contains(INNER_SEPS) || t.contains('\\') {
-            inside(t, pos, &mut found);
-        }
+        // characters, #825, or to a `%3D`, #924) leaves the name visible; else
+        // the whole word may be one (base64 with `=` in the middle).
+        let next_to_codes = if t.contains(INNER_SEPS) || t.contains(['\\', '%']) {
+            inside(t, pos, &mut found)
+        } else {
+            Vec::new()
+        };
         if found.len() == before {
             if random_key(t) {
                 found.push(Secret {
@@ -166,6 +168,7 @@ fn scan_with(text: &str, nesting: &Nesting<'_>) -> Vec<Secret> {
                 between_escapes(t, pos, &mut found);
             }
         }
+        found.extend(next_to_codes);
     }
     without_overlaps(found)
 }
