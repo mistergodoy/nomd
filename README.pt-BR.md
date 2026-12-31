@@ -437,8 +437,8 @@ branch base main` a troca à mão.
   escopo, os gatilhos, o always e o ativa de cada regra são editados do mesmo
   jeito, e em **Workflows** o texto de cada workflow.
   Um formulário feito antes de um agente mudar o item não desfaz essa mudança: os campos que você não tocou são deixados em paz, um que você mudou
-  e o agente também mudou é recusado, mantido o que você digitou, e o mesmo
-  vale para uma troca de status ou uma liberação de claim a partir de um
+  e o agente também mudou é recusado, mostrando o que está lá agora e mantendo
+  o que você digitou, e o mesmo vale para uma troca de status ou uma liberação de claim a partir de um
   status ou de um dono que o item não tem mais. A conferência e a gravação são
   uma transação só.
 - `nomd attach 12 tela.png`: uma imagem (PNG, JPEG, GIF, WebP) para um item,

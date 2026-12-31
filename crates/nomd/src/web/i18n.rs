@@ -139,6 +139,7 @@ fn pt(en: &str) -> Option<&'static str> {
         "Back to the one nomd brings" => "Voltar ao de fábrica",
         "Remove this workflow" => "Remover este workflow",
         "New workflow" => "Novo workflow",
+        "The text as it is now" => "O texto como está agora",
         "Name: lowercase letters, digits and hyphens" => {
             "Nome: letras minúsculas, dígitos e hifens"
         }

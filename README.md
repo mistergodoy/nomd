@@ -421,8 +421,8 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   and lets go of a claim. On **Rules**, each rule's text, scope, triggers, always and active
   are edited the same way, and on **Workflows** each workflow's text.
   A form made before an agent changed the item does not undo that change: the fields you did not touch are left alone, one you changed
-  that the agent changed too is refused, with what you typed kept, and so
-  is a status move or a claim release from a status or a holder the item
+  that the agent changed too is refused, showing what is there now and keeping
+  what you typed, and so is a status move or a claim release from a status or a holder the item
   no longer has. The check and the write are one transaction.
 - `nomd attach 12 screen.png`: an image (PNG, JPEG, GIF, WebP) for an item,
   copied into `files/` next to the database; the body names it as

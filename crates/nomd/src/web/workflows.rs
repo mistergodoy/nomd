@@ -1,7 +1,8 @@
 //! `/workflows` (#906): the project's workflows, each with the form that
 //! changes its text and the one that removes it, and a form for a new one.
 //! A text someone else changed since the page was made is not written over:
-//! the form is refused with what was typed kept, as an item's is.
+//! a form sent as it was shown writes nothing, and an edited one is refused
+//! with the text of now and what was typed kept, as an item's is.
 
 use std::fmt::Write as _;
 
@@ -14,6 +15,7 @@ use super::form::{
 };
 use super::i18n::{t, tf};
 use super::layout::layout;
+use super::markdown::text;
 use super::pieces::esc;
 use super::query::Params;
 
@@ -79,7 +81,8 @@ fn text_field(now: &str, typed: Option<&Params>) -> String {
     out
 }
 
-/// A workflow with its forms.
+/// A workflow with its forms. Refused, its field has what was typed, and the
+/// text there is now is shown above it (#921).
 fn card(w: &Workflow, typed: Option<&Params>) -> String {
     let mut badges = String::new();
     for (on, name) in [
@@ -90,8 +93,15 @@ fn card(w: &Workflow, typed: Option<&Params>) -> String {
             let _ = write!(badges, " <span class=\"badge\">{name}</span>");
         }
     }
+    let now = typed.map_or_else(String::new, |_| {
+        format!(
+            "<h3>{}</h3><div class=\"body\">{}</div>",
+            t("The text as it is now"),
+            text(&w.text)
+        )
+    });
     let mut c = format!(
-        "<article class=\"card\" id=\"w-{0}\"><header><strong>{0}</strong>{badges}</header>{1}{2}{3}{4}{5}\
+        "<article class=\"card\" id=\"w-{0}\"><header><strong>{0}</strong>{badges}</header>{now}{1}{2}{3}{4}{5}\
          <button type=\"submit\">{6}</button></form>",
         esc(&w.name),
         post_form("/workflows", "edit"),
@@ -161,10 +171,17 @@ pub(super) fn workflow_change(w: &mut Store, form: &Params) -> nomd_core::Result
                      it again"
                 )));
             };
-            if now.text == text {
+            // Sent as the page showed it, the owner did not edit it: what
+            // someone else wrote since stays (#921), as in a rule's form.
+            if now.text == text || form.was("text") == Some(&fingerprint(&text)) {
                 "same"
             } else {
-                unchanged_since(&now, form)?;
+                unchanged_since(
+                    &now,
+                    form,
+                    "its text is shown as it is now, and what you typed is still in its form; \
+                     send it again to write yours over it",
+                )?;
                 refuse_left_mask("text", &text, form)?;
                 w.set_workflow(&name, &text)?;
                 "saved"
@@ -172,7 +189,12 @@ pub(super) fn workflow_change(w: &mut Store, form: &Params) -> nomd_core::Result
         }
         Some("remove-workflow") => {
             let now = w.workflow(&name)?;
-            unchanged_since(&now, form)?;
+            unchanged_since(
+                &now,
+                form,
+                "it was not removed, and its text is shown as it is now; send the removal again \
+                 if you still want it",
+            )?;
             w.remove_workflow(&name)?;
             if now.built_in { "back" } else { "removed" }
         }
@@ -182,14 +204,15 @@ pub(super) fn workflow_change(w: &mut Store, form: &Params) -> nomd_core::Result
     Ok(format!("/workflows?done={done}&name={name}#w-{name}"))
 }
 
-/// Refuses a form made from another text than `now` has.
-fn unchanged_since(now: &Workflow, form: &Params) -> nomd_core::Result<()> {
+/// Refuses a form made from another text than `now` has; `then`: what
+/// became of it, and what to do.
+fn unchanged_since(now: &Workflow, form: &Params, then: &str) -> nomd_core::Result<()> {
     if form.was("text") == Some(&fingerprint(&now.text)) {
         return Ok(());
     }
     Err(Error::Invalid(format!(
         "someone changed the workflow {} since this page was loaded (an agent, or another tab): \
-         what you typed is still in its form; send it again to write yours over it",
+         {then}",
         now.name
     )))
 }
@@ -304,5 +327,68 @@ mod tests {
         assert!(!p.body.contains("hunter22"), "{}", p.body);
         let again = to(&browser_form(&p.body, "new-workflow", 0, &[]));
         assert!(again.contains("still has the mask"), "{again}");
+    }
+
+    /// A form of a page an agent's change made old (#921): sent as it was
+    /// shown, it writes nothing over that change; refused, it shows the text
+    /// there is now; and a removal says what is removed when it is sent again.
+    #[test]
+    fn an_old_page_does_not_undo_a_change_to_a_workflow() {
+        let (_dir, path) = form_db(&[]);
+        let mut w = Store::open(&path, Actor::default()).unwrap();
+        w.set_workflow("fila", "Version A").unwrap();
+        let read = Store::open_read_only(&path).unwrap();
+        let page = || get(&read, "/workflows").body;
+        let text = || read.workflow("fila").unwrap().text;
+        let form = |page: &str, set: &[(&str, &str)]| {
+            (0..3)
+                .map(|n| browser_form(page, "workflow", n, set))
+                .find(|f| f.contains("name=fila"))
+                .expect("the form of fila")
+        };
+        let old = page();
+        w.set_workflow("fila", "Version B, <the agent's>").unwrap();
+
+        let p = send(&read, "/workflows", &form(&old, &[]));
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/workflows?done=same&name=fila#w-fila"),
+            "{}",
+            p.body
+        );
+        assert_eq!(text(), "Version B, <the agent's>");
+
+        // Edited, it is refused beside the text of now, and sent again is
+        // written over it.
+        let now = "<div class=\"body\">Version B, &lt;the agent&#39;s&gt;</div>";
+        assert!(!page().contains(now));
+        let p = send(&read, "/workflows", &form(&old, &[("text", "Mine")]));
+        assert_eq!(p.status, 400);
+        assert!(p.body.contains(now), "{}", p.body);
+        assert!(p.body.contains("\nMine</textarea>"), "{}", p.body);
+        assert_eq!(p.body.matches("The text as it is now").count(), 1);
+        let p = send(&read, "/workflows", &form(&p.body, &[]));
+        assert_eq!(p.status, 303, "{}", p.body);
+        assert_eq!(text(), "Mine");
+
+        // A removal typed nothing, and sent again removes.
+        let p = send(
+            &read,
+            "/workflows",
+            &browser_form(&old, "remove-workflow", 0, &[]),
+        );
+        assert_eq!(p.status, 400);
+        assert!(p.body.contains("it was not removed"), "{}", p.body);
+        assert!(!p.body.contains("what you typed"), "{}", p.body);
+        assert_eq!(text(), "Mine");
+        let p = send(
+            &read,
+            "/workflows",
+            &browser_form(&p.body, "remove-workflow", 0, &[]),
+        );
+        assert_eq!(
+            p.location.as_deref(),
+            Some("/workflows?done=removed&name=fila#w-fila")
+        );
     }
 }
