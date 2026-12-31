@@ -414,7 +414,8 @@ impl Store {
 
     /// The kinds whose done needs review in this project (#553): none
     /// unless turned on ([`Store::set_review_kinds`]), as `nomd init` does
-    /// for every kind of work in a database it creates (#903).
+    /// for every kind of work in a database it creates (#903,
+    /// [`Store::start_with_review`]).
     pub fn review_kinds(&self) -> Result<Vec<Kind>> {
         review_kinds(&self.conn)
     }
@@ -423,6 +424,22 @@ impl Store {
     /// for none (#553, `nomd review`). Returns the kinds it is required
     /// for now.
     pub fn set_review_kinds(&mut self, kinds: &[Kind]) -> Result<Vec<Kind>> {
+        self.write_review_kinds(kinds, true)
+    }
+
+    /// Requires review before done for every kind of work, as a new project
+    /// starts (#903). Not a write of the current branch, as the base set
+    /// with it is not ([`Store::set_base_branch`]): it would leave a branch
+    /// where nothing was recorded pending, to ask about once it is deleted
+    /// (#917).
+    pub fn start_with_review(&mut self) -> Result<()> {
+        self.write_review_kinds(&Kind::WORK, false)?;
+        Ok(())
+    }
+
+    /// [`Store::set_review_kinds`], with `register_branch` as
+    /// [`Store::write_with`] takes it.
+    fn write_review_kinds(&mut self, kinds: &[Kind], register_branch: bool) -> Result<Vec<Kind>> {
         if let Some(k) = kinds.iter().find(|k| !k.is_work()) {
             return Err(Error::invalid(format!(
                 "a {k} is never done, so it has no review: only a task, bug or debt"
@@ -440,7 +457,9 @@ impl Store {
                 .join(",")
         });
         if db::meta(&self.conn, REVIEW_KINDS)? != new {
-            self.write(|w| w.set_project("review", REVIEW_KINDS, new.as_deref()))?;
+            self.write_with(register_branch, |w| {
+                w.set_project("review", REVIEW_KINDS, new.as_deref())
+            })?;
         }
         Ok(kinds)
     }

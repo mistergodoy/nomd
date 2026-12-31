@@ -122,6 +122,40 @@ fn renaming_a_branch_with_pending_writes() {
     );
 }
 
+/// #917: `nomd init` on a branch other than the base writes nothing of that
+/// branch, the review it turns on included: deleted, or merged by squash, it
+/// leaves nothing to ask about.
+#[test]
+fn init_on_a_branch_does_not_leave_it_pending() {
+    let tmp = common::repo_of_one_commit();
+    let d = tmp.path();
+    // The base as a clone knows it.
+    git(d, &["update-ref", "refs/remotes/origin/main", "main"]);
+    let head = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+    git(d, &[&["symbolic-ref"][..], &head].concat());
+    git(d, &["switch", "-q", "-c", "feat"]);
+    let init = ok(d, &["init"]);
+    assert!(init.contains("base branch: main"), "{init}");
+    let branches = ok(d, &["branch", "ls"]);
+    assert!(
+        branches.starts_with("(no branches with writes"),
+        "{branches}"
+    );
+    let review = ok(d, &["review"]);
+    assert!(review.contains("required for task, bug, debt"), "{review}");
+
+    commit(d, "b.txt");
+    git(d, &["switch", "-q", "main"]);
+    git(d, &["branch", "-q", "-D", "feat"]);
+    let report = ok(d, &["verify"]);
+    assert!(!report.contains("feat"), "{report}");
+
+    // Given by someone, it is a write of the branch as any other.
+    git(d, &["switch", "-q", "-c", "other"]);
+    ok(d, &["review", "off"]);
+    assert!(active(d, "other"));
+}
+
 /// A repository on `master`, `nomd init` run in it (the base is master),
 /// with `commits` commits made before the init.
 fn repo_on_master(commits: usize) -> tempfile::TempDir {

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use nomd_core::{Actor, Kind, Store, git, location};
+use nomd_core::{Actor, Store, git, location};
 
 use crate::harness::Harness;
 use crate::output::outln;
@@ -212,7 +212,7 @@ fn create_database(path: &Path, cwd: &Path, actor: Actor) -> Result<()> {
         store.set_base_branch(&base)?;
     }
     if !existed {
-        store.set_review_kinds(&Kind::WORK)?;
+        store.start_with_review()?;
     }
     let verb = if existed {
         "already initialized"
