@@ -1159,6 +1159,58 @@ fn a_key_between_two_escapes_of_json_is_found() {
     }
 }
 
+/// #915, its third review: in a path that starts at a drive or a server, a
+/// file or folder with `b` or `f` was read as a `\b` or `\f` of JSON when its
+/// name was not a common one or had a long extension.
+#[test]
+fn a_file_with_the_letter_of_b_or_f_goes_on_a_path() {
+    let slugs = [
+        "sk-1234-implement-login-page",
+        "sk-1234-fix-XGBoost-on-iOS17",
+        "sk-0a1b2c3d-1a2b-4c3d-8e4f-0123456789ab",
+        "xapp-storefront-admin",
+        "sk_test_integration_suite_2024",
+    ];
+    let with_extension = [
+        r"\build.gradle",
+        r"\build.gradle.kts",
+        r"\foo.properties",
+        r"\bar.csproj",
+        r"\flow.ipynb",
+    ];
+    let bare = [r"\foo", r"\bar", r"\foo\bar", r"\b", r"\foo.code-workspace"];
+    let check = |path: String| {
+        for text in [path.clone(), path.replace('\\', r"\\")] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+            assert!(refuse("the body", &text).is_ok(), "{text}");
+        }
+    };
+    for slug in slugs {
+        for letter in ["n", "r", "t"] {
+            for after in with_extension {
+                check(format!(r"work\{letter}{slug}{after}"));
+            }
+            for before in [r"C:\work\", r"D:\", r"\\nas\repos\", r"..\work\"] {
+                for after in with_extension.iter().chain(&bare) {
+                    check(format!("{before}{letter}{slug}{after}"));
+                }
+            }
+        }
+    }
+    // A key of random characters is found there, whatever comes after it.
+    for (key, kind) in [
+        (GH.to_owned(), "a GitHub token"),
+        (format!("sk-{}", body(7, 32, B62)), "an API key (sk-)"),
+    ] {
+        for before in [r"C:\work\t", r"C:\app\run.log\n", r"work\t", r"done\n"] {
+            for after in with_extension.iter().chain(&bare) {
+                let text = format!("{before}{key}{after}");
+                assert_eq!(mask(&text), format!("{before}[secret: {kind}]{after}"));
+            }
+        }
+    }
+}
+
 #[test]
 fn long_paths_with_an_id_are_not_keys() {
     // #825: with an id in it, a long path has the letters, the digits and the

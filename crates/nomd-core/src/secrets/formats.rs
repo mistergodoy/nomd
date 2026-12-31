@@ -314,7 +314,7 @@ pub(super) fn inside(t: &str, pos: usize, found: &mut Vec<Secret>) {
                 first && t[..at].ends_with(['n', 'r', 't']) && t[..letter].ends_with('\\')
             });
             let rest = &t[at + name.len()..piece.at + piece.text.len()];
-            let more = letter.is_some() && another_folder(rest);
+            let more = letter.is_some() && another_folder(rest, piece.in_path);
             let in_path = first && (piece.in_path || more);
             let whole = known(&t[at..end])
                 .filter(|_| !(in_path && folder_slug(&t[at..end], more)))
@@ -388,19 +388,21 @@ const B_F_FOLDERS: &[&str] = &[
 /// another folder or a file of a path, and not to a `\b` or `\f` of JSON,
 /// which [`written_break`] leaves in the piece (#915: a key between a `\n` and
 /// a `\f`). After one of these letters it is a folder only if its name is a
-/// common one ([`B_F_FOLDERS`]) or has an extension (`\brief.md`), or if a
-/// folder that starts with another letter comes later (`\foo\src`).
-fn another_folder(rest: &str) -> bool {
+/// common one ([`B_F_FOLDERS`]) or has an extension (`\build.gradle`), or if a
+/// folder that starts with another letter comes later (`\foo\src`). With
+/// `in_path`, in a Windows path that what comes before shows
+/// ([`Piece::in_path`]), any name is one (`C:\work\tsk-1234-iOS17\foo`).
+fn another_folder(rest: &str, in_path: bool) -> bool {
     let mut names = rest.split('\\').filter(|name| !name.is_empty());
     let Some(next) = names.next() else {
         return false;
     };
-    if !next.starts_with(['b', 'f']) {
+    if in_path || !next.starts_with(['b', 'f']) {
         return true;
     }
     let extension = |(stem, ext): (&str, &str)| {
         stem.len() > 1
-            && (1..=4).contains(&ext.len())
+            && (1..=10).contains(&ext.len())
             && ext
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
