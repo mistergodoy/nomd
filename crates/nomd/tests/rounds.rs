@@ -732,6 +732,52 @@ fn the_refactoring_script_says_what_its_commands_do() {
     ok(d, &db, &[&duplicate[..], &["--item", "1"]].concat());
 }
 
+/// #919: the verdicts the end of `next` gives, which every reviewer reads,
+/// are ones the command takes: a duplicate names what it repeats.
+#[test]
+fn next_gives_a_duplicate_with_what_it_repeats() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Review the parser"]);
+    ok(d, &db, &["round", "open", "--for", "1"]);
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r#"[{"title": "Lexer drops the final token"}, {"title": "Final token lost"}]"#,
+        &[],
+    );
+    ok(d, &db, &["round", "batch", "1"]);
+    let next = ok(d, &db, &["round", "next", "1", "--as", "r1"]);
+    let last = next.lines().last().unwrap();
+    assert!(
+        last.contains(
+            "nomd round verdict <C> confirmed|refuted|uncertain --note \"...\" --as r1, or"
+        ),
+        "{last}"
+    );
+    assert!(
+        last.contains(
+            "nomd round verdict <C> duplicate --of <C>|--item <item> --note \"...\" --as r1;"
+        ),
+        "{last}"
+    );
+
+    let duplicate = [
+        "round",
+        "verdict",
+        "C2",
+        "duplicate",
+        "--note",
+        "same",
+        "--as",
+        "r1",
+    ];
+    failed(d, &db, &duplicate, "");
+    ok(d, &db, &[&duplicate[..], &["--of", "C1"]].concat());
+    ok(d, &db, &[&duplicate[..], &["--item", "1"]].concat());
+}
+
 /// The JSON from a file in UTF-16, as Windows PowerShell 5.1 writes it
 /// with `>`: read whole, accents and all.
 #[test]

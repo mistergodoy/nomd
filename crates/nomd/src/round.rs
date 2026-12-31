@@ -505,8 +505,9 @@ fn next(store: &mut Store, round: i64, by: &str, batch: Option<i64>) -> Result<(
             }
             outln!(
                 "each whole: nomd round show <C>; its verdict: nomd round verdict <C> \
-                 confirmed|refuted|uncertain|duplicate --note \"...\" --as {by}; then nomd \
-                 round next {round} --as {by}"
+                 confirmed|refuted|uncertain --note \"...\" --as {by}, or nomd round verdict <C> \
+                 duplicate --of <C>|--item <item> --note \"...\" --as {by}; then nomd round next \
+                 {round} --as {by}"
             );
         }
         Next::Nothing { held } => {
