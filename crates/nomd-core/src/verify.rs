@@ -55,10 +55,11 @@
 //!   dropping the focus of a worktree that is gone, and ending the sessions
 //!   left open in one;
 //! - in the full run (not with `--quick`): masking secrets in the captured
-//!   text and the review rounds (`CAPTURED`), in the summary of an item and
-//!   the distinctions of a topic (`UNWRITABLE`) and in the history
-//!   (`HISTORY`), which rewrites those values, and, with a repository,
-//!   moving file references to a renamed file.
+//!   text and the review rounds (`CAPTURED`), in the summary of an item, the
+//!   distinctions of a topic and the handoff of an ended session
+//!   (`UNWRITABLE`) and in the history (`HISTORY`), which rewrites those
+//!   values, and, with a repository, moving file references to a renamed
+//!   file.
 //!
 //! The rest is reported. Each finding says whether `fix` has a repair for it
 //! ([`Finding::fixable`], #383), so `nomd verify` points to `--fix` only when

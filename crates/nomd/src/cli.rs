@@ -627,9 +627,11 @@ pub(super) enum Command {
         /// gone and ends the sessions left open in it.
         ///
         /// Without --quick: masks secrets in the captured text (messages,
-        /// injected texts, logged calls), the review rounds and the history,
-        /// rewriting those values, and, in a git repository, moves file
-        /// references to a renamed file.
+        /// injected texts, logged calls), the review rounds, the history and
+        /// what no command writes again (the summary of an item, what tells a
+        /// topic from another, the handoff of an ended session), rewriting
+        /// those values, and, in a git repository, moves file references to a
+        /// renamed file.
         #[arg(long)]
         fix: bool,
         /// `quick_check` instead of the full `integrity_check`, without the

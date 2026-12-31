@@ -58,13 +58,11 @@ const WRITTEN: &[TextColumns] = &[
               ELSE CASE WHEN key LIKE 'workflow:%' THEN 'the workflow ' || substr(key, 10) END END",
         columns: &[("value", "")],
     },
+    // An ended session's is in [`UNWRITABLE`].
     TextColumns {
         table: "sessions",
-        row: "'session ' || id",
-        columns: &[
-            ("summary", "handoff summary"),
-            ("next_step", "handoff next step"),
-        ],
+        row: "CASE WHEN ended_at IS NULL THEN 'session ' || id END",
+        columns: HANDOFF,
     },
     TextColumns {
         table: "topics",
@@ -78,9 +76,16 @@ const WRITTEN: &[TextColumns] = &[
     },
 ];
 
+/// The parts of a handoff.
+const HANDOFF: &[(&str, &str)] = &[
+    ("summary", "handoff summary"),
+    ("next_step", "handoff next step"),
+];
+
 /// The text written on purpose that no command writes again as it is (#769):
-/// the summary of closed work, short of reopening it, and what tells a topic
-/// from another, which stays when its description changes. A secret is
+/// the summary of closed work, short of reopening it, what tells a topic
+/// from another, which stays when its description changes, and the handoff of
+/// an ended session, short of resuming it (#926). A secret is
 /// reported by name in any run, as in [`WRITTEN`], and masked by `--fix` in
 /// the full one ([`Store::mask_unwritable`]): not by the quick one that
 /// follows a session's start, which nobody asked for.
@@ -94,6 +99,11 @@ const UNWRITABLE: &[TextColumns] = &[
         table: "topics",
         row: "'topic ' || name",
         columns: &[("distinctions", "distinctions")],
+    },
+    TextColumns {
+        table: "sessions",
+        row: "CASE WHEN ended_at IS NOT NULL THEN 'session ' || id END",
+        columns: HANDOFF,
     },
 ];
 
@@ -229,7 +239,9 @@ impl Store {
     }
 
     /// Masks the secrets in [`UNWRITABLE`]. What an item is searched by holds
-    /// its summary (#288), and is written with it. A text changed since it
+    /// its summary (#288), and is written with it. No event tells of a masked
+    /// handoff: it is no new version of it, and whoever got it before still
+    /// has it (`store::handoff_seen`). A text changed since it
     /// was read is left for the next run, and is an error that names it, given
     /// once the others are masked (#830).
     fn mask_unwritable(&self) -> Result<()> {
@@ -268,6 +280,31 @@ impl Store {
                 )?;
                 if written == 0 {
                     left.push(format!("topic {name}"));
+                }
+            }
+        }
+        for (column, called) in HANDOFF {
+            let handoffs: Vec<(i64, String)> = db::rows(
+                conn,
+                &format!(
+                    "SELECT id, {column} FROM sessions
+                      WHERE {column} IS NOT NULL AND ended_at IS NOT NULL"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            for (id, text) in handoffs {
+                if let Cow::Owned(masked) = secrets::mask(&text) {
+                    let written = conn.execute(
+                        &format!(
+                            "UPDATE sessions SET {column} = ?1
+                              WHERE id = ?2 AND {column} = ?3 AND ended_at IS NOT NULL"
+                        ),
+                        params![masked, id, text],
+                    )?;
+                    if written == 0 {
+                        left.push(format!("session {id} {called}"));
+                    }
                 }
             }
         }
@@ -579,9 +616,11 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
+        // The handoffs are in both of the first two lists, by whether their
+        // session ended.
         let mut known: Vec<String> = WRITTEN
             .iter()
-            .chain(UNWRITABLE)
+            .chain(UNWRITABLE.iter().filter(|t| t.table != "sessions"))
             .flat_map(|t| t.columns.iter().map(|(c, _)| format!("{}.{c}", t.table)))
             .chain(CAPTURED.iter().map(|(t, c)| format!("{t}.{c}")))
             .chain(

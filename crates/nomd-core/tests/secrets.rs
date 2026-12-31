@@ -626,6 +626,77 @@ fn verify_masks_what_no_command_writes_again() {
     );
 }
 
+/// #926: `record_session` writes only the handoff of an open session, so
+/// that of an ended one is masked too. It is no change to the handoff: it
+/// stays pending, or taken over, and whoever got it has it as it is.
+#[test]
+fn verify_masks_the_handoff_of_an_ended_session() {
+    let mut s = Store::open_in_memory(Actor::default()).unwrap();
+    let mut handoff = |external: &str| {
+        s.start_session(Some(external)).unwrap();
+        s.record_session(&format!("did {external}"), "go on")
+            .unwrap()
+    };
+    let [taken, pending, open, reader] = ["taken", "pending", "open", "reader"].map(&mut handoff);
+    s.close_handoff(taken).unwrap();
+    for id in [taken, pending] {
+        s.close_session(id, None).unwrap();
+    }
+    s.connection()
+        .execute(
+            "UPDATE sessions SET summary = 'did it with ' || ?1, next_step = 'use ' || ?1
+              WHERE id <> ?2",
+            rusqlite::params![GH, reader],
+        )
+        .unwrap();
+    let mark = s.event_mark().unwrap();
+    let read = s.pending_handoffs().unwrap();
+    s.record_handoffs_read(&read, "MCP todo", mark).unwrap();
+    let told = |s: &mut Store, full, fix| -> Vec<(String, bool)> {
+        s.verify(None, VerifyOptions { full, fix })
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.check == "secrets" && f.message.contains("handoff"))
+            .map(|f| (f.message, f.fixable))
+            .collect()
+    };
+    let rewrite = format!(
+        "possible key, token or password in session {open} handoff summary (a GitHub token), \
+         session {open} handoff next step (a GitHub token): rewrite it without the value"
+    );
+    let ended = format!(
+        "possible key, token or password in session {taken} handoff summary (a GitHub token), \
+         session {pending} handoff summary (a GitHub token), \
+         session {taken} handoff next step (a GitHub token), \
+         session {pending} handoff next step (a GitHub token): "
+    );
+    let masks = (format!("{ended}nomd verify --fix masks it"), true);
+    let rewrite = (rewrite, false);
+    assert_eq!(told(&mut s, true, false), [rewrite.clone(), masks.clone()]);
+    assert_eq!(told(&mut s, false, true), [rewrite.clone(), masks]);
+    let masked = (format!("{ended}masked"), true);
+    assert_eq!(told(&mut s, true, true), [rewrite.clone(), masked]);
+    assert_eq!(told(&mut s, true, false), [rewrite]);
+
+    let mask = "[secret: a GitHub token]";
+    for id in [taken, pending] {
+        let got = s.get_session(id).unwrap().unwrap();
+        assert_eq!(got.summary, Some(format!("did it with {mask}")));
+        assert_eq!(got.next_step, Some(format!("use {mask}")));
+        assert_eq!(got.taken_over_at.is_some(), id == taken);
+    }
+    assert_eq!(s.event_mark().unwrap(), mark);
+
+    // The open one is written again, and the reader takes over what it got.
+    s.set_session(Some(open));
+    s.record_session("did it", "use the key").unwrap();
+    assert_eq!(told(&mut s, true, false), []);
+    s.set_session(Some(reader));
+    s.record_session("did the rest", "rest").unwrap();
+    let got = s.get_session(pending).unwrap().unwrap();
+    assert_eq!(got.taken_over_by, Some(reader));
+}
+
 /// #830: a secret whose masking failed is not said to be masked.
 #[test]
 fn verify_does_not_say_masked_when_masking_failed() {

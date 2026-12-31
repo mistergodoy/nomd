@@ -383,7 +383,7 @@ main` after an init on `master`), `nomd verify --fix` follows the rename;
   `nomd verify` finds the ones an older version stored; `--fix`, without
   `--quick`, masks those in what nomd captured, in the history and in what no
   command writes again (the summary of an item, what tells a topic from
-  another, the texts of a review round).
+  another, the handoff of an ended session, the texts of a review round).
 - Schema upgrades: a newer nomd migrates the database when it opens it, and
   older binaries then refuse it. So the hooks warn instead of blocking your
   messages when the database is newer than they are, and a running MCP
