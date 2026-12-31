@@ -44,8 +44,8 @@ use super::layout::layout;
 use super::markdown::markdown;
 use super::owner::{owner_link, release_link};
 use super::pieces::{
-    due_text, empty, esc, fact, item_links, kind_badge, link_verb, note, reference, section_head,
-    status_badge, tag_link,
+    due_text, empty, esc, fact, item_link, item_links, kind_badge, link_verb, note, reference,
+    section_head, status_badge, tag_link,
 };
 use super::query::{Params, encode};
 
@@ -60,7 +60,7 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
     let ended = resolution(i);
     let images = loose_images(&d.refs, &[&body, &ended]);
     let c = [
-        said(i, q, refused),
+        said(store, i, q, refused)?,
         badges(&d),
         facts(store, i),
         change_section(store, &d, refused)?,
@@ -85,7 +85,7 @@ pub(super) fn item(store: &Store, id: i64, q: &Params, refused: Option<&Refused>
 }
 
 /// What the form just sent did (#667), or why it was refused.
-fn said(i: &Item, q: &Params, refused: Option<&Refused>) -> String {
+fn said(store: &Store, i: &Item, q: &Params, refused: Option<&Refused>) -> Res {
     let mut c = String::new();
     if let Some(r) = refused {
         c.push_str(&refusal(t("Not changed:"), &r.why));
@@ -106,6 +106,17 @@ fn said(i: &Item, q: &Params, refused: Option<&Refused>) -> String {
     if let Some(said) = said {
         c.push_str(&done(&said));
     }
+    // What its discard let go of (#920), as the CLI and the MCP tools say.
+    if q.get("done") == Some("status") && i.status == Status::Discarded {
+        for (freed, blockers) in store.freed_by_discard(i.id)? {
+            let blockers = item_links(&blockers);
+            c.push_str(&note(&tf(
+                "{} no longer waits on {}, as it did through this item. To keep that order, add \
+                 a link on its page: blocked by {}.",
+                &[&item_link(freed), &blockers, &blockers],
+            )));
+        }
+    }
     // A new text that cites items with no link (#239), as the CLI and the
     // MCP tools say.
     let cited: Vec<i64> = q
@@ -120,7 +131,7 @@ fn said(i: &Item, q: &Params, refused: Option<&Refused>) -> String {
             &[&item_links(&cited)],
         )));
     }
-    c
+    Ok(c)
 }
 
 /// Its kind, status and priority, what it is marked as, and its topics.

@@ -161,3 +161,51 @@ fn a_link_is_not_made_again_the_other_way_round() {
     }
     assert_eq!(s.show(a).unwrap().links.len(), 1);
 }
+
+/// #920: a discarded blocker holds nothing, so what it blocked no longer
+/// waits on its own blockers; said only of an order that is lost, with only
+/// the links that bring it back.
+#[test]
+fn a_discard_says_the_order_it_loses() {
+    let mut s = store();
+    let blocks = |s: &mut Store, a, b| s.link(a, LinkKind::Blocks, b).unwrap();
+    // `first` and `second`, in this order, block `dropped`, which blocks
+    // `next` and `last`, in this order too, and `started`.
+    let [first, second, dropped, next, last, started] =
+        ["First", "Second", "Dropped", "Next", "Last", "Started"].map(|t| task(&mut s, t));
+    s.start_item(started, "session-1").unwrap();
+    blocks(&mut s, first, second);
+    for blocker in [first, second] {
+        blocks(&mut s, blocker, dropped);
+    }
+    for blocked in [next, last, started] {
+        blocks(&mut s, dropped, blocked);
+    }
+    blocks(&mut s, next, last);
+    s.set_status(dropped, Status::Discarded, None).unwrap();
+    assert_eq!(todo_ids(&s), [first, next]);
+    assert_eq!(s.freed_by_discard(dropped).unwrap(), [(next, vec![second])]);
+
+    // Waiting on it another way, through what it waits on or an item under
+    // it, it lost nothing.
+    let between = task(&mut s, "Between");
+    blocks(&mut s, second, between);
+    blocks(&mut s, between, next);
+    assert!(s.freed_by_discard(dropped).unwrap().is_empty());
+    s.unlink(between, LinkKind::Blocks, next).unwrap();
+    assert!(!s.freed_by_discard(dropped).unwrap().is_empty());
+    let under = ItemPatch {
+        parent_id: Some(Some(next)),
+        ..Default::default()
+    };
+    s.update_item(between, under).unwrap();
+    assert!(s.freed_by_discard(dropped).unwrap().is_empty());
+    s.set_status(between, Status::Discarded, None).unwrap();
+    assert!(!s.freed_by_discard(dropped).unwrap().is_empty());
+
+    // Nor once its blockers are closed.
+    for id in [first, second] {
+        s.set_status(id, Status::Discarded, None).unwrap();
+    }
+    assert!(s.freed_by_discard(dropped).unwrap().is_empty());
+}

@@ -227,6 +227,33 @@ fn an_items_page_links_and_unlinks() {
     assert_eq!(send("/item/1", &other).status, 400);
 }
 
+/// Discarded on its page, an item says what no longer waits on its blockers
+/// (#920), until the link that keeps the order is there.
+#[test]
+fn an_items_page_says_what_its_discard_let_go() {
+    let (_dir, path) = form_db(&["One", "Two", "Three"]);
+    let mut w = Store::open(&path, Actor::default()).unwrap();
+    w.link(1, LinkKind::Blocks, 2).unwrap();
+    w.link(2, LinkKind::Blocks, 3).unwrap();
+    let read = Store::open_read_only(&path).unwrap();
+    let form = browser_form(&get(&read, "/item/2").body, "status", 0, &[]);
+    let r = send(&read, "/item/2", &form);
+    assert_eq!(
+        r.location.as_deref(),
+        Some("/item/2?done=status"),
+        "{}",
+        r.body
+    );
+    let said = "<a href=\"/item/3\">#3</a> no longer waits on <a href=\"/item/1\">#1</a>";
+    let page = |target: &str| get(&read, target).body;
+    let after = page("/item/2?done=status");
+    assert!(after.contains(said), "{after}");
+    assert!(page("/pt/item/2?done=status").contains("não espera mais"));
+    assert!(!page("/item/2").contains(said));
+    w.link(1, LinkKind::Blocks, 3).unwrap();
+    assert!(!page("/item/2?done=status").contains(said));
+}
+
 /// A form of an item's page is checked against the item as the write
 /// finds it, in its transaction (#667): the status it saw, said or
 /// refused; only a move the page offers from the status the item is

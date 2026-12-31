@@ -1296,3 +1296,25 @@ fn the_files_of_a_plan_are_from_the_root() {
         assert!(shown.contains("file: y.rs\n"), "{shown}");
     }
 }
+
+/// #920: `nomd status discarded` says what no longer waits, for links made by
+/// hand too, with the command that keeps the order.
+#[test]
+fn discarding_a_blocker_says_what_no_longer_waits() {
+    let (dir, db) = common::new_db();
+    let d = dir.path();
+    for title in ["One", "Two", "Three"] {
+        ok(d, &db, &["add", title]);
+    }
+    ok(d, &db, &["link", "1", "blocks", "2"]);
+    ok(d, &db, &["link", "2", "blocks", "3"]);
+    assert_eq!(
+        ok(d, &db, &["status", "2", "discarded"]).trim_end(),
+        "#2 -> discarded\nnote: #3 no longer waits on #1, as it did through #2. To keep that \
+         order: nomd link 1 blocks 3"
+    );
+    assert_eq!(
+        ok(d, &db, &["status", "1", "discarded"]).trim_end(),
+        "#1 -> discarded"
+    );
+}

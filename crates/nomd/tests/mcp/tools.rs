@@ -977,3 +977,41 @@ fn create_plan_records_the_steps_in_order() {
     assert!(c.ok("start", json!({})).contains("#2 One"));
     c.close();
 }
+
+/// #920: a step dropped from the middle of a plan lets the next one go while
+/// the one before it is not done; the answer says so, with the link that keeps
+/// the order, and says nothing once it is there.
+#[test]
+fn discarding_a_step_says_what_no_longer_waits() {
+    let (_dir, db) = common::new_db();
+    let mut c = Client::spawn(&db);
+    let steps = ["One", "Two", "Three", "Four"].map(|t| json!({"title": t}));
+    c.ok(
+        "create_plan",
+        json!({"title": "The plan", "body": "Why", "steps": steps}),
+    );
+    c.ok("start", json!({"id": 2}));
+    let link = json!({"src": 2, "kind": "blocks", "dst": 4});
+    assert_eq!(
+        c.ok(
+            "set_status",
+            json!({"id": 3, "status": "discarded", "reason": "nothing to copy"})
+        ),
+        "#3 -> discarded\nnote: #4 no longer waits on #2, as it did through #3. To keep that \
+         order: link {\"src\": 2, \"kind\": \"blocks\", \"dst\": 4}"
+    );
+    c.ok("link", link);
+    assert!(!c.ok("todo", json!({})).contains("P2 task open"));
+    // The reason given later changes nothing of what waits, nor does the last
+    // step, which nothing waits on.
+    for id in [3, 5] {
+        assert_eq!(
+            c.ok(
+                "set_status",
+                json!({"id": id, "status": "discarded", "reason": "not needed"})
+            ),
+            format!("#{id} -> discarded")
+        );
+    }
+    c.close();
+}

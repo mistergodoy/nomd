@@ -1,6 +1,8 @@
 //! An item's status: what each change refuses and what goes with it, what
 //! keeps an item waiting, and closing work with what was done.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, ToSql};
 
 use super::claims::{refuse_ended_holder, refuse_held_elsewhere};
@@ -261,6 +263,70 @@ impl Store {
     pub fn waiting_reason(&self, id: i64) -> Result<Option<String>> {
         waiting_reason(&self.conn, id)
     }
+
+    /// What discarding item `id` let go of (#920): each item it blocked that
+    /// is still to start, with the blockers of `id`, neither done nor
+    /// discarded, that it waited on only through `id`. A discarded blocker
+    /// holds nothing, so the order they had is gone unless each of these
+    /// blocks it. Only the links that order needs: one that others among them
+    /// bring is left out.
+    pub fn freed_by_discard(&self, id: i64) -> Result<Vec<(i64, Vec<i64>)>> {
+        let (blockers, _) = waits_on(&self.conn, id)?;
+        // Not work, it blocked nothing (#323).
+        if blockers.is_empty() || !self.get_item(id)?.kind.is_work() {
+            return Ok(Vec::new());
+        }
+        let blocked: Vec<i64> = db::rows(
+            &self.conn,
+            "SELECT i.id FROM links l JOIN items i ON i.id = l.dst_id
+              WHERE l.src_id = ?1 AND l.kind = 'blocks'
+                AND i.kind IN ('task','bug','debt')
+                AND i.status IN ('open','blocked','awaiting_owner')
+              ORDER BY i.id",
+            [id],
+            |r| r.get(0),
+        )?;
+        let below = |ids: Vec<i64>| -> Result<Vec<(i64, BTreeSet<i64>)>> {
+            ids.into_iter()
+                .map(|i| Ok((i, all_it_waits_on(&self.conn, i)?)))
+                .collect()
+        };
+        let (blockers, blocked) = (below(blockers)?, below(blocked)?);
+        let last = |b: &i64| !blockers.iter().any(|(_, below)| below.contains(b));
+        let mut freed = Vec::new();
+        for (i, below) in &blocked {
+            // It waits on another of them, which brings the order to it.
+            if blocked.iter().any(|(other, _)| below.contains(other)) {
+                continue;
+            }
+            let lost: Vec<i64> = blockers
+                .iter()
+                .map(|(b, _)| *b)
+                .filter(|b| last(b) && !below.contains(b))
+                .collect();
+            if !lost.is_empty() {
+                freed.push((*i, lost));
+            }
+        }
+        Ok(freed)
+    }
+}
+
+/// Every item that has to end before item `id` starts: what it waits on
+/// ([`waits_on`]), what that waits on, and so on.
+fn all_it_waits_on(conn: &Connection, id: i64) -> Result<BTreeSet<i64>> {
+    let mut all = BTreeSet::new();
+    let mut next = vec![id];
+    while let Some(i) = next.pop() {
+        let (blockers, children) = waits_on(conn, i)?;
+        next.extend(
+            blockers
+                .into_iter()
+                .chain(children)
+                .filter(|w| all.insert(*w)),
+        );
+    }
+    Ok(all)
 }
 
 /// What item `id` waits on: the tasks, bugs and debts, neither done nor

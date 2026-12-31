@@ -1179,7 +1179,11 @@ every session asks for it.
 From then on they are items like any other: `start` takes the next step, the
 text is corrected with `update_item`, a step is added under the plan or
 discarded, and the plan's own task comes into the to-do list when no step is
-left. `nomd web` shows how far it is ("3 of 8 done") on the item's page, in the
+left. The plan's order is the `blocks` links: link an added step after the one
+it follows and, when you discard one in the middle, link its neighbours.
+Discarding any item that others wait on, while what it waits on is not done,
+answers with the ones that no longer wait and the link that keeps the order.
+`nomd web` shows how far it is ("3 of 8 done") on the item's page, in the
 list of items and in what waits on the to-do page. The judges do not read a plan: search
 before recording one.
 

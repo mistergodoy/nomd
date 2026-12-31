@@ -96,7 +96,7 @@ pub fn return_of<S: OnStore>(
 
 /// Moves item `before` to `to` with `reason`, in a change that neither closes
 /// its work nor asks the owner: a return from review, `back`, or any other.
-/// Returns what it says.
+/// Returns what it says, a discard with what it let go of ([`freed_note`]).
 pub fn moved(
     s: &mut Store,
     before: &Item,
@@ -115,14 +115,35 @@ pub fn moved(
         // refused, not returned without Jev.
         None => {
             s.set_status_not_returning(id, to, reason)?;
-            return if before.status == Status::Review {
-                returned_line(s, id, to)
+            let mut done = if before.status == Status::Review {
+                returned_line(s, id, to)?
             } else {
-                Ok(format!("#{id} -> {to}"))
+                format!("#{id} -> {to}")
             };
+            // Closed before, it held nothing.
+            if to == Status::Discarded && !before.status.is_closed() {
+                done.push_str(&freed_note(s, id, via)?);
+            }
+            return Ok(done);
         }
     };
     Ok(returned_line(s, id, to)? + &priority_line(&priority, id, via))
+}
+
+/// The items that no longer wait because item `id` was discarded, while its
+/// own blockers are not done ([`Store::freed_by_discard`], #920): a line for
+/// each, with the links that keep the order; empty when there is none.
+fn freed_note(s: &Store, id: i64, via: Via) -> nomd_core::Result<String> {
+    let line = |(freed, blockers): (i64, Vec<i64>)| {
+        let links = blockers.iter().map(|b| via.link(*b, "blocks", freed));
+        format!(
+            "\nnote: #{freed} no longer waits on {}, as it did through #{id}. To keep that \
+             order: {}",
+            ids("#", &blockers),
+            links.collect::<Vec<_>>().join(" and ")
+        )
+    };
+    Ok(s.freed_by_discard(id)?.into_iter().map(line).collect())
 }
 
 /// What became of item `id`, in review, after a status change to `to` other

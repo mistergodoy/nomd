@@ -459,7 +459,7 @@ impl Nomd {
     }
 
     #[tool(
-        description = "Record a plan before carrying it out, once it is approved: a task with the plan's text in its body and each step a task under it, blocked by the steps it waits on (by default the one before it), all in one write, or nothing if any is refused. Work already recorded is not a new step: search first, then put it under the plan (update_item with parent_id). Afterwards they are items as any other: start takes the next step that waits on nothing, update_item corrects the text, create_item with parent_id adds a step, set_status discarded drops one; the plan itself comes into the to-do list when no step is left. No judge reads them.",
+        description = "Record a plan before carrying it out, once it is approved: a task with the plan's text in its body and each step a task under it, blocked by the steps it waits on (by default the one before it), all in one write, or nothing if any is refused. Work already recorded is not a new step: search first, then put it under the plan (update_item with parent_id). Afterwards they are items as any other: start takes the next step that waits on nothing, update_item corrects the text, create_item with parent_id adds a step, set_status discarded drops one. The order is the blocks links: link an added step after the one it follows and, dropping one in the middle, link its neighbours. The plan itself comes into the to-do list when no step is left. No judge reads them.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

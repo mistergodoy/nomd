@@ -1201,7 +1201,11 @@ sessão pede isso.
 Daí em diante são itens como os outros: `start` pega o próximo passo, o texto
 se corrige com `update_item`, um passo é acrescentado abaixo do plano ou
 descartado, e a task do próprio plano entra na lista de afazeres quando não
-sobra passo. O `nomd web` mostra o andamento ("3 de 8 concluídos") na página do
+sobra passo. A ordem do plano são os links `blocks`: ligue o passo acrescentado
+depois do que ele segue e, ao descartar um do meio, ligue os vizinhos. Descartar
+um item que outros esperam, quando o que ele espera não terminou, responde com
+os que deixaram de esperar e o link que mantém a ordem.
+O `nomd web` mostra o andamento ("3 de 8 concluídos") na página do
 item, na lista de itens e no que espera na página de afazeres. Os juízes não leem um
 plano: busque antes de gravar um.
 

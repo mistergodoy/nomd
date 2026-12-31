@@ -585,6 +585,10 @@ fn pt(en: &str) -> Option<&'static str> {
         "The new text cites {} with no link: link the ones it bears on, below." => {
             "O texto novo cita {} sem link: ligue abaixo os que têm a ver com ele."
         }
+        "{} no longer waits on {}, as it did through this item. To keep that order, add a link on its page: blocked by {}." => {
+            "{} não espera mais {}, como esperava por meio deste item. Para manter essa ordem, \
+             adicione um link na página dele: bloqueado por {}."
+        }
         "Edit" => "Editar",
         "Written as you, with no session, as the CLI writes: each change goes in the history below." => {
             "Gravado como você, sem sessão, como a CLI grava: cada mudança vai para o histórico \
