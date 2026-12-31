@@ -168,10 +168,14 @@ fn in_language(mut page: String) -> String {
 /// Where the language link goes in the [`menu`].
 const LANG_LINK: &str = "<!--lang-->";
 
+/// The style of every page. The header stays on top: `scroll-padding-top` is
+/// the room it takes with the menu in two lines and the tabs, plus some, so
+/// what a link jumps to shows below it (#922).
 const CSS: &str = r#"
 :root{--bg:#fbfbfa;--fg:#1f2328;--muted:#6a737d;--line:#e3e3e0;--card:#fff;--accent:#2f6fde;--soft:#f1f3f5}
 @media (prefers-color-scheme:dark){:root{--bg:#17191c;--fg:#e6e6e3;--muted:#9aa1a9;--line:#30343a;--card:#1f2226;--accent:#6ea2ff;--soft:#262a30}}
 *{box-sizing:border-box}
+html{scroll-padding-top:8.5rem}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--line);z-index:1}
@@ -205,7 +209,7 @@ tr.closed td{opacity:.65}tr.reverted td{text-decoration:line-through;opacity:.6}
 .k-bug{color:#a11d1d}.k-debt{color:#8a4b00}.k-decision{color:#5b3cc4}.k-note{color:#2d6a6a}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}
 .card header{position:static;border:0;background:none}.card.pending{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.badge a{color:inherit}
-.card.inactive{opacity:.6}.card.rule{scroll-margin-top:4.5rem}
+.card.inactive{opacity:.6}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.35rem}
 .md{overflow-wrap:anywhere;margin-top:.35rem}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
 .md p{margin:.4rem 0}.md ul,.md ol{margin:.4rem 0;padding-left:1.4rem}.md h4{margin:.75rem 0 .25rem;font-size:1rem}
@@ -236,7 +240,7 @@ details.cmd{background:var(--card);border:1px solid var(--line);border-radius:8p
 details.cmd>summary{color:var(--fg)}details.cmd>summary code{font-weight:600}details.cmd>summary .sum{color:var(--muted)}
 details.cmd[open]>summary{margin-bottom:.35rem}details.cmd p{margin:.4rem 0}details.cmd ul{margin:.25rem 0;padding-left:1.4rem}
 details.cmd .ex-title{font-weight:600;margin-bottom:.2rem}dl.examples{margin:.2rem 0 .5rem}dl.examples dt{margin-top:.35rem}dl.examples dd{margin:.1rem 0 0 1.2rem;color:var(--muted)}
-details.cmd:target{border-color:var(--accent)}details.cmd,h2[id]{scroll-margin-top:4.5rem}table.args{margin:.4rem 0}table.args td:first-child{white-space:nowrap}
+details.cmd:target{border-color:var(--accent)}table.args{margin:.4rem 0}table.args td:first-child{white-space:nowrap}
 pre.sent{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:.8rem ui-monospace,Consolas,monospace;background:var(--soft);padding:.3rem .5rem;border-radius:4px}
 .error{color:#a11d1d}
 section.actions{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.5rem 1rem;margin:0 0 1rem}
@@ -255,7 +259,15 @@ footer{max-width:1200px;margin:0 auto;padding:1rem;color:var(--muted);font-size:
 
 #[cfg(test)]
 mod tests {
-    use super::masked_path;
+    use super::{CSS, masked_path};
+
+    /// #922: what a link jumps to clears the header that stays on top, by
+    /// one rule for every anchor, not one for each kind.
+    #[test]
+    fn every_anchor_clears_the_header() {
+        assert!(CSS.contains("\nhtml{scroll-padding-top:"));
+        assert!(!CSS.contains("scroll-margin"));
+    }
 
     /// #902: a token as a folder's name does not show in the footer, with
     /// the separators of either system; the rest of the path does.
