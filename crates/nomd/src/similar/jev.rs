@@ -403,7 +403,7 @@ mod tests {
         // same kind that could still be the same thing is an error.
         let read = jev_parse(&json!({"answers": {}}), &only_related).unwrap();
         let found = self::judge(&Fake(read), &NEW, only_related).unwrap();
-        let note = found.links(9, Via::Mcp);
+        let note = found.links(9, &[], Via::Mcp);
         assert!(
             note.starts_with(
                 "note: Jev did not say whether #9 bears on #4 (decision: Uploads go through the \
@@ -411,6 +411,8 @@ mod tests {
             ) && note.lines().count() == 1,
             "{note}"
         );
+        // Nor named once its creation tied them (#927).
+        assert_eq!(found.links(9, &[4], Via::Mcp), "");
         let same = |p: Value| {
             jev_parse(
                 &json!({"answers": {"same": {"probabilities": p}}}),

@@ -392,6 +392,23 @@ fn add_names_what_to_link_and_the_topic_missing() {
     assert!(!out.contains('{'), "{out}");
 }
 
+/// #927: the parent an item is created under is no link to suggest, as it is
+/// none for a citation (#239).
+#[test]
+fn add_does_not_suggest_a_link_with_the_parent() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Uploads retry 503 errors three times"]); // #1
+    ok(d, &db, &["add", "Uploads log 503 errors", "-k", "note"]); // #2
+    let (url, _) =
+        serve_always(r#"{"answers": {"related_1": {"noul": 0.97}, "related_2": {"noul": 0.96}}}"#);
+    let add = ["add", "Upload retry on 503 errors loops", "--kind", "bug"];
+    let out = nomd_with_jev(d, &db, &url, &[&add[..], &["--parent", "1"]].concat());
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("nomd link 3 related 2"), "{out}");
+    assert_eq!(out.matches("Jev suggests").count(), 1, "{out}");
+}
+
 /// #860: a judge the caller's environment picks, its model and its key
 /// reach no nomd of the tests: a child of this binary is given them all and
 /// looks at the command every test starts from. In small letters too:

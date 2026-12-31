@@ -277,6 +277,52 @@ fn a_round_from_the_command_line_asks_the_judge_only_at_the_promotion() {
     assert!(ok(&["round", "ls"]).starts_with("round 1 for #2 (closed "));
 }
 
+/// #927: the promotion links the item to what the candidate cites, and puts
+/// one of a refactoring round under its task: what the judge reads as
+/// bearing on it is suggested only for the others.
+#[test]
+fn a_promotion_suggests_no_link_it_has_just_made() {
+    let (dir, db) = new_project();
+    let d = dir.path();
+    ok(d, &db, &["add", "Refactor the lexer token reader"]); // #1
+    for title in [
+        "Lexer token reader drops the last token", // #2
+        "Lexer token reader is slow",              // #3
+    ] {
+        ok(d, &db, &["add", title, "-k", "bug"]);
+    }
+    let (url, asked) = serve_always(
+        r#"{"answers": {"related_1": {"noul": 0.97}, "related_2": {"noul": 0.96},
+            "related_3": {"noul": 0.95}}}"#,
+    );
+    let jev: [(&str, &str); 3] = [
+        ("NOMD_KIND_JUDGE", "jev"),
+        ("NOMD_KIND_JUDGE_URL", &url),
+        ("TYPESAFE_API_KEY", "test-key"),
+    ];
+    ok(
+        d,
+        &db,
+        &["round", "open", "--for", "1", "--kind", "refactor"],
+    );
+    ok_with(
+        d,
+        &db,
+        &["round", "add", "1"],
+        r##"{"title": "Lexer token reader copied twice", "cites": ["#2"]}"##,
+        &[],
+    );
+    ok(d, &db, &["round", "verdict", "C1", "confirmed"]);
+    let out = ok_with(d, &db, &["round", "promote", "1"], "", &jev);
+    let asked = asked.lock().unwrap();
+    for question in ["related_1", "related_2", "related_3"] {
+        assert!(asked.iter().any(|r| r.contains(question)), "{asked:?}");
+    }
+    assert!(out.contains("related to #2\n"), "{out}");
+    assert!(out.contains("nomd link 4 related 3"), "{out}");
+    assert_eq!(out.matches("Jev suggests").count(), 1, "{out}");
+}
+
 /// #668: a decision promoted from a round is checked against the project
 /// objective as a new one is: with no judge, every one goes to the owner;
 /// Jev reading a divergence puts it to them; Jev not answering leaves it

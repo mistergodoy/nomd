@@ -233,13 +233,17 @@ impl Found {
 
     /// The suggestions of items `id`, just created, may bear on, from
     /// [`RELATED_MIN`], for the agent to check. One [`Found::conflicts`]
-    /// names is left out: its note says what to link.
-    pub fn links(&self, id: i64, via: Via) -> String {
+    /// names is left out: its note says what to link. So is one of `tied`,
+    /// what its creation already tied it to (#927): its parent, and what a
+    /// promotion linked it to.
+    pub fn links(&self, id: i64, tied: &[i64], via: Via) -> String {
         let conflicting: Vec<i64> = self.conflicting().collect();
         let mut out: String = self
             .related
             .iter()
-            .filter(|(i, p)| *p >= RELATED_MIN && !conflicting.contains(&i.id))
+            .filter(|(i, p)| {
+                *p >= RELATED_MIN && !conflicting.contains(&i.id) && !tied.contains(&i.id)
+            })
             .map(|(i, p)| {
                 format!(
                     "note: Jev suggests #{id} may bear on {}. A suggestion: you decide. Link them \
@@ -250,11 +254,23 @@ impl Found {
                 )
             })
             .collect();
-        if !self.related_unanswered.is_empty() {
+        let tied: Vec<String> = self
+            .related
+            .iter()
+            .filter(|(i, _)| tied.contains(&i.id))
+            .map(|(i, _)| named(i))
+            .collect();
+        let unanswered: Vec<&str> = self
+            .related_unanswered
+            .iter()
+            .filter(|name| !tied.contains(name))
+            .map(String::as_str)
+            .collect();
+        if !unanswered.is_empty() {
             out.push_str(&format!(
                 "note: Jev did not say whether #{id} bears on {}: look at them yourself. Link \
                  one only if work on one needs the other: {}.\n",
-                self.related_unanswered.join(", "),
+                unanswered.join(", "),
                 via.link(id, "related", "<it>")
             ));
         }

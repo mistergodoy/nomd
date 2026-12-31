@@ -593,9 +593,10 @@ nomd context --prompt "fix the upload retry" # mostra o que o juiz aceitou e rec
 - **Ligações entre itens**: a mesma requisição pergunta quais itens de
   qualquer tipo próximos em palavras (até 6, trabalho concluído incluído) têm
   a ver com o novo. Depois que ele é criado, a resposta sugere os que o Jev lê
-  como relacionados a partir de 0,9, com o `link` a fazer; o Jev só sugere, o
-  agente confere e decide (um item ligado vem junto quando o trabalho a que
-  diz respeito é pego ou mostrado). Nos itens deste projeto, o Jev achou 50
+  como relacionados a partir de 0,9, com o `link` a fazer, menos os que a
+  própria criação já uniu a ele (o pai, ou o que a promoção de uma rodada
+  ligou); o Jev só sugere, o agente confere e decide (um item ligado vem junto
+  quando o trabalho a que diz respeito é pego ou mostrado). Nos itens deste projeto, o Jev achou 50
   das 57 ligações já feitas entre as candidatas. Dos 110 pares que sugeriu sem
   ligação, lidos um a um: a partir de 0,95, 52 de 56 certos e nenhum errado
   (em 49, um item já cita o outro pelo número); entre 0,9 e 0,95, 43 de 54

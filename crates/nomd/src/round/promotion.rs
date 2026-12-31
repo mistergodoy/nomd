@@ -140,7 +140,7 @@ fn promote_one(
     siblings: &[i64],
 ) -> Option<i64> {
     let (found, objective) = judged(store, judge, c, &item, siblings)?;
-    let becomes = becomes(&item);
+    let (becomes, parent) = (becomes(&item), item.parent_id);
     // The candidate as read when its item was made and judged: changed
     // since (a verdict given again meanwhile), it is refused, and the
     // next promote makes it from what it is then. A decision is checked
@@ -159,7 +159,8 @@ fn promote_one(
             // What a decision or a note contradicts, asked in the same
             // request (#494, #515): the links leave it out.
             out!("{}", found.conflicts(p.item, Via::Cli));
-            out!("{}", found.links(p.item, Via::Cli));
+            let tied: Vec<i64> = p.linked.iter().copied().chain(parent).collect();
+            out!("{}", found.links(p.item, &tied, Via::Cli));
             Some(p.item)
         }
         Err(e) => {

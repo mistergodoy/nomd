@@ -11,6 +11,7 @@ use crate::via::Via;
 pub struct CreatedItem<T> {
     created: Created,
     kind: Kind,
+    parent: Option<i64>,
     found: Found,
     /// That the check for the same item did not run, and why.
     warn: String,
@@ -49,7 +50,7 @@ pub fn create_item<S: OnStore, T>(
             .transpose()?;
         Ok((new, candidates, kind_judge::topics(s)?))
     })?;
-    let kind = new.kind;
+    let (kind, parent) = (new.kind, new.parent_id);
     let ask = similar::New::of(&new);
     let mut objective = candidates.as_ref().and_then(|c| c.objective_given(kind));
     let judged = |c| {
@@ -90,6 +91,7 @@ pub fn create_item<S: OnStore, T>(
                 return Ok(CreatedItem {
                     created,
                     kind,
+                    parent,
                     found,
                     warn,
                     second,
@@ -148,7 +150,7 @@ impl<T> CreatedItem<T> {
         let mut notes = self.warn.clone();
         notes.push_str(&self.created.objective_note(via));
         notes.push_str(&self.found.conflicts(id, via));
-        notes.push_str(&self.found.links(id, via));
+        notes.push_str(&self.found.links(id, self.parent.as_slice(), via));
         notes.push_str(&similar::citation_note(
             id,
             cited,

@@ -27,7 +27,7 @@ fn the_items_it_bears_on_come_with_the_link_to_make() {
     )
     .unwrap();
     assert!(found.refusal(&[], Via::Mcp).is_none());
-    let links = found.links(9, Via::Mcp);
+    let links = found.links(9, &[], Via::Mcp);
     let lines: Vec<&str> = links.lines().collect();
     assert_eq!(lines.len(), 2, "{links}");
     // Most likely first; under RELATED_MIN, nothing.
@@ -53,7 +53,7 @@ fn the_items_it_bears_on_come_with_the_link_to_make() {
         }
     }
     let none = self::judge(&Never, &NEW, Candidates::default()).unwrap();
-    assert_eq!(none.links(9, Via::Mcp), "");
+    assert_eq!(none.links(9, &[], Via::Mcp), "");
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn what_a_decision_contradicts_comes_with_what_to_do() {
     assert!(!notes.contains("#5") && !notes.contains("R7"), "{notes}");
     // What it contradicts is not suggested again as related, nor as a
     // citation.
-    let links = found.links(9, Via::Mcp);
+    let links = found.links(9, &[], Via::Mcp);
     assert!(links.contains("#6") && !links.contains("#4"), "{links}");
     assert_eq!(found.suggested(), [4, 6]);
     // A task is asked nothing of the kind.
@@ -238,7 +238,7 @@ fn each_reader_is_told_the_calls_it_makes() {
     );
     assert!(found.refusal(&[1], Via::Cli).is_none());
 
-    let links = found.links(9, Via::Cli);
+    let links = found.links(9, &[], Via::Cli);
     assert!(links.contains(": nomd link 9 related 4 (blocks"), "{links}");
     let notes = found.conflicts(9, Via::Cli);
     let lines: Vec<&str> = notes.lines().collect();

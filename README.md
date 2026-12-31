@@ -574,9 +574,10 @@ nomd context --prompt "fix the upload retry" # shows what the judge kept and dro
 - **Links between items**: the same request asks which items of any kind
   close in words (up to 6, done work included) bear on the new one. Once
   it is created, the answer suggests those Jev reads as related from 0.9,
-  with the `link` to make; Jev only suggests, the agent checks and decides
-  (a linked item comes along when the work it bears on is claimed or
-  shown). On this project's items, Jev found 50 of the 57 links already
+  with the `link` to make, but for what the creation already tied it to
+  (its parent, or what the promotion of a round linked); Jev only
+  suggests, the agent checks and decides (a linked item comes along when
+  the work it bears on is claimed or shown). On this project's items, Jev found 50 of the 57 links already
   made among the candidates. Of the 110 pairs it suggested that had no
   link, read one by one: from 0.95, 52 of 56 right and none wrong (in 49,
   one item already cites the other by number); between 0.9 and 0.95, 43
