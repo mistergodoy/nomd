@@ -1229,7 +1229,7 @@ pub(super) const CLI: &[Entry] = &[
     },
     Entry {
         name: "web",
-        pt: "Página web local sobre o banco (regras, handoff, A Fazer, itens com filtros, assuntos), em 127.0.0.1: só grava pelos formulários, que são as respostas do dono em Esperando você, a edição na página do item (campos, status, links, arquivar e claim) e as regras",
+        pt: "Página web local sobre o banco (regras, handoff, sessões, A Fazer, itens com filtros, rodadas, assuntos, workflows e a documentação de cada comando), em 127.0.0.1: só grava pelos formulários das páginas, como a CLI grava",
         examples: &[ex(
             "nomd web --port 7701",
             "Open http://127.0.0.1:7701/ (in Portuguese under /pt/).",
