@@ -209,3 +209,31 @@ fn a_discard_says_the_order_it_loses() {
     }
     assert!(s.freed_by_discard(dropped).unwrap().is_empty());
 }
+
+/// #931: each of two neighbours discarded, in either order, says what the
+/// next one waited on, also past the other, already discarded.
+#[test]
+fn discarding_neighbours_says_the_order_they_lose() {
+    for last_first in [false, true] {
+        let mut s = store();
+        let [before, first, second, next] =
+            ["Before", "First", "Second", "Next"].map(|t| task(&mut s, t));
+        for (a, b) in [(before, first), (first, second), (second, next)] {
+            s.link(a, LinkKind::Blocks, b).unwrap();
+        }
+        let ([a, b], lost) = if last_first {
+            ([second, first], (next, vec![first]))
+        } else {
+            ([first, second], (second, vec![before]))
+        };
+        s.set_status(a, Status::Discarded, None).unwrap();
+        assert_eq!(s.freed_by_discard(a).unwrap(), [lost]);
+        s.set_status(b, Status::Discarded, None).unwrap();
+        assert_eq!(todo_ids(&s), [before, next]);
+        assert_eq!(s.freed_by_discard(b).unwrap(), [(next, vec![before])]);
+
+        // With the link that keeps the order made, nothing is lost.
+        s.link(before, LinkKind::Blocks, next).unwrap();
+        assert!(s.freed_by_discard(b).unwrap().is_empty());
+    }
+}

@@ -268,23 +268,28 @@ impl Store {
     /// is still to start, with the blockers of `id`, neither done nor
     /// discarded, that it waited on only through `id`. A discarded blocker
     /// holds nothing, so the order they had is gone unless each of these
-    /// blocks it. Only the links that order needs: one that others among them
-    /// bring is left out.
+    /// blocks it. Those on the other side of an item discarded before count
+    /// too: of two neighbours discarded, the second says it (#931). Only the
+    /// links that order needs: one that others among them bring is left out.
     pub fn freed_by_discard(&self, id: i64) -> Result<Vec<(i64, Vec<i64>)>> {
-        let (blockers, _) = waits_on(&self.conn, id)?;
         // Not work, it blocked nothing (#323).
-        if blockers.is_empty() || !self.get_item(id)?.kind.is_work() {
+        if !self.get_item(id)?.kind.is_work() {
             return Ok(Vec::new());
         }
-        let blocked: Vec<i64> = db::rows(
+        let blockers = past_discarded(
             &self.conn,
-            "SELECT i.id FROM links l JOIN items i ON i.id = l.dst_id
-              WHERE l.src_id = ?1 AND l.kind = 'blocks'
-                AND i.kind IN ('task','bug','debt')
-                AND i.status IN ('open','blocked','awaiting_owner')
-              ORDER BY i.id",
-            [id],
-            |r| r.get(0),
+            id,
+            ("dst_id", "src_id"),
+            "NOT IN ('done','discarded')",
+        )?;
+        if blockers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blocked = past_discarded(
+            &self.conn,
+            id,
+            ("src_id", "dst_id"),
+            "IN ('open','blocked','awaiting_owner')",
         )?;
         let below = |ids: Vec<i64>| -> Result<Vec<(i64, BTreeSet<i64>)>> {
             ids.into_iter()
@@ -310,6 +315,32 @@ impl Store {
         }
         Ok(freed)
     }
+}
+
+/// The work with a status in `status` that `blocks` links join to item `id`,
+/// through other discarded work or not, each link followed from its column
+/// `from` to its column `to`.
+fn past_discarded(
+    conn: &Connection,
+    id: i64,
+    (from, to): (&str, &str),
+    status: &str,
+) -> Result<Vec<i64>> {
+    let next = format!(
+        "SELECT i.id FROM gone g
+           JOIN links l ON l.{from} = g.id AND l.kind = 'blocks'
+           JOIN items i ON i.id = l.{to} AND i.kind IN ('task','bug','debt')"
+    );
+    db::rows(
+        conn,
+        &format!(
+            "WITH RECURSIVE gone(id) AS (
+                 SELECT ?1 UNION {next} WHERE i.status = 'discarded')
+             SELECT DISTINCT * FROM ({next} WHERE i.status {status}) ORDER BY id"
+        ),
+        [id],
+        |r| r.get(0),
+    )
 }
 
 /// Every item that has to end before item `id` starts: what it waits on
