@@ -247,21 +247,31 @@ pub fn left_commits(dir: &Path, branch: &str) -> Vec<(String, i64)> {
     out
 }
 
-/// What branch `branch` was at each time it was merged by its name into
-/// local branch `base`, and when (seconds since the epoch), newest first
-/// (#821): in the base's reflog, the entry `git merge <branch>` writes
-/// (`merge <branch>: Fast-forward`, or `merge <branch>: Merge made by …`,
-/// whatever the message of the merge commit), and the one of a merge
-/// committed after its conflicts, if it kept git's message
-/// (`commit (merge): Merge branch '<branch>'`). By the name only, as
-/// [`left_commits`].
-pub(crate) fn merged_tips(dir: &Path, base: &str, branch: &str) -> Vec<(String, i64)> {
+/// What branch `branch` was at the last time it was merged by its name into
+/// local branch `base`, if that was after `since` (seconds since the epoch),
+/// when `base` was at `from` (#821). Read in the base's reflog: the entry `git
+/// merge <branch>` writes (`merge <branch>: Fast-forward`, or `merge <branch>:
+/// Merge made by …`, whatever the message of the merge commit), and the one of
+/// a merge committed after its conflicts, if it kept git's message (`commit
+/// (merge): Merge branch '<branch>'`). By the name only, as [`left_commits`].
+///
+/// Git dates in whole seconds: a merge in the very second of `since` came
+/// after if its entry is newer than the last one that took the base to `from`.
+/// With no `from`, or none in the reflog, which came first is unknown: `None`.
+pub(crate) fn merged_since(
+    dir: &Path,
+    base: &str,
+    branch: &str,
+    since: i64,
+    from: Option<&str>,
+) -> Option<String> {
     let merge = format!("merge {branch}: ");
     let concluded = format!("commit (merge): Merge branch '{branch}'");
-    reflog(dir, &format!("refs/heads/{base}"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(commit, at, subject)| {
+    let log = reflog(dir, &format!("refs/heads/{base}"))?;
+    let (entry, at, tip) = log
+        .iter()
+        .enumerate()
+        .find_map(|(entry, (commit, at, subject))| {
             let fast_forward = match subject.strip_prefix(&merge) {
                 Some(how) => how == "Fast-forward",
                 // "Merge branch 'x' of <url>" is a remote's branch.
@@ -274,13 +284,19 @@ pub(crate) fn merged_tips(dir: &Path, base: &str, branch: &str) -> Vec<(String, 
                 }
             };
             let tip = if fast_forward {
-                commit
+                commit.clone()
             } else {
                 commit_of(dir, &format!("{commit}^2"))?
             };
-            Some((tip, at))
-        })
-        .collect()
+            Some((entry, *at, tip))
+        })?;
+    // Newest first: what came after has the lower place.
+    let after_from = || {
+        log.iter()
+            .position(|(commit, at, _)| *at <= since && Some(commit.as_str()) == from)
+            .is_some_and(|began| entry < began)
+    };
+    (at > since || (at == since && after_from())).then_some(tip)
 }
 
 /// The commits HEAD was rewritten from by `git commit --amend`, newest

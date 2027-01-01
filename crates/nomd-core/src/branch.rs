@@ -96,6 +96,9 @@ pub struct BranchInfo {
     /// HEAD at its first write; `None` when there was no commit yet (#343)
     /// or git did not give one.
     pub start_commit: Option<String>,
+    /// Where the base was then (#821); `None` when it had no local branch, or
+    /// on a branch from before this was kept.
+    pub base_commit: Option<String>,
     pub resolved_at: Option<String>,
     /// Events written on the branch and not reverted: on an active one,
     /// those since it was last resolved (#219).
@@ -214,9 +217,15 @@ pub(crate) fn resolved_mark(name: &str) -> String {
 /// After a write on `branch` (events past `mark`): if the branch was
 /// already merged or discarded and the write is work or knowledge (not a
 /// session's bookkeeping), it is active again (#219), tracked from HEAD
-/// now, and these writes are pending like any branch's. What it wrote
-/// before being resolved stays as the resolution left it.
-pub(crate) fn resume_if_resolved(w: &Writer<'_>, branch: &str, mark: i64) -> Result<()> {
+/// now and from where `base`, the base branch, is (#821), and these writes
+/// are pending like any branch's. What it wrote before being resolved stays
+/// as the resolution left it.
+pub(crate) fn resume_if_resolved(
+    w: &Writer<'_>,
+    branch: &str,
+    mark: i64,
+    base: Option<&str>,
+) -> Result<()> {
     let Some(state) = state_of(w.conn, branch)?.filter(|s| s != "active") else {
         return Ok(());
     };
@@ -230,16 +239,16 @@ pub(crate) fn resume_if_resolved(w: &Writer<'_>, branch: &str, mark: i64) -> Res
     if !wrote {
         return Ok(());
     }
-    let head = w
-        .actor
-        .worktree
-        .as_deref()
-        .and_then(|d| git::head_commit(Path::new(d)));
+    let dir = w.actor.worktree.as_deref().map(Path::new);
+    let head = dir.and_then(git::head_commit);
+    let base_commit = dir
+        .zip(base)
+        .and_then(|(dir, base)| git::branch_tip(dir, base));
     w.conn.execute(
         "UPDATE branches SET state = 'active', resolved_at = NULL,
-                start_commit = ?2, worktree = coalesce(?3, worktree)
+                start_commit = ?2, base_commit = ?3, worktree = coalesce(?4, worktree)
           WHERE name = ?1",
-        params![branch, head, w.actor.worktree],
+        params![branch, head, base_commit, w.actor.worktree],
     )?;
     w.changed("branch", branch, "state", Some(&state), Some("active"))
 }
@@ -249,7 +258,7 @@ impl Store {
         db::rows(
             self.connection(),
             &format!(
-                "SELECT b.name, b.state, b.start_commit, b.resolved_at,
+                "SELECT b.name, b.state, b.start_commit, b.base_commit, b.resolved_at,
                     (SELECT count(*) FROM events e
                       WHERE e.branch = b.name AND e.reverted_at IS NULL
                         AND (b.state <> 'active' OR e.id > {}))
@@ -262,8 +271,9 @@ impl Store {
                     name: r.get(0)?,
                     state: r.get(1)?,
                     start_commit: r.get(2)?,
-                    resolved_at: r.get(3)?,
-                    events: r.get(4)?,
+                    base_commit: r.get(3)?,
+                    resolved_at: r.get(4)?,
+                    events: r.get(5)?,
                 })
             },
         )

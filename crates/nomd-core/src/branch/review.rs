@@ -58,7 +58,7 @@
 //!   tell.
 //! - A deleted branch may also have been merged by its name (`git merge
 //!   <branch>`), which the base's reflog keeps with the tip merged
-//!   (`git::merged_tips`, #821): the work of subagents in worktrees since
+//!   (`git::merged_since`, #821): the work of subagents in worktrees since
 //!   removed, whose commits no session that started on the branch and no
 //!   departure of this worktree's HEAD saw. It is merged if that tip is
 //!   still in the base and contains all else known of the branch; a commit
@@ -66,7 +66,9 @@
 //!   the rules above. The merge is itself the proof, so the tip may be the
 //!   branch's start: one first written on after its last commit. A merge
 //!   in the same second as the branch's first write may be of an older
-//!   branch of that name, and is no proof. A merge
+//!   branch of that name: it counts only if the reflog has it after where
+//!   the base was at that write (`branches.base_commit`); with that
+//!   unknown, it is no proof. A merge
 //!   made after conflicts with a message of one's own names no branch in
 //!   the reflog, and verify still asks.
 //! - All of it goes by the name, and a name can be used again (#413): a
@@ -453,13 +455,11 @@ impl Base<'_> {
 
     /// The tip of branch `b`, gone from the repository, that was merged
     /// into the base by its name since the branch began (`since`), by the
-    /// base's reflog (#821), if it is still in the base and holds every
-    /// commit of `known`, the last ones seen of the branch: one outside it
-    /// may be work done after the merge. A tip before the branch's start is
-    /// an older branch's of that name (#413); one at the start counts. The
-    /// merge must be of a later second than the first write: git dates in
-    /// whole seconds, and one of the same second may be an older branch's,
-    /// deleted and its name used again right after. verify asks then.
+    /// base's reflog (#821, [`git::merged_since`]), if it is still in the base
+    /// and holds every commit of `known`, the last ones seen of the branch:
+    /// one outside it may be work done after the merge. A tip before the
+    /// branch's start is an older branch's of that name (#413); one at the
+    /// start counts.
     fn merged_by_name(
         &self,
         dir: &Path,
@@ -467,13 +467,9 @@ impl Base<'_> {
         since: Option<i64>,
         known: &[String],
     ) -> Option<String> {
-        let since = since?;
         let start = b.start_commit.as_deref();
-        let (tip, at) = git::merged_tips(dir, self.name, &b.name)
-            .into_iter()
-            .next()?;
-        let of_this_branch =
-            at > since && (start == Some(tip.as_str()) || went_past(dir, &tip, start));
+        let tip = git::merged_since(dir, self.name, &b.name, since?, b.base_commit.as_deref())?;
+        let of_this_branch = start == Some(tip.as_str()) || went_past(dir, &tip, start);
         (of_this_branch
             && self.holds(dir, &tip)
             && known.iter().all(|c| git::is_ancestor(dir, c, &tip)))

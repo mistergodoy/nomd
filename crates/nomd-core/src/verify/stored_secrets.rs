@@ -474,6 +474,7 @@ mod tests {
                 "branches.name",
                 "branches.worktree",
                 "branches.start_commit",
+                "branches.base_commit",
                 "items.origin_branch",
                 "rules.origin_branch",
                 "events.branch",

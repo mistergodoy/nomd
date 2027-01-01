@@ -240,6 +240,7 @@ fn a_branch_before_the_first_commit_is_tracked_without_a_start() {
     assert_eq!(branches[0].name, "feat");
     assert_eq!(branches[0].state, "active");
     assert_eq!(branches[0].start_commit, None);
+    assert_eq!(branches[0].base_commit, None);
     let plan = s.discard_plan("feat").unwrap();
     assert_eq!(plan.discard.iter().map(|i| i.id).collect::<Vec<_>>(), [id]);
     assert!(s.review_branches(repo).unwrap().is_empty());
@@ -549,9 +550,9 @@ fn a_merge_in_the_bases_reflog_merges_a_branch_no_session_saw() {
 }
 
 /// #821: a branch merged and deleted, and its name used again from an
-/// older commit, first written on in the second of that merge: which came
-/// first is unknown, so the merge does not count and verify asks. From the
-/// next second on, the merge is this branch's.
+/// older commit, first written on in the second of that merge. The base was
+/// already at the merge then, which does not count: verify asks. Dated in the
+/// next second or later, the merge is this branch's.
 #[test]
 fn a_merge_in_the_second_a_branch_began_does_not_merge_it() {
     common::out_of_git_env!();
@@ -608,6 +609,77 @@ fn a_merge_in_the_second_a_branch_began_does_not_merge_it() {
         Verdict::Merged { commit: old_tip },
         "merged after"
     );
+}
+
+/// #821: in the very second a branch began, the order of the base's reflog
+/// tells whose a merge by its name is. Begun before the merge, it is this
+/// branch's, also when an older branch of that name was merged in that second
+/// too. Begun after it, it is the older one's, also for a branch resolved and
+/// active again (#219), which began anew then. With no commit of the base
+/// kept, as on a branch from before the column, verify asks.
+#[test]
+fn the_bases_reflog_tells_whose_a_merge_in_the_second_a_branch_began_is() {
+    common::out_of_git_env!();
+    let _limit = time_limit(LIMIT);
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, mut s, first) = repository(&tmp);
+    let repo = &repo;
+    let main = repo.display().to_string();
+    let other = tmp.path().join("other");
+    let wt = other.display().to_string();
+
+    // A branch from `from` in the other worktree, with a commit of `file`,
+    // first written on before it with `write`. Returns its tip.
+    let begin = |s: &mut Store, name: &str, from: &str, file: &str, write: bool| {
+        git(repo, &["worktree", "add", "-q", "-b", name, &wt, from]);
+        if write {
+            s.set_location(Some(name.into()), Some(wt.clone()));
+            task(s, Kind::Task, file);
+            s.set_location(Some("main".into()), Some(main.clone()));
+        }
+        commit(&other, file);
+        nomd_core::git::head_commit(&other).unwrap()
+    };
+    let remove = |name: &str| {
+        git(repo, &["worktree", "remove", "--force", &wt]);
+        git(repo, &["branch", "-q", "-D", name]);
+    };
+    // 2096-10-02T07:06:40Z, the second every branch here begins in too.
+    let merge = |name: &str| {
+        git_at(repo, "4000000000 +0000", &["merge", "-q", "--no-ff", name]);
+        remove(name);
+    };
+    let judged = |s: &Store, name: &str| {
+        s.connection()
+            .execute(
+                "UPDATE branches SET created_at = '2096-10-02T07:06:40Z' WHERE name = ?1",
+                [name],
+            )
+            .unwrap();
+        verdict(s, repo, name)
+    };
+    let gone = Verdict::Gone { last_commit: None };
+
+    let tip = begin(&mut s, "wt/once", "main", "once", true);
+    merge("wt/once");
+    assert_eq!(judged(&s, "wt/once"), Verdict::Merged { commit: tip });
+    s.connection()
+        .execute("UPDATE branches SET base_commit = NULL", [])
+        .unwrap();
+    assert_eq!(judged(&s, "wt/once"), gone, "the base's commit unknown");
+
+    begin(&mut s, "wt/twice", "main", "twice", false);
+    merge("wt/twice");
+    let tip = begin(&mut s, "wt/twice", &first, "twice again", true);
+    merge("wt/twice");
+    assert_eq!(judged(&s, "wt/twice"), Verdict::Merged { commit: tip });
+
+    begin(&mut s, "wt/resumed", "main", "resumed", true);
+    merge("wt/resumed");
+    s.merge_branch("wt/resumed").unwrap();
+    begin(&mut s, "wt/resumed", &first, "resumed again", true);
+    remove("wt/resumed");
+    assert_eq!(judged(&s, "wt/resumed"), gone, "the merge before it");
 }
 
 /// #897: a branch left in this worktree, merged and deleted, and its name

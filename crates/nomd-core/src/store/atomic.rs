@@ -468,21 +468,21 @@ impl Store {
             .as_deref()
             .filter(|b| register_branch && Some(*b) != base_branch.as_deref());
         if let Some(branch) = pending {
-            track_branch(conn, actor, branch)?;
+            track_branch(conn, actor, branch, base_branch.as_deref())?;
         }
         let mark = last_event(conn)?;
         let w = Writer { conn, actor };
         let out = f(&w)?;
         if let Some(branch) = pending {
-            crate::branch::resume_if_resolved(&w, branch, mark)?;
+            crate::branch::resume_if_resolved(&w, branch, mark, base_branch.as_deref())?;
         }
         Ok(out)
     }
 }
 
 /// Records `branch`, the actor's, the first time something is written on it,
-/// with the commit it starts from.
-fn track_branch(conn: &Connection, actor: &Actor, branch: &str) -> Result<()> {
+/// with the commit it starts from and the one `base`, the base branch, is at.
+fn track_branch(conn: &Connection, actor: &Actor, branch: &str, base: Option<&str>) -> Result<()> {
     let known: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM branches WHERE name = ?1)",
         [branch],
@@ -511,9 +511,12 @@ fn track_branch(conn: &Connection, actor: &Actor, branch: &str) -> Result<()> {
         }
     }
     let start = start.or_else(|| dir.and_then(crate::git::head_commit));
+    let base_commit = dir
+        .zip(base)
+        .and_then(|(dir, base)| crate::git::branch_tip(dir, base));
     conn.execute(
-        "INSERT INTO branches(name, worktree, start_commit) VALUES (?1, ?2, ?3)",
-        params![branch, actor.worktree, start],
+        "INSERT INTO branches(name, worktree, start_commit, base_commit) VALUES (?1, ?2, ?3, ?4)",
+        params![branch, actor.worktree, start, base_commit],
     )?;
     Ok(())
 }
