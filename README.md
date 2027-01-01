@@ -1180,8 +1180,9 @@ every session asks for it.
 From then on they are items like any other: `start` takes the next step, the
 text is corrected with `update_item`, a step is added under the plan or
 discarded, and the plan's own task comes into the to-do list when no step is
-left. The plan's order is the `blocks` links: link an added step after the one
-it follows and, when you discard one in the middle, link its neighbours.
+left. Where review is on, a step waits until the one before it is approved.
+The plan's order is the `blocks` links: link an added step after the one it
+follows and, when you discard one in the middle, link its neighbours.
 Discarding any item that others wait on, while what it waits on is not done,
 answers with the ones that no longer wait and the link that keeps the order.
 `nomd web` shows how far it is ("3 of 8 done") on the item's page, in the
@@ -1199,10 +1200,13 @@ Code each workflow is a command, by the MCP server's prompts:
 /mcp__nomd__review                   review what is in review, a subagent that did not do the work for each
 ```
 
-These two come with nomd. How the work is done (the model and the effort of the
-subagents, one at a time or several, review or not) is said in the text, so to
-change it you write the text your way: on the **Workflows** page of `nomd web`,
-or from the CLI:
+These two come with nomd. `queue` leaves what goes to review for another
+session, except the work that holds other items back, as each step of a plan
+holds the next: a subagent that did not do it reviews it, and the list goes on.
+
+How the work is done (the model and the effort of the subagents, one at a time
+or several, review or not) is said in the text, so to change it you write the
+text your way: on the **Workflows** page of `nomd web`, or from the CLI:
 
 ```sh
 nomd workflow ls                         # the workflows

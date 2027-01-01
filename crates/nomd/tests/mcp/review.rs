@@ -291,6 +291,79 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
     assert!(r.contains("no test for empty input"), "{r}");
 }
 
+/// #918: what the `queue` workflow asks of the subagents of one conversation,
+/// through a plan with review on. The list ends at the first step, which in
+/// review holds the next; `todo` says so, and another subagent than the one
+/// that did it approves it, until the plan's own task is what is left. Work
+/// the reviewer returned is the main conversation's to set blocked.
+#[test]
+fn a_plan_goes_on_when_another_subagent_approves_each_step() {
+    let (_dir, db) = common::new_db();
+    let main = with_a_reviewer(common::open(&db));
+    let mut a = Client::spawn_as(&db, "cc-main");
+    a.ok(
+        "create_plan",
+        json!({"title": "The plan", "body": "Why", "steps": [{"title": "One"}, {"title": "Two"}]}),
+    );
+    let mut calls = 0;
+    let mut by = |a: &mut Client, agent: Option<&str>, tool: &str, args: Value| {
+        calls += 1;
+        let call = format!("tu-{calls}");
+        pre_tool_use(&db, "cc-main", &call, agent);
+        let meta = json!({"claudecode/toolUseId": call});
+        let params = json!({"name": tool, "arguments": args, "_meta": meta});
+        let (err, text) = answered(&a.request("tools/call", params));
+        (!err, text)
+    };
+    for (step, next, waits) in [
+        (2, 3, "#1 (open children #2, #3), #3 (waits on #2)"),
+        (3, 1, "#1 (open child #3)"),
+    ] {
+        let (_, r) = by(&mut a, Some("worker"), "start", json!({}));
+        let taken = format!("#{step} -> in_progress, claimed by session-{main}/worker");
+        assert!(r.starts_with(&taken), "{r}");
+        by(&mut a, Some("worker"), "set_status", submission(step));
+
+        let (_, todo) = by(&mut a, None, "todo", json!({}));
+        assert!(
+            todo.contains(&format!("awaiting review:\n#{step} ")),
+            "{todo}"
+        );
+        assert!(
+            todo.contains(&format!("waiting on another item: {waits}\n")),
+            "{todo}"
+        );
+        let (ok, r) = by(&mut a, None, "start", json!({}));
+        assert!(!ok && r.contains("nothing to do"), "{r}");
+
+        let review = json!({"id": step, "review": true});
+        let (ok, r) = by(&mut a, Some("worker"), "start", review.clone());
+        assert!(
+            !ok && r.contains("submitted for review by this conversation"),
+            "{r}"
+        );
+        let (ok, r) = by(&mut a, Some("reviewer"), "start", review);
+        assert!(ok, "{r}");
+        let approved = json!({"id": step, "status": "done", "summary": "Read it"});
+        let (_, r) = by(&mut a, Some("reviewer"), "set_status", approved);
+        assert!(r.contains(&format!("#{step} -> done: approved")), "{r}");
+        let (_, todo) = by(&mut a, None, "todo", json!({}));
+        assert!(todo.contains(&format!("todo:\n#{next} ")), "{todo}");
+    }
+
+    by(&mut a, Some("worker"), "start", json!({}));
+    by(&mut a, Some("worker"), "set_status", submission(1));
+    let review = json!({"id": 1, "review": true});
+    by(&mut a, Some("reviewer"), "start", review);
+    let returned = json!({"id": 1, "status": "in_progress", "reason": "no docs"});
+    let (_, r) = by(&mut a, Some("reviewer"), "set_status", returned);
+    assert!(r.contains("#1 returned from review -> open"), "{r}");
+    let stuck = json!({"id": 1, "status": "blocked", "reason": "returned twice: no docs"});
+    let (ok, r) = by(&mut a, None, "set_status", stuck);
+    assert!(ok && r.contains("#1 -> blocked"), "{r}");
+    a.close();
+}
+
 /// #659 over MCP: the reviewer is asked, when the review starts, for the
 /// priority of what is left with what is missing; given with the return,
 /// it is said in the answer (changed, or kept when it is the item's) and

@@ -1203,10 +1203,11 @@ sessão pede isso.
 Daí em diante são itens como os outros: `start` pega o próximo passo, o texto
 se corrige com `update_item`, um passo é acrescentado abaixo do plano ou
 descartado, e a task do próprio plano entra na lista de afazeres quando não
-sobra passo. A ordem do plano são os links `blocks`: ligue o passo acrescentado
-depois do que ele segue e, ao descartar um do meio, ligue os vizinhos. Descartar
-um item que outros esperam, quando o que ele espera não terminou, responde com
-os que deixaram de esperar e o link que mantém a ordem.
+sobra passo. Com a revisão ligada, um passo espera a aprovação do anterior.
+A ordem do plano são os links `blocks`: ligue o passo acrescentado depois do que
+ele segue e, ao descartar um do meio, ligue os vizinhos. Descartar um item que
+outros esperam, quando o que ele espera não terminou, responde com os que
+deixaram de esperar e o link que mantém a ordem.
 O `nomd web` mostra o andamento ("3 de 8 concluídos") na página do
 item, na lista de itens e no que espera na página de afazeres. Os juízes não leem um
 plano: busque antes de gravar um.
@@ -1222,10 +1223,14 @@ Claude Code cada workflow é um comando, pelos prompts do servidor MCP:
 /mcp__nomd__review                   revisa o que está em revisão, cada item com um subagente que não fez o trabalho
 ```
 
-Esses dois vêm com o nomd (os textos são em inglês). O jeito de trabalhar (o
-modelo e o esforço dos subagentes, um por vez ou vários, com revisão ou sem) é
-dito no texto; para mudar, escreva o texto do seu jeito, na página
-**Workflows** do `nomd web` ou pela CLI:
+Esses dois vêm com o nomd (os textos são em inglês). O `queue` deixa o que vai
+para revisão para outra sessão, menos o trabalho que segura outros itens, como
+cada passo de um plano segura o seguinte: um subagente que não o fez o revisa,
+e a lista continua.
+
+O jeito de trabalhar (o modelo e o esforço dos subagentes, um por vez ou
+vários, com revisão ou sem) é dito no texto; para mudar, escreva o texto do seu
+jeito, na página **Workflows** do `nomd web` ou pela CLI:
 
 ```sh
 nomd workflow ls                         # os workflows

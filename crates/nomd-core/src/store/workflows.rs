@@ -30,7 +30,7 @@ const BUILT_IN: &[(&str, &str)] = &[
         "\
 Empty this project's nomd to-do list, one item at a time.
 
-1. Read the list with `todo` and take its first item.
+1. Read the list with `todo` and take its first item. When it is empty, go to 5.
 2. Give it to a new subagent (the model and effort of this session, unless the project's rules \
 say otherwise), with the item's id and what it needs to know: it reads the project's rules, \
 begins with `start`, does the work, checks it, commits if the project's rules let it, and closes \
@@ -38,12 +38,22 @@ the item with `set_status`. One subagent at a time: wait for it to end. With no 
 item here.
 3. Look at how the item ended. One left in progress with no one on it goes to another subagent \
 once; the second time, set it `blocked` with the reason.
-4. Go back to 1, until the to-do list is empty.
+4. Go back to 1.
+5. With the list empty, work in `review` may hold the rest back, as a step of a plan holds the \
+next: `todo` says what each waiting item waits on. Take the first item in `review` that another \
+one waits on and no one holds, and give it to a new subagent, one that did none of the work: it \
+takes the item with `start` and `review`, reads the summary against the item, the commits and the \
+files, and runs the tests that matter. Then it approves (`set_status` `done`, with what it \
+checked) or returns it (`set_status` `in_progress`, with what is missing in `reason`). It does not \
+fix what it finds. One returned for the second time is set `blocked` with the reason; one its \
+reviewer left undecided goes to another subagent once. With no subagents, review here only what \
+this conversation did not submit. Then go back to 1, until the list is empty and nothing left to \
+review here holds another item back.
 
-Do not review in this session: work that goes to `review` stays there for another one. Do not \
-stop to ask me: what only I decide goes to `awaiting_owner`, with the question and its choices, \
-and you go on to the next item. At the end, tell me in a few lines what was done, what waits for \
-review and what waits on me.",
+Review nothing else in this session: work in `review` that no item waits on stays there for \
+another one. Do not stop to ask me: what only I decide goes to `awaiting_owner`, with the question \
+and its choices, and you go on to the next item. At the end, tell me in a few lines what was done, \
+what you had reviewed and how it ended, what waits for review and what waits on me.",
     ),
     (
         "review",
