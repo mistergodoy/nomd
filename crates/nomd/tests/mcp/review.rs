@@ -295,7 +295,9 @@ fn a_subagents_work_returned_from_review_goes_to_the_to_do_list() {
 /// through a plan with review on. The list ends at the first step, which in
 /// review holds the next; `todo` says so, and another subagent than the one
 /// that did it approves it, until the plan's own task is what is left. Work
-/// the reviewer returned is the main conversation's to set blocked.
+/// returned with open is back in the list, the main conversation's own too
+/// (with in_progress it would go back to it, out of the list), and is then
+/// the main conversation's to set blocked.
 #[test]
 fn a_plan_goes_on_when_another_subagent_approves_each_step() {
     let (_dir, db) = common::new_db();
@@ -351,13 +353,15 @@ fn a_plan_goes_on_when_another_subagent_approves_each_step() {
         assert!(todo.contains(&format!("todo:\n#{next} ")), "{todo}");
     }
 
-    by(&mut a, Some("worker"), "start", json!({}));
-    by(&mut a, Some("worker"), "set_status", submission(1));
+    by(&mut a, None, "start", json!({}));
+    by(&mut a, None, "set_status", submission(1));
     let review = json!({"id": 1, "review": true});
     by(&mut a, Some("reviewer"), "start", review);
-    let returned = json!({"id": 1, "status": "in_progress", "reason": "no docs"});
+    let returned = json!({"id": 1, "status": "open", "reason": "no docs"});
     let (_, r) = by(&mut a, Some("reviewer"), "set_status", returned);
     assert!(r.contains("#1 returned from review -> open"), "{r}");
+    let (_, todo) = by(&mut a, None, "todo", json!({}));
+    assert!(todo.contains("todo:\n#1 "), "{todo}");
     let stuck = json!({"id": 1, "status": "blocked", "reason": "returned twice: no docs"});
     let (ok, r) = by(&mut a, None, "set_status", stuck);
     assert!(ok && r.contains("#1 -> blocked"), "{r}");
