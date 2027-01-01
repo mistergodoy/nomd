@@ -319,7 +319,9 @@ impl Store {
 
 /// The work with a status in `status` that `blocks` links join to item `id`,
 /// through other discarded work or not, each link followed from its column
-/// `from` to its column `to`.
+/// `from` to its column `to`. `CROSS JOIN` keeps SQLite to that order: with
+/// the statistics of a database that was small it read every link at every
+/// step, for minutes (#933).
 fn past_discarded(
     conn: &Connection,
     id: i64,
@@ -328,8 +330,8 @@ fn past_discarded(
 ) -> Result<Vec<i64>> {
     let next = format!(
         "SELECT i.id FROM gone g
-           JOIN links l ON l.{from} = g.id AND l.kind = 'blocks'
-           JOIN items i ON i.id = l.{to} AND i.kind IN ('task','bug','debt')"
+           CROSS JOIN links l ON l.{from} = g.id AND l.kind = 'blocks'
+           CROSS JOIN items i ON i.id = l.{to} AND i.kind IN ('task','bug','debt')"
     );
     db::rows(
         conn,
@@ -870,4 +872,47 @@ pub(super) fn checked_notes(conn: &Connection, id: i64, ids: &[i64]) -> Result<V
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::NewItem;
+    use crate::store::Actor;
+
+    /// #933: what a discard says costs goes with the links it follows, also
+    /// when SQLite's statistics are those of a database that was small.
+    /// Counted in its steps, not in time, so a loaded machine changes nothing.
+    #[test]
+    fn a_chain_of_discarded_items_is_followed_by_its_links() {
+        const CHAIN: usize = 300;
+        let mut s = Store::open_in_memory(Actor {
+            session_id: None,
+            agent: None,
+            branch: Some("main".into()),
+            worktree: Some("/repo".into()),
+        })
+        .unwrap();
+        let mut ids: Vec<i64> = Vec::new();
+        for n in 0..CHAIN {
+            let id = s
+                .create_item(NewItem::new(Kind::Task, format!("Step {n}")))
+                .unwrap();
+            if let Some(&before) = ids.last() {
+                s.link(before, LinkKind::Blocks, id).unwrap();
+            }
+            ids.push(id);
+            if n == 4 {
+                s.conn.execute_batch("ANALYZE").unwrap();
+            }
+        }
+        let (first, last) = (ids[0], ids[CHAIN - 1]);
+        for &id in &ids[1..CHAIN - 1] {
+            s.set_status(id, Status::Discarded, None).unwrap();
+        }
+        // Interrupted, it is an error.
+        s.conn.progress_handler(200_000, Some(|| true)).unwrap();
+        let freed = s.freed_by_discard(ids[CHAIN / 2]);
+        assert_eq!(freed.unwrap(), [(last, vec![first])]);
+    }
 }
