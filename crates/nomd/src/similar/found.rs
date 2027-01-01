@@ -209,7 +209,9 @@ impl Found {
         ))
     }
 
-    /// The ids [`Found::links`] and [`Found::conflicts`] name.
+    /// The ids [`Found::links`] and [`Found::conflicts`] name, with those
+    /// `links` leaves out as already tied: neither kind is told again as a
+    /// citation with no link.
     pub fn suggested(&self) -> Vec<i64> {
         let mut ids: Vec<i64> = self
             .related
