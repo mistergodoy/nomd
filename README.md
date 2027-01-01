@@ -1203,6 +1203,8 @@ Code each workflow is a command, by the MCP server's prompts:
 These two come with nomd. `queue` leaves what goes to review for another
 session, except the work that holds other items back, as each step of a plan
 holds the next: a subagent that did not do it reviews it, and the list goes on.
+In both, the reviewer reads the project's rules first, so a rule can say what is
+worth returning work for (`nomd rule add`).
 
 How the work is done (the model and the effort of the subagents, one at a time
 or several, review or not) is said in the text, so to change it you write the

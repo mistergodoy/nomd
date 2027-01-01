@@ -42,13 +42,13 @@ once; the second time, set it `blocked` with the reason.
 5. With the list empty, work in `review` may hold the rest back, as a step of a plan holds the \
 next: `todo` says what each waiting item waits on. Take the first item in `review` that another \
 one waits on and no one holds, and give it to a new subagent, one that did none of the work: it \
-takes the item with `start` and `review`, reads the summary against the item, the commits and the \
-files, and runs the tests that matter. Then it approves (`set_status` `done`, with what it \
-checked) or returns it to the list (`set_status` `open`, with what is missing in `reason`). It \
-does not fix what it finds. One returned for the second time is set `blocked` with the reason; one \
-its reviewer left undecided goes to another subagent once, and then stays in `review`. With no \
-subagents, review here only what this conversation did not submit. Then go back to 1, until the \
-list is empty and nothing left to review here holds another item back.
+reads the project's rules, takes the item with `start` and `review`, reads the summary against the \
+item, the commits and the files, and runs the tests that matter. Then it approves (`set_status` \
+`done`, with what it checked) or returns it to the list (`set_status` `open`, with what is missing \
+in `reason`). It does not fix what it finds. One returned for the second time is set `blocked` \
+with the reason; one its reviewer left undecided goes to another subagent once, and then stays in \
+`review`. With no subagents, review here only what this conversation did not submit. Then go back \
+to 1, until the list is empty and nothing left to review here holds another item back.
 
 Review nothing else in this session: work in `review` that no item waits on stays there for \
 another one. Do not stop to ask me: what only I decide goes to `awaiting_owner`, with the question \
@@ -61,11 +61,12 @@ what you had reviewed and how it ended, what waits for review and what waits on 
 Review the work this project's nomd has in `review`, one item at a time.
 
 1. List it with `list_items` (status `review`) and take the first item.
-2. Give it to a new subagent, one that did none of the work: it takes the item with `start` and \
-`review`, reads the summary against the item, the commits and the files, and runs the tests that \
-matter. Then it approves (`set_status` `done`, with what it checked) or returns it (`set_status` \
-`in_progress`, with what is missing in `reason`). It does not fix what it finds. One subagent at \
-a time: wait for it to end. With no subagents, review here what this conversation did not submit.
+2. Give it to a new subagent, one that did none of the work: it reads the project's rules, takes \
+the item with `start` and `review`, reads the summary against the item, the commits and the files, \
+and runs the tests that matter. Then it approves (`set_status` `done`, with what it checked) or \
+returns it (`set_status` `in_progress`, with what is missing in `reason`). It does not fix what it \
+finds. One subagent at a time: wait for it to end. With no subagents, review here what this \
+conversation did not submit.
 3. Go on to the next, each item once, until none is left that was not looked at.
 
 A problem apart from the item becomes an item of its own. Do not stop to ask me: what only I \

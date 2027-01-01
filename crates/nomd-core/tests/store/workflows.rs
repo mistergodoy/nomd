@@ -46,6 +46,21 @@ fn a_saved_workflow_takes_the_place_of_the_built_in_until_removed() {
     assert_eq!(events, 4);
 }
 
+/// A subagent starts without the project's rules, and one may say what is
+/// worth returning work for (#901): in both workflows the reviewer reads them
+/// before it takes the item.
+#[test]
+fn the_reviewer_of_each_built_in_workflow_reads_the_rules_first() {
+    let s = store();
+    for name in ["queue", "review"] {
+        let text = s.workflow(name).unwrap().text;
+        let (_, reviewer) = text.split_once("did none of the work").unwrap();
+        let rules = reviewer.find("reads the project's rules").unwrap();
+        let takes = reviewer.find("with `start` and `review`").unwrap();
+        assert!(rules < takes, "{name}: {text}");
+    }
+}
+
 #[test]
 fn a_workflow_is_refused_by_its_name_or_its_text() {
     let mut s = store();

@@ -1226,7 +1226,8 @@ Claude Code cada workflow é um comando, pelos prompts do servidor MCP:
 Esses dois vêm com o nomd (os textos são em inglês). O `queue` deixa o que vai
 para revisão para outra sessão, menos o trabalho que segura outros itens, como
 cada passo de um plano segura o seguinte: um subagente que não o fez o revisa,
-e a lista continua.
+e a lista continua. Nos dois, quem revisa lê antes as regras do projeto: uma
+regra pode dizer o que justifica devolver um trabalho (`nomd rule add`).
 
 O jeito de trabalhar (o modelo e o esforço dos subagentes, um por vez ou
 vários, com revisão ou sem) é dito no texto; para mudar, escreva o texto do seu
