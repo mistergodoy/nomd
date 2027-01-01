@@ -8,7 +8,8 @@
 //! words), but no `sk-` key after a name that is none, in any of these shapes
 //! (scikit-learn's in the slug of an article, `sk-learn-…`, #483), GitHub
 //! (`ghp_`, `github_pat_`...), GitLab (the routable format, with a dot before
-//! its version and CRC, too), Slack, AWS access key ids, Google API keys,
+//! its version and CRC, too), Slack (also with `xoxe.` before it, when tokens
+//! are rotated), AWS access key ids, Google API keys,
 //! Stripe, npm, PyPI, SendGrid, JWTs, PEM private keys (also indented, or on
 //! one line with its breaks written as `\n`, as in a service account's JSON)
 //! and passwords in URLs (`scheme://user:password@host`, also with its slashes
@@ -48,6 +49,9 @@ const SK: &str = "an API key (sk-)";
 
 /// The kind of a Helicone key that is not an `sk-` one (`pk-helicone-`).
 const HELICONE: &str = "a Helicone key";
+
+/// The kind of a Slack token.
+const SLACK: &str = "a Slack token";
 
 /// The kind of a long string that looks random ([`random_key`]).
 pub(super) const LONG_RANDOM: &str = "a long random-looking string";
@@ -237,10 +241,22 @@ pub(super) fn known(t: &str) -> Option<&'static str> {
         });
         return (base64url(r, 20) || routable).then_some("a GitLab token");
     }
-    for p in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-"] {
-        if let Some(r) = after(p) {
-            return base64url(r, 10).then_some("a Slack token");
+    // With token rotation on, `xoxe.` goes before the token (#930).
+    let slack = after("xoxe.").unwrap_or(t);
+    for p in [
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "xwfp-",
+    ] {
+        if let Some(r) = slack.strip_prefix(p) {
+            return base64url(r, 10).then_some(SLACK);
         }
+    }
+    if let Some(r) = slack.strip_prefix("xapp-") {
+        // Its version comes first (`xapp-1-A…`), which the name of a folder
+        // or of a project has not (`xapp-frame-python`, #932).
+        let versioned = r.split_once('-').is_some_and(|(version, _)| {
+            (1..=2).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit())
+        });
+        return (versioned && base64url(r, 10)).then_some(SLACK);
     }
     for p in ["AKIA", "ASIA"] {
         if let Some(r) = after(p) {
@@ -467,15 +483,15 @@ fn another_folder(rest: &str, in_path: bool) -> bool {
 /// letters and digits at most (`k8s`, `https`, #873), but not the four groups
 /// of a Helicone key. With `more`, another folder after it, which a key on a
 /// line of its own has not, the short runs may have capitals (`XGBoost`), and
-/// a UUID is a name too (#915). After the prefixes of Slack's and Stripe's
-/// that end words (`nxapp-storefront`, `tsk_test_…`), every run is a word. A
-/// Langfuse key (`sk-lf-`), whose operator may choose words for it, is never
-/// one: no folder is likely to be named `tsk-lf-…`.
+/// a UUID is a name too (#915). After the prefixes of Stripe's that end words
+/// (`tsk_test_…`), every run is a word. A Langfuse key (`sk-lf-`), whose
+/// operator may choose words for it, is never one: no folder is likely to be
+/// named `tsk-lf-…`.
 fn folder_slug(t: &str, more: bool) -> bool {
     if t.starts_with("sk-lf-") {
         return false;
     }
-    if ["xapp-", "sk_test_", "sk_live_"]
+    if ["sk_test_", "sk_live_"]
         .iter()
         .any(|p| t.strip_prefix(p).is_some_and(|r| word_runs(r).is_some()))
     {

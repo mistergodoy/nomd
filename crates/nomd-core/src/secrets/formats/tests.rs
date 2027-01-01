@@ -278,6 +278,70 @@ fn sk_keys() -> Vec<(String, &'static str)> {
     ]
 }
 
+/// #930: with token rotation on, Slack writes `xoxe.` before the token of a
+/// bot, a user or an app, and gives another to renew it.
+#[test]
+fn slack_tokens_in_their_real_shapes() {
+    let digits = "0123456789";
+    let app = format!(
+        "1-A{}-{}-{}",
+        body(1, 10, B62),
+        body(2, 13, digits),
+        body(3, 64, HEX)
+    );
+    let rotated = body(4, 146, B62);
+    let user = format!("{}-{}", body(5, 12, digits), body(6, 32, HEX));
+    for key in [
+        format!("xapp-{app}"),
+        format!("xoxe.xapp-{app}"),
+        format!("xoxe.xoxb-1-{rotated}"),
+        format!("xoxe.xoxp-1-{rotated}"),
+        format!("xoxe-1-{rotated}"),
+        format!("xoxp-{user}"),
+        format!("xwfp-{user}"),
+    ] {
+        for (before, after) in [
+            ("a chave ", " vazou"),
+            ("", "."),
+            ("https://a.example/?t=", "&b=1"),
+            (r#"{"access":""#, r#"","ok":true}"#),
+            (r#"{\"access\":\""#, r#"\",\"ok\":true}"#),
+            (r"done\n", r"\nnext"),
+            ("next=%2Fx%3Ft%3D", "%26b"),
+            (r"C:\work\", r"\x"),
+        ] {
+            let text = format!("{before}{key}{after}");
+            let want = format!("{before}[secret: a Slack token]{after}");
+            assert_eq!(mask(&text), want, "{text}");
+            assert!(refuse("the body", &text).is_err(), "{text}");
+        }
+    }
+}
+
+/// #932: the version after the prefix of an app's token is what tells it from
+/// the name of a folder or of a project.
+#[test]
+fn a_name_that_starts_as_a_slack_token_is_no_key() {
+    for name in [
+        "xapp-frame-python",
+        "xapp-storefront-admin",
+        "xapp-5g-core-network",
+        "xapp-2024_storefront",
+        "xoxe.storefront-admin",
+    ] {
+        for text in [
+            name.to_owned(),
+            format!("NAME={name}"),
+            format!("/home/ana/{name}/README.md"),
+            format!("https://github.com/ana/{name}.git"),
+            format!(r"C:\work\{name}\README.md"),
+            format!(r"C:\work\n{name}\README.md"),
+        ] {
+            assert!(scan(&text).is_empty(), "{text}: {:?}", scan(&text));
+        }
+    }
+}
+
 #[test]
 fn sk_keys_in_their_real_shapes() {
     // #483: the rule that leaves a name out still takes every format.
@@ -1129,7 +1193,7 @@ fn a_folder_that_starts_with_the_letter_of_an_escape_is_no_key() {
         }
     }
     // A key there is still found, and so is one on a line of its own.
-    let slack = format!("xapp-{}", body(4, 24, B62));
+    let slack = format!("xapp-1-{}", body(4, 24, B62));
     let stripe = format!("sk_test_{}", body(6, 24, B62));
     let mut keys = vec![
         (GH, "a GitHub token"),
@@ -1167,7 +1231,7 @@ fn a_folder_that_starts_with_the_letter_of_an_escape_is_no_key() {
 /// more folder, and a key made of words as the name of the one before it.
 #[test]
 fn a_key_between_two_escapes_of_json_is_found() {
-    let slack = format!("xapp-{}", body(4, 24, B62));
+    let slack = format!("xapp-1-{}", body(4, 24, B62));
     let mut keys = vec![
         (GH.to_owned(), "a GitHub token"),
         (glpat(false), "a GitLab token"),
@@ -1190,7 +1254,6 @@ fn a_key_between_two_escapes_of_json_is_found() {
             "an API key (sk-)",
         ),
         ("sk-ant-local-development-key", "an Anthropic API key"),
-        ("xapp-storefront-admin", "a Slack token"),
         ("sk_test_integration_suite_2024", "a Stripe key"),
     ] {
         keys.push((key.to_owned(), kind));
